@@ -55,16 +55,20 @@ pub(crate) fn list_store_operations(
             None => break,
         }
     }
-    let next_page_token = if filtered.next().is_some() {
-        operations.last().map_or_else(String::new, |op| {
-            make(fp, &Cursor::AfterSequence(op.sequence))
-        })
-    } else {
-        String::new()
+    // A page that names a next one reaches no further than its last
+    // operation; the last page reaches the repository's head.
+    let (next_page_token, head_sequence) = match operations.last() {
+        Some(last) if filtered.next().is_some() => (
+            make(fp, &Cursor::AfterSequence(last.sequence)),
+            last.sequence,
+        ),
+        _ => (String::new(), repo.head_sequence),
     };
     Ok(v1::ListStoreOperationsResponse {
         operations,
         next_page_token,
+        head_sequence,
+        epoch: data.epoch,
     })
 }
 

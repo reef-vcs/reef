@@ -9,10 +9,11 @@ use reef_store_core::names::{RefKey, parse_object_id};
 use reef_store_core::refs::validate_update_refs;
 use tonic::{Code, Status};
 
-use crate::client::Repository;
+use crate::client::log::check_operation;
+use crate::client::{Repository, count_page};
 use crate::error::SyncError;
 use crate::position::Position;
-use crate::retry::{Backoff, retryable, unanchored_limit};
+use crate::retry::{Backoff, refused_certificate, retryable, transport, unanchored_limit};
 
 /// The most refs one listing returns.
 const MAX_LISTED_REFS: usize = 1_000_000;
@@ -60,8 +61,10 @@ pub struct RefUpdate {
 /// What an `UpdateRefs` did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Updated {
-    /// The store operation that applied the updates; `None` when nothing
-    /// needed changing.
+    /// The store operation that applied the updates; `None` when the store
+    /// recorded nothing because nothing needed changing. It is also `None`
+    /// when an answer was lost, a resend found everything done, and the log
+    /// did not show the operation that did it.
     ///
     /// The operation can have been found in the log after the answer was
     /// lost. A later operation can then have moved a ref again, and another
@@ -105,18 +108,26 @@ enum Found {
     Nothing,
 }
 
+/// Whether applying `update` changes something, so that the operation that
+/// applied it must name it: it moves a ref, or it names a visibility for a
+/// change ref, which the ref may not have.
+fn changes(update: &RefUpdate) -> bool {
+    update.expected != update.new
+        || matches!(update.key, RefKey::ChangeId(_))
+            && update.new.is_some()
+            && update.visibility != v1::Visibility::Unspecified
+}
+
 /// Judges the operations recorded since a call was first sent.
 ///
 /// An operation applied the call when everything it changed is one of the
-/// call's updates and every update that moves a ref is among its changes. An
-/// update that moves nothing may be absent: a store need not record it.
+/// call's updates and every update that changes something is among its
+/// changes. An update that changes nothing may be absent: a store need not
+/// record it.
 fn find(updates: &[RefUpdate], operations: Vec<v1::StoreOperation>) -> Found {
     let by_key: BTreeMap<&RefKey, &RefUpdate> =
         updates.iter().map(|update| (&update.key, update)).collect();
-    let moving = updates
-        .iter()
-        .filter(|update| update.expected != update.new)
-        .count();
+    let changing = updates.iter().filter(|update| changes(update)).count();
     let mut touched = BTreeSet::new();
     for operation in operations {
         let mut ours = !operation.ref_changes.is_empty()
@@ -129,14 +140,14 @@ fn find(updates: &[RefUpdate], operations: Vec<v1::StoreOperation>) -> Found {
                     touched.insert(update.key.label());
                     if !update.records(change) {
                         ours = false;
-                    } else if update.expected != update.new {
+                    } else if changes(update) {
                         moved.insert(&update.key);
                     }
                 }
                 None => ours = false,
             }
         }
-        if ours && moved.len() == moving {
+        if ours && moved.len() == changing {
             return Found::Applied(Box::new(operation));
         }
     }
@@ -147,8 +158,12 @@ fn find(updates: &[RefUpdate], operations: Vec<v1::StoreOperation>) -> Found {
     }
 }
 
-/// Whether `status` says the request was not applied.
+/// Whether `status` says the request was not applied: the store said so, or
+/// its certificate was refused and nothing was sent.
 fn refused(status: &Status) -> bool {
+    if transport(status) {
+        return refused_certificate(status).is_some();
+    }
     unanchored_limit(status).is_some()
         || matches!(
             status.code(),
@@ -160,6 +175,31 @@ fn refused(status: &Status) -> bool {
                 | Code::Unimplemented
                 | Code::Unauthenticated
         )
+}
+
+/// What the caller is told of `error` once a request that the store may have
+/// applied has gone out. Nothing here may read as "not applied" unless the
+/// store or its log showed it.
+fn unknown(error: SyncError) -> SyncError {
+    match error {
+        SyncError::StoreRestored { .. }
+        | SyncError::StoreRolledBack { .. }
+        | SyncError::RefMoved { .. }
+        | SyncError::UnsavedUpdate { .. } => error,
+        cause => SyncError::OutcomeUnknown {
+            cause: Box::new(cause),
+        },
+    }
+}
+
+/// Lets a listing of the log go on while the call's budget lasts.
+fn within(backoff: &mut Backoff) -> Result<(), SyncError> {
+    if backoff.spent() {
+        return Err(SyncError::NoProgress(
+            "the operation log did not end in time".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn store_ref(state: v1::RefState) -> Result<StoreRef, SyncError> {
@@ -203,6 +243,7 @@ impl Repository {
         let mut refs = Vec::new();
         let mut seen = HashSet::new();
         let mut first = None;
+        let mut held = 0;
         loop {
             let (sent, answer) = self
                 .connection()
@@ -220,6 +261,7 @@ impl Repository {
                 sequence: answer.head_sequence,
             };
             self.accept(sent, position)?;
+            count_page(&mut held, &answer)?;
             let position = *first.get_or_insert(position);
             let empty = answer.refs.is_empty();
             for state in answer.refs {
@@ -250,13 +292,20 @@ impl Repository {
 
     /// Applies `updates` atomically.
     ///
-    /// When a request gets no usable answer, the store's log is read from
-    /// where it was before the first one. If an operation there applied
-    /// these updates, that is the answer, even if a later operation moved a
-    /// ref again; if another operation moved one of these refs, the answer is
-    /// [`SyncError::RefMoved`] and nothing is sent again; and only when no
-    /// operation names them is the request sent again. A log that cannot be
-    /// read is [`SyncError::OutcomeUnknown`].
+    /// When a request gets no usable answer, the repository's head is asked,
+    /// and then the store's log is read from where it was before the first
+    /// request. If an operation there applied these updates, that is the
+    /// answer, even if a later operation moved a ref again; if another
+    /// operation moved one of these refs, the answer is
+    /// [`SyncError::RefMoved`] and nothing is sent again; and only when a log
+    /// that reaches the head names none of them is the request sent again. A
+    /// log that stops short of the head is read again while the call's budget
+    /// lasts.
+    ///
+    /// Once a request has gone out that the store did not refuse, every
+    /// failure is [`SyncError::OutcomeUnknown`], except
+    /// [`SyncError::StoreRestored`], [`SyncError::StoreRolledBack`],
+    /// [`SyncError::RefMoved`] and [`SyncError::UnsavedUpdate`].
     ///
     /// One case stays open: a first request still on its way when the log is
     /// read can arrive later, and then apply over a ref that has since come
@@ -280,7 +329,11 @@ impl Repository {
         // it may have been applied.
         let mut backoff: Option<Backoff> = None;
         loop {
-            let sent = self.saved()?;
+            let sent = match self.saved() {
+                Ok(sent) => sent,
+                Err(error) if backoff.is_some() => return Err(unknown(error)),
+                Err(error) => return Err(error),
+            };
             let answer = self
                 .connection()
                 .attempt(request.clone(), |channel, request| async move {
@@ -288,31 +341,42 @@ impl Repository {
                 })
                 .await;
             let status = match answer {
-                Ok(answer) => return self.updated(updates, sent, answer),
+                Ok(answer) => {
+                    let answered = self.updated(updates, sent, answer).map_err(unknown)?;
+                    return match (&answered.operation, &mut backoff) {
+                        (None, Some(backoff)) => self.done_by(start, updates, backoff).await,
+                        _ => Ok(answered),
+                    };
+                }
                 Err(status) => status,
             };
             if backoff.is_none() && refused(&status) {
                 return Err(SyncError::from_status(&status, self.scrub()));
             }
             let backoff = backoff.get_or_insert_with(Backoff::new);
-            // The log is read even with the budget spent: waiting first gives
-            // a request still on its way the time to arrive.
+            // A request still on its way is given the wait to arrive. With the
+            // budget spent there is no wait, and the log is read at once.
             backoff.wait(Some(&status)).await;
-            match self.found_since(start, updates, backoff).await? {
-                Found::Applied(operation) => {
+            match self.found_since(start, updates, backoff).await {
+                Ok(Found::Applied(operation)) => {
                     return Ok(Updated {
                         operation: Some(*operation),
                     });
                 }
-                Found::Moved(refs) if !refused(&status) => {
-                    return Err(SyncError::RefMoved {
-                        moved: refs.join(", "),
+                Ok(Found::Moved(refs)) => {
+                    // The store's own refusal says where the refs are now.
+                    return Err(match SyncError::from_status(&status, self.scrub()) {
+                        moved @ SyncError::RefMoved { .. } => moved,
+                        _ => SyncError::RefMoved {
+                            moved: refs.join(", "),
+                        },
                     });
                 }
-                Found::Moved(_) | Found::Nothing => {}
+                Ok(Found::Nothing) => {}
+                Err(error) => return Err(unknown(error)),
             }
             if !retryable(&status) || backoff.spent() {
-                return Err(SyncError::from_status(&status, self.scrub()));
+                return Err(unknown(SyncError::from_status(&status, self.scrub())));
             }
         }
     }
@@ -324,56 +388,92 @@ impl Repository {
         sent: Option<Position>,
         answer: v1::UpdateRefsResponse,
     ) -> Result<Updated, SyncError> {
-        self.accept(
-            sent,
-            Position {
-                epoch: answer.epoch,
-                sequence: answer.head_sequence,
-            },
-        )?;
+        let got = Position {
+            epoch: answer.epoch,
+            sequence: answer.head_sequence,
+        };
+        Position::check(sent, got)?;
         if let Some(operation) = &answer.operation {
-            let recorded = matches!(find(updates, vec![operation.clone()]), Found::Applied(_));
-            if !recorded || operation.repository_id != self.id() {
+            check_operation(operation, self.id())?;
+            if !matches!(find(updates, vec![operation.clone()]), Found::Applied(_)) {
                 return Err(SyncError::Protocol(
                     "UpdateRefs answered with another call's operation".to_owned(),
                 ));
             }
+        }
+        if let Err(source) = self.positions.advance(got) {
+            return Err(SyncError::UnsavedUpdate {
+                operation: answer.operation.map(Box::new),
+                source,
+            });
         }
         Ok(Updated {
             operation: answer.operation,
         })
     }
 
-    /// Reads the log after `start`. An epoch or a position behind `start` is
-    /// its own error; any other failure leaves the outcome unknown.
+    /// The answer to a resend that the store answered with no operation:
+    /// everything holds. An earlier request can have landed after the log was
+    /// read, so it is read once more for the operation that did it.
+    async fn done_by(
+        &self,
+        start: Position,
+        updates: &[RefUpdate],
+        backoff: &mut Backoff,
+    ) -> Result<Updated, SyncError> {
+        let operation = match self.operations_after(start.sequence, backoff, within).await {
+            Ok(listed) => match find(updates, listed.operations) {
+                Found::Applied(operation) => Some(*operation),
+                Found::Moved(_) | Found::Nothing => None,
+            },
+            Err(error @ (SyncError::StoreRestored { .. } | SyncError::StoreRolledBack { .. })) => {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
+        Ok(Updated { operation })
+    }
+
+    /// What the log after `start` says about the call. It says
+    /// [`Found::Nothing`] only when it reaches the head the repository had
+    /// before it was read.
     async fn found_since(
         &self,
         start: Position,
         updates: &[RefUpdate],
         backoff: &mut Backoff,
     ) -> Result<Found, SyncError> {
-        let read = async {
-            let operations = self
-                .operations_after(start.sequence, backoff, |backoff| {
-                    if backoff.spent() {
-                        Err(SyncError::NoProgress(
-                            "the operation log did not end in time".to_owned(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                })
+        // Asked first: a request and a revert that land after the log was read
+        // then leave the log short of this head.
+        let now = self.fetch_info(backoff).await?.position;
+        Position::check(Some(start), now)?;
+        let (found, read) = loop {
+            let listed = self
+                .operations_after(start.sequence, backoff, within)
                 .await?;
-            // The log carries no epoch, so the repository is asked after it.
-            let now = self.info_within(backoff).await?.position;
-            Position::check(Some(start), now)?;
-            Ok(find(updates, operations))
+            let complete = listed
+                .position
+                .is_some_and(|read| read.sequence >= now.sequence);
+            let found = find(updates, listed.operations);
+            if complete || matches!(found, Found::Applied(_)) || !backoff.wait(None).await {
+                if !complete && matches!(found, Found::Nothing) {
+                    return Err(SyncError::NoProgress(
+                        "the operation log does not reach the repository's head".to_owned(),
+                    ));
+                }
+                break (found, listed.position);
+            }
         };
-        read.await.map_err(|error| match error {
-            SyncError::StoreRestored { .. } | SyncError::StoreRolledBack { .. } => error,
-            cause => SyncError::OutcomeUnknown {
-                cause: Box::new(cause),
-            },
-        })
+        // Saved once the log has been judged, so that a failure to save does
+        // not hide what it showed.
+        let mut shown = [Some(now), read].into_iter().flatten();
+        match (shown.try_for_each(|at| self.positions.advance(at)), found) {
+            (Ok(()), found) => Ok(found),
+            (Err(source), Found::Applied(operation)) => Err(SyncError::UnsavedUpdate {
+                operation: Some(operation),
+                source,
+            }),
+            (Err(source), _) => Err(SyncError::Positions(source)),
+        }
     }
 }

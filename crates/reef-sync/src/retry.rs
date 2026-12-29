@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use reef_client::remote::TlsFailure;
 use tokio::time::Instant;
 use tonic::{Code, Status};
 
@@ -13,10 +14,41 @@ const MAX_DELAY: Duration = Duration::from_secs(30);
 /// taken over answers again after about 90 s.
 const BUDGET: Duration = Duration::from_secs(120);
 
-/// Whether the same request, sent again, can get another answer. An
+/// Whether `status` was made here from a failed connection rather than
+/// answered by the store: only such a status has an error as its source.
+pub(crate) fn transport(status: &Status) -> bool {
+    std::error::Error::source(status).is_some()
+}
+
+/// The store's certificate was refused while connecting again. Nothing was
+/// sent over that connection.
+#[derive(Debug, thiserror::Error)]
+#[error("the store's certificate was refused")]
+pub(crate) struct CertificateRefused {
+    pub(crate) url: String,
+    pub(crate) failure: TlsFailure,
+}
+
+/// The refused certificate that made `status`, when one did.
+pub(crate) fn refused_certificate(status: &Status) -> Option<&CertificateRefused> {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if let Some(refused) = error.downcast_ref() {
+            return Some(refused);
+        }
+        source = error.source();
+    }
+    None
+}
+
+/// Whether the same request, sent again, can get another answer. A failed
+/// connection can, unless the store's certificate was refused. An
 /// `unanchored_*` quota does not clear until the caller references objects it
 /// already uploaded, so it is not retried.
 pub(crate) fn retryable(status: &Status) -> bool {
+    if transport(status) {
+        return refused_certificate(status).is_none();
+    }
     match status.code() {
         Code::Unavailable | Code::DeadlineExceeded => true,
         Code::ResourceExhausted => unanchored_limit(status).is_none(),

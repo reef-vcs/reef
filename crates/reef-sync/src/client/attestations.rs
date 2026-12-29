@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
 use reef_evidence::MAX_ENVELOPE_BYTES;
+use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
 use reef_store_core::limits::{MAX_ATTESTATIONS, MAX_RESPONSE_WITNESSES};
 use reef_store_core::names::hash_hex;
 
-use crate::client::Repository;
+use crate::client::{Repository, count_page};
 use crate::error::SyncError;
 
 /// The most attestations one listing returns.
@@ -190,6 +191,7 @@ impl Repository {
             witness_key_ids: query.witness_key_ids,
         };
         let mut found = Vec::new();
+        let mut held = 0;
         loop {
             let answer = self
                 .connection()
@@ -199,11 +201,16 @@ impl Repository {
                         .await
                 })
                 .await?;
+            count_page(&mut held, &answer)?;
             let empty = answer.attestations.is_empty();
             for stored in answer.attestations {
                 let attestation = stored.attestation.ok_or_else(|| broken("is missing"))?;
                 if attestation.envelope.len() > MAX_ENVELOPE_BYTES
                     || attestation.witnesses.len() > MAX_RESPONSE_WITNESSES
+                    || attestation
+                        .witnesses
+                        .iter()
+                        .any(|witness| witness.envelope.len() > MAX_WITNESS_ENVELOPE)
                 {
                     return Err(broken("is over the protocol's limits"));
                 }

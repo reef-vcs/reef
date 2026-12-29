@@ -67,6 +67,13 @@ message ListStoreOperationsResponse {
   repeated StoreOperation operations = 1;
   // The next page's token; empty on the last page.
   string next_page_token = 2;
+  // Everything up to this sequence was listed, on this page or an earlier
+  // one, or left out on purpose, as a subscription frame's is: the cursor,
+  // as of this page's own read. A listing has reached the repository's
+  // `head_sequence` only when its last page says so.
+  uint64 head_sequence = 3;
+  // The store's epoch, as of this page's own read.
+  uint64 epoch = 4;
 }
 
 // Ask to follow a repository's store log from a sequence.

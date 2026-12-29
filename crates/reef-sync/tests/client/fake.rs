@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use http_body_util::BodyExt as _;
 use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_server::{
     AttestationService, AttestationServiceServer,
@@ -17,9 +18,10 @@ use reef_api::store::v1::repository_service_server::{RepositoryService, Reposito
 use reef_store_core::limits;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tonic::codegen::BoxStream;
+use tonic::body::Body;
 use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::tokio_stream::{self, StreamExt as _};
+use tonic::codegen::{BoxStream, Service, http};
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
@@ -96,6 +98,12 @@ pub(crate) struct Script {
         On<v1::SubscribeStoreOperationsRequest, Vec<v1::SubscribeStoreOperationsResponse>>,
     pub(crate) put_attestations: On<v1::PutAttestationsRequest, v1::PutAttestationsResponse>,
     pub(crate) list_attestations: On<v1::ListAttestationsRequest, v1::ListAttestationsResponse>,
+    /// A subscription ends after its frames, instead of staying open.
+    pub(crate) subscribe_ends: bool,
+    /// Answers of the method whose path ends like this carry a
+    /// `grpc-status-details-bin` that is not base64, in the headers when
+    /// they hold the status and in the trailers.
+    pub(crate) poisoned: Option<&'static str>,
 }
 
 impl Default for Script {
@@ -112,6 +120,8 @@ impl Default for Script {
             subscribe: unscripted(),
             put_attestations: unscripted(),
             list_attestations: unscripted(),
+            subscribe_ends: false,
+            poisoned: None,
         }
     }
 }
@@ -125,12 +135,12 @@ pub(crate) struct Seen {
 }
 
 #[derive(Clone)]
-struct Service {
+struct Answering {
     script: Arc<Script>,
     seen: Arc<Seen>,
 }
 
-impl Service {
+impl Answering {
     async fn answer<Req, Res>(
         &self,
         request: Request<Req>,
@@ -168,7 +178,7 @@ macro_rules! unary {
     };
 }
 
-impl RepositoryService for Service {
+impl RepositoryService for Answering {
     unary!(
         get_store_info,
         store_info,
@@ -189,7 +199,7 @@ impl RepositoryService for Service {
     );
 }
 
-impl ObjectService for Service {
+impl ObjectService for Answering {
     unary!(
         check_objects,
         check_objects,
@@ -229,7 +239,7 @@ impl ObjectService for Service {
     }
 }
 
-impl RefService for Service {
+impl RefService for Answering {
     unary!(
         list_refs,
         list_refs,
@@ -244,7 +254,7 @@ impl RefService for Service {
     );
 }
 
-impl LogService for Service {
+impl LogService for Answering {
     unary!(
         list_store_operations,
         list_store_operations,
@@ -270,16 +280,18 @@ impl LogService for Service {
     {
         Box::pin(async move {
             let frames = self.answer(request, &self.script.subscribe).await?;
-            let stream =
-                tokio_stream::iter(frames.into_iter().map(Ok)).chain(tokio_stream::pending());
-            Ok(Response::new(
-                Box::pin(stream) as Self::SubscribeStoreOperationsStream
-            ))
+            let sent = tokio_stream::iter(frames.into_iter().map(Ok));
+            let stream: Self::SubscribeStoreOperationsStream = if self.script.subscribe_ends {
+                Box::pin(sent)
+            } else {
+                Box::pin(sent.chain(tokio_stream::pending()))
+            };
+            Ok(Response::new(stream))
         })
     }
 }
 
-impl AttestationService for Service {
+impl AttestationService for Answering {
     unary!(
         put_attestations,
         put_attestations,
@@ -292,6 +304,58 @@ impl AttestationService for Service {
         v1::ListAttestationsRequest,
         v1::ListAttestationsResponse
     );
+}
+
+fn poison(headers: &mut http::HeaderMap) {
+    headers.insert(
+        "grpc-status-details-bin",
+        http::HeaderValue::from_static("!not base64!"),
+    );
+}
+
+#[derive(Clone)]
+struct Poisoned<S> {
+    inner: S,
+    path: Option<&'static str>,
+}
+
+impl<S> Service<http::Request<Body>> for Poisoned<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>>,
+    S::Future: Send + 'static,
+    S::Error: 'static,
+{
+    type Response = http::Response<Body>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let poisoned = self
+            .path
+            .is_some_and(|path| request.uri().path().ends_with(path));
+        let answer = self.inner.call(request);
+        Box::pin(async move {
+            let mut response = answer.await?;
+            if !poisoned {
+                return Ok(response);
+            }
+            if response.headers().contains_key("grpc-status") {
+                poison(response.headers_mut());
+            }
+            Ok(response.map(|body| {
+                Body::new(body.map_frame(|mut frame| {
+                    if let Some(trailers) = frame.trailers_mut() {
+                        poison(trailers);
+                    }
+                    frame
+                }))
+            }))
+        })
+    }
 }
 
 struct Tls(tokio_rustls::server::TlsStream<TcpStream>);
@@ -359,7 +423,8 @@ impl Fake {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bound");
         let url = format!("https://{}", listener.local_addr().expect("an address"));
         let seen = Arc::new(Seen::default());
-        let service = Service {
+        let path = script.poisoned;
+        let service = Answering {
             script: Arc::new(script),
             seen: Arc::clone(&seen),
         };
@@ -371,6 +436,10 @@ impl Fake {
         });
         tokio::spawn(
             Server::builder()
+                .layer(tower::layer::layer_fn(move |inner| Poisoned {
+                    inner,
+                    path,
+                }))
                 .add_service(RepositoryServiceServer::new(service.clone()))
                 .add_service(ObjectServiceServer::new(service.clone()))
                 .add_service(RefServiceServer::new(service.clone()))

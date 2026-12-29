@@ -11,7 +11,7 @@ use reef_store_core::names::parse_object_id;
 use tonic::{Code, Status};
 
 use crate::position::Position;
-use crate::retry::{retryable, unanchored_limit};
+use crate::retry::{refused_certificate, retryable, transport, unanchored_limit};
 
 /// An error from a [`crate::PositionBook`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -186,6 +186,17 @@ pub enum SyncError {
         #[source]
         cause: Box<SyncError>,
     },
+    /// The store applied the ref updates, but the position of its answer
+    /// could not be saved.
+    #[error("the store applied the ref updates, but its position could not be saved")]
+    UnsavedUpdate {
+        /// The operation that applied them; `None` when nothing needed
+        /// changing.
+        operation: Option<Box<reef_api::store::v1::StoreOperation>>,
+        /// Why it could not be saved.
+        #[source]
+        source: BoxError,
+    },
     /// Calls kept succeeding without getting any further.
     #[error("the store made no progress: {0}")]
     NoProgress(String),
@@ -211,6 +222,14 @@ pub enum SyncError {
 impl SyncError {
     /// What `status`, a final answer, means.
     pub(crate) fn from_status(status: &Status, scrub: Scrub<'_>) -> SyncError {
+        if let Some(refused) = refused_certificate(status) {
+            return SyncError::tls(refused.url.clone(), &refused.failure, scrub);
+        }
+        if transport(status) {
+            let mut refusal = Refusal::new(status, scrub);
+            refusal.code = Code::Unavailable;
+            return SyncError::Unavailable(Box::new(refusal));
+        }
         if let Some(limit) = unanchored_limit(status) {
             return SyncError::UnanchoredQuota {
                 limit: scrub.text(&limit),
@@ -312,7 +331,7 @@ impl Classify for SyncError {
             | SyncError::StoreRolledBack { .. }
             | SyncError::WrongRepository { .. } => ErrorKind::Conflict,
             SyncError::Protocol(_) => ErrorKind::Internal,
-            SyncError::Positions(_) => ErrorKind::Io,
+            SyncError::Positions(_) | SyncError::UnsavedUpdate { .. } => ErrorKind::Io,
         }
     }
 }

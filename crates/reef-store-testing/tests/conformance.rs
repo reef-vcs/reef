@@ -45,7 +45,7 @@ async fn conformance_against_memory_store() {
         println!("{}: {}", case.name, case.outcome);
     }
     let names: Vec<&str> = report.cases.iter().map(|case| case.name).collect();
-    assert_eq!(names, CASES, "the suite names exactly its 14 cases");
+    assert_eq!(names, CASES, "the suite names exactly its 15 cases");
     assert_eq!(report.failed(), 0, "failed cases: {:?}", report.failures());
     assert_eq!(report.skipped(), 0, "skipped cases: {:?}", report.skips());
     assert_eq!(report.passed(), CASES.len());
@@ -66,7 +66,7 @@ async fn conformance_without_hooks_runs_hook_free_assertions() {
     }
     assert_eq!(report.failed(), 0, "failed cases: {:?}", report.failures());
     assert_eq!(report.skipped(), 4, "skipped cases: {:?}", report.skips());
-    assert_eq!(report.passed(), 10);
+    assert_eq!(report.passed(), 11);
     assert!(!report.is_green());
     let skipped: Vec<&str> = report.skips().iter().map(|(name, _)| *name).collect();
     assert_eq!(

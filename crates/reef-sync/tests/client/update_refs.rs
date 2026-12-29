@@ -2,16 +2,17 @@
 
 use std::time::Duration;
 
+use reef_api::store::v1;
 use reef_objects::ObjectId;
 use reef_store_testing::MemoryStore;
-use reef_sync::{RefUpdate, Repository, SyncError};
+use reef_sync::{RefKey, RefUpdate, Repository, SyncError};
 
 use crate::support::{Fixture, apply, bookmark, bookmarks, connect, fixture, upload};
 
 // `update_refs` makes these unary calls in order: GetRepository, UpdateRefs,
-// and after an unclear answer ListStoreOperations and GetRepository.
+// and after an unclear answer GetRepository and ListStoreOperations.
 const UPDATE: usize = 2;
-const READ_LOG: usize = 3;
+const READ_LOG: usize = 4;
 
 /// What happens to the first `UpdateRefs`.
 #[derive(Clone, Copy)]
@@ -260,5 +261,40 @@ async fn a_refused_update_is_the_stores_answer() {
     assert!(
         matches!(&error, SyncError::ObjectsMissing { missing, missing_count: 1, .. } if missing == &[absent]),
         "{error:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_visibility_change_that_did_not_happen_is_not_reported_as_applied() {
+    let fixture = fixture().await;
+    let [a, b] = upload(&fixture.repository, [1, 2]).await;
+    let change = |expected, visibility| RefUpdate {
+        key: RefKey::ChangeId("01".repeat(16)),
+        expected,
+        new: Some(a),
+        visibility,
+    };
+    apply(
+        &fixture.repository,
+        &[
+            bookmark("main", None, Some(a)),
+            change(None, v1::Visibility::Unspecified),
+        ],
+    )
+    .await;
+    // Another client makes the call's move of `main` and nothing else.
+    let ended = faulted_then(
+        &fixture,
+        Fault::NotSent,
+        &[
+            bookmark("main", Some(a), Some(b)),
+            change(Some(a), v1::Visibility::Private),
+        ],
+        &[bookmark("main", Some(a), Some(b))],
+    )
+    .await;
+    assert!(
+        matches!(ended, Err(SyncError::RefMoved { .. })),
+        "{ended:?}"
     );
 }

@@ -245,3 +245,13 @@ async fn a_subscription_to_a_store_gone_back_is_rolled_back() {
     );
     assert_eq!(fixture.positions.saved().expect("saved"), Some(at(1, 2)));
 }
+
+#[test]
+fn a_saved_position_never_takes_another_epochs() {
+    let positions = MemoryPositions::default();
+    positions.advance(at(2, 5)).expect("saved");
+    for other in [at(1, 9), at(3, 9)] {
+        positions.advance(other).expect("ignored");
+        assert_eq!(positions.saved().expect("read"), Some(at(2, 5)));
+    }
+}

@@ -7,13 +7,16 @@ A store is not trusted to behave. The client:
 
 - sends a token only to the URL and pin the token was given for, over TLS;
 - never exceeds the protocol's limits, whatever a store advertises;
-- checks an answer's shape before believing it;
+- checks an answer's shape before believing it, and bounds what a listing
+  may hold;
 - retries what a retry can help, and gives up after two minutes without
   progress;
 - compares an answer's epoch and `head_sequence` with the position saved when
   its request was sent, so answers arriving out of order are not a rollback;
 - after an `UpdateRefs` with no usable answer, reads the store's operation log
-  to learn whether it was applied.
+  to learn whether it was applied, sends it again only when a log that reaches
+  the repository's head does not show it, and otherwise says that the outcome
+  is unknown.
 
 It links no jj-lib and no `reef-lib`, and it does not push: ordering the
 objects of a push is the caller's job.

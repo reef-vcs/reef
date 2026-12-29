@@ -4109,7 +4109,10 @@ dependencies = [
 name = "reef-sync"
 version = "0.5.1"
 dependencies = [
+ "base64 0.23.1",
+ "http-body-util",
  "hyper-util",
+ "prost",
  "rand",
  "rcgen",
  "reef-api",

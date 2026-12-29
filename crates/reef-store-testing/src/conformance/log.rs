@@ -1,4 +1,4 @@
-//! The `subscriptions` case (ADR 0127 decision 13).
+//! The `subscriptions` and `log_reach` cases (ADR 0127 decision 13).
 
 use std::time::{Duration, Instant};
 
@@ -505,4 +505,101 @@ pub(crate) async fn subscriptions(suite: &Suite) -> Result<(), CaseError> {
         }
     }
     finish(&skips)
+}
+
+/// Every page of `repo`'s log after `after_sequence`, one operation a page.
+async fn pages(
+    suite: &Suite,
+    repo: &str,
+    after_sequence: u64,
+) -> Result<Vec<v1::ListStoreOperationsResponse>, CaseError> {
+    let mut pages: Vec<v1::ListStoreOperationsResponse> = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = ok(
+            "ListStoreOperations",
+            suite
+                .list_store_operations(
+                    &suite.tokens.read,
+                    v1::ListStoreOperationsRequest {
+                        repository: repo.to_owned(),
+                        after_sequence,
+                        page_size: 1,
+                        page_token: page_token.clone(),
+                    },
+                )
+                .await,
+        )?;
+        page_token.clone_from(&page.next_page_token);
+        pages.push(page);
+        ensure(pages.len() <= 100, "the listing does not end")?;
+        if page_token.is_empty() {
+            return Ok(pages);
+        }
+    }
+}
+
+/// `log_reach`: every page of the log carries the store's epoch and how far
+/// it reaches: no further than the next page's first operation, and on the
+/// last page as far as the repository's head.
+pub(crate) async fn log_reach(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("reach", "main").await?;
+    let (commit, encoding) = fixtures::empty_commit(0x03);
+    ok(
+        "PutObjects of one commit",
+        suite
+            .put_objects(&suite.tokens.write, &repo.id, vec![encoding], Vec::new())
+            .await,
+    )?;
+    for bookmark in ["a", "b", "c"] {
+        ok(
+            "UpdateRefs",
+            update_bookmark(suite, &repo.id, bookmark, "", &commit.hex()).await,
+        )?;
+    }
+    let now = ok(
+        "GetRepository",
+        suite.get_repository(&suite.tokens.read, &repo.id).await,
+    )?;
+    let now = need(now.repository, "GetRepository answered no repository")?;
+
+    let listed = pages(suite, &repo.id, 0).await?;
+    ensure(
+        listed.len() >= 3,
+        "three updates are on fewer than three pages",
+    )?;
+    for page in &listed {
+        ensure(
+            page.epoch == now.epoch,
+            format!("a page's epoch is {}, not {}", page.epoch, now.epoch),
+        )?;
+        let last = page.operations.last().map_or(0, |op| op.sequence);
+        ensure(
+            page.head_sequence >= last,
+            "a page reaches less far than its own operations",
+        )?;
+    }
+    for pair in listed.windows(2) {
+        let next = need(pair[1].operations.first(), "a later page is empty")?;
+        ensure(
+            pair[0].head_sequence < next.sequence,
+            "a page claims to reach an operation that only a later page lists",
+        )?;
+    }
+    let last = need(listed.last(), "no pages")?;
+    ensure(
+        last.head_sequence == now.head_sequence,
+        format!(
+            "the last page reaches {}, not the head {}",
+            last.head_sequence, now.head_sequence
+        ),
+    )?;
+
+    let past = pages(suite, &repo.id, now.head_sequence).await?;
+    ensure(
+        matches!(past.as_slice(), [page] if page.operations.is_empty()
+            && page.head_sequence == now.head_sequence
+            && page.epoch == now.epoch),
+        "a listing after the head does not say that it reaches the head",
+    )
 }

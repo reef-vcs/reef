@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_objects::ObjectId;
-use reef_sync::{RefKey, Repository, SyncError};
+use reef_sync::{AttestationQuery, NewAttestation, RefKey, Repository, SyncError};
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -55,14 +55,33 @@ fn operation(sequence: u64, repository: &str) -> v1::StoreOperation {
     }
 }
 
+/// A log of one page holding `operation`.
+fn one_page(operation: v1::StoreOperation) -> Script {
+    Script {
+        list_store_operations: Box::new(move |_| {
+            ok(v1::ListStoreOperationsResponse {
+                operations: vec![operation.clone()],
+                next_page_token: String::new(),
+                head_sequence: operation.sequence,
+                epoch: 1,
+            })
+        }),
+        ..Script::default()
+    }
+}
+
 /// Every page of the log holds what `page` says, and names a next one.
 fn log(page: impl Fn(u64) -> Vec<v1::StoreOperation> + Send + Sync + 'static) -> Script {
     let pages = AtomicU64::new(0);
     Script {
         list_store_operations: Box::new(move |_| {
+            let operations = page(pages.fetch_add(1, Ordering::SeqCst));
+            let head_sequence = operations.last().map_or(1, |op| op.sequence);
             ok(v1::ListStoreOperationsResponse {
-                operations: page(pages.fetch_add(1, Ordering::SeqCst)),
+                operations,
                 next_page_token: "more".to_owned(),
+                head_sequence,
+                epoch: 1,
             })
         }),
         ..Script::default()
@@ -100,6 +119,10 @@ enum Call {
     ListRefs,
     ListOperations,
     Update,
+    ListNamedRefs,
+    ListAttestations,
+    ListAttestationsById,
+    PutAttestations,
 }
 
 async fn run(call: Call, repository: &Repository) -> Result<(), SyncError> {
@@ -114,9 +137,59 @@ async fn run(call: Call, repository: &Repository) -> Result<(), SyncError> {
             .update_refs(&[bookmark("main", None, Some(ids[0]))], "", "")
             .await
             .map(drop),
+        Call::ListNamedRefs => repository
+            .list_refs(&["main".to_owned()], &[])
+            .await
+            .map(drop),
+        Call::ListAttestations => repository
+            .list_attestations(AttestationQuery::default())
+            .await
+            .map(drop),
+        Call::ListAttestationsById => repository
+            .list_attestations(AttestationQuery {
+                ids: vec!["0".repeat(64)],
+                ..AttestationQuery::default()
+            })
+            .await
+            .map(drop),
+        Call::PutAttestations => repository
+            .put_attestations(&[NewAttestation {
+                attestation: attestation(b"sent"),
+                change_ids: Vec::new(),
+            }])
+            .await
+            .map(drop),
     }
 }
 
+fn attestation(envelope: &[u8]) -> v1::Attestation {
+    v1::Attestation {
+        envelope: envelope.to_vec(),
+        ..v1::Attestation::default()
+    }
+}
+
+fn stored(sequence: u64, attestation: v1::Attestation) -> v1::StoredAttestation {
+    v1::StoredAttestation {
+        attestation: Some(attestation),
+        sequence,
+        ..v1::StoredAttestation::default()
+    }
+}
+
+fn attestations(listed: Vec<v1::StoredAttestation>) -> Script {
+    Script {
+        list_attestations: Box::new(move |_| {
+            ok(v1::ListAttestationsResponse {
+                attestations: listed.clone(),
+                next_page_token: String::new(),
+            })
+        }),
+        ..Script::default()
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one table of answers")]
 fn cases() -> Vec<(&'static str, Call, Script)> {
     let size = large().len() as u64;
     let put = |ids: Vec<Vec<u8>>, states: Vec<i32>| Script {
@@ -194,6 +267,66 @@ fn cases() -> Vec<(&'static str, Call, Script)> {
             log(|_| vec![operation(2, "00000000000000bb")]),
         ),
         (
+            "a description over the limit",
+            Call::ListOperations,
+            one_page(v1::StoreOperation {
+                description: "d".repeat(1025),
+                ..operation(2, REPOSITORY)
+            }),
+        ),
+        (
+            "an agent over the limit",
+            Call::ListOperations,
+            one_page(v1::StoreOperation {
+                agent: "a".repeat(257),
+                ..operation(2, REPOSITORY)
+            }),
+        ),
+        (
+            "a witness over the limit",
+            Call::ListAttestations,
+            attestations(vec![stored(
+                1,
+                v1::Attestation {
+                    witnesses: vec![v1::Witness {
+                        envelope: vec![0; 4097],
+                        public_key: Vec::new(),
+                    }],
+                    ..attestation(b"one")
+                },
+            )]),
+        ),
+        (
+            "attestations out of sequence",
+            Call::ListAttestations,
+            attestations(vec![
+                stored(2, attestation(b"one")),
+                stored(2, attestation(b"two")),
+            ]),
+        ),
+        (
+            "an attestation that was not asked for",
+            Call::ListAttestationsById,
+            attestations(vec![stored(1, attestation(b"one"))]),
+        ),
+        (
+            "a ref that was not asked for",
+            Call::ListNamedRefs,
+            refs(vec![listed_ref("other")], ""),
+        ),
+        (
+            "another attestation than the one sent",
+            Call::PutAttestations,
+            Script {
+                put_attestations: Box::new(|_| {
+                    ok(v1::PutAttestationsResponse {
+                        stored: vec![stored(1, attestation(b"other"))],
+                    })
+                }),
+                ..Script::default()
+            },
+        ),
+        (
             "another call's operation",
             Call::Update,
             Script {
@@ -217,6 +350,11 @@ async fn an_answer_the_protocol_does_not_allow_is_refused() {
         let fake = Fake::start(script).await;
         let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
         let error = run(call, &repository).await.expect_err(name);
+        // An update that was sent may have been applied, whatever came back.
+        let error = match (call, error) {
+            (Call::Update, SyncError::OutcomeUnknown { cause }) => *cause,
+            (_, error) => error,
+        };
         assert!(matches!(error, SyncError::Protocol(_)), "{name}: {error:?}");
     }
 }
@@ -413,4 +551,159 @@ async fn a_refusal_that_cannot_be_retried_is_asked_once() {
         .expect_err("refused");
     assert!(matches!(error, SyncError::Refused(_)), "{error:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_name_than_the_one_created_is_refused() {
+    ticker();
+    let fake = Fake::start(Script {
+        create_repository: Box::new(|_| {
+            ok(v1::CreateRepositoryResponse {
+                repository: crate::fake::repository(0).repository,
+                ..v1::CreateRepositoryResponse::default()
+            })
+        }),
+        ..Script::default()
+    })
+    .await;
+    let store = connect(&fake.url, &fake.pin).await;
+    let error = store
+        .create_repository("another", "")
+        .await
+        .expect_err("not the one asked for");
+    assert!(
+        matches!(error, SyncError::WrongRepository { .. }),
+        "{error:?}"
+    );
+}
+
+/// Lists pages of 3 MiB, one after another, without end.
+fn endless(answered: std::sync::Arc<AtomicU64>) -> Script {
+    let big = || "x".repeat(3 << 20);
+    let (ops, listed, sealed) = (
+        std::sync::Arc::clone(&answered),
+        std::sync::Arc::clone(&answered),
+        answered,
+    );
+    Script {
+        list_store_operations: Box::new(move |_| {
+            let sequence = ops.fetch_add(1, Ordering::SeqCst) + 2;
+            ok(v1::ListStoreOperationsResponse {
+                operations: vec![v1::StoreOperation {
+                    attributes: [("big".to_owned(), big())].into(),
+                    ..operation(sequence, REPOSITORY)
+                }],
+                next_page_token: more(sequence),
+                head_sequence: sequence,
+                epoch: 1,
+            })
+        }),
+        list_refs: Box::new(move |_| {
+            let page = listed.fetch_add(1, Ordering::SeqCst);
+            ok(v1::ListRefsResponse {
+                refs: vec![v1::RefState {
+                    owner_identity_id: big(),
+                    ..listed_ref(&format!("ref-{page}"))
+                }],
+                head_sequence: 1,
+                epoch: 1,
+                next_page_token: more(page),
+            })
+        }),
+        list_attestations: Box::new(move |_| {
+            let sequence = sealed.fetch_add(1, Ordering::SeqCst) + 1;
+            ok(v1::ListAttestationsResponse {
+                attestations: vec![stored(
+                    sequence,
+                    v1::Attestation {
+                        public_key: big().into_bytes(),
+                        ..attestation(b"one")
+                    },
+                )],
+                next_page_token: more(sequence),
+            })
+        }),
+        ..Script::default()
+    }
+}
+
+/// Ends the endless listing where a client without a bound would otherwise
+/// fill the memory.
+fn more(page: u64) -> String {
+    if page < 120 {
+        "more".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_grows_without_end_is_cut_off_by_its_bytes() {
+    ticker();
+    for call in [Call::ListOperations, Call::ListRefs, Call::ListAttestations] {
+        let answered = std::sync::Arc::new(AtomicU64::new(0));
+        let fake = Fake::start(endless(std::sync::Arc::clone(&answered))).await;
+        let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+        let error = run(call, &repository).await.expect_err("too large");
+        assert!(
+            matches!(&error, SyncError::Protocol(why) if why.contains("too large")),
+            "{error:?}"
+        );
+        assert!(answered.load(Ordering::SeqCst) <= 90);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn details_that_are_not_base64_are_dropped() {
+    ticker();
+    // In the headers of a refusal.
+    let fake = Fake::start(Script {
+        check_objects: Box::new(|_| fail(Status::not_found("no such thing"))),
+        poisoned: Some("/CheckObjects"),
+        ..Script::default()
+    })
+    .await;
+    let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+    let error = repository
+        .check_objects(&[commit(1).0])
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&error, SyncError::Refused(refusal) if refusal.code == tonic::Code::NotFound),
+        "{error:?}"
+    );
+
+    // In the trailers of an answer.
+    let fake = Fake::start(Script {
+        poisoned: Some("/CheckObjects"),
+        ..checks(vec![3])
+    })
+    .await;
+    let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+    repository
+        .check_objects(&[commit(1).0])
+        .await
+        .expect("answered");
+
+    // In the trailers of a stream.
+    let fake = Fake::start(Script {
+        subscribe: Box::new(|_| {
+            ok(vec![v1::SubscribeStoreOperationsResponse {
+                head_sequence: 1,
+                epoch: 1,
+                ..v1::SubscribeStoreOperationsResponse::default()
+            }])
+        }),
+        subscribe_ends: true,
+        poisoned: Some("/SubscribeStoreOperations"),
+        ..Script::default()
+    })
+    .await;
+    let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+    let mut subscription = repository
+        .subscribe(None, &[], &[])
+        .await
+        .expect("subscribed");
+    assert!(subscription.next().await.expect("a frame").is_some());
+    assert!(subscription.next().await.expect("the end").is_none());
 }

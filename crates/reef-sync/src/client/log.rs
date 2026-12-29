@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_api::store::v1::log_service_client::LogServiceClient;
-use reef_store_core::limits::FRAME_OPERATIONS;
+use reef_store_core::limits::{FRAME_OPERATIONS, MAX_AGENT_BYTES, MAX_DESCRIPTION_BYTES};
 use reef_store_core::names::{RefKey, is_lower_hex};
 use tonic::{Status, Streaming};
 
-use crate::client::Repository;
+use crate::client::{Repository, count_page};
 use crate::error::SyncError;
 use crate::position::Position;
 use crate::retry::Backoff;
@@ -19,6 +19,14 @@ const MAX_LISTED_OPERATIONS: usize = 100_000;
 /// How long a subscription may be silent. A store sends a keepalive every
 /// 15 s.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a listing of the log answered.
+pub(super) struct Listed {
+    pub(super) operations: Vec<v1::StoreOperation>,
+    /// The last page's position: everything up to its sequence was listed or
+    /// left out on purpose. `None` when the store does not say.
+    pub(super) position: Option<Position>,
+}
 
 /// One frame of a subscription.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +57,10 @@ pub struct Subscription {
     last: u64,
 }
 
-fn check_operation(operation: &v1::StoreOperation, repository: &str) -> Result<(), SyncError> {
+pub(super) fn check_operation(
+    operation: &v1::StoreOperation,
+    repository: &str,
+) -> Result<(), SyncError> {
     let commit = |id: &str| id.is_empty() || is_lower_hex(id, 64);
     let changes = operation.ref_changes.iter().all(|change| {
         change.r#ref.as_ref().and_then(RefKey::from_wire).is_some()
@@ -62,6 +73,14 @@ fn check_operation(operation: &v1::StoreOperation, repository: &str) -> Result<(
             operation.sequence
         )));
     }
+    if operation.description.len() > MAX_DESCRIPTION_BYTES
+        || operation.agent.len() > MAX_AGENT_BYTES
+    {
+        return Err(SyncError::Protocol(format!(
+            "operation {} is over the protocol's limits",
+            operation.sequence
+        )));
+    }
     Ok(())
 }
 
@@ -71,21 +90,29 @@ impl Repository {
         &self,
         after_sequence: u64,
     ) -> Result<Vec<v1::StoreOperation>, SyncError> {
-        self.operations_after(after_sequence, &mut Backoff::new(), |backoff| {
-            backoff.progressed();
-            Ok(())
-        })
-        .await
+        let listed = self
+            .operations_after(after_sequence, &mut Backoff::new(), |backoff| {
+                backoff.progressed();
+                Ok(())
+            })
+            .await?;
+        if let Some(position) = listed.position {
+            self.positions
+                .advance(position)
+                .map_err(SyncError::Positions)?;
+        }
+        Ok(listed.operations)
     }
 
-    /// Pages the log after `after_sequence`. `between` runs after each page
-    /// that names a next one, and ends the listing by failing.
+    /// Pages the log after `after_sequence`, checking each page, and saves no
+    /// position. `between` runs after each page that names a next one, and
+    /// ends the listing by failing.
     pub(super) async fn operations_after(
         &self,
         after_sequence: u64,
         backoff: &mut Backoff,
         between: impl Fn(&mut Backoff) -> Result<(), SyncError>,
-    ) -> Result<Vec<v1::StoreOperation>, SyncError> {
+    ) -> Result<Listed, SyncError> {
         let mut request = v1::ListStoreOperationsRequest {
             repository: self.id().to_owned(),
             after_sequence,
@@ -94,8 +121,10 @@ impl Repository {
         };
         let mut operations: Vec<v1::StoreOperation> = Vec::new();
         let mut last = after_sequence;
+        let mut position: Option<Position> = None;
+        let mut held = 0;
         loop {
-            let ((), answer) = self
+            let (sent, answer) = self
                 .connection()
                 .retried(
                     backoff,
@@ -105,9 +134,28 @@ impl Repository {
                             .list_store_operations(request)
                             .await
                     },
-                    || Ok(()),
+                    || self.saved(),
                 )
                 .await?;
+            count_page(&mut held, &answer)?;
+            // A store built without the two fields answers 0 for both.
+            let got = (answer.epoch != 0 || answer.head_sequence != 0).then_some(Position {
+                epoch: answer.epoch,
+                sequence: answer.head_sequence,
+            });
+            if let Some(got) = got {
+                // A page is a replay: it can be behind the saved head, but not
+                // behind the cursor or an earlier page.
+                let shown = position.or(sent).map_or(got.epoch, |shown| shown.epoch);
+                Position::check(
+                    Some(Position {
+                        epoch: shown,
+                        sequence: position.map_or(after_sequence, |shown| shown.sequence),
+                    }),
+                    got,
+                )?;
+            }
+            position = got;
             let empty = answer.operations.is_empty();
             for operation in answer.operations {
                 check_operation(&operation, self.id())?;
@@ -116,11 +164,19 @@ impl Repository {
                         "the operation log does not advance".to_owned(),
                     ));
                 }
+                if got.is_some_and(|got| operation.sequence > got.sequence) {
+                    return Err(SyncError::Protocol(
+                        "the operation log lists past its head".to_owned(),
+                    ));
+                }
                 last = operation.sequence;
                 operations.push(operation);
             }
             if answer.next_page_token.is_empty() {
-                return Ok(operations);
+                return Ok(Listed {
+                    operations,
+                    position,
+                });
             }
             if empty || operations.len() >= MAX_LISTED_OPERATIONS {
                 return Err(SyncError::Protocol(

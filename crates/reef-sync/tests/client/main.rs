@@ -10,8 +10,12 @@
 mod fake;
 mod hostile;
 mod limits;
+mod outcome;
 mod positions;
+mod proxy;
 mod retry;
+mod short_log;
 mod support;
 mod token;
+mod transport;
 mod update_refs;

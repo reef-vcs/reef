@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_api::store::v1::repository_service_client::RepositoryServiceClient;
-use reef_client::remote::{RemoteUrl, Token, tls_connect};
+use reef_client::remote::{RemoteUrl, TlsFailure, Token, tls_connect};
 use reef_store_core::limits::{
     MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
 };
@@ -16,9 +16,10 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Response, Status};
 
-use crate::error::{Scrub, SyncError};
+use crate::details::Sanitized;
+use crate::error::{BoxError, Scrub, SyncError};
 use crate::position::{Position, PositionBook};
-use crate::retry::{Backoff, retryable};
+use crate::retry::{Backoff, CertificateRefused, retryable};
 
 mod attestations;
 mod log;
@@ -34,6 +35,20 @@ pub use refs::{RefList, RefUpdate, StoreRef, Updated};
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The one object format (ADR 0128).
 const OBJECT_FORMAT: u32 = 1;
+/// The most bytes of answers one listing holds.
+const MAX_LISTED_BYTES: usize = 256 << 20;
+
+/// Counts one page of a listing into `held`, and refuses a listing whose
+/// pages are too large together.
+fn count_page(held: &mut usize, page: &impl prost::Message) -> Result<(), SyncError> {
+    *held = held.saturating_add(page.encoded_len());
+    if *held > MAX_LISTED_BYTES {
+        return Err(SyncError::Protocol(
+            "the store's listing is too large".to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// Where a store is and how it is verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +115,7 @@ pub struct RepositoryInfo {
 }
 
 struct Connection {
-    channel: Channel,
+    channel: Sanitized,
     bearer: MetadataValue<Ascii>,
     token: Token,
 }
@@ -116,7 +131,7 @@ impl Connection {
     async fn attempt<Req, Res, Fut>(
         &self,
         message: Req,
-        send: impl FnOnce(Channel, Request<Req>) -> Fut,
+        send: impl FnOnce(Sanitized, Request<Req>) -> Fut,
     ) -> Result<Res, Status>
     where
         Fut: Future<Output = Result<Response<Res>, Status>>,
@@ -140,7 +155,7 @@ impl Connection {
         &self,
         backoff: &mut Backoff,
         message: Req,
-        send: impl Fn(Channel, Request<Req>) -> Fut,
+        send: impl Fn(Sanitized, Request<Req>) -> Fut,
         mut before: impl FnMut() -> Result<Noted, SyncError>,
     ) -> Result<(Noted, Res), SyncError>
     where
@@ -162,7 +177,7 @@ impl Connection {
     async fn unary<Req: Clone, Res, Fut>(
         &self,
         message: Req,
-        send: impl Fn(Channel, Request<Req>) -> Fut,
+        send: impl Fn(Sanitized, Request<Req>) -> Fut,
     ) -> Result<Res, SyncError>
     where
         Fut: Future<Output = Result<Response<Res>, Status>>,
@@ -172,6 +187,16 @@ impl Connection {
             .await?;
         Ok(answer)
     }
+}
+
+/// The `authorization` value for `token`, marked so that HTTP/2 does not put
+/// it in its header table and logs do not show it.
+fn bearer(token: &Token) -> Result<MetadataValue<Ascii>, SyncError> {
+    let mut bearer: MetadataValue<Ascii> = format!("Bearer {}", token.expose())
+        .parse()
+        .map_err(|_| SyncError::InvalidToken)?;
+    bearer.set_sensitive(true);
+    Ok(bearer)
 }
 
 async fn open_channel(remote: &StoreRemote, scrub: Scrub<'_>) -> Result<Channel, SyncError> {
@@ -199,12 +224,22 @@ async fn open_channel(remote: &StoreRemote, scrub: Scrub<'_>) -> Result<Channel,
                 Some(stream) => stream,
                 None => tls_connect(&url, pin.as_deref())
                     .await
-                    .map_err(|error| match error {
-                        Ok(_) => std::io::Error::other("the store's certificate was refused"),
-                        Err(error) => error,
+                    .map_err(|error| -> BoxError {
+                        match error {
+                            // A handshake that broke off for another reason
+                            // may work next time.
+                            Ok(TlsFailure::Handshake { reason }) => {
+                                Box::new(std::io::Error::other(reason))
+                            }
+                            Ok(failure) => Box::new(CertificateRefused {
+                                url: url.origin(),
+                                failure,
+                            }),
+                            Err(error) => Box::new(error),
+                        }
                     })?,
             };
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            Ok::<_, BoxError>(hyper_util::rt::TokioIo::new(stream))
         }
     });
     let endpoint = Endpoint::from_shared(origin.clone())
@@ -249,10 +284,7 @@ impl Store {
         if token.expose().is_empty() {
             return Err(SyncError::InvalidToken);
         }
-        let mut bearer: MetadataValue<Ascii> = format!("Bearer {}", token.expose())
-            .parse()
-            .map_err(|_| SyncError::InvalidToken)?;
-        bearer.set_sensitive(true);
+        let bearer = bearer(&token)?;
         let channel = open_channel(
             remote,
             Scrub {
@@ -261,7 +293,7 @@ impl Store {
         )
         .await?;
         let connection = Connection {
-            channel,
+            channel: Sanitized(channel),
             bearer,
             token,
         };
@@ -452,6 +484,16 @@ impl Repository {
     }
 
     async fn info_within(&self, backoff: &mut Backoff) -> Result<RepositoryInfo, SyncError> {
+        let info = self.fetch_info(backoff).await?;
+        self.positions
+            .advance(info.position)
+            .map_err(SyncError::Positions)?;
+        Ok(info)
+    }
+
+    /// The repository as the store has it now, checked against the saved
+    /// position, which is left as it is.
+    async fn fetch_info(&self, backoff: &mut Backoff) -> Result<RepositoryInfo, SyncError> {
         let request = v1::GetRepositoryRequest {
             repository: self.id.clone(),
         };
@@ -475,7 +517,19 @@ impl Repository {
                 got: info.id,
             });
         }
-        self.accept(sent, info.position)?;
+        Position::check(sent, info.position)?;
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_is_marked_sensitive() {
+        let bearer = bearer(&Token::new("reef_secret")).expect("a header value");
+        assert!(bearer.is_sensitive());
+        assert!(!format!("{bearer:?}").contains("secret"));
     }
 }

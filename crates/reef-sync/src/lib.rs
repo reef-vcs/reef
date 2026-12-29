@@ -10,6 +10,7 @@
 //! The object fetches are not here, and nothing here decides what to push.
 
 mod client;
+mod details;
 mod error;
 mod position;
 mod retry;
