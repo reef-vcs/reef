@@ -1123,6 +1123,64 @@ async fn another_identitys_mark_reads_no_digest() {
     );
 }
 
+// #391: every stream of the identity that marked reads the digest `GetInbox`
+// does, and two identities marking back to back each reach their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_reaches_every_stream_of_its_identity() {
+    let (daemon, repo) = fixture().await;
+    let client = &daemon.client;
+    let main = setup(&daemon, &repo, PERMISSIVE).await;
+    let change = commit_on(client, &repo.id, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, &repo.id, &change).await;
+    client
+        .land_change(LandChangeRequest {
+            repo: repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let read = inbox_until(client, &[&repo.id], "the landing is counted", |read| {
+        read.sections[0]
+            .landed
+            .as_ref()
+            .is_some_and(|landed| landed.count == 1)
+    })
+    .await;
+    let through = read.sections[0].landed.as_ref().unwrap().through_seq;
+
+    let alice = remote_client(&daemon, "linked", RemoteScope::Write, "alice").await;
+    let mut streams = [
+        watching(client).await,
+        watching(client).await,
+        watching(&alice).await,
+    ];
+    let mark = MarkInboxSeenRequest {
+        marks: vec![InboxMark {
+            repo: repo.id.clone(),
+            seq: through,
+        }],
+    };
+    client.mark_inbox_seen(mark.clone()).await.unwrap();
+    alice.mark_inbox_seen(mark).await.unwrap();
+
+    let seen_by = [client, client, &alice];
+    for (stream, caller) in streams.iter_mut().zip(seen_by) {
+        let frame = frame_until(stream, "its own mark's digest", |frame| {
+            frame.sections.iter().any(|section| {
+                section
+                    .landed
+                    .as_ref()
+                    .is_some_and(|landed| landed.from_mark)
+            })
+        })
+        .await;
+        let read = caller.get_inbox(GetInboxRequest::default()).await.unwrap();
+        assert_eq!(frame.sections[0].landed, read.sections[0].landed);
+    }
+}
+
 /// R3.29 test 20, through the daemon: an escalation is one item, the
 /// question with its answer box; withdrawn, the blocked assignment is the
 /// item, and both say what to build.

@@ -38,7 +38,7 @@ const MAX_ERROR: usize = 1 << 10;
 /// Who reads or marks, resolved at the boundary: the default person on the
 /// socket and through the web UI, as every web write records it
 /// (`lifecycle::identity_for`); the identity a remote token links.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Viewer {
     Identity(String),
     /// A remote token linked to none, or no default identity: digests
@@ -651,7 +651,7 @@ impl InboxService for InboxHandler {
                 );
             }
             if moved.moved() {
-                self.state.inbox.marks_moved();
+                self.state.inbox.marks_moved(&identity);
             }
             marks.push(v1::InboxMark {
                 repo: repo.as_hex(),
