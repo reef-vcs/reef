@@ -749,7 +749,7 @@ async fn browser_origins_are_refused() {
     // Native gRPC over HTTP/2 (prior knowledge): refused as well.
     let channel = tonic::transport::Endpoint::from_shared(web.url.clone())
         .unwrap()
-        .connect()
+        .connect_with_connector(web_connector())
         .await
         .unwrap();
     let mut native = DaemonServiceClient::new(channel);

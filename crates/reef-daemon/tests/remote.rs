@@ -32,7 +32,7 @@ use reef_daemon::testing::{
     CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, comment_caller_gone, comment_reached,
     hold_comments, hold_creates, hold_rewrites, hold_transitions, no_automatic_snapshots,
     rewrite_caller_gone, rewrite_reached, snapshot_caller_gone, transition_caller_gone,
-    transition_reached,
+    transition_reached, web_connector,
 };
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
@@ -1983,7 +1983,7 @@ async fn socket_unaffected() {
         .trim_start_matches("http://")
         .trim_end_matches('/');
     let response = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-        .build_http::<Full<Bytes>>()
+        .build::<_, Full<Bytes>>(web_connector())
         .request(
             http::Request::builder()
                 .method(Method::POST)
