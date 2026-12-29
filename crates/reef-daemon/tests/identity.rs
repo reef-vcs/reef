@@ -15,6 +15,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -249,14 +251,14 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
 }
 
 impl Sink {
-    /// Captures this process's log; nextest runs each test in its own.
+    /// Captures this process's log; call [`common::in_own_process`] first.
     fn capture() -> Sink {
         let sink = Sink::default();
-        let _ = tracing_subscriber::fmt()
+        tracing_subscriber::fmt()
             .with_writer(sink.clone())
             .with_max_level(tracing::Level::INFO)
             .with_ansi(false)
-            .try_init();
+            .init();
         sink
     }
 
@@ -268,6 +270,9 @@ impl Sink {
 // 4.
 #[tokio::test(flavor = "multi_thread")]
 async fn migration_9_and_start() {
+    if !common::in_own_process() {
+        return;
+    }
     let log = Sink::capture();
     let daemon = TestDaemon::start().await;
     let identities = daemon.client.list_identities_all(true).await.unwrap();
@@ -794,6 +799,9 @@ async fn remote_client(
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "every remote rule, in order")]
 async fn remote_issuance() {
+    if !common::in_own_process() {
+        return;
+    }
     let log = Sink::capture();
     let (daemon, _repo) = fixture_with(remote_on).await;
     create_identity(&daemon.client, "ci-main", Kind::Ci).await;

@@ -10,6 +10,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+mod common;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -2118,6 +2120,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one log, read once")]
 async fn audit_log_and_no_secrets() {
+    if !common::in_own_process() {
+        return;
+    }
     let sink = Sink::default();
     tracing_subscriber::fmt()
         .with_writer(sink.clone())

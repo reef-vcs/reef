@@ -82,11 +82,7 @@ async fn fixture_on_plain_directories() -> (TestDaemon, SyntheticRepo) {
 async fn fixture_with(
     configure: impl FnOnce(&mut reef_daemon::config::Config),
 ) -> (TestDaemon, SyntheticRepo) {
-    // `TEST_LOG=reef_daemon=debug` shows the daemons' logs.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
-        .with_test_writer()
-        .try_init();
+    common::logs();
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, configure).await;
     // Only final and explicit snapshots, so the op log is the reclaim's.
     daemon.handle.state().manager.scheduler().pause_watcher();
