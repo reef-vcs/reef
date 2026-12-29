@@ -204,6 +204,49 @@ pub fn log_files(state_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Set in the process [`in_own_process`] starts.
+const OWN_PROCESS: &str = "REEF_TEST_OWN_PROCESS";
+
+/// Whether the calling test has this process to itself, which a test needs
+/// to install its own global subscriber: `cargo test` runs a file's tests in
+/// one process, where only the first install takes, and that subscriber
+/// collects every test's lines. `false` means the test has now run, and
+/// passed, alone in a new process, so return:
+///
+/// ```ignore
+/// if !common::in_own_process() {
+///     return;
+/// }
+/// ```
+///
+/// nextest already gives each test its own process, and says so in
+/// `NEXTEST_EXECUTION_MODE`, so there this is `true` at once: a child's
+/// output is held until it exits, and a timeout would lose it.
+pub fn in_own_process() -> bool {
+    if std::env::var_os(OWN_PROCESS).is_some()
+        || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some_and(|mode| mode == "process-per-test")
+    {
+        return true;
+    }
+    // libtest names a test's thread after the test.
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A name that matches no test succeeds too.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test} in its own process: {}\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// The daemon's log lines in this test process, from the one subscriber
 /// every test here installs (the first call wins; nextest runs each test in
 /// its own process, `cargo test` shares one). `TEST_LOG=reef_daemon=debug`

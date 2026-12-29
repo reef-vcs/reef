@@ -12,6 +12,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1811,6 +1813,9 @@ mod web {
 // 15
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_and_access() {
+    if !common::in_own_process() {
+        return;
+    }
     let sink = Sink::default();
     tracing_subscriber::fmt()
         .with_writer(sink.clone())
