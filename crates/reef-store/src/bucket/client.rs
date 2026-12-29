@@ -80,7 +80,8 @@ pub enum Owned {
         /// Its `ETag`.
         etag: String,
     },
-    /// Another writer's object holds the key.
+    /// Another writer's object holds the key. The caller's write may still
+    /// have been applied first, and then replaced by this one.
     Lost {
         /// Its body.
         body: Bytes,
@@ -160,10 +161,16 @@ impl Client {
     /// A conditional PUT by a writer that can tell its own object from
     /// another's, which an `ETag` alone cannot. A refusal or an error is
     /// followed by a GET, and `is_mine` judges the body found there, so a write
-    /// that landed and whose answer was lost counts as written.
+    /// that landed and whose answer was lost counts as written. Unless another
+    /// writer has replaced it by then: that reads as [`Owned::Lost`].
     ///
     /// An error is returned when that GET cannot settle what happened, and then
     /// the write may have been applied, or may yet be.
+    ///
+    /// With the bucket down this takes about 61 s, the PUT's three attempts of
+    /// 10 s and then the GET's, besides any wait for one of the 64 requests in
+    /// flight. A caller with a deadline drops the future, which leaves the
+    /// write unknown.
     pub async fn put_own(
         &self,
         key: &Key,
@@ -748,6 +755,33 @@ mod tests {
             matches!(&owned, Ok(Owned::Landed { etag }) if etag == "\"e\""),
             "{owned:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_object_to_be_replaced_is_known_however_its_etag_is_written() {
+        const LOST_ANSWER: &str = "HTTP/1.1 504 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for read in [
+            "HTTP/1.1 200 OK\r\nETag: W/\"old\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold",
+            "HTTP/1.1 200 OK\r\nETag: old\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold",
+        ] {
+            let fake = FakeS3::raw(vec![LOST_ANSWER, read]).await;
+            let metrics = BucketMetrics::register(&mut Registry::default());
+            let client = Client::new(Arc::new(fake.bucket()), metrics);
+
+            let owned = client
+                .put_own(
+                    &Key::new("k").unwrap(),
+                    body("mine"),
+                    Condition::IfMatch("\"old\"".to_owned()),
+                    |b| b == b"mine",
+                )
+                .await;
+
+            assert!(
+                matches!(owned, Err(BucketError::Status { status: 504, .. })),
+                "{read:?} gave {owned:?}"
+            );
+        }
     }
 
     async fn probe_keys(client: &Client) -> usize {

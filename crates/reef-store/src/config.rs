@@ -179,16 +179,27 @@ fn parse_error(text: &str, error: &toml::de::Error) -> ConfigError {
         }
         _ => message.to_owned(),
     };
-    // In a file that is TOML, the line at fault starts with its key. In one
-    // that is not, it may be the inside of a string.
-    if toml::from_str::<toml::Table>(text).is_ok() {
-        let start = before.rfind('\n').map_or(0, |newline| newline + 1);
-        let at_fault = text.get(start..).and_then(|rest| rest.lines().next());
-        if let Some((key, _)) = at_fault.and_then(|line| line.split_once('=')) {
-            problem = format!("`{}`: {problem}", key.trim());
-        }
+    // The line at fault often starts with its key, but it may also be the
+    // inside of a string, so only a name the store knows is repeated.
+    let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    let at_fault = text.get(start..).and_then(|rest| rest.lines().next());
+    if let Some((key, _)) = at_fault.and_then(|line| line.split_once('='))
+        && is_known_key(key.trim())
+    {
+        problem = format!("`{}`: {problem}", key.trim());
     }
     ConfigError::Parse { line, problem }
+}
+
+/// Whether `name` is a section of [`KEYS`], a key of one, or `section.key`.
+fn is_known_key(name: &str) -> bool {
+    KEYS.iter().any(|(section, keys)| {
+        name == *section
+            || keys.contains(&name)
+            || name
+                .split_once('.')
+                .is_some_and(|(of, key)| of == *section && keys.contains(&key))
+    })
 }
 
 /// S3's rules for a bucket's name, which also keep it from being read as more
@@ -551,6 +562,12 @@ mod tests {
             ("[bucket]\nname = \"a\" hunter2", ""),
             ("[bucket]\nhunter2", ""),
             ("[bucket]\nname = \"\"\"\nhunter2= \\q\"\"\"", ""),
+            // The line at fault starts with the end of a string.
+            (
+                "bucket = { name = \"\"\"\nhunter2\"\"\", plaintext_ok = 5 }",
+                "",
+            ),
+            ("bucket.plaintext_ok = \"hunter2\"", "bucket.plaintext_ok"),
         ] {
             let error = Config::parse(text).unwrap_err();
             for rendered in [error.to_string(), format!("{error:?}")] {

@@ -61,15 +61,22 @@ pub enum Condition {
 }
 
 impl Condition {
-    /// Whether an object with `etag` at the key means that a write under this
-    /// condition will not be applied any more.
+    /// Whether an object with `etag` at the key keeps a write under this
+    /// condition from being applied. It does so only while it stays: once it
+    /// is deleted, an `IfNoneMatch` write still on its way can land.
     fn rules_out(&self, etag: &str) -> bool {
         match self {
             Self::None => false,
             Self::IfNoneMatch => true,
-            Self::IfMatch(replaced) => replaced != etag,
+            Self::IfMatch(replaced) => opaque(replaced) != opaque(etag),
         }
     }
+}
+
+/// An `ETag` without its weak mark and quotes, which a server or a proxy may
+/// write on one answer and not on another.
+fn opaque(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"')
 }
 
 /// What a PUT did.
