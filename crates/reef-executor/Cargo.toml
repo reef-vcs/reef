@@ -46,6 +46,8 @@ quick-xml.workspace = true       # JUnit test reports (R3.22)
 
 [dev-dependencies]
 reef-daemon = { workspace = true, features = ["testing"] }
+reef-lib.workspace = true        # commits trees with git modes jj never writes
+prost.workspace = true           # a listing's encoded bytes
 reef-testing.workspace = true
 jj-lib.workspace = true          # tree ids to compare the git tree hash against
 pollster.workspace = true

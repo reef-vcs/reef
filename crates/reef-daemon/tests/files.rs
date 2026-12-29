@@ -511,6 +511,52 @@ async fn list_files_pages() {
         (Code::InvalidArgument, "INVALID_PAGE_TOKEN".to_owned())
     );
 
+    // With `include_directories`, the seven directories too, counted in the
+    // page; git has no modes to report. A token is bound to the flag.
+    let listed = ListFilesRequest {
+        include_directories: true,
+        at_operation: whole.at_operation.clone(),
+        ..request.clone()
+    };
+    let mut with = Vec::new();
+    let mut token = String::new();
+    loop {
+        let page = client
+            .list_files_page(ListFilesRequest {
+                page_size: 37,
+                page_token: token,
+                ..listed.clone()
+            })
+            .await
+            .unwrap();
+        with.extend(page.entries);
+        token = page.next_page_token;
+        if token.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(with.len(), 258);
+    assert_eq!(with[0].path, "many/d0");
+    assert!(with.iter().all(|entry| entry.git_mode.is_empty()));
+    let (directories, files): (Vec<_>, Vec<_>) = with
+        .into_iter()
+        .partition(|entry| entry.r#type() == EntryType::Directory);
+    assert_eq!(directories.len(), 7);
+    assert_eq!(files, whole.entries);
+    let toggled = client
+        .list_files_page(ListFilesRequest {
+            include_directories: true,
+            page_size: 100,
+            page_token: first.next_page_token.clone(),
+            ..request.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&toggled),
+        (Code::InvalidArgument, "INVALID_PAGE_TOKEN".to_owned())
+    );
+
     // Not recursive: the directory's own entries, directories among them.
     let own = client
         .list_files(ListFilesRequest {
