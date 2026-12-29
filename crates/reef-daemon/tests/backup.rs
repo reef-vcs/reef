@@ -38,7 +38,7 @@ use reef_daemon::maintenance::restore::{RestoreError, RestoreOptions, RestoreRep
 use reef_daemon::model::{RepoId, Timestamp};
 use reef_daemon::testing::unmount_under;
 use reef_lib::error::{Classify as _, ErrorKind};
-use reef_lib::jj::{CommitIdHex, Repo, RepoPath};
+use reef_lib::jj::{CommitIdHex, Repo, RepoPath, op_store_dir};
 use reef_testing::synth::Preset;
 
 const OWNER: &str = "tester@host";
@@ -422,8 +422,9 @@ async fn manifest_is_consistent() {
         assert!(!entry.colocated);
         assert!(entry.files > 0 && entry.bytes > 0);
         let copy = dest.join("repos").join(&repo.id).join("repo");
-        for dir in ["op_store/operations", "op_store/views"] {
-            assert!(copy.join(dir).is_dir(), "{dir}");
+        let store = copy.join(op_store_dir(&copy).unwrap());
+        for dir in ["operations", "views"] {
+            assert!(store.join(dir).is_dir(), "{dir}");
         }
         if backend == GIT_ONLY {
             assert!(copy.join("store/git/objects").is_dir());
@@ -974,6 +975,27 @@ async fn backup_dir_and_database_are_private() {
     }
 }
 
+/// A stray `op_heads/reef/heads` in a repository of jj's layout, as a hand-merged copy leaves
+/// one, does not change which heads a backup reads: `op_heads/type` names the directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stray_reef_heads_directory_does_not_hide_the_heads() {
+    GIT_ONLY.announce();
+    let (daemon, repo) = fixture_on(GIT_ONLY).await;
+    let op_heads = repo.root.join(".jj/repo/op_heads");
+    std::fs::create_dir_all(op_heads.join("reef/heads")).unwrap();
+    let mut heads: Vec<String> = std::fs::read_dir(op_heads.join("heads"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "lock")
+        .collect();
+    heads.sort();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+
+    let dest = daemon.tmp.path().join("backup");
+    let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
+    assert_eq!(manifest.repos[0].op_heads, heads);
+}
+
 /// R4.03 PR 7 (ADR 0128 decision 11): a Reef-backend repository's backup
 /// copies the Reef index and packs, and restoring it reads the copied
 /// `store/type`, brings every object back with `on_store` 0, and serves the
@@ -1008,6 +1030,10 @@ async fn a_reef_backend_repository_restores() {
     copied_heads.sort();
     assert_eq!(copied_heads, live_heads(&repo.root));
     assert!(!copied.join("op_heads/heads").exists());
+    // Reef's operation store too, and nothing where jj keeps a git repository's.
+    let operations = std::fs::read_dir(copied.join("op_store/reef/operations")).unwrap();
+    assert!(operations.count() > 0, "no operation copied");
+    assert!(!copied.join("op_store/operations").exists());
 
     // Mark every copied object on_store = 1, so restore must clear the
     // flags itself (not merely inherit the backup's).

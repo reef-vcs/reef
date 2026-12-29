@@ -17,6 +17,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::settings::UserSettings;
 use reef_lib::jj::log;
+use reef_lib::jj::op_store_dir;
 use reef_lib::jj::oplog::{self, Located, OpKind, OpLookupError, OpMeta};
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::settings::{Identity, user_settings};
@@ -53,8 +54,10 @@ fn settings_at(at: SystemTime) -> UserSettings {
 /// Sets the mtime of every operation and view file under `root` to `at`,
 /// which the operation store's GC prunes by.
 fn age_op_store(root: &Path, at: SystemTime) {
+    let jj = root.join(".jj/repo");
+    let store = jj.join(op_store_dir(&jj).unwrap());
     for dir in ["operations", "views"] {
-        let dir = root.join(".jj/repo/op_store").join(dir);
+        let dir = store.join(dir);
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             std::fs::File::open(&path)

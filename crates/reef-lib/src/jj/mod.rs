@@ -21,6 +21,7 @@ pub mod conflict;
 pub mod diff;
 pub mod effects;
 pub mod factories;
+mod fence;
 pub mod fetch;
 pub mod files;
 pub mod gc;
@@ -31,7 +32,6 @@ pub mod land;
 pub mod lifecycle;
 pub mod log;
 pub mod materialize;
-mod op_heads;
 pub mod oplog;
 pub mod overlap;
 pub mod projection;
@@ -51,6 +51,7 @@ pub mod undo;
 pub mod workspace;
 
 pub use factories::{BackendKind, NoSources, RemoteConfig, SourceResolver, store_factories};
+pub use fence::{op_heads_dir, op_store_dir};
 pub use gc::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, GcError, GcOutcome,
     WorkingCopyCheckError,
@@ -58,7 +59,6 @@ pub use gc::{
 pub use git::{ImportRefsError, ImportRefsOutcome};
 pub use ignore::IgnoreSources;
 pub use materialize::{MaterializeError, MaterializeStats, TreeStateEntry, TreeStateReadError};
-pub use op_heads::op_heads_dir;
 pub use oplog::{OpKind, OpMeta};
 pub use reef_backend::ReefBackend;
 pub use repo::{

@@ -381,3 +381,27 @@ fn a_pairing_is_dropped_when_its_object_is_collected_before_the_flush() {
         None
     );
 }
+
+// A row outlives its object, for a cache that drops what it can fetch again. The first
+// checked pairing still wins, or a near copy could take its git id.
+#[test]
+fn a_pairing_whose_object_was_collected_still_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let map = cache.git_map();
+    let first = saved(&cache, b"first");
+    map.record_checked(MapKind::File, &git_id(1), &first)
+        .unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.gc(&[], i64::MAX).unwrap().deleted, 1);
+    assert_eq!(cache.get(&first).unwrap(), None);
+
+    let second = saved(&cache, b"second");
+    assert_eq!(
+        map.record_checked(MapKind::File, &git_id(1), &second)
+            .unwrap(),
+        Recorded::RefusedSecond { kept: first }
+    );
+    cache.flush().unwrap();
+    assert_eq!(map.to_reef(MapKind::File, &git_id(1)).unwrap(), Some(first));
+}

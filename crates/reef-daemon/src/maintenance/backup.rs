@@ -616,7 +616,7 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         }
         Ok(names.into_iter().collect())
     };
-    let heads_dir = op_heads_dir(jj);
+    let heads_dir = op_heads_dir(jj).map_err(io_at(&jj.join("op_heads/type")))?;
     let op_heads = names(&jj.join(heads_dir))?;
     let extra = jj.join("store/extra");
     let extra_heads = if extra.join("heads").is_dir() {
@@ -800,7 +800,7 @@ fn is_lock(name: &str) -> bool {
 /// The op heads of `.jj/repo` at `jj`, sorted.
 pub fn read_op_heads(jj: &Path) -> io::Result<Vec<OperationIdHex>> {
     let mut heads = Vec::new();
-    for entry in fs::read_dir(jj.join(op_heads_dir(jj)))? {
+    for entry in fs::read_dir(jj.join(op_heads_dir(jj)?))? {
         let entry = entry?;
         if let Some(head) = entry
             .file_name()

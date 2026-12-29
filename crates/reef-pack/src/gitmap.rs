@@ -35,15 +35,18 @@ pub enum Recorded {
     Same,
     /// Another Reef object already holds this git id and kind; the first checked pairing wins.
     RefusedSecond {
-        /// The Reef object that kept the pairing.
+        /// The Reef object that kept the pairing. It need not be here.
         kept: ObjectId,
     },
 }
 
 /// The checked pairings and claims of one object cache. The two tables promise different
-/// things. A `git_map` row says that its object is saved: it commits in the same transaction
-/// as the object, or later. A `git_claims` row is only a hint about what to check: it says
-/// nothing about whether the object is here.
+/// things. A `git_map` row says that its object was saved when the row committed: it commits
+/// in the same transaction as the object, or later. It does not say that the object is here
+/// now. GC, and the dropping of a damaged record, remove an object and keep its pairing: a
+/// checked pairing must outlive a copy that the cache drops and can fetch again. A reader
+/// that needs the object checks for it. A `git_claims` row is only a hint about what to check: it says
+/// nothing about whether the object was ever here.
 pub struct GitMap<'a> {
     cache: &'a ObjectCache,
 }
@@ -61,10 +64,14 @@ impl<'a> GitMap<'a> {
 
     /// Records a pairing only after this machine checked it, for an object that is saved or
     /// pending here; any other object is refused. The pairing commits with the next flush,
-    /// never before its object. The first checked pairing for a git id and kind wins; a later
-    /// one is refused, stays a claim and is logged. A matching claim is removed when its
-    /// pairing commits. The answer is as of this instance: a pairing another instance commits
-    /// before this one's flush wins.
+    /// never before its object. The first checked pairing for a git id and kind wins, even
+    /// after its object is gone, so that a near copy cannot displace it; a later one is
+    /// refused, stays a claim and is logged. A matching claim is removed when its pairing
+    /// commits.
+    ///
+    /// Every answer is provisional until the flush. A pairing another instance commits first
+    /// wins over this one, and a flush drops a pairing whose object another instance's GC has
+    /// collected. So `kept` can name an object that is not here.
     pub fn record_checked(
         &self,
         kind: MapKind,
@@ -110,7 +117,8 @@ impl<'a> GitMap<'a> {
         insert_claim(&self.cache.index.conn(), kind, git_id, reef)
     }
 
-    /// The checked Reef object for a git id, if this machine checked one.
+    /// The checked Reef object for a git id, if this machine checked one. The object need not
+    /// be here.
     pub fn to_reef(&self, kind: MapKind, git_id: &[u8]) -> Result<Option<ObjectId>, CacheError> {
         let writer = lock_writer(&self.cache.writer);
         self.pairing(&writer, kind, git_id)

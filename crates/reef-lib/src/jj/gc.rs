@@ -40,6 +40,7 @@ use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoade
 use prost::Message as _;
 
 use super::factories::BackendKind;
+use super::fence::op_store_dir_of;
 use super::oplog::system_time;
 use super::repo::{OpenError, OperationIdHex, ReadError, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
@@ -821,22 +822,19 @@ impl Repo {
     }
 
     /// Deletes an operation no op head reaches, so a working copy that names
-    /// it takes jj's recovery for a missing operation. Only for jj's simple
-    /// operation store, whose layout this knows; under the caller's lock.
+    /// it takes jj's recovery for a missing operation. Only for the operation
+    /// stores whose layout Reef knows; under the caller's lock.
     fn remove_operation_file(&self, op: &OperationId) -> io::Result<()> {
         let store = self.repo.op_store();
-        if store.name() != "simple_op_store" {
+        // The loaded store's type, not the file's: undo may have swapped `.jj/repo` since.
+        let Some(dir) = op_store_dir_of(store.name()) else {
             tracing::warn!(
                 "unknown operation store {}; the operation is left",
                 store.name()
             );
             return Ok(());
-        }
-        let path = self
-            .repo_path()
-            .join("op_store")
-            .join("operations")
-            .join(op.hex());
+        };
+        let path = self.repo_path().join(dir).join("operations").join(op.hex());
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
