@@ -38,7 +38,8 @@ enum Shape {
     /// with `+` in jj's order. Each is mapped and the order kept.
     Joined(IdKind),
     /// `blob:` and a blob id, or a SHA-256 of a file's bytes, which names
-    /// nothing.
+    /// nothing. The id is empty where there was no blob to name, and that
+    /// value is left as it is.
     BlobKey,
     /// JSON, or a signed envelope, with ids of these kinds inside.
     Json(&'static [IdKind]),
@@ -59,8 +60,8 @@ impl Shape {
 enum AtMigration {
     /// A current pointer, rewritten to the new id: through the operation
     /// rewrite list, the migrator's own record of what each commit and tree
-    /// became (conflicted commits included), or by computing the conflict
-    /// again.
+    /// became (conflicted commits included), `git_map` for a blob, or by
+    /// computing the conflict again.
     Map,
     /// [`Map`](Self::Map), but only through checked pairs (`git_map`), never
     /// a claim. A person's sign-off counts when the commit or the base tree
@@ -128,8 +129,8 @@ const ID_COLUMNS: &[IdColumn] = &[
     // commit it cannot read for one without the file.
     column("comments", "commit_id", One(Commit), Map),
     column("comments", "operation_id", One(Operation), Map),
-    // An open help request says its conflict moved when this is not the
-    // change's current one.
+    // A help request, open or answered, says its conflict moved when this is
+    // not the change's current one.
     column("comments", "help_conflict_id", One(ConflictId), Map),
     column(
         "conflict_assignment_events",
@@ -137,10 +138,12 @@ const ID_COLUMNS: &[IdColumn] = &[
         One(ConflictId),
         Keep,
     ),
-    // The `Map` columns of an assignment are rewritten in open rows. Left
-    // alone, an open assignment would close and be handed out again.
-    // `conflict_id` also in tree rows closed within `REOPEN_WINDOW`, which
-    // `reopenable_assignment` finds by it; a reopen writes the others afresh.
+    // `commit_id` is rewritten in every row: a closed one still returns it,
+    // for `GetConflict` to read, and a conflicted commit's old id does not
+    // resolve. The other `Map` columns are rewritten in open rows, or an open
+    // assignment would close and be handed out again; `conflict_id` also in
+    // tree rows closed within `REOPEN_WINDOW`, which `reopenable_assignment`
+    // finds by it.
     column("conflict_assignments", "commit_id", One(Commit), Map),
     column("conflict_assignments", "conflict_id", One(ConflictId), Map),
     column(
