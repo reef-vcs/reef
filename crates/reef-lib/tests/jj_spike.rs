@@ -7,12 +7,19 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use futures::StreamExt as _;
 use jj_lib::object_id::ObjectId;
+use jj_lib::op_store::OpStoreResult;
+use jj_lib::op_walk::walk_ancestors;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::Workspace;
 use reef_lib::error::{Classify as _, ErrorKind};
@@ -28,6 +35,7 @@ use reef_lib::jj::snapshot::{
 use reef_lib::jj::undo::{UNDO_OP_DESC_PREFIX, UndoError};
 use reef_lib::jj::{IgnoreSources, InitError, OpenError, Repo, StartPoint, commit_snapshot};
 use reef_lib::jj::{OpKind, OpMeta};
+use reef_lib::jj::{op_heads_dir, op_store_dir};
 
 mod common;
 use common::{GIT_ONLY, TestBackend};
@@ -266,7 +274,7 @@ async fn open_relative_path_on(backend: TestBackend) {
     // A path relative to the test's current directory, without changing it
     // (the current directory is shared by every test in the process).
     let cwd = std::env::current_dir().unwrap();
-    let mut relative = std::path::PathBuf::new();
+    let mut relative = PathBuf::new();
     for _ in cwd.components().skip(1) {
         relative.push("..");
     }
@@ -977,6 +985,205 @@ async fn init_reef_creates_an_openable_repo() {
         .err()
         .unwrap();
     assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+}
+
+// ADR 0128's 2026-12-29 amendment: migration renames a Reef repository over
+// `.jj/repo` while a `jj` process that loaded the git store may still publish.
+// An operation from it in the Reef op heads names a parent the Reef op store
+// lacks, so the repository would never open again.
+#[tokio::test]
+async fn a_process_that_loaded_the_git_store_cannot_publish_into_a_reef_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let stale = open(&git).await.readonly();
+    let mut tx = stale.start_transaction();
+    let wc = stale
+        .view()
+        .get_wc_commit_id(jj_lib::ref_name::WorkspaceName::DEFAULT)
+        .unwrap()
+        .clone();
+    // Only a bookmark moves, so no commit write stops it first.
+    tx.repo_mut().set_local_bookmark_target(
+        jj_lib::ref_name::RefName::new("pushed"),
+        jj_lib::op_store::RefTarget::normal(wc),
+    );
+
+    let migrated = Repo::init_reef(&reef, &settings()).await.unwrap().op_id();
+    std::fs::rename(git.join(".jj/repo"), git.join(".jj/repo.git-backend")).unwrap();
+    std::fs::rename(reef.join(".jj/repo"), git.join(".jj/repo")).unwrap();
+
+    let published = tx.commit("push bookmark pushed").await;
+    let reopened = Repo::open(&git, &settings()).await;
+    assert!(
+        published.is_err() && reopened.as_ref().is_ok_and(|repo| repo.op_id() == migrated),
+        "stale publish: {:?}; reopen: {:?}",
+        published.map(|repo| repo.op_id().hex()),
+        reopened.map(|repo| repo.op_id()),
+    );
+}
+
+/// Every file of the operation store of the `.jj/repo` at `jj_repo`, relative to it.
+fn op_files(jj_repo: &Path) -> BTreeSet<PathBuf> {
+    let mut dirs = vec![jj_repo.join("op_store")];
+    let mut files = BTreeSet::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.insert(path.strip_prefix(jj_repo).unwrap().to_owned());
+            }
+        }
+    }
+    files
+}
+
+/// Runs jj's operation store GC for `stale`, loaded from the `.jj/repo` at `jj_repo`, and
+/// calls `swap` after it has read some of the reachable operations and before it deletes
+/// the rest. The oldest operation, the last one GC reads, becomes a FIFO to hold it there.
+async fn gc_across(
+    jj_repo: &Path,
+    stale: &Arc<ReadonlyRepo>,
+    swap: impl FnOnce(),
+) -> OpStoreResult<()> {
+    let root = stale.op_store().root_operation_id();
+    let mut ancestors = pin!(walk_ancestors(std::slice::from_ref(stale.operation())));
+    let mut oldest = None;
+    while let Some(op) = ancestors.next().await {
+        let op = op.unwrap();
+        if op.id() != root {
+            oldest = Some(op.id().hex());
+        }
+    }
+    let oldest = oldest.unwrap();
+    let file = ["op_store", "op_store/reef"]
+        .map(|store| jj_repo.join(store).join("operations").join(&oldest))
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap();
+    let operation = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let (store, heads) = (stale.op_store().clone(), vec![stale.op_id().clone()]);
+    // As `jj util gc --expire now`: every unreachable file is old enough.
+    let keep_newer = SystemTime::now() + Duration::from_secs(3600);
+    let gc = std::thread::spawn(move || pollster::block_on(store.gc(&heads, keep_newer)));
+    // Opening for writing blocks until GC opens the operation for reading.
+    let mut fifo = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    swap();
+    fifo.write_all(&operation).unwrap();
+    drop(fifo);
+    gc.join().unwrap()
+}
+
+// `jj util gc` lists the reachable operations and then deletes the other old files by path,
+// with no lock. A swap between the two must not aim the deletes at the new operation log.
+#[tokio::test]
+async fn a_gc_that_loaded_the_git_store_deletes_nothing_after_the_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let stale = open(&git).await.readonly();
+    let migrated = Repo::init_reef(&reef, &settings()).await.unwrap().op_id();
+    let live = git.join(".jj/repo");
+    let before = op_files(&reef.join(".jj/repo"));
+
+    let pruned = gc_across(&live, &stale, || {
+        std::fs::rename(&live, git.join(".jj/repo.git-backend")).unwrap();
+        std::fs::rename(reef.join(".jj/repo"), &live).unwrap();
+    })
+    .await;
+
+    let after = op_files(&live);
+    assert_eq!(after, before, "gc: {pruned:?}");
+    assert_eq!(open(&git).await.op_id(), migrated);
+}
+
+// The other direction: a Reef process's GC that spans undo must not aim at git's old log.
+#[tokio::test]
+async fn a_gc_that_loaded_the_reef_store_deletes_nothing_after_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let original = open(&git).await.op_id();
+    Repo::init_reef(&reef, &settings()).await.unwrap();
+    let live = git.join(".jj/repo");
+    let kept = git.join(".jj/repo.git-backend");
+    std::fs::rename(&live, &kept).unwrap();
+    std::fs::rename(reef.join(".jj/repo"), &live).unwrap();
+    let stale = open(&git).await.readonly();
+    let before = op_files(&kept);
+
+    let pruned = gc_across(&live, &stale, || {
+        std::fs::rename(&live, git.join(".jj/repo.undone")).unwrap();
+        std::fs::rename(&kept, &live).unwrap();
+    })
+    .await;
+
+    let after = op_files(&live);
+    assert_eq!(after, before, "gc: {pruned:?}");
+    assert_eq!(open(&git).await.op_id(), original);
+}
+
+// A Reef repository made before ADR 0128's 2026-12-29 amendment keeps its stores where jj
+// does, and is opened as it is.
+#[tokio::test]
+async fn a_reef_repository_with_jj_store_directories_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_id = Repo::init_reef(dir.path(), &settings())
+        .await
+        .unwrap()
+        .op_id();
+    let jj = dir.path().join(".jj/repo");
+    assert_eq!(op_store_dir(&jj).unwrap(), "op_store/reef");
+    assert_eq!(op_heads_dir(&jj).unwrap(), "op_heads/reef/heads");
+    for moved in ["operations", "views"] {
+        let from = jj.join("op_store/reef").join(moved);
+        std::fs::rename(from, jj.join("op_store").join(moved)).unwrap();
+    }
+    std::fs::write(jj.join("op_store/type"), "simple_op_store").unwrap();
+    std::fs::rename(jj.join("op_heads/reef/heads"), jj.join("op_heads/heads")).unwrap();
+    std::fs::write(jj.join("op_heads/type"), "simple_op_heads_store").unwrap();
+
+    assert_eq!(op_store_dir(&jj).unwrap(), "op_store");
+    assert_eq!(op_heads_dir(&jj).unwrap(), "op_heads/heads");
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), op_id);
+    write(dir.path(), "a.txt", "a");
+    assert!(repo.snapshot("test").await.unwrap().changed);
+}
+
+#[tokio::test]
+async fn an_unknown_op_store_type_is_an_error_that_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    let jj = dir.path().join(".jj/repo");
+    for (file, dir_of) in [
+        (
+            "op_store/type",
+            op_store_dir as fn(&Path) -> std::io::Result<&'static str>,
+        ),
+        ("op_heads/type", op_heads_dir),
+    ] {
+        std::fs::write(jj.join(file), "other_store").unwrap();
+        let error = dir_of(&jj).unwrap_err().to_string();
+        assert!(error.contains("`other_store`"), "{error}");
+    }
 }
 
 // N8, R4.03 PR 6: jj's Simple backend is not a Reef repository, so it fails to

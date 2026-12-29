@@ -16,7 +16,7 @@
 //!
 //! `repo/` is a `.jj/repo` jj can open as it is: its `index/` holds only its
 //! `type` file and empty directories, which jj rebuilds into on first load,
-//! and its `op_heads/heads/` the heads of `heads.json`.
+//! and its heads directory ([`op_heads_dir`]) the heads of `heads.json`.
 //!
 //! # Order
 //!
@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 use reef_api::v1::{BackupResponse, BackupStep};
 use reef_lib::error::{Classify, ErrorChain, ErrorKind, classify_by_source};
-use reef_lib::jj::{BackendKind, JJ_LIB_VERSION, OperationIdHex};
+use reef_lib::jj::{BackendKind, JJ_LIB_VERSION, OperationIdHex, op_heads_dir};
 use reef_lib::telemetry::elapsed_ms;
 use tokio::sync::mpsc;
 
@@ -396,13 +396,15 @@ fn backup_sqlite(db: &Path, to: &Path, pages_per_step: u32) -> Result<SqliteMani
 
 /// The heads step 3 read, written at step 5.
 struct RepoHeads {
+    /// Where the heads go under `repo/` ([`op_heads_dir`]).
+    dir: &'static str,
     op_heads: Vec<String>,
     /// The git backend's `store/extra/heads/` file names, if it has any.
     extra_heads: Option<Vec<String>>,
 }
 
 impl RepoHeads {
-    /// Writes `repo/op_heads/heads/<id>` (and `repo/store/extra/heads/`)
+    /// Writes `repo/<heads dir>/<id>` (and `repo/store/extra/heads/`)
     /// files, then `heads.json`.
     fn write(&self, dir: &Path) -> Result<(), BackupError> {
         let repo = dir.join("repo");
@@ -414,7 +416,7 @@ impl RepoHeads {
             }
             Ok(())
         };
-        write_names(&repo.join("op_heads/heads"), &self.op_heads)?;
+        write_names(&repo.join(self.dir), &self.op_heads)?;
         if let Some(extra) = &self.extra_heads {
             write_names(&repo.join("store/extra/heads"), extra)?;
         }
@@ -614,7 +616,8 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         }
         Ok(names.into_iter().collect())
     };
-    let op_heads = names(&jj.join("op_heads/heads"))?;
+    let heads_dir = op_heads_dir(jj).map_err(io_at(&jj.join("op_heads/type")))?;
+    let op_heads = names(&jj.join(heads_dir))?;
     let extra = jj.join("store/extra");
     let extra_heads = if extra.join("heads").is_dir() {
         Some(names(&extra.join("heads"))?)
@@ -636,7 +639,6 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
             .map_err(|source| BackupError::Io { path: src, source })
     };
     add(copy_immutable(jj, to, Existing::Keep)?);
-    add(copy("op_heads", &["heads"])?);
     add(copy("workspace_store", &[])?);
     add(copy("submodule_store", &[])?);
     for file in [
@@ -646,6 +648,7 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
         "store/reef/format",
         "store/reef/remote.toml",
         "index/type",
+        "op_heads/type",
     ] {
         add(copy(file, &[])?);
     }
@@ -655,6 +658,7 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Backup
     }
     Ok((
         RepoHeads {
+            dir: heads_dir,
             op_heads,
             extra_heads,
         },
@@ -796,7 +800,7 @@ fn is_lock(name: &str) -> bool {
 /// The op heads of `.jj/repo` at `jj`, sorted.
 pub fn read_op_heads(jj: &Path) -> io::Result<Vec<OperationIdHex>> {
     let mut heads = Vec::new();
-    for entry in fs::read_dir(jj.join("op_heads/heads"))? {
+    for entry in fs::read_dir(jj.join(op_heads_dir(jj)?))? {
         let entry = entry?;
         if let Some(head) = entry
             .file_name()

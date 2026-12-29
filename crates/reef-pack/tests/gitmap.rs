@@ -11,6 +11,7 @@ mod common;
 use reef_objects::ObjectId;
 use reef_objects::git::{self, GitEntry, GitHash};
 use reef_objects::object::{Commit, Entry, EntryValue, GitMode, Object, Person, Tree};
+use reef_pack::testing::{self, CrashPoint};
 use reef_pack::{MapKind, ObjectCache, Recorded};
 
 fn git_id(seed: u8) -> [u8; 20] {
@@ -21,14 +22,19 @@ fn git_id(seed: u8) -> [u8; 20] {
     bytes
 }
 
+/// Inserts a blob and returns its id.
+fn saved(cache: &ObjectCache, content: &[u8]) -> ObjectId {
+    cache.insert(&common::blob(content).1, false).unwrap()
+}
+
 #[test]
 fn the_first_checked_pairing_wins() {
     let dir = tempfile::tempdir().unwrap();
     let cache = ObjectCache::init(dir.path()).unwrap();
     let map = cache.git_map();
     let git = git_id(0x10);
-    let first = ObjectId::of(&[0x01, b'a']);
-    let second = ObjectId::of(&[0x01, b'b']);
+    let first = saved(&cache, b"a");
+    let second = saved(&cache, b"b");
 
     assert_eq!(
         map.record_checked(MapKind::File, &git, &first).unwrap(),
@@ -74,8 +80,8 @@ fn a_claim_never_resolves() {
     let cache = ObjectCache::init(dir.path()).unwrap();
     let map = cache.git_map();
     let git = git_id(0x40);
-    let first = ObjectId::of(&[0x01, b'x']);
-    let second = ObjectId::of(&[0x01, b'y']);
+    let first = saved(&cache, b"x");
+    let second = saved(&cache, b"y");
 
     map.record_claim(MapKind::Commit, &git, &first).unwrap();
     map.record_claim(MapKind::Commit, &git, &second).unwrap();
@@ -257,4 +263,145 @@ fn a_rebuild_recomputes_gits_id_for_a_tree_with_padded_modes() {
             "a70ac3cdaa954d5034d72d66ca03ef230d3977385519d38da2831ad95c42d72d",
         ]
     );
+}
+
+/// A migration killed at any point never leaves `git_map` naming an object that was not saved:
+/// the rerun would skip converting it.
+#[test]
+fn a_checked_pairing_never_outlives_a_crash_without_its_object() {
+    let (id, _) = common::blob(b"the only copy");
+    let points = [
+        None,
+        Some(CrashPoint::AfterAppend),
+        Some(CrashPoint::AfterFdatasync),
+        Some(CrashPoint::InsideTransaction),
+        Some(CrashPoint::AfterCommit),
+    ];
+    for point in points {
+        let name = point.map_or("before the flush", CrashPoint::name);
+        let dir = tempfile::tempdir().unwrap();
+        drop(ObjectCache::init(dir.path()).unwrap());
+        let child = common::ChildProcess::spawn(
+            "child_pair_then_crash",
+            &[
+                ("REEF_PACK_CHILD_DIR", dir.path().to_str().unwrap()),
+                ("REEF_PACK_CHILD_POINT", name),
+            ],
+        );
+        assert!(!child.finish().success(), "the child did not abort: {name}");
+
+        let cache = ObjectCache::open(dir.path()).unwrap();
+        let paired = cache.git_map().to_reef(MapKind::File, &git_id(7)).unwrap();
+        let present = cache.get(&id).unwrap().is_some();
+        assert!(
+            paired.is_none() || present,
+            "crash {name}: git_map names an object that is not there"
+        );
+        if point == Some(CrashPoint::AfterCommit) {
+            assert_eq!(paired, Some(id), "a committed flush keeps its pairing");
+        }
+    }
+}
+
+#[test]
+#[ignore = "child helper spawned by a_checked_pairing_never_outlives_a_crash_without_its_object"]
+fn child_pair_then_crash() {
+    let Ok(dir) = std::env::var("REEF_PACK_CHILD_DIR") else {
+        return;
+    };
+    let cache = ObjectCache::open(std::path::Path::new(&dir)).unwrap();
+    let (_, blob) = common::blob(b"the only copy");
+    let id = cache.insert_local(&blob, false).unwrap();
+    cache
+        .git_map()
+        .record_checked(MapKind::File, &git_id(7), &id)
+        .unwrap();
+    let point = std::env::var("REEF_PACK_CHILD_POINT").unwrap();
+    if let Some(point) = CrashPoint::from_name(&point) {
+        testing::arm(Some(point));
+        let _ = cache.flush();
+    } else {
+        std::process::abort();
+    }
+}
+
+/// A lazy fetch brings a commit without its tree. The tree claim is a hint about what to check;
+/// it never resolves, and nothing can record the pairing while the tree is absent.
+#[test]
+fn a_claim_for_an_absent_tree_cannot_become_a_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let (blob_id, _) = common::blob(b"not fetched");
+    let (tree_id, tree) = common::tree(&[common::TreeEntry::File {
+        name: "a".to_owned(),
+        id: blob_id,
+        executable: false,
+        size: 11,
+    }]);
+    let tree_git = git_id(0x20);
+    let origin = format!("tree {}\n\nmessage\n", git::hex(&tree_git));
+    let (_, commit) = common::commit(&[ObjectId::ROOT_COMMIT], &[tree_id], origin.as_bytes());
+    cache.insert(&commit, false).unwrap();
+    cache.flush().unwrap();
+
+    let map = cache.git_map();
+    assert_eq!(map.claims(MapKind::Tree, &tree_git).unwrap(), vec![tree_id]);
+    assert_eq!(map.to_reef(MapKind::Tree, &tree_git).unwrap(), None);
+    map.record_checked(MapKind::Tree, &tree_git, &tree_id)
+        .expect_err("the tree is not saved");
+    cache.flush().unwrap();
+    assert_eq!(map.to_reef(MapKind::Tree, &tree_git).unwrap(), None);
+
+    cache.insert(&tree, false).unwrap();
+    assert_eq!(
+        map.record_checked(MapKind::Tree, &tree_git, &tree_id)
+            .unwrap(),
+        Recorded::New
+    );
+}
+
+#[test]
+fn a_pairing_is_dropped_when_its_object_is_collected_before_the_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let collector = ObjectCache::init(dir.path()).unwrap();
+    let (id, blob) = common::blob(b"collected");
+    collector.insert(&blob, false).unwrap();
+    collector.flush().unwrap();
+
+    let writer = ObjectCache::open(dir.path()).unwrap();
+    writer
+        .git_map()
+        .record_checked(MapKind::File, &git_id(1), &id)
+        .unwrap();
+    assert_eq!(collector.gc(&[], i64::MAX).unwrap().deleted, 1);
+    writer.flush().unwrap();
+
+    assert_eq!(
+        writer.git_map().to_reef(MapKind::File, &git_id(1)).unwrap(),
+        None
+    );
+}
+
+// A row outlives its object, for a cache that drops what it can fetch again. The first
+// checked pairing still wins, or a near copy could take its git id.
+#[test]
+fn a_pairing_whose_object_was_collected_still_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let map = cache.git_map();
+    let first = saved(&cache, b"first");
+    map.record_checked(MapKind::File, &git_id(1), &first)
+        .unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.gc(&[], i64::MAX).unwrap().deleted, 1);
+    assert_eq!(cache.get(&first).unwrap(), None);
+
+    let second = saved(&cache, b"second");
+    assert_eq!(
+        map.record_checked(MapKind::File, &git_id(1), &second)
+            .unwrap(),
+        Recorded::RefusedSecond { kept: first }
+    );
+    cache.flush().unwrap();
+    assert_eq!(map.to_reef(MapKind::File, &git_id(1)).unwrap(), Some(first));
 }

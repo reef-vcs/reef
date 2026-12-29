@@ -961,6 +961,8 @@ fn scan_pack(
         }
     }
     let outcome = scan_records(file, file_len)?;
+    // A dead writer may not have synced what was just read, and a row must not outlast its bytes.
+    file.sync_data()?;
     if outcome.incomplete {
         tracing::warn!(
             pack = %name,
