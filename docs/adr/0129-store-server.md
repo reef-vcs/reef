@@ -1148,8 +1148,25 @@ Step 2 is visible before any PUT of its `write_id` is sent. So a read with no pe
 
 **Sessions and TLS (decision 3).** The migration runner and the sessions that `init` and `key` hold locks on have no statement or lock timeout: a replica waits for the one ahead of it however long that takes. `database.tls = "require"` verifies the server's certificate chain and host name.
 
+**Time limits (decisions 3, 8 and 13).** A statement's timeout is the server's, so it ends nothing when the server stops answering. The replica keeps limits of its own.
+
+- A whole turn of the heartbeat has 20 s and a whole poll 10 s, so no step inside either needs its own. A turn that runs out closes its session, and the model lets a beat stop at any point.
+- Making a connection, with its TCP handshake, TLS and startup exchange, has 10 s. What is sent on it afterwards, such as a migration's wait, is not bounded by this.
+- Every connection sets TCP keepalives and `tcp_user_timeout`, and a request waits 2 s for a pooled one.
+- A connection whose caller stopped waiting for an answer is closed, not returned to the pool.
+- `commit` has no timeout. A caller that stops waiting, or loses the connection, while a synchronous standby has not answered does not know the outcome: it is unknown, not failed, and a retry has to find what was committed.
+
+**The key commands (decisions 11 and 14).**
+
+- `key rotate` opens the current key before it writes, and refuses when it cannot. Without this, a host with another KEK retires the key and no replica starts again. `--lost-kek` is for a KEK that is gone: it retires the key unopened.
+- `key rewrap` leaves a retired key that no listed KEK opens, names it, moves the rest, and exits 2. A current key it cannot open stops the whole run.
+- `init --create-kek` creates the file only after it has found no signing key and no other store. The key is written under another name and linked into place.
+- `key rotate` and `key rewrap` refuse a database newer than the build, as `migrate` and `init` do.
+- A command has no token, so its audit event names the command.
+
 **The schema (decision 4).**
 
+- `objects` gains an index on `(repo_id, segment_id)`, for its foreign key to `segments` and the collector's `NOT EXISTS`. Without it each segment row deleted reads the whole table.
 - `store_meta` gains `owner_pending_owner_id`, so that a takeover that stops after its PUT can recognize its own `owner_id` (PR 4).
 - A `CHECK` holds the pending generation and `write_id` both set or both null.
 - A `CHECK` holds the four `blocked_*` columns all set or all null.

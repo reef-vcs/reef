@@ -84,6 +84,7 @@ async fn the_heartbeat_advances_and_one_replica_holds_it() {
         retry: Duration::from_millis(50),
         poll: Duration::from_millis(30),
         background: true,
+        ..Knobs::default()
     };
     let mut replicas = Vec::new();
     for _ in 0..2 {

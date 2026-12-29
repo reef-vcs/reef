@@ -12,9 +12,10 @@ use std::ops::{Deref, DerefMut};
 use std::str::FromStr as _;
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Object, RecyclingMethod, Runtime};
 use reef_error::{Classify, ErrorKind};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_postgres::config::{ChannelBinding, Host, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Transaction};
@@ -25,8 +26,12 @@ use crate::secrets::{client_tls, read_secret};
 /// What every pooled connection sets.
 const POOL_SETTINGS: &str = "-c statement_timeout=10s -c lock_timeout=2s \
      -c idle_in_transaction_session_timeout=30s -c synchronous_commit=on";
-/// How long to wait for a connection.
+/// How long making a connection may take: TCP, TLS and Postgres's startup
+/// exchange.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request waits for a pooled connection to come free (ADR 0129
+/// decision 13).
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why the database could not do what was asked.
 #[derive(Debug, thiserror::Error)]
@@ -104,9 +109,15 @@ impl From<deadpool_postgres::PoolError> for DbError {
     }
 }
 
-/// Commits `tx`, never cancelled by a timeout: a commit that waits on a
+/// Commits `tx`, which no timeout cancels: a commit that waits on a
 /// synchronous standby has already happened here, and cancelling the wait
 /// would let the store answer for a write the standby does not hold.
+///
+/// So this may not return. A caller that stops waiting, or whose connection
+/// is lost, has no answer: the outcome is unknown, not "failed". The commit
+/// may be durable here and reach the standby later. Whatever retries has to
+/// find what it committed, as `CreateRepository` does by name and the
+/// heartbeat does by the pending pair.
 pub(crate) async fn commit(tx: Transaction<'_>) -> Result<(), DbError> {
     tx.batch_execute("SET LOCAL statement_timeout = 0").await?;
     Ok(tx.commit().await?)
@@ -153,7 +164,14 @@ impl Database {
             })
             .channel_binding(ChannelBinding::Disable)
             .application_name("reef-store")
-            .connect_timeout(CONNECT_TIMEOUT);
+            .connect_timeout(CONNECT_TIMEOUT)
+            // A dead peer is found in seconds, whether the connection is idle
+            // or holds data the peer never acknowledged.
+            .keepalives(true)
+            .keepalives_idle(Duration::from_secs(5))
+            .keepalives_interval(Duration::from_secs(5))
+            .keepalives_retries(3)
+            .tcp_user_timeout(Duration::from_secs(20));
         Ok(Self { connect, tls })
     }
 
@@ -185,7 +203,8 @@ impl Database {
     fn with_options(&self, options: &str) -> tokio_postgres::Config {
         let mut config = self.connect.clone();
         let given = config.get_options().unwrap_or_default();
-        config.options(format!("{given} {options}").trim());
+        // No command's output carries a notice.
+        config.options(format!("{given} -c client_min_messages=warning {options}").trim());
         config
     }
 
@@ -199,34 +218,93 @@ impl Database {
             Some(tls) => Manager::from_config(config, tls.clone(), manager_config),
             None => Manager::from_config(config, NoTls, manager_config),
         };
-        Pool::builder(manager)
+        deadpool_postgres::Pool::builder(manager)
             .max_size(max)
-            .wait_timeout(Some(CONNECT_TIMEOUT))
+            .wait_timeout(Some(ACQUIRE_TIMEOUT))
+            .create_timeout(Some(CONNECT_TIMEOUT))
             .runtime(Runtime::Tokio1)
             .build()
+            .map(Pool)
             .map_err(|error| DbError::Setup(error.to_string()))
     }
 
     /// A connection of its own, outside the pool, with `options` set: for
-    /// migrations and for the session lock.
+    /// migrations and for the session lock. Only making it is bounded here;
+    /// what is sent on it may wait as long as `options` let it.
     pub(crate) async fn session(&self, options: &str) -> Result<Session, DbError> {
-        let mut config = self.with_options(options);
-        // A dead peer is found in seconds, on either side.
-        config
-            .keepalives(true)
-            .keepalives_idle(Duration::from_secs(5))
-            .keepalives_interval(Duration::from_secs(5))
-            .keepalives_retries(3);
+        let config = self.with_options(options);
         let unreachable =
             |error: tokio_postgres::Error| DbError::Unreachable(DbError::from(error).to_string());
-        let (client, connection) = if let Some(tls) = &self.tls {
-            let (client, connection) = config.connect(tls.clone()).await.map_err(unreachable)?;
-            (client, tokio::spawn(async move { drop(connection.await) }))
-        } else {
-            let (client, connection) = config.connect(NoTls).await.map_err(unreachable)?;
-            (client, tokio::spawn(async move { drop(connection.await) }))
+        let connect = async {
+            let (client, connection) = if let Some(tls) = &self.tls {
+                let (client, connection) =
+                    config.connect(tls.clone()).await.map_err(unreachable)?;
+                (client, tokio::spawn(async move { drop(connection.await) }))
+            } else {
+                let (client, connection) = config.connect(NoTls).await.map_err(unreachable)?;
+                (client, tokio::spawn(async move { drop(connection.await) }))
+            };
+            Ok(Session { client, connection })
         };
-        Ok(Session { client, connection })
+        // `connect_timeout` ends with the TCP handshake.
+        timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| {
+            Err(DbError::Unreachable(
+                "no answer while connecting".to_owned(),
+            ))
+        })
+    }
+}
+
+/// The pool of request connections.
+#[derive(Clone)]
+pub(crate) struct Pool(deadpool_postgres::Pool);
+
+impl Pool {
+    /// A connection, which goes back only through [`Pooled::answered`].
+    pub(crate) async fn get(&self) -> Result<Pooled, DbError> {
+        Ok(Pooled(Some(self.0.get().await?)))
+    }
+}
+
+/// A pooled connection in use. Dropped without [`Pooled::answered`], as when
+/// its caller stops waiting, it is closed: a request still unanswered on it
+/// would be ahead of the next caller's.
+pub(crate) struct Pooled(Option<Object>);
+
+impl Pooled {
+    /// Every request sent on it was answered, with a result or an error, so it
+    /// goes back to the pool.
+    pub(crate) fn answered(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Deref for Pooled {
+    type Target = tokio_postgres::Client;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            Some(connection) => connection,
+            None => unreachable!("only `answered` and `drop` take the connection"),
+        }
+    }
+}
+
+impl DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.0 {
+            Some(connection) => connection,
+            None => unreachable!("only `answered` and `drop` take the connection"),
+        }
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            // Out of the pool, dropping it closes it.
+            drop(Object::take(connection));
+        }
     }
 }
 

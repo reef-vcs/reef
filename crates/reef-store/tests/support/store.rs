@@ -20,6 +20,7 @@ use tokio_postgres::NoTls;
 use tokio_postgres::config::Host;
 
 use super::TestServices;
+use super::proxy::{Proxy, Upstream};
 
 /// No loops: a test beats and polls by hand.
 pub(crate) const BY_HAND: Knobs = Knobs {
@@ -27,6 +28,8 @@ pub(crate) const BY_HAND: Knobs = Knobs {
     retry: Duration::from_secs(1),
     poll: Duration::from_secs(5),
     background: false,
+    turn_limit: Duration::from_secs(20),
+    poll_limit: Duration::from_secs(10),
 };
 
 fn random_hex() -> String {
@@ -189,6 +192,29 @@ impl TestStore {
     pub(crate) fn over_database(&self, database: &str) -> Config {
         let mut config = self.config.clone();
         config.database.url = url(&self.server, &self.role, database);
+        config
+    }
+
+    /// A peer in front of the store's Postgres. A replica behind it keeps the
+    /// store's identity only when `ownership.instance` names it, since the
+    /// database's address is the default.
+    pub(crate) async fn proxy(&self, tls: Option<tokio_rustls::TlsAcceptor>) -> Proxy {
+        let port = self.server.get_ports().first().copied().unwrap_or(5432);
+        let upstream = match &self.server.get_hosts()[0] {
+            Host::Tcp(name) => Upstream::Tcp(name.clone(), port),
+            #[cfg(unix)]
+            Host::Unix(dir) => Upstream::Unix(dir.join(format!(".s.PGSQL.{port}"))),
+        };
+        Proxy::start(upstream, tls).await
+    }
+
+    /// The configuration of this store through `proxy`.
+    pub(crate) fn through(&self, proxy: &Proxy) -> Config {
+        let mut config = self.config.clone();
+        config.database.url = format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user={} dbname={}",
+            proxy.port, self.role, self.database
+        );
         config
     }
 

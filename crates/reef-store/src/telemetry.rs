@@ -29,6 +29,8 @@ pub mod fields {
     pub const KIND: &str = "kind";
     /// A schema migration, by its file's name.
     pub const MIGRATION: &str = "migration";
+    /// A signing key, by its id.
+    pub const KEY_ID: &str = "key_id";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -43,6 +45,7 @@ pub mod fields {
         PATH,
         KIND,
         MIGRATION,
+        KEY_ID,
     ];
 }
 

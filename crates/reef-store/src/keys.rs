@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use reef_error::{Classify, ErrorKind};
+use reef_store_core::names::hex_of;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use zeroize::Zeroizing;
@@ -167,16 +168,43 @@ fn read(path: &Path) -> Result<Kek, KeyError> {
     })
 }
 
-/// Writes a new KEK at `path`, mode 0600, unless a file is there already.
+/// Writes a new KEK at `path`, mode 0600, unless a file is there already. The
+/// key is written beside it and linked into place, so that whoever finds the
+/// file finds the whole key.
 pub(crate) fn create(path: &Path) -> Result<(), KeyError> {
     let file = |problem: String| KeyError::File {
         path: path.to_owned(),
         problem,
     };
+    // A KEK mounted read-only is left alone.
+    if path.try_exists().map_err(|error| file(error.to_string()))? {
+        return Ok(());
+    }
+    let random = SystemRandom::new();
     let mut bytes = Zeroizing::new([0_u8; KEK_LEN]);
-    SystemRandom::new()
+    let mut suffix = [0_u8; 8];
+    random
         .fill(bytes.as_mut_slice())
+        .and_then(|()| random.fill(&mut suffix))
         .map_err(|_| KeyError::Random)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let unfinished = directory.join(format!(".kek-{}.tmp", hex_of(&suffix)));
+    let written = write_new(&unfinished, bytes.as_slice()).and_then(|()| {
+        match std::fs::hard_link(&unfinished, path) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+            // The name has to survive a crash as the key sealed under it will.
+            _ => std::fs::File::open(directory)?.sync_all(),
+        }
+    });
+    let _ = std::fs::remove_file(&unfinished);
+    written.map_err(|error| file(error.to_string()))
+}
+
+/// Writes `bytes` to a new file at `path`, mode 0600, and syncs it.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -184,15 +212,9 @@ pub(crate) fn create(path: &Path) -> Result<(), KeyError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut created = match options.open(path) {
-        Ok(created) => created,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(file(error.to_string())),
-    };
-    created
-        .write_all(bytes.as_slice())
-        .and_then(|()| created.sync_all())
-        .map_err(|error| file(error.to_string()))
+    let mut created = options.open(path)?;
+    created.write_all(bytes)?;
+    created.sync_all()
 }
 
 #[cfg(test)]
@@ -246,6 +268,25 @@ mod tests {
             both.seal("a-key-id", b"secret").unwrap().kek_id,
             sealed.kek_id
         );
+    }
+
+    /// Another process that finds the file finds the whole KEK.
+    #[test]
+    fn a_kek_is_whole_as_soon_as_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let path = dir.path().join(round.to_string());
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        create(&path).unwrap();
+                        Keks::load(std::slice::from_ref(&path)).unwrap();
+                    });
+                }
+            });
+        }
+        // No temporary file is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 200);
     }
 
     #[test]

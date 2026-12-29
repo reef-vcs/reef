@@ -46,7 +46,6 @@ futures.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 tonic.workspace = true
-tracing-subscriber.workspace = true
 async-trait.workspace = true
 # The S3 client is five operations of Reef's own over `hyper-util`'s pooled client and
 # `tokio-rustls`, signed with `ring`; responses are read by `quick-xml` (ADR 0129 decision 1).
@@ -75,7 +74,8 @@ zeroize.workspace = true
 [dev-dependencies]
 # Path only, with no version, so `cargo package` strips it.
 reef-store = { path = ".", features = ["testing"] }
+reef-store-testing = { path = "../reef-store-testing" }
 hyper = { workspace = true, features = ["server"] }
 rcgen.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

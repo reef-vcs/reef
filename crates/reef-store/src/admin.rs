@@ -114,12 +114,6 @@ pub async fn init(
     create_kek: bool,
 ) -> Result<Initialized, StartError> {
     config.validate()?;
-    let paths = &config.signing.kek_files;
-    if create_kek {
-        keys::create(paths.first().ok_or(KeyError::NoKek)?)?;
-    }
-    let keks = Keks::load(paths)?;
-
     let prefix = &config.bucket.prefix;
     let bucket = bucket_client(bucket, &mut Registry::default());
     bucket.probe_conditional_writes(prefix).await?;
@@ -143,18 +137,11 @@ pub async fn init(
     }
 
     let record = read_record(&bucket, prefix).await?;
-    let found = if let Some(found) = meta::read(&*session).await? {
-        found
-    } else {
-        if let Some(record) = &record {
-            return Err(StartError::OtherStore(format!("store {}", record.store_id)));
-        }
-        write_meta(&*session, clock).await?
-    };
-    let row = found.row;
-    let unfinished = row.generation == 0;
+    let existing = meta::read(&*session).await?;
     if let Some(record) = &record
-        && record.store_id != row.store_id
+        && existing
+            .as_ref()
+            .is_none_or(|found| found.row.store_id != record.store_id)
     {
         return Err(StartError::OtherStore(format!("store {}", record.store_id)));
     }
@@ -163,19 +150,26 @@ pub async fn init(
         .ok_or_else(|| StartError::Record(format!("no key can start with {prefix:?}")))?;
     let has_marker = bucket.get(&marker, None).await?.is_some();
     let has_key = db::keys::current(&*session).await?.is_some();
-    if record.is_some() && !unfinished && has_marker && has_key {
-        return Err(StartError::AlreadyInitialized);
+    if let (Some(record), Some(found)) = (&record, &existing) {
+        let complete = found.row.generation > 0 && has_marker && has_key;
+        // Only the database the record names may finish what is missing.
+        let names_this = record.owner_id == found.row.owner_id && record.identity == identity;
+        if complete || !names_this {
+            return Err(StartError::AlreadyInitialized);
+        }
     }
-    let names_this = |record: &OwnerRecord, identity: &DbIdentity| {
-        record.owner_id == row.owner_id && record.identity == *identity
+
+    // Only now is it known that nothing here is sealed yet.
+    if create_kek && !has_key {
+        keys::create(config.signing.kek_files.first().ok_or(KeyError::NoKek)?)?;
+    }
+    let keks = Keks::load(&config.signing.kek_files)?;
+    let found = match existing {
+        Some(found) => found,
+        None => write_meta(&*session, clock).await?,
     };
-    // Only the database the record names may finish what is missing.
-    if record
-        .as_ref()
-        .is_some_and(|record| !names_this(record, &identity))
-    {
-        return Err(StartError::AlreadyInitialized);
-    }
+    let row = found.row;
+    let unfinished = row.generation == 0;
 
     if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms())?
         && !create(&bucket, &record_key(prefix)?, record_body(&first)).await?
@@ -270,7 +264,11 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
         .query_one("SELECT to_regclass('store_meta') IS NOT NULL", &[])
         .await
         .map_err(DbError::from)?;
-    if !written.get::<_, bool>(0) || meta::read(&*session).await?.is_none() {
+    if !written.get::<_, bool>(0) {
+        return Err(StartError::NotInitialized);
+    }
+    migrations::check(&*session).await?;
+    if meta::read(&*session).await?.is_none() {
         return Err(StartError::NotInitialized);
     }
     Ok((keks, session))
@@ -278,7 +276,16 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
 
 /// `reef-store key rotate`: retires the current signing key and writes a new
 /// one, whose id it returns.
-pub async fn rotate_key(config: &Config, clock: &dyn Clock) -> Result<String, StartError> {
+///
+/// Every replica opens the current key as it starts, so a key sealed under a
+/// KEK they lack stops them all. It therefore refuses unless the KEKs here
+/// open the key it retires, which shows they are the store's. `lost_kek` is
+/// for a KEK that is gone: it retires that key unopened.
+pub async fn rotate_key(
+    config: &Config,
+    clock: &dyn Clock,
+    lost_kek: bool,
+) -> Result<String, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let now = system_time(clock.now_ms());
     let tx = session.transaction().await.map_err(DbError::from)?;
@@ -288,29 +295,73 @@ pub async fn rotate_key(config: &Config, clock: &dyn Clock) -> Result<String, St
     )
     .await
     .map_err(DbError::from)?;
+    if let Some(current) = db::keys::current(&tx).await?
+        && let Err(error) = keks.open(&current.key_id, &current.sealed)
+    {
+        if !lost_kek {
+            return Err(StartError::CurrentKeyUnopened(error));
+        }
+        tracing::warn!(
+            key_id = %current.key_id,
+            error = %error,
+            "retiring a signing key that no KEK here opens"
+        );
+    }
     let key = new_signing_key(&keks)?;
     db::keys::retire_current(&tx, now).await?;
     db::keys::insert(&tx, &key, now).await?;
     db::keys::notify(&tx).await?;
     commit(tx).await?;
+    tracing::info!(
+        target: "reef_store::audit",
+        method = "key rotate",
+        key_id = %key.key_id,
+        "rotated the signing key"
+    );
     Ok(key.key_id)
 }
 
 /// `reef-store key rewrap`: reseals every signing key under the first KEK,
-/// and returns how many it moved there.
+/// and returns how many it moved there. A retired key that no KEK here opens
+/// stays as it is and the rest still move; the error then names each.
 pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let tx = session.transaction().await.map_err(DbError::from)?;
     let mut moved = 0;
-    for key in db::keys::all_for_update(&tx).await? {
+    let mut left = Vec::new();
+    let every = db::keys::all_for_update(&tx).await?;
+    // Read with every row locked, so no rotation changes which it is.
+    let current = db::keys::current(&tx).await?.map(|key| key.key_id);
+    for key in every {
         if key.sealed.kek_id == keks.current_id() {
             continue;
         }
-        let secret = keks.open(&key.key_id, &key.sealed)?;
+        let secret = match keks.open(&key.key_id, &key.sealed) {
+            Ok(secret) => secret,
+            Err(error) if current.as_ref() != Some(&key.key_id) => {
+                left.push(format!("{} ({error})", key.key_id));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let sealed = keks.seal(&key.key_id, &secret)?;
         db::keys::reseal(&tx, &key.key_id, &sealed).await?;
         moved += 1;
     }
     commit(tx).await?;
-    Ok(moved)
+    tracing::info!(
+        target: "reef_store::audit",
+        method = "key rewrap",
+        resealed_count = moved,
+        unopened_count = left.len(),
+        "resealed the signing keys"
+    );
+    if left.is_empty() {
+        Ok(moved)
+    } else {
+        Err(StartError::RetiredKeysLeft {
+            moved,
+            keys: left.join(", "),
+        })
+    }
 }

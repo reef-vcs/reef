@@ -11,6 +11,8 @@ mod support;
 
 use reef_api::store::v1;
 use reef_evidence::KeyId;
+use reef_store::Store;
+use reef_store_testing::conformance::{Repositories, repository_references};
 use support::TestServices;
 use support::store::{TestStore, caller, create_request};
 
@@ -120,4 +122,36 @@ async fn get_store_info_reports_the_limits_and_key() {
         info.signing_key_id,
         KeyId::of(&info.signing_public_key).to_string()
     );
+}
+
+/// `Store`'s own handlers, for the case `MemoryStore` runs over gRPC.
+struct Direct<'a>(&'a Store);
+
+#[tonic::async_trait]
+impl Repositories for Direct<'_> {
+    async fn create(&self, name: &str) -> Result<v1::CreateRepositoryResponse, tonic::Status> {
+        self.0
+            .create_repository(&caller(), create_request(name))
+            .await
+    }
+
+    async fn get(&self, reference: &str) -> Result<v1::GetRepositoryResponse, tonic::Status> {
+        self.0
+            .get_repository(v1::GetRepositoryRequest {
+                repository: reference.to_owned(),
+            })
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_repository_reads_an_id_then_a_name() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let owner = store.owner().await;
+    repository_references(&Direct(&owner), "0123456789abcdef")
+        .await
+        .unwrap();
 }

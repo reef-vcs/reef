@@ -18,9 +18,16 @@ It is built in parts, and it does not serve the network yet. The crate holds:
 
 - `migrate` brings the database's schema up to date;
 - `init [--create-kek]` makes a database and a bucket prefix into a store;
-  run again after a failure, it finishes what is missing;
-- `key rotate` retires the signing key and writes a new one;
-- `key rewrap` reseals every signing key under the first key-encryption key.
+  run again after a failure, it finishes what is missing. `--create-kek` makes
+  the key-encryption key (KEK) only for a store that has sealed nothing;
+- `key rotate` retires the signing key and writes a new one. It refuses unless
+  the KEKs here open the current key. `--lost-kek` is for a KEK that is gone
+  for good, and retires the key unopened;
+- `key rewrap` reseals every signing key under the first KEK. It names each
+  retired key it cannot open, moves the rest, and exits 2.
+
+Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
+`auto`, `pretty` or `json`.
 
 ## Tests
 

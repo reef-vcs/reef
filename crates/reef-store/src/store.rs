@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::Pool;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::Caller;
 use reef_api::store::v1;
@@ -13,7 +12,7 @@ use reef_store_core::errors::{repository_not_found, unavailable, unavailable_cau
 use reef_store_core::limits::{
     MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART,
 };
-use reef_store_core::names::{RepoId, RepositoryRef, repository_ref};
+use reef_store_core::names::{RepoId, RepositoryRef};
 use reef_store_core::repository::{Create, create_operation, decide_create, validate_create};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::task::AbortHandle;
@@ -26,11 +25,11 @@ use crate::clock::Clock;
 use crate::config::{Config, ConfigError};
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
-use crate::db::{self, Database, DbError, commit, meta, migrate};
+use crate::db::{self, Database, DbError, Pool, Pooled, commit, meta, migrate};
 use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::OwnerRecord;
-use crate::owner::{self, BEAT, Owner, POLL, RETRY};
+use crate::owner::{self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, TURN_LIMIT};
 
 /// What a refused caller waits before it tries again.
 const RETRY_AFTER_MS: u64 = 1000;
@@ -48,6 +47,10 @@ pub struct Knobs {
     pub poll: Duration,
     /// Whether the replica runs the loops.
     pub background: bool,
+    /// The longest one turn of the heartbeat may take.
+    pub turn_limit: Duration,
+    /// The longest one poll may take.
+    pub poll_limit: Duration,
 }
 
 impl Default for Knobs {
@@ -57,6 +60,8 @@ impl Default for Knobs {
             retry: RETRY,
             poll: POLL,
             background: true,
+            turn_limit: TURN_LIMIT,
+            poll_limit: POLL_LIMIT,
         }
     }
 }
@@ -83,6 +88,21 @@ pub enum StartError {
     /// The bucket lacks something the store's safety rests on.
     #[error(transparent)]
     Probe(#[from] ProbeError),
+    /// `key rotate` cannot open the key it would retire, so nothing shows that
+    /// the KEKs here are the replicas'.
+    #[error(
+        "the current signing key cannot be opened here: {0}. Name the KEK the replicas hold in \
+         signing.kek_files, or, if that KEK is lost, rotate with --lost-kek"
+    )]
+    CurrentKeyUnopened(#[source] KeyError),
+    /// `key rewrap` moved what it could open.
+    #[error("resealed {moved} signing keys, and left these retired ones as they were: {keys}")]
+    RetiredKeysLeft {
+        /// How many were resealed.
+        moved: usize,
+        /// Each key left, with why it cannot be opened.
+        keys: String,
+    },
     /// The database holds no store, or `init` did not finish.
     #[error("the database holds no store: run `reef-store init`")]
     NotInitialized,
@@ -107,6 +127,8 @@ impl StartError {
         match self {
             Self::Config(_)
             | Self::Keys(_)
+            | Self::CurrentKeyUnopened(_)
+            | Self::RetiredKeysLeft { .. }
             | Self::OtherStore(_)
             | Self::Probe(ProbeError::NoConditionalWrites | ProbeError::StaleListing)
             | Self::Db(DbError::Setup(_))
@@ -120,7 +142,8 @@ impl Classify for StartError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Config(error) => error.kind(),
-            Self::Keys(error) => error.kind(),
+            Self::Keys(error) | Self::CurrentKeyUnopened(error) => error.kind(),
+            Self::RetiredKeysLeft { .. } => ErrorKind::InvalidArgument,
             Self::Db(error) => error.kind(),
             Self::Migrate(error) => error.kind(),
             Self::Bucket(error) => error.kind(),
@@ -204,16 +227,16 @@ impl Store {
         migrate::run(&database, system_time(clock.now_ms())).await?;
         let pool = database.pool(config.database.max_connections)?;
 
-        let client = pool.get().await.map_err(DbError::from)?;
-        let found = meta::read(&**client)
+        let client = pool.get().await?;
+        let found = meta::read(&*client)
             .await?
             .filter(|found| found.row.generation > 0)
             .ok_or(StartError::NotInitialized)?;
-        let signing = db::keys::current(&**client)
+        let signing = db::keys::current(&*client)
             .await?
             .ok_or(StartError::NotInitialized)?;
         keks.open(&signing.key_id, &signing.sealed)?;
-        drop(client);
+        client.answered();
 
         let prefix = config.bucket.prefix.clone();
         let bucket = bucket_client(bucket, &mut Registry::default());
@@ -231,6 +254,10 @@ impl Store {
             record_key(&prefix)?,
             identity,
             clock.clone(),
+            Limits {
+                turn: knobs.turn_limit,
+                poll: knobs.poll_limit,
+            },
         ));
         let ledger = Ledger::new(pool.clone(), bucket, prefix, owner.clone());
         let loops = if knobs.background {
@@ -255,12 +282,13 @@ impl Store {
     /// `GetStoreInfo`.
     pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status> {
         let client = self.replica.client().await?;
-        let found = meta::read(&**client)
-            .await
+        let found = meta::read(&*client).await;
+        let signing = db::keys::current(&*client).await;
+        client.answered();
+        let found = found
             .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
-        let signing = db::keys::current(&**client)
-            .await
+        let signing = signing
             .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("no current signing key".to_owned())))?;
         let limit = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
@@ -288,7 +316,7 @@ impl Store {
     ) -> Result<v1::GetRepositoryResponse, Status> {
         let found = self
             .replica
-            .find(repository_ref(&request.repository))
+            .find(&request.repository)
             .await?
             .ok_or_else(|| repository_not_found(&request.repository))?;
         Ok(v1::GetRepositoryResponse {
@@ -340,16 +368,15 @@ enum Attempt {
 }
 
 impl Replica {
-    async fn client(&self) -> Result<deadpool_postgres::Object, Status> {
-        self.pool
-            .get()
-            .await
-            .map_err(|error| database(error.into()))
+    async fn client(&self) -> Result<Pooled, Status> {
+        self.pool.get().await.map_err(database)
     }
 
-    async fn find(&self, reference: RepositoryRef<'_>) -> Result<Option<Repository>, Status> {
+    async fn find(&self, text: &str) -> Result<Option<Repository>, Status> {
         let client = self.client().await?;
-        repos::find(&**client, reference).await.map_err(database)
+        let found = repos::named(&*client, text).await;
+        client.answered();
+        found.map_err(database)
     }
 
     /// The repository as a response shows it, once the ledger holds its heads.
@@ -385,7 +412,18 @@ impl Replica {
         request: &v1::CreateRepositoryRequest,
     ) -> Result<Attempt, Status> {
         let mut client = self.client().await?;
-        let client: &mut tokio_postgres::Client = &mut client;
+        let attempt = self.create_on(&mut client, caller, request).await;
+        client.answered();
+        attempt
+    }
+
+    /// One transaction of `CreateRepository`, on `client`.
+    async fn create_on(
+        &self,
+        client: &mut tokio_postgres::Client,
+        caller: &Caller,
+        request: &v1::CreateRepositoryRequest,
+    ) -> Result<Attempt, Status> {
         let before = self.owner.before_write();
         let tx = client
             .transaction()

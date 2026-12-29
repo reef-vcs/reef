@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use prost::Message as _;
 use reef_api::store::v1;
-use reef_store_core::names::{RepoId, RepositoryRef, hex_of};
+use reef_store_core::names::{RepoId, RepositoryRef, hex_of, is_repository_name, repository_ref};
 use tokio_postgres::GenericClient;
 
 use super::DbError;
@@ -67,6 +67,24 @@ pub(crate) async fn find(
         attestation_sequence: counter(found.get(7))?,
         blocked: found.get(8),
     }))
+}
+
+/// The repository `text` names: the one with that id, else the one with that
+/// name. Text that is no repository name names nothing, and Postgres takes no
+/// NUL, so it is never asked.
+pub(crate) async fn named(
+    client: &impl GenericClient,
+    text: &str,
+) -> Result<Option<Repository>, DbError> {
+    if let by_id @ RepositoryRef::Id(_) = repository_ref(text)
+        && let Some(found) = find(client, by_id).await?
+    {
+        return Ok(Some(found));
+    }
+    if !is_repository_name(text) {
+        return Ok(None);
+    }
+    find(client, RepositoryRef::Name(text)).await
 }
 
 /// What a new repository is inserted with.

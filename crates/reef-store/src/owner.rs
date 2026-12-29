@@ -10,7 +10,7 @@ pub(crate) mod record;
 
 use std::time::Duration;
 
-pub(crate) use driver::{Owner, Tick, identity, parse_record, record_body};
+pub(crate) use driver::{Limits, Owner, Tick, identity, parse_record, record_body};
 
 /// How often the holder of the lock advances the generation.
 pub(crate) const BEAT: Duration = Duration::from_secs(10);
@@ -20,6 +20,12 @@ pub(crate) const BEAT: Duration = Duration::from_secs(10);
 pub(crate) const RETRY: Duration = Duration::from_secs(1);
 /// How often a replica reads the generation.
 pub(crate) const POLL: Duration = Duration::from_secs(5);
+/// The longest one turn of the heartbeat may take: more than the record's GET,
+/// PUT and read-back at their 5 s each.
+pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(20);
+/// The longest one poll may take, which leaves a replica two more polls before
+/// it would stop being owner-valid.
+pub(crate) const POLL_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a replica stays owner-valid.
 pub(crate) const VALIDITY: Duration = Duration::from_secs(30);

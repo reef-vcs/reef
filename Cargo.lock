@@ -4074,6 +4074,7 @@ dependencies = [
  "reef-evidence",
  "reef-store",
  "reef-store-core",
+ "reef-store-testing",
  "ring",
  "rustls",
  "rustls-native-certs",
@@ -4088,7 +4089,6 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 

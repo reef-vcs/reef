@@ -11,14 +11,13 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use deadpool_postgres::Pool;
 use futures::{StreamExt as _, stream};
 use hyper::body::Bytes;
 use reef_store_core::names::RepoId;
 
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
-use crate::db::DbError;
 use crate::db::ledger::{self, Kind, Mark};
+use crate::db::{DbError, Pool};
 use crate::owner::Owner;
 
 /// Positions read from the database at a time.
@@ -89,11 +88,11 @@ impl Ledger {
         if position == 0 {
             return Ok(());
         }
-        let client = self.pool.get().await.map_err(DbError::from)?;
-        let state = ledger::state(&**client, repo, kind)
-            .await?
-            .ok_or_else(|| DbError::Corrupt("a repository has no ledger row".to_owned()))?;
-        drop(client);
+        let client = self.pool.get().await?;
+        let state = ledger::state(&*client, repo, kind).await;
+        client.answered();
+        let state =
+            state?.ok_or_else(|| DbError::Corrupt("a repository has no ledger row".to_owned()))?;
         if state.blocked {
             return Err(LedgerError::Blocked);
         }
@@ -118,8 +117,10 @@ impl Ledger {
         let (keyed, outcome) = ensure.key(from, position).await;
         // Only the owner's database records what is keyed.
         if keyed != state.mark && self.owner.is_valid() {
-            let client = self.pool.get().await.map_err(DbError::from)?;
-            ledger::set_mark(&**client, repo, kind, state.mark, keyed).await?;
+            let client = self.pool.get().await?;
+            let marked = ledger::set_mark(&*client, repo, kind, state.mark, keyed).await;
+            client.answered();
+            marked?;
         }
         outcome
     }
@@ -170,10 +171,12 @@ impl Ensure<'_> {
         );
         let blocked = async {
             let client = self.ledger.pool.get().await?;
-            ledger::block(
-                &**client, self.repo, self.kind, self.epoch, sequence, self.now,
+            let blocked = ledger::block(
+                &*client, self.repo, self.kind, self.epoch, sequence, self.now,
             )
-            .await
+            .await;
+            client.answered();
+            blocked
         };
         match blocked.await {
             Ok(()) => LedgerError::Blocked,
@@ -186,9 +189,10 @@ impl Ensure<'_> {
     async fn agreeing_at_or_below(&self, through: u64) -> Result<Mark, LedgerError> {
         let mut through = through;
         while through > 0 {
-            let client = self.ledger.pool.get().await.map_err(DbError::from)?;
-            let positions = ledger::below(&**client, self.repo, self.kind, through, BELOW).await?;
-            drop(client);
+            let client = self.ledger.pool.get().await?;
+            let positions = ledger::below(&*client, self.repo, self.kind, through, BELOW).await;
+            client.answered();
+            let positions = positions?;
             let Some((lowest, _)) = positions.last().copied() else {
                 break;
             };
@@ -219,7 +223,9 @@ impl Ensure<'_> {
             let through = position.min(after.saturating_add(WINDOW));
             let window = async {
                 let client = self.ledger.pool.get().await?;
-                ledger::chains(&**client, self.repo, self.kind, after, through).await
+                let chains = ledger::chains(&*client, self.repo, self.kind, after, through).await;
+                client.answered();
+                chains
             };
             let window = match window.await {
                 Ok(window) => window,

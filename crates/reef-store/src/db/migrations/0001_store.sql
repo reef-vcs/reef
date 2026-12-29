@@ -157,6 +157,8 @@ CREATE TABLE objects (
     CHECK (NOT anchored OR complete)
 );
 CREATE INDEX objects_unanchored ON objects (repo_id, object_id) WHERE NOT anchored;
+-- For the segment's foreign key and the collector's `NOT EXISTS` (decision 10).
+CREATE INDEX objects_by_segment ON objects (repo_id, segment_id);
 
 CREATE TABLE partial_uploads (                        -- per caller: 0127 decision 7
     repo_id        bigint NOT NULL REFERENCES repositories,

@@ -572,3 +572,33 @@ async fn every_check_takes_a_valid_row_and_refuses_an_invalid_one() {
     let covered: BTreeSet<String> = CASES.iter().map(|case| case.0.to_owned()).collect();
     assert_eq!(covered, declared);
 }
+
+/// Deleting or changing a referenced row makes Postgres look for the rows that
+/// name it. With no index that starts with the key's columns, that reads the
+/// whole referencing table, once for each row.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_foreign_key_has_an_index() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let unindexed: Vec<String> = store
+        .sql()
+        .await
+        .query(
+            "SELECT c.conrelid::regclass::text || '.' || c.conname
+             FROM pg_constraint c
+             WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_index i
+                   WHERE i.indrelid = c.conrelid AND i.indpred IS NULL
+                     AND (i.indkey::int2[])[0:cardinality(c.conkey) - 1] @> c.conkey)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(unindexed, Vec::<String>::new());
+}

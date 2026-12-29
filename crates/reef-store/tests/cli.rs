@@ -8,6 +8,7 @@
 )]
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
@@ -22,14 +23,45 @@ mod support;
 
 /// The binary, on `store`'s configuration.
 fn reef_store(store: &TestStore, command: &[&str]) -> Output {
+    reef_store_with(store, command, &[])
+}
+
+/// The same, with `env` set and no other logging variable.
+fn reef_store_with(store: &TestStore, command: &[&str], env: &[(&str, &str)]) -> Output {
     let file = store.config_file();
     Command::new(env!("CARGO_BIN_EXE_reef-store"))
         .arg("--config")
         .arg(&file)
         .args(command)
         .env_remove("RUST_LOG")
+        .env_remove("REEF_LOG")
+        .env_remove("REEF_LOG_FORMAT")
+        .envs(env.iter().copied())
         .output()
         .unwrap()
+}
+
+/// A KEK file that is none the store has sealed under.
+fn another_kek(dir: &Path, name: &str, byte: u8) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, [byte; 32]).unwrap();
+    path
+}
+
+/// Every signing key: its id, its KEK's id and whether it is current.
+async fn signing_keys(store: &TestStore) -> Vec<(String, String, bool)> {
+    store
+        .sql()
+        .await
+        .query(
+            "SELECT key_id, kek_id, retired_at IS NULL FROM signing_keys ORDER BY created_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
 }
 
 fn stderr(output: &Output) -> String {
@@ -51,12 +83,147 @@ async fn a_newer_database_is_refused() {
 
     let refused = reef_store(&store, &["migrate"]);
 
+    let keys = signing_keys(&store).await;
+    for command in [&["key", "rotate"], &["key", "rewrap"]] {
+        let refused_too = reef_store(&store, command);
+        assert_eq!(refused_too.status.code(), Some(1), "{command:?}");
+        assert!(
+            stderr(&refused_too).contains("newer than this reef-store"),
+            "{command:?}: {}",
+            stderr(&refused_too)
+        );
+    }
+    assert_eq!(signing_keys(&store).await, keys);
     assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
     assert!(
         stderr(&refused).contains("newer than this reef-store"),
         "{}",
         stderr(&refused)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rotate_needs_the_current_key_unless_its_kek_is_lost() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    let dir = tempfile::tempdir().unwrap();
+    let right = store.config.signing.kek_files.clone();
+    let wrong = another_kek(dir.path(), "wrong", 7);
+    let before = signing_keys(&store).await;
+    store.config.signing.kek_files = vec![wrong.clone()];
+
+    let refused = reef_store(&store, &["key", "rotate"]);
+
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("--lost-kek"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(signing_keys(&store).await, before);
+    store.config.signing.kek_files = right;
+    store.replica().await;
+
+    store.config.signing.kek_files = vec![wrong.clone()];
+    let rotated = reef_store(&store, &["key", "rotate", "--lost-kek"]);
+    assert!(rotated.status.success(), "{}", stderr(&rotated));
+    store.replica().await;
+
+    // The first key's KEK is gone; the second's is being replaced.
+    let both = signing_keys(&store).await;
+    store.config.signing.kek_files = vec![another_kek(dir.path(), "new", 9), wrong];
+    let rewrapped = reef_store(&store, &["key", "rewrap"]);
+
+    assert_eq!(rewrapped.status.code(), Some(2), "{}", stderr(&rewrapped));
+    let (lost, current) = (&both[0], &both[1]);
+    assert!(
+        stderr(&rewrapped).contains(&lost.0),
+        "{}",
+        stderr(&rewrapped)
+    );
+    let after = signing_keys(&store).await;
+    assert_eq!(after[0], *lost);
+    assert_ne!(after[1].1, current.1, "the current key was not resealed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_creates_a_kek_only_for_a_new_store() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut first = TestStore::start(&services).await;
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("kek");
+
+    // A second host, whose KEK has not been copied to it yet.
+    let own = std::mem::replace(&mut first.config.signing.kek_files, vec![absent.clone()]);
+    let refused = reef_store(&first, &["init", "--create-kek"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("already initialized"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!absent.exists(), "a KEK that seals nothing was left behind");
+    first.config.signing.kek_files = own;
+
+    // Another database on the first store's prefix.
+    let mut second = TestStore::new(&services).await;
+    second
+        .config
+        .bucket
+        .prefix
+        .clone_from(&first.config.bucket.prefix);
+    second.config.signing.kek_files = vec![absent.clone()];
+    let refused = reef_store(&second, &["init", "--create-kek"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(!absent.exists(), "a KEK that seals nothing was left behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commands_log_as_reef_log_says_and_audit_their_writes() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let audited = |output: &Output, method: &str| {
+        stderr(output).lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+                event["target"] == "reef_store::audit" && event["method"] == method
+            })
+        })
+    };
+
+    // Not a terminal, so JSON.
+    let rotated = reef_store(&store, &["key", "rotate"]);
+    assert!(audited(&rotated, "key rotate"), "{}", stderr(&rotated));
+    let rewrapped = reef_store(&store, &["key", "rewrap"]);
+    assert!(audited(&rewrapped, "key rewrap"), "{}", stderr(&rewrapped));
+
+    let quiet = reef_store_with(&store, &["key", "rotate"], &[("REEF_LOG", "warn")]);
+    assert!(quiet.status.success());
+    assert_eq!(stderr(&quiet), "");
+    let pretty = reef_store_with(&store, &["key", "rotate"], &[("REEF_LOG_FORMAT", "pretty")]);
+    assert!(
+        stderr(&pretty).contains("key rotate"),
+        "{}",
+        stderr(&pretty)
+    );
+    assert!(!stderr(&pretty).starts_with('{'), "{}", stderr(&pretty));
+    let unknown = reef_store_with(&store, &["migrate"], &[("REEF_LOG_FORMAT", "yaml")]);
+    assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
+
+    // Nothing to apply, and no notice from Postgres about what is there.
+    for command in [&["migrate"], &["init"]] {
+        let again = reef_store(&store, command);
+        assert!(
+            !stderr(&again).contains("already exists"),
+            "{command:?}: {}",
+            stderr(&again)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -141,7 +308,7 @@ async fn a_database_dump_holds_no_plaintext_key() {
         return;
     };
     let store = TestStore::start(&services).await;
-    reef_store::rotate_key(&store.config, &SystemClock)
+    reef_store::rotate_key(&store.config, &SystemClock, false)
         .await
         .unwrap();
     let sql = store.sql().await;

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use reef_error::{Classify, ErrorKind};
+use tokio_postgres::GenericClient;
 
 use super::{Database, DbError, commit};
 use crate::locks::{LOCK_SPACE, MIGRATION_LOCK};
@@ -58,6 +59,34 @@ fn digest(sql: &str) -> String {
     blake3::hash(sql.as_bytes()).to_hex().to_string()
 }
 
+/// The migrations a migrated database records, each version's digest. It
+/// refuses a database a later build migrated, and one where an applied
+/// migration is not the file this build holds.
+pub(crate) async fn check(
+    client: &impl GenericClient,
+) -> Result<BTreeMap<i32, String>, MigrateError> {
+    let recorded: BTreeMap<i32, String> = client
+        .query("SELECT version, digest FROM schema_migrations", &[])
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    if let Some(unknown) = recorded
+        .keys()
+        .find(|found| MIGRATIONS.iter().all(|(name, _)| version(name) != **found))
+    {
+        return Err(MigrateError::Newer(*unknown));
+    }
+    if let Some((name, _)) = MIGRATIONS.iter().find(|(name, sql)| {
+        recorded
+            .get(&version(name))
+            .is_some_and(|found| *found != digest(sql))
+    }) {
+        return Err(MigrateError::Edited(name));
+    }
+    Ok(recorded)
+}
+
 /// Applies the migrations the database lacks, and returns how many.
 pub(crate) async fn run(database: &Database, now: SystemTime) -> Result<usize, MigrateError> {
     let mut session = database.session(SETTINGS).await?;
@@ -79,25 +108,7 @@ pub(crate) async fn run(database: &Database, now: SystemTime) -> Result<usize, M
              )",
         )
         .await?;
-        let recorded: BTreeMap<i32, String> = tx
-            .query("SELECT version, digest FROM schema_migrations", &[])
-            .await?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        if let Some(unknown) = recorded
-            .keys()
-            .find(|found| MIGRATIONS.iter().all(|(name, _)| version(name) != **found))
-        {
-            return Err(MigrateError::Newer(*unknown));
-        }
-        if let Some((name, _)) = MIGRATIONS.iter().find(|(name, sql)| {
-            recorded
-                .get(&version(name))
-                .is_some_and(|found| *found != digest(sql))
-        }) {
-            return Err(MigrateError::Edited(name));
-        }
+        let recorded = check(&tx).await?;
         let Some((name, sql)) = MIGRATIONS
             .iter()
             .find(|(name, _)| !recorded.contains_key(&version(name)))
@@ -124,7 +135,7 @@ mod tests {
     /// blake3 of each migration, in order. A file that is merged never
     /// changes: a change is a new file, and a new digest here.
     const MIGRATION_DIGESTS: &[&str] =
-        &["bd6fdd657a73e416315efbe87e67db3f5ed868632e12b68ae1e5f67d40bb587a"];
+        &["ca2dfbe584adde64ed8b581483813ee45f569e818424982eced1bb547b20f732"];
 
     #[test]
     fn merged_migrations_are_unchanged() {

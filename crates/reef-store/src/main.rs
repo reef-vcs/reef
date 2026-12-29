@@ -7,14 +7,11 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use reef_client::logging::{LogFormat, stderr_layer};
+use reef_client::logging::{self, EnvLog};
 use reef_store::bucket::S3Bucket;
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
 use reef_store::{StartError, init, migrate, rewrap_keys, rotate_key};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// The Reef store server.
 #[derive(Parser)]
@@ -45,7 +42,13 @@ enum Command {
 #[derive(Subcommand)]
 enum KeyCommand {
     /// Retire the current signing key and write a new one.
-    Rotate,
+    Rotate {
+        /// The KEK that sealed the current key is lost for good: retire that
+        /// key without opening it. Every replica must then hold the first KEK
+        /// of `signing.kek_files` here.
+        #[arg(long)]
+        lost_kek: bool,
+    },
     /// Reseal every signing key under the first KEK.
     Rewrap,
 }
@@ -74,8 +77,8 @@ async fn run(command: Command, config: &Config) -> Result<String, StartError> {
                 made.store_id, made.signing_key_id
             )
         }
-        Command::Key(KeyCommand::Rotate) => {
-            let key_id = rotate_key(config, &SystemClock).await?;
+        Command::Key(KeyCommand::Rotate { lost_kek }) => {
+            let key_id = rotate_key(config, &SystemClock, lost_kek).await?;
             format!("the signing key is now {key_id}")
         }
         Command::Key(KeyCommand::Rewrap) => {
@@ -85,15 +88,20 @@ async fn run(command: Command, config: &Config) -> Result<String, StartError> {
     })
 }
 
-#[allow(clippy::print_stdout, reason = "a command's answer")]
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command's answer, and why there is no log"
+)]
 fn main() -> anyhow::Result<ExitCode> {
     // A bad flag exits 2, as clap does.
     let cli = Cli::parse();
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::registry()
-        .with(stderr_layer(LogFormat::Auto))
-        .with(filter)
-        .init();
+    let log = EnvLog::from_env()
+        .and_then(|env| logging::init(env.filter.as_deref().unwrap_or("info"), env.format));
+    if let Err(error) = log {
+        eprintln!("reef-store: {error}");
+        return Ok(ExitCode::from(2));
+    }
     let config = match read_config(cli.config) {
         Ok(config) => config,
         Err(error) => {

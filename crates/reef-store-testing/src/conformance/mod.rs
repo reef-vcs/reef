@@ -44,6 +44,7 @@ mod refs;
 mod repository;
 pub(crate) mod suite;
 
+pub use repository::{Repositories, repository_references};
 use suite::{CaseError, Suite, ensure, expect_error, need, ok};
 
 /// Where a store listens and the test hooks it offers.
