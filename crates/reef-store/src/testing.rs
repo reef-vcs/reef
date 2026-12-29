@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
@@ -83,6 +83,12 @@ impl Hooks<'_> {
             tracing::warn!(error = %error, "the ownership poll failed");
         }
         polled.is_ok()
+    }
+
+    /// Has this replica take the backend with `pid` that started at `started`
+    /// for the one that held the lock in a session it gave up.
+    pub async fn give_up_backend(&self, pid: i32, started: SystemTime) {
+        self.0.replica.owner.give_up_backend(pid, started).await;
     }
 
     /// Whether this replica may write now.

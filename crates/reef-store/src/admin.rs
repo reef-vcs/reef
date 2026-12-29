@@ -6,7 +6,7 @@ use hyper::body::Bytes;
 use prometheus_client::registry::Registry;
 use reef_evidence::{KeyId, SigningKey};
 use serde::{Deserialize, Serialize};
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Transaction};
 use zeroize::Zeroizing;
 
 use crate::bucket::{Bucket, Client, Condition, Key, Owned};
@@ -79,12 +79,7 @@ async fn first_signing_key(
     clock: &dyn Clock,
 ) -> Result<String, StartError> {
     let tx = session.transaction().await.map_err(DbError::from)?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock($1, $2)",
-        &[&LOCK_SPACE, &FIRST_START_LOCK],
-    )
-    .await
-    .map_err(DbError::from)?;
+    lock_keys(&tx).await?;
     if let Some(current) = db::keys::current(&tx).await? {
         keks.open(&current.key_id, &current.sealed)?;
         return Ok(current.key_id);
@@ -93,6 +88,17 @@ async fn first_signing_key(
     db::keys::insert(&tx, &key, system_time(clock.now_ms())).await?;
     commit(tx).await?;
     Ok(key.key_id)
+}
+
+/// Waits for any other transaction that writes `signing_keys`, until `tx`
+/// ends.
+async fn lock_keys(tx: &Transaction<'_>) -> Result<(), DbError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1, $2)",
+        &[&LOCK_SPACE, &FIRST_START_LOCK],
+    )
+    .await?;
+    Ok(())
 }
 
 /// PUTs `body` at a key that holds nothing; whether the key holds it.
@@ -293,12 +299,7 @@ pub async fn rotate_key(
     let (keks, mut session) = initialized(config).await?;
     let now = system_time(clock.now_ms());
     let tx = session.transaction().await.map_err(DbError::from)?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock($1, $2)",
-        &[&LOCK_SPACE, &FIRST_START_LOCK],
-    )
-    .await
-    .map_err(DbError::from)?;
+    lock_keys(&tx).await?;
     let mut kek_id = keks.first_id().to_owned();
     if let Some(current) = db::keys::current(&tx).await? {
         match keks.open(&current.key_id, &current.sealed) {
@@ -331,10 +332,11 @@ pub async fn rotate_key(
 pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let tx = session.transaction().await.map_err(DbError::from)?;
+    lock_keys(&tx).await?;
     let mut moved = 0;
     let mut left = Vec::new();
     let every = db::keys::all_for_update(&tx).await?;
-    // Read with every row locked, so no rotation changes which it is.
+    // Under the lock, so no rotation changes which it is.
     let current = db::keys::current(&tx).await?.map(|key| key.key_id);
     for key in every {
         if key.sealed.kek_id == keks.first_id() {

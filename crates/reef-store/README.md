@@ -28,11 +28,38 @@ It is built in parts, and it does not serve the network yet. The crate holds:
   replica must already list. It names each retired key it cannot open, moves
   the rest, and exits 2.
 
-Every command connects only to a server that accepts writes, never to a
-standby.
-
 Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 `auto`, `pretty` or `json`.
+
+## The database
+
+Every command and replica connects only to a server that accepts writes. A
+standby is refused, and so is a primary with `default_transaction_read_only`
+on, as some services set it when a disk fills: it then serves nothing, reads
+included.
+
+The role needs no superuser or replication privilege. It needs:
+
+- `CONNECT` on its database;
+- `USAGE` and `CREATE` on the schema its tables go in (`public` unless its
+  `search_path` says otherwise), and ownership of those tables, which a later
+  migration needs to change them: a replica applies migrations as it starts.
+  A login role that switches to that role with
+  `ALTER ROLE … SET role` works;
+- `EXECUTE` on `pg_postmaster_start_time()` and `pg_control_system()`, which
+  every role has unless they are revoked. Where `pg_control_system()` is, set
+  `ownership.system_identifier`.
+
+With `SELECT` on `pg_stat_activity` and `pg_terminate_backend`, which a plain
+role that owns its tables also has, a replica ends a lock session it lost.
+Without them, or through `SET role`, it says so once and waits about 20 s for
+the server to end it.
+
+The store takes every answer to come from one history of commits. A failover
+needs synchronous replication, or the old primary stopped before the standby
+is promoted; stop an old primary that still runs in either case. ADR 0129's
+amendment, "What the fence assumes about the database", says what the store
+checks itself.
 
 ## Tests
 

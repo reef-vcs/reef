@@ -77,8 +77,8 @@ pub enum DatabaseTls {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SigningConfig {
-    /// Files of 32 random bytes. The first seals; the others only open what
-    /// an earlier first one sealed.
+    /// Files of 32 random bytes. The first seals a new store's key, and is
+    /// the one `key rewrap` moves every key to.
     pub kek_files: Vec<PathBuf>,
 }
 

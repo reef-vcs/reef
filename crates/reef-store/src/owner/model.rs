@@ -9,6 +9,9 @@
 //!   failed request or a timeout. Statements run on the lock session, so a
 //!   beat that lost it can only have a PUT still in flight.
 //! - A replica may stall, sleep or restart at any point.
+//! - A standby may be promoted while the old primary keeps running: the old
+//!   one receives no more commits and still answers reads, and any read may
+//!   come from either.
 //! - A second database takes over once it has seen the record unchanged for
 //!   60 s, or a copy of the database runs beside it with the same identity.
 //!
@@ -18,12 +21,12 @@
 //! lets no time pass, so no validity expires in it, and what it finds
 //! unreachable stays so with time.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, SystemTime};
 
 use super::beat::{Answer, Ask, Beat, Found};
 use super::record::{DbIdentity, Id, OwnerRecord, Pending, Row, Visit};
-use super::{Ownership, VALIDITY};
+use super::{Ownership, Reading, Server, VALIDITY};
 
 const NOW: Duration = Duration::from_secs(1000);
 const TICK: Duration = Duration::from_secs(10);
@@ -32,6 +35,8 @@ const WATCH: u8 = 6;
 const OWNER: Id = Id([1; 16]);
 const OTHER: Id = Id([2; 16]);
 const STORE: Id = Id([3; 16]);
+/// The server that runs the database at first.
+const FIRST: Server = Server(SystemTime::UNIX_EPOCH);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
@@ -39,6 +44,8 @@ enum Rule {
     ClearAt,
     /// An advance is dated to the previous observation.
     PreviousObservation,
+    /// [`Ownership::observe`] told that every read came from one server.
+    AnyServer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +110,8 @@ struct Replica {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct World {
     databases: [Option<Database>; 2],
+    /// The primary whose standby was promoted to be `databases[0]`.
+    old_primary: Option<Database>,
     replicas: [Replica; 2],
     record: OwnerRecord,
     /// PUTs whose callers gave up, still able to land, and whose they are.
@@ -147,6 +156,7 @@ impl Config {
                 }),
                 None,
             ],
+            old_primary: None,
             replicas: Default::default(),
             record: OwnerRecord {
                 store_id: STORE,
@@ -163,13 +173,27 @@ impl Config {
         }
     }
 
-    fn observe(self, world: &mut World, replica: usize, generation: u64, pending: bool) {
+    /// Replica `replica` reads `generation` and `pending` from `server`.
+    fn observe(
+        self,
+        world: &mut World,
+        replica: usize,
+        server: Server,
+        generation: u64,
+        pending: bool,
+    ) {
         if !self.watched(replica) {
             return;
         }
         let seen = &mut world.replicas[replica].seen;
+        let read = |server| Reading {
+            server,
+            generation,
+            pending,
+        };
         match self.rule {
-            Rule::ClearAt => seen.observe(generation, pending, NOW),
+            Rule::ClearAt => seen.observe(read(server), NOW),
+            Rule::AnyServer => seen.observe(read(FIRST), NOW),
             Rule::PreviousObservation => {
                 if seen.generation.is_some_and(|last| generation > last) {
                     seen.valid_until = seen.clear_at.map(|at| at + VALIDITY);
@@ -191,6 +215,36 @@ impl Visit for Stale {
     fn etag(&mut self, etag: &mut String) {
         "stale".clone_into(etag);
     }
+}
+
+/// The server that runs the databases the replicas write: once a standby is
+/// promoted, another than [`FIRST`].
+fn writable(world: &World) -> Server {
+    match world.old_primary {
+        Some(_) => Server(SystemTime::UNIX_EPOCH + TICK),
+        None => FIRST,
+    }
+}
+
+#[derive(Default)]
+struct Generations(BTreeSet<u64>);
+
+impl Visit for Generations {
+    fn generation(&mut self, generation: &mut u64) {
+        self.0.insert(*generation);
+    }
+    fn write_id(&mut self, _: &mut Id) {}
+    fn etag(&mut self, _: &mut String) {}
+}
+
+struct Closed(BTreeMap<u64, u64>);
+
+impl Visit for Closed {
+    fn generation(&mut self, generation: &mut u64) {
+        *generation = self.0[generation];
+    }
+    fn write_id(&mut self, _: &mut Id) {}
+    fn etag(&mut self, _: &mut String) {}
 }
 
 struct Up(u64);
@@ -237,7 +291,8 @@ impl Visit for Renumber {
 impl World {
     fn visit(&mut self, visit: &mut impl Visit) {
         visit.record(&mut self.record);
-        for database in self.databases.iter_mut().flatten() {
+        let old = self.old_primary.iter_mut();
+        for database in self.databases.iter_mut().flatten().chain(old) {
             visit.generation(&mut database.generation);
             database.pending.iter_mut().for_each(|p| visit.pending(p));
             if let Some(Write::Prepare(pair) | Write::Finish(pair)) = &mut database.hung {
@@ -280,8 +335,32 @@ impl World {
         }
     }
 
+    /// Only the order of generations, and which follows which, decides
+    /// anything, so a gap wider than two is as good as two. The old primary
+    /// stays where it is while the record goes on.
+    fn close_gaps(&mut self) {
+        let mut found = Generations::default();
+        self.visit(&mut found);
+        let seen = self.replicas.iter().filter_map(|r| r.seen.generation);
+        found.0.extend(seen);
+        let mut last = None;
+        let closed = found.0.into_iter().map(|from| {
+            let to = last.map_or(from, |(low, at): (u64, u64)| at + (from - low).min(2));
+            last = Some((from, to));
+            (from, to)
+        });
+        let mut closed = Closed(closed.collect());
+        self.visit(&mut closed);
+        for replica in &mut self.replicas {
+            replica.seen.generation = replica.seen.generation.map(|g| closed.0[&g]);
+        }
+    }
+
     fn canonical(mut self) -> Self {
         self.catch_up();
+        if self.old_primary.is_some() {
+            self.close_gaps();
+        }
         // Only whether a landing is past it matters, and every later one is
         // once the record is.
         let past = self.record.generation - 1;
@@ -373,10 +452,16 @@ fn replica_moves(config: Config, world: &World, r: usize, out: &mut Vec<(Step, W
         config.observe(
             &mut next,
             r,
+            writable(world),
             database.generation,
             database.pending.is_some(),
         );
         push("polls", next);
+        if let Some(old) = &world.old_primary {
+            let mut next = world.clone();
+            config.observe(&mut next, r, FIRST, old.generation, old.pending.is_some());
+            push("polls the old primary", next);
+        }
         if config.second == Second::Takeover {
             let mut next = world.clone();
             next.replicas[r].seen = Ownership::default();
@@ -420,6 +505,7 @@ fn replica_moves(config: Config, world: &World, r: usize, out: &mut Vec<(Step, W
             config.observe(
                 &mut next,
                 r,
+                writable(world),
                 database.generation,
                 database.pending.is_some(),
             );
@@ -484,7 +570,7 @@ fn replica_moves(config: Config, world: &World, r: usize, out: &mut Vec<(Step, W
                     .as_mut()
                     .expect("home")
                     .apply(Write::Finish(*pending));
-                config.observe(&mut next, r, pending.generation, false);
+                config.observe(&mut next, r, writable(world), pending.generation, false);
             }
             next.answer(r, Answer::Finished(holds));
             push("commits the generation", next);
@@ -540,6 +626,14 @@ fn moves(config: Config, world: &World, out: &mut Vec<(Step, World)>) {
                 }
             }
             out.push((("", "10 s pass"), next));
+            if let (None, Some(primary)) = (&world.old_primary, &world.databases[0]) {
+                let mut next = world.clone();
+                next.old_primary = Some(Database {
+                    hung: None,
+                    ..primary.clone()
+                });
+                out.push((("", "a standby is promoted"), next));
+            }
             if world.record.owner_id == OWNER && world.quiet >= WATCH {
                 let mut next = world.clone();
                 let taken = OwnerRecord {
@@ -617,9 +711,16 @@ fn search(config: Config, bad: impl Fn(&World) -> bool) -> Search {
                 search.parents.push((from, label));
                 to
             };
-            let fault = ["gives up", "restarts", "hangs", "takes over", "is copied"]
-                .iter()
-                .any(|fault| label.1.contains(fault));
+            let fault = [
+                "gives up",
+                "restarts",
+                "hangs",
+                "takes over",
+                "is copied",
+                "is promoted",
+            ]
+            .iter()
+            .any(|fault| label.1.contains(fault));
             search.edges.push((from, to, fault));
         }
         head += 1;
@@ -687,6 +788,11 @@ fn no_interleaving_gives_two_owners_or_a_lockout() {
     let taken = |w: &World| w.record.owner_id == OTHER;
     assert!(search.states.iter().any(taken), "no takeover was reached");
     assert!(search.states.iter().any(|w| valid(w, 0)));
+    let failed_over = |w: &World| w.old_primary.is_some() && valid(w, 0);
+    assert!(
+        search.states.iter().any(failed_over),
+        "no failover was reached"
+    );
     let stuck = search.stuck(|w| valid(w, 0), taken);
     if let Some(at) = stuck.first() {
         panic!(
@@ -713,6 +819,22 @@ fn dating_an_advance_to_the_previous_observation_gives_two_owners() {
         assert!(trace.contains("hang") || !prompt_and_rewrite, "{trace}");
         println!("prompt_and_rewrite={prompt_and_rewrite}:\n{trace}\n");
     }
+}
+
+/// The rule without the server: the reads of an old primary that still runs
+/// date the replica's view past a takeover, and the advance it then reads
+/// from the new one makes it the second writer.
+#[test]
+fn dating_an_advance_across_servers_gives_two_owners() {
+    let config = Config {
+        rule: Rule::AnyServer,
+        ..CORRECTED
+    };
+    let search = search(config, two_owners);
+    let at = search.found.expect("an overlap");
+    let trace = search.trace(at);
+    assert!(trace.contains("polls the old primary"), "{trace}");
+    println!("{trace}");
 }
 
 /// What remains for a copy that keeps the database's identity.

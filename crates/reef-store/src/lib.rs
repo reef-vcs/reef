@@ -26,4 +26,4 @@ pub use admin::{Initialized, init, migrate, rewrap_keys, rotate_key};
 pub use db::DbError;
 pub use db::migrate::MigrateError;
 pub use keys::KeyError;
-pub use store::{StartError, Store};
+pub use store::{LoopEnded, StartError, Store};

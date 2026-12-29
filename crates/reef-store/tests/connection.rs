@@ -11,7 +11,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reef_api::store::v1;
 use reef_store::Store;
@@ -459,6 +459,223 @@ async fn a_lock_session_whose_answers_are_lost_is_ended_by_the_next() {
 
     assert_eq!(replica.hooks().beat().await, "failed");
     assert_eq!(replica.hooks().beat().await, "advanced");
+}
+
+/// Makes every commit that writes `store_meta` wait, as it does for a
+/// synchronous standby, until the session returned lets it go.
+async fn hold_fence_commits(store: &TestStore) -> tokio_postgres::Client {
+    let sql = store.sql().await;
+    sql.batch_execute(
+        "CREATE FUNCTION hold_fence_commit() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN
+                    PERFORM set_config('lock_timeout', '0', true);
+                    PERFORM pg_advisory_xact_lock(1, 2);
+                    RETURN NULL;
+                END $$;
+         CREATE CONSTRAINT TRIGGER hold_fence_commit AFTER UPDATE ON store_meta
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_fence_commit();
+         SELECT pg_advisory_lock(1, 2);",
+    )
+    .await
+    .unwrap();
+    sql
+}
+
+/// The state of backend `pid`, if it is still there.
+async fn state_of(sql: &tokio_postgres::Client, pid: i32) -> Option<String> {
+    sql.query_opt("SELECT state FROM pg_stat_activity WHERE pid = $1", &[&pid])
+        .await
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+/// A commit that waits on a standby has happened here, so ending its session
+/// would cut the wait short. The next beat leaves it, and a later one, which
+/// finds it idle and still holding the lock, ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_lock_session_is_left_to_finish_and_ended_once_it_has() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let peer = store.proxy(None).await;
+    let knobs = Knobs {
+        statement_limit: Duration::from_secs(1),
+        ..BY_HAND
+    };
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        knobs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    let sql = hold_fence_commits(&store).await;
+    let hooks = replica.hooks();
+    let (ended, ()) = tokio::join!(hooks.beat(), async {
+        until("the commit waits", async || {
+            commit_waits(&sql, &store).await
+        })
+        .await;
+        peer.deafen();
+    });
+    assert_eq!(ended, "failed");
+    let busy: i32 = sql
+        .query_one(
+            "SELECT pid FROM pg_stat_activity
+             WHERE usename = $1 AND wait_event = 'advisory' AND query = 'COMMIT'",
+            &[&store.name()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    assert_eq!(replica.hooks().beat().await, "not_holder");
+    assert_eq!(state_of(&sql, busy).await.as_deref(), Some("active"));
+
+    sql.batch_execute(
+        "SELECT pg_advisory_unlock(1, 2); DROP TRIGGER hold_fence_commit ON store_meta",
+    )
+    .await
+    .unwrap();
+    until("the commit returns", async || {
+        state_of(&sql, busy).await.as_deref() == Some("idle")
+    })
+    .await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+}
+
+/// A process id comes round again, so the time the backend started tells the
+/// one that held the lock from a later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_backend_that_held_the_lock_is_ended() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bystander = store.as_the_store().await;
+    let row = bystander
+        .query_one(
+            "SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (pid, started): (i32, SystemTime) = (row.get(0), row.get(1));
+
+    let first = store.replica().await;
+    first
+        .hooks()
+        .give_up_backend(pid, started - Duration::from_secs(1))
+        .await;
+    assert_eq!(first.hooks().beat().await, "advanced");
+    bystander
+        .simple_query("SELECT 1")
+        .await
+        .expect("a backend with another start time is not ended");
+
+    let second = store.replica().await;
+    second.hooks().give_up_backend(pid, started).await;
+    assert_eq!(second.hooks().beat().await, "not_holder");
+    until("the backend named is ended", async || {
+        bystander.simple_query("SELECT 1").await.is_err()
+    })
+    .await;
+}
+
+/// Every backend of the store's role, and the one that holds the ownership
+/// lock.
+async fn backends(store: &TestStore) -> (Vec<i32>, Option<i32>) {
+    let sql = store.sql().await;
+    let every = sql
+        .query(
+            "SELECT pid FROM pg_stat_activity WHERE usename = $1 ORDER BY pid",
+            &[&store.name()],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let holder = sql
+        .query_opt(
+            "SELECT pid FROM pg_locks
+             WHERE locktype = 'advisory' AND classid = 1380271430 AND objid = 3 AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0));
+    (every, holder)
+}
+
+/// A server the database has left takes connections and answers them, so a
+/// replica that may not write cannot tell it is on one: it connects again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_may_not_write_connects_again_at_a_poll() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let other = store.sql().await;
+    other
+        .batch_execute("SELECT pg_advisory_lock(1380271430, 3)")
+        .await
+        .unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
+    assert_eq!(replica.hooks().beat().await, "not_holder");
+    assert!(replica.hooks().poll().await);
+    let (old, _) = backends(&store).await;
+    assert_eq!(old.len(), 2, "the lock session and a pooled connection");
+
+    // It has only just started: it has had no time to see an advance.
+    assert!(replica.hooks().poll().await);
+    assert_eq!(backends(&store).await.0, old);
+
+    clock.advance(Duration::from_secs(31));
+    assert!(replica.hooks().poll().await);
+
+    until("the old connections close", async || {
+        backends(&store)
+            .await
+            .0
+            .iter()
+            .all(|pid| !old.contains(pid))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_keeps_a_lock_it_holds_and_the_connections_it_may_write_on() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
+    clock.advance(Duration::from_secs(31));
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    assert!(replica.hooks().poll().await);
+    assert!(replica.hooks().is_owner_valid());
+    let (kept, holder) = backends(&store).await;
+    let holder = holder.expect("the lock is held");
+
+    assert!(replica.hooks().poll().await);
+    assert_eq!(backends(&store).await.0, kept);
+
+    clock.advance(Duration::from_secs(31));
+    assert!(!replica.hooks().is_owner_valid());
+    assert!(replica.hooks().poll().await);
+
+    until("the pooled connection closes", async || {
+        backends(&store).await.0.len() == 2 && backends(&store).await.0 != kept
+    })
+    .await;
+    assert_eq!(backends(&store).await.1, Some(holder));
 }
 
 /// A certificate authority of the test's own, with its certificate as PEM.

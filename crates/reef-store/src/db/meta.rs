@@ -7,6 +7,7 @@ use tokio_postgres::GenericClient;
 
 use super::DbError;
 use crate::owner::record::{Id, Pending, Row};
+use crate::owner::{Reading, Server};
 
 /// The row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +15,19 @@ pub(crate) struct Meta {
     pub(crate) row: Row,
     /// The store's floor epoch.
     pub(crate) epoch: u64,
+    /// The server that answered.
+    pub(crate) server: Server,
+}
+
+impl Meta {
+    /// What this read says of the fence.
+    pub(crate) fn reading(&self) -> Reading {
+        Reading {
+            server: self.server,
+            generation: self.row.generation,
+            pending: self.row.pending.is_some(),
+        }
+    }
 }
 
 fn id(bytes: &[u8]) -> Result<Id, DbError> {
@@ -28,12 +42,16 @@ fn signed(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+fn server(found: &tokio_postgres::Row, column: usize) -> Result<Server, DbError> {
+    Ok(Server(found.try_get(column)?))
+}
+
 /// The row, read in one statement; `None` before `init` writes it.
 pub(crate) async fn read(client: &impl GenericClient) -> Result<Option<Meta>, DbError> {
     let found = client
         .query_opt(
             "SELECT store_id, owner_id, owner_generation, owner_pending_generation,
-                    owner_pending_write_id, epoch
+                    owner_pending_write_id, epoch, pg_postmaster_start_time()
              FROM store_meta WHERE id = 1",
             &[],
         )
@@ -59,6 +77,7 @@ pub(crate) async fn read(client: &impl GenericClient) -> Result<Option<Meta>, Db
             pending,
         },
         epoch: counter(found.get(5))?,
+        server: server(&found, 6)?,
     }))
 }
 
@@ -119,19 +138,20 @@ pub(crate) async fn prepare(
 }
 
 /// Commits the pending pair's generation and clears the pair, if it is still
-/// the pair pending.
+/// the pair pending: the server that did, or `None`.
 pub(crate) async fn finish(
     client: &impl GenericClient,
     owner_id: Id,
     pending: Pending,
-) -> Result<bool, DbError> {
+) -> Result<Option<Server>, DbError> {
     let changed = client
-        .execute(
+        .query_opt(
             "UPDATE store_meta
              SET owner_generation = $1, owner_pending_generation = NULL,
                  owner_pending_write_id = NULL
              WHERE id = 1 AND owner_id = $2 AND owner_generation = $1::bigint - 1
-               AND owner_pending_generation = $1 AND owner_pending_write_id = $3",
+               AND owner_pending_generation = $1 AND owner_pending_write_id = $3
+             RETURNING pg_postmaster_start_time()",
             &[
                 &signed(pending.generation),
                 &&owner_id.0[..],
@@ -139,5 +159,5 @@ pub(crate) async fn finish(
             ],
         )
         .await?;
-    Ok(changed == 1)
+    changed.map(|row| server(&row, 0)).transpose()
 }

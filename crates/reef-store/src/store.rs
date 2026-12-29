@@ -15,8 +15,9 @@ use reef_store_core::limits::{
 use reef_store_core::names::{RepoId, RepositoryRef};
 use reef_store_core::repository::{Create, create_operation, decide_create, validate_create};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use tokio::task::AbortHandle;
-use tokio::time::sleep;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_postgres::error::SqlState;
 use tonic::Status;
 
@@ -29,7 +30,9 @@ use crate::db::{self, Database, DbError, Pool, Pooled, commit, meta, migrate};
 use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::{DbIdentity, OwnerRecord, Row};
-use crate::owner::{self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT};
+use crate::owner::{
+    self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick,
+};
 
 /// What a refused caller waits before it tries again.
 const RETRY_AFTER_MS: u64 = 1000;
@@ -220,6 +223,19 @@ pub(crate) fn check_instance(
     })
 }
 
+/// A replica's loop ended, which none does by itself.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a loop of this replica ended, so it cannot keep its ownership and has to be restarted: {0}"
+)]
+pub struct LoopEnded(String);
+
+impl Classify for LoopEnded {
+    fn kind(&self) -> ErrorKind {
+        ErrorKind::Internal
+    }
+}
+
 /// What a replica's requests share.
 pub(crate) struct Replica {
     pub(crate) pool: Pool,
@@ -231,15 +247,7 @@ pub(crate) struct Replica {
 /// One replica of the store. Dropping it stops its loops.
 pub struct Store {
     pub(crate) replica: Arc<Replica>,
-    loops: Vec<AbortHandle>,
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        for task in &self.loops {
-            task.abort();
-        }
-    }
+    loops: Mutex<JoinSet<()>>,
 }
 
 impl Store {
@@ -313,14 +321,11 @@ impl Store {
             },
         ));
         let ledger = Ledger::new(pool.clone(), bucket, prefix, owner.clone());
-        let loops = if knobs.background {
-            vec![
-                heartbeat_loop(owner.clone(), knobs),
-                poll_loop(owner.clone(), knobs.poll),
-            ]
-        } else {
-            Vec::new()
-        };
+        let mut loops = JoinSet::new();
+        if knobs.background {
+            loops.spawn(heartbeat_loop(owner.clone(), knobs));
+            loops.spawn(poll_loop(owner.clone(), knobs.poll));
+        }
         Ok(Self {
             replica: Arc::new(Replica {
                 pool,
@@ -328,8 +333,20 @@ impl Store {
                 ledger,
                 clock,
             }),
-            loops,
+            loops: Mutex::new(loops),
         })
+    }
+
+    /// Returns when one of this replica's loops has ended, as after a panic
+    /// in it. The replica goes on answering reads and may never write again,
+    /// so whatever serves it has to stop. It does not return while the loops
+    /// run. For one caller.
+    pub async fn stopped(&self) -> LoopEnded {
+        match self.loops.lock().await.join_next().await {
+            Some(Err(error)) => LoopEnded(error.to_string()),
+            Some(Ok(())) => LoopEnded("it returned".to_owned()),
+            None => std::future::pending().await,
+        }
     }
 
     /// `GetStoreInfo`.
@@ -486,7 +503,7 @@ impl Replica {
             .await
             .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
-        if !self.owner.admit(before, &meta.row) {
+        if !self.owner.admit(before, &meta) {
             return Err(not_owner());
         }
         let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
@@ -561,10 +578,7 @@ fn ledger(error: LedgerError) -> Status {
     match error {
         LedgerError::Blocked => unavailable_cause("repository_blocked", RETRY_AFTER_MS),
         LedgerError::NotOwner => not_owner(),
-        LedgerError::Moved => {
-            tracing::warn!("{error}");
-            unavailable(RETRY_AFTER_MS)
-        }
+        LedgerError::Moved => unavailable(RETRY_AFTER_MS),
         LedgerError::Db(error) => database(error),
         LedgerError::Bucket(error) => {
             tracing::warn!(error = %error, "a request failed on the bucket");
@@ -573,24 +587,26 @@ fn ledger(error: LedgerError) -> Status {
     }
 }
 
-fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) -> AbortHandle {
-    tokio::spawn(async move {
-        loop {
-            let tick = owner.beat().await;
-            sleep(tick.wait(knobs.beat, knobs.retry, knobs.poll)).await;
+async fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) {
+    loop {
+        let started = Instant::now();
+        let tick = owner.beat().await;
+        let wait = tick.wait(knobs.beat, knobs.retry, knobs.poll);
+        if tick == Tick::Advanced {
+            // Validity runs from the read before a beat's PUT, so the next
+            // beat is counted from when this one started.
+            sleep_until(started + wait).await;
+        } else {
+            sleep(wait).await;
         }
-    })
-    .abort_handle()
+    }
 }
 
-fn poll_loop(owner: Arc<Owner>, every: Duration) -> AbortHandle {
-    tokio::spawn(async move {
-        loop {
-            sleep(every).await;
-            if let Err(error) = owner.poll().await {
-                tracing::warn!(error = %error, "the ownership poll failed");
-            }
+async fn poll_loop(owner: Arc<Owner>, every: Duration) {
+    loop {
+        sleep(every).await;
+        if let Err(error) = owner.poll().await {
+            tracing::warn!(error = %error, "the ownership poll failed");
         }
-    })
-    .abort_handle()
+    }
 }

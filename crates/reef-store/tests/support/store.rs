@@ -75,6 +75,9 @@ pub(crate) struct TestStore {
     server: tokio_postgres::Config,
     database: String,
     role: String,
+    /// The role the configuration logs in as: `role`, unless a test gives the
+    /// store one of its own to log in through.
+    login: String,
     /// Holds the password, the KEK, the bucket's credential files and the
     /// configuration file.
     dir: tempfile::TempDir,
@@ -118,7 +121,8 @@ impl TestStore {
             s3,
             server,
             database: name.clone(),
-            role: name,
+            role: name.clone(),
+            login: name,
             dir,
         }
     }
@@ -128,6 +132,35 @@ impl TestStore {
         let path = self.dir.path().join("config.toml");
         std::fs::write(&path, toml::to_string(&self.config).unwrap()).unwrap();
         path
+    }
+
+    /// Has the store log in through a role of its own, which switches to the
+    /// role that owns its database as each session starts.
+    pub(crate) async fn log_in_through_a_member(&mut self) {
+        let login = format!("{}_login", self.role);
+        let password = std::fs::read_to_string(self.dir.path().join("password")).unwrap();
+        let admin = self.admin().await;
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {login} LOGIN NOSUPERUSER PASSWORD '{password}' IN ROLE {role};
+                 ALTER ROLE {login} SET role = {role}",
+                role = self.role
+            ))
+            .await
+            .unwrap();
+        self.config.database.url = url(&self.server, &login, &self.database);
+        self.login = login;
+    }
+
+    /// A session as the role that owns the store's database.
+    pub(crate) async fn as_the_store(&self) -> tokio_postgres::Client {
+        let mut server = self.server.clone();
+        let password = std::fs::read_to_string(self.dir.path().join("password")).unwrap();
+        server
+            .user(&self.role)
+            .password(password)
+            .dbname(&self.database);
+        connect(&server).await
     }
 
     /// A store after `init`.
@@ -193,7 +226,7 @@ impl TestStore {
     /// server.
     pub(crate) fn over_database(&self, database: &str) -> Config {
         let mut config = self.config.clone();
-        config.database.url = url(&self.server, &self.role, database);
+        config.database.url = url(&self.server, &self.login, database);
         config
     }
 
@@ -215,7 +248,7 @@ impl TestStore {
         let mut config = self.config.clone();
         config.database.url = format!(
             "host=localhost hostaddr=127.0.0.1 port={} user={} dbname={}",
-            proxy.port, self.role, self.database
+            proxy.port, self.login, self.database
         );
         config
     }
@@ -264,10 +297,13 @@ impl TestStore {
 impl Drop for TestStore {
     fn drop(&mut self) {
         let server = self.server.clone();
-        let statements = [
+        let mut statements = vec![
             format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.database),
             format!("DROP ROLE IF EXISTS {}", self.role),
         ];
+        if self.login != self.role {
+            statements.push(format!("DROP ROLE IF EXISTS {}", self.login));
+        }
         // Its own thread and runtime: a drop cannot await.
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()

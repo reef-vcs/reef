@@ -562,3 +562,38 @@ async fn a_rotated_key_is_sealed_under_the_kek_that_opened_the_last() {
         .map(drop)
         .expect("the old KEK still opens the current key");
 }
+
+/// Removing the old KEK is what follows a `rewrap`, so a rotation beside it
+/// must not leave a key under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrap_waits_for_the_rotation_ahead_of_it() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    let dir = tempfile::tempdir().unwrap();
+    let old = store.config.signing.kek_files.clone();
+    let new = another_kek(dir.path(), "new", 9);
+    store.config.signing.kek_files = vec![new.clone(), old[0].clone()];
+    let held = store.hold("SELECT 1 FROM signing_keys FOR UPDATE").await;
+    let rotate = tokio::spawn({
+        let config = store.config.clone();
+        async move { reef_store::rotate_key(&config, &SystemClock, false).await }
+    });
+    store.until_blocked(1).await;
+    let rewrap = tokio::spawn({
+        let config = store.config.clone();
+        async move { reef_store::rewrap_keys(&config).await }
+    });
+    store.until_blocked(2).await;
+
+    held.commit().await;
+
+    rotate.await.unwrap().unwrap();
+    rewrap.await.unwrap().unwrap();
+    store.config.signing.kek_files = vec![new];
+    let replica = Store::open(&store.config, store.s3.clone(), Arc::new(SystemClock)).await;
+    replica
+        .map(drop)
+        .expect("the new KEK opens the current key");
+}

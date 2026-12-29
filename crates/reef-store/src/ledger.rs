@@ -130,6 +130,13 @@ impl Ledger {
         // The database may have lost rows since the head was read, and a
         // position is shown only once it is keyed.
         if keyed.sequence != position {
+            tracing::warn!(
+                repository_id = %repo,
+                kind = kind.as_str(),
+                epoch,
+                sequence = position,
+                "the database no longer holds every position up to this one"
+            );
             return Err(LedgerError::Moved);
         }
         Ok(())

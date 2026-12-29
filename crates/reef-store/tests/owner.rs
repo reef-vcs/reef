@@ -10,18 +10,21 @@
 
 mod support;
 
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use hyper::body::Bytes;
 use reef_store::Store;
-use reef_store::bucket::Condition;
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
+use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::clock::SystemClock;
 use reef_store::testing::{Knobs, ManualClock};
 use support::TestServices;
 use support::store::{BY_HAND, TestStore, caller, cause, create_request, until};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 async fn create(replica: &Store, name: &str) -> Result<(), tonic::Status> {
     replica
@@ -516,6 +519,11 @@ async fn step_2_leaves_a_row_that_moved_since_it_was_read() {
             row.commit().await;
         });
         assert_eq!(ended, "failed", "{moved}");
+        assert_eq!(
+            holders(&store).await,
+            Vec::<i32>::new(),
+            "the lock is kept: {moved}"
+        );
         assert_eq!(store.record().await, record, "no PUT: {moved}");
         let (now, pending) = store.generation().await;
         if pending {
@@ -706,4 +714,200 @@ async fn a_poll_that_sees_a_pending_pair_does_not_move_the_date() {
     assert!(follower.hooks().is_owner_valid());
     clock.advance(Duration::from_secs(6));
     assert!(!follower.hooks().is_owner_valid());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_beat_that_ends_in_not_owner_releases_the_lock() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.owner().await;
+    store
+        .client()
+        .delete(&store.key("meta/owner"))
+        .await
+        .unwrap();
+
+    assert_eq!(replica.hooks().beat().await, "not_owner");
+
+    assert_eq!(holders(&store).await, Vec::<i32>::new());
+}
+
+/// A stopped replica that took the lock to find out would keep it from one
+/// that can use it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_replica_reads_the_record_before_it_asks_for_the_lock() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.owner().await;
+    store
+        .client()
+        .delete(&store.key("meta/owner"))
+        .await
+        .unwrap();
+    assert_eq!(replica.hooks().beat().await, "not_owner");
+    let sql = store.sql().await;
+    sql.batch_execute("SELECT pg_advisory_lock(1380271430, 3)")
+        .await
+        .unwrap();
+
+    assert_eq!(replica.hooks().beat().await, "not_owner");
+}
+
+/// Has every later session of the store read the server's start time from a
+/// table, so that a test can make one server look like another.
+async fn a_server_that_can_change(store: &TestStore) {
+    let role = store.name();
+    store
+        .sql()
+        .await
+        .batch_execute(&format!(
+            "CREATE SCHEMA shadow;
+             CREATE TABLE shadow.run AS SELECT pg_postmaster_start_time() AS started;
+             CREATE FUNCTION shadow.pg_postmaster_start_time() RETURNS timestamptz
+                 LANGUAGE sql STABLE AS 'SELECT started FROM shadow.run';
+             GRANT USAGE ON SCHEMA shadow TO {role};
+             GRANT SELECT ON shadow.run TO {role};
+             ALTER ROLE {role} IN DATABASE {role}
+                 SET search_path = public, shadow, pg_catalog"
+        ))
+        .await
+        .unwrap();
+}
+
+async fn fail_over(store: &TestStore) {
+    store
+        .sql()
+        .await
+        .batch_execute("UPDATE shadow.run SET started = started + interval '1 minute'")
+        .await
+        .unwrap();
+}
+
+/// The read before the advance came from a server that may have gone on
+/// answering long after the advance was made elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advance_first_seen_from_another_server_gives_no_validity() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    a_server_that_can_change(&store).await;
+    let holder = store.replica().await;
+    let (polls, writes) = (store.replica().await, store.replica().await);
+    assert!(polls.hooks().poll().await);
+    assert!(writes.hooks().poll().await);
+    assert_eq!(holder.hooks().beat().await, "advanced");
+
+    fail_over(&store).await;
+
+    assert!(polls.hooks().poll().await);
+    assert!(!polls.hooks().is_owner_valid());
+    refused(&writes, "made").await;
+
+    assert_eq!(holder.hooks().beat().await, "advanced");
+    assert!(polls.hooks().poll().await);
+    assert!(polls.hooks().is_owner_valid());
+}
+
+/// Validity runs from the read before a beat's PUT, so a slow PUT must not
+/// also push the next beat back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_beat_is_counted_from_the_start_of_the_last() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let faults = store.faults();
+    for _ in 0..10 {
+        faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(1)));
+    }
+    let knobs = Knobs {
+        beat: Duration::from_secs(2),
+        background: true,
+        ..BY_HAND
+    };
+    let _replica = Store::open_with(&store.config, faults, Arc::new(SystemClock), knobs)
+        .await
+        .unwrap();
+    let advance_past = async |generation: i64| {
+        until("the generation advances", async || {
+            store.generation().await.0 > generation
+        })
+        .await;
+        (store.generation().await.0, Instant::now())
+    };
+    let (first, at_first) = advance_past(store.generation().await.0).await;
+    let (second, _) = advance_past(first).await;
+    let (_, at_third) = advance_past(second).await;
+
+    let two_beats = at_third - at_first;
+    assert!(two_beats < Duration::from_secs(5), "{two_beats:?}");
+}
+
+/// A bucket whose reads panic once `armed`.
+struct Panics {
+    inner: Arc<dyn Bucket>,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl Bucket for Panics {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        assert!(!self.armed.load(Ordering::SeqCst), "the bucket panicked");
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_that_panics_ends_the_replica_with_an_error() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = Arc::new(Panics {
+        inner: store.s3.clone(),
+        armed: AtomicBool::new(false),
+    });
+    let knobs = Knobs {
+        beat: Duration::from_millis(200),
+        background: true,
+        ..BY_HAND
+    };
+    let replica = Store::open_with(&store.config, bucket.clone(), Arc::new(SystemClock), knobs)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), replica.stopped())
+        .await
+        .expect_err("the loops run");
+
+    bucket.armed.store(true, Ordering::SeqCst);
+
+    let ended = timeout(Duration::from_secs(10), replica.stopped())
+        .await
+        .expect("the heartbeat's end is seen");
+    assert!(ended.to_string().contains("the bucket panicked"), "{ended}");
 }
