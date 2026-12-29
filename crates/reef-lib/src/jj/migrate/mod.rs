@@ -3,16 +3,11 @@
 //! [`STAGING_DIR`]; the swap, the locks that keep the repository still across it, and the
 //! import of git's refs before it are the caller's.
 
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the next commits of this series use it"
-)]
-
 mod convert;
 mod operations;
 mod plan;
 mod source;
+mod verify;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,11 +18,14 @@ use jj_lib::config::ConfigGetError;
 use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_store::OpStoreError;
 use jj_lib::settings::UserSettings;
-use jj_lib::workspace_store::WorkspaceStoreError;
-use reef_pack::CacheError;
+use jj_lib::workspace_store::{WorkspaceStore as _, WorkspaceStoreError};
+use reef_objects::git::hex;
+use reef_pack::{CacheError, MigrationRecord, ObjectCache};
 
 use self::plan::Plan;
 use self::source::{Layout, Source};
+use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
+use super::reef_backend::ReefBackend;
 use super::repo::CommitIdHex;
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -435,4 +433,221 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         op_store: files_size(&layout.repo_path.join("op_store"))?,
         free: free_bytes(&layout.repo_path)?,
     })
+}
+
+/// Converts the git-backed repository whose main workspace is at `workspace_root` into a
+/// Reef repository at [`STAGING_DIR`], and returns once that reads back as its source. It
+/// writes nowhere else: not to the repository, nor to git, nor to a working copy.
+///
+/// A run after an interrupted, cancelled or refused one continues in the same directory.
+/// The caller keeps the repository still while this runs if the result is to be swapped
+/// in, and has imported git's refs and HEAD: the new view has what jj's view had.
+///
+/// # Errors
+///
+/// [`MigrateError`], which names what stands in the way and the way out. The source is
+/// unchanged, and the staging directory is kept.
+pub async fn migrate(
+    workspace_root: &Path,
+    settings: &UserSettings,
+    options: MigrateOptions<'_>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Migrated> {
+    let layout = Layout::read(workspace_root)?;
+    let staging = workspace_root.join(STAGING_DIR);
+    let mut watch = Watch {
+        options,
+        progress,
+        volume: layout.repo_path.clone(),
+        step: Progress {
+            step: Step::Objects,
+            done: 0,
+            total: 0,
+        },
+        bytes: 0,
+    };
+    watch.check()?;
+    prepare(&staging)?;
+    let scratch = staging.join("source");
+    let result = run(layout, workspace_root, &staging, settings, &mut watch).await;
+    let removed = std::fs::remove_dir_all(&scratch);
+    let migrated = result?;
+    removed.map_err(io_at(&scratch))?;
+    sync_tree(&staging)?;
+    let jj = workspace_root.join(".jj");
+    sync(&jj)?;
+    Ok(migrated)
+}
+
+/// Makes `staging` a directory holding what an earlier run converted and nothing else of it:
+/// all but the object store is written again on every run.
+fn prepare(staging: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(staging) {
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(MigrateError::Unsupported {
+                path: staging.to_owned(),
+                reason: "it is not a directory".to_owned(),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(staging).map_err(io_at(staging))?;
+        }
+        Err(error) => return Err(io_at(staging)(error)),
+    }
+    for name in [
+        "source",
+        "op_store",
+        "op_heads",
+        "index",
+        "workspace_store",
+        "submodule_store",
+    ] {
+        let dir = staging.join(name);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_at(&dir)(error)),
+        }
+        std::fs::create_dir(&dir).map_err(io_at(&dir))?;
+    }
+    let store = staging.join("store");
+    std::fs::create_dir_all(&store).map_err(io_at(&store))
+}
+
+async fn run(
+    layout: Layout,
+    workspace_root: &Path,
+    staging: &Path,
+    settings: &UserSettings,
+    watch: &mut Watch<'_>,
+) -> Result<Migrated> {
+    let source = Source::open(layout, &staging.join("source"), settings).await?;
+    hit(Point::ScratchReady);
+    let plan = Plan::new(&source, workspace_root, watch).await?;
+
+    for (file, name) in [
+        ("store/type", ReefBackend::NAME),
+        ("op_store/type", ReefOpStore::NAME),
+        ("op_heads/type", ReefOpHeadsStore::NAME),
+        ("index/type", ReefIndexStore::NAME),
+        ("workspace_store/type", ReefWorkspaceStore::NAME),
+    ] {
+        let path = staging.join(file);
+        std::fs::write(&path, name).map_err(io_at(&path))?;
+    }
+    let not_carried = copy_repo_files(&source.layout.repo_path, staging)?;
+    ReefIndexStore::init(&staging.join("index")).map_err(MigrateError::load)?;
+    let workspaces =
+        ReefWorkspaceStore::init(&staging.join("workspace_store")).map_err(MigrateError::load)?;
+    for (name, path) in &plan.workspaces {
+        workspaces.add(name, path)?;
+    }
+
+    let store = staging.join("store/reef");
+    let cache = ObjectCache::init(&store)?;
+    let record = MigrationRecord::open(&store)?;
+    let objects = convert::convert(&source, &plan, &cache, record, watch).await?;
+    // The read-back reads what is on disk, through a cache of its own.
+    drop(cache);
+
+    let commit = |id: &_| objects.commit(id);
+    let rewritten = operations::rewrite(&source, &plan, &commit, staging, watch).await?;
+
+    hit(Point::ReadingBack);
+    let unresolved = verify::read_back(
+        &source,
+        &plan,
+        &objects.map,
+        &rewritten,
+        staging,
+        settings,
+        watch,
+    )
+    .await?;
+
+    Ok(Migrated {
+        conflicted_commits: objects.conflicted.len(),
+        unresolved_commits: unresolved
+            .commits
+            .iter()
+            .map(|id| CommitIdHex::of(&jj_lib::backend::CommitId::from_bytes(id.as_bytes())))
+            .collect(),
+        unresolved_trees: unresolved
+            .trees
+            .iter()
+            .map(|id| hex(id.as_bytes()))
+            .collect(),
+        lfs_pointers: objects.lfs_pointers,
+        not_carried,
+    })
+}
+
+/// Copies what `.jj/repo` holds outside its stores, and the submodule store, and returns
+/// the names of the entries it does not know.
+fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
+    let submodules = repo_path.join("submodule_store");
+    for entry in std::fs::read_dir(&submodules).map_err(io_at(&submodules))? {
+        let entry = entry.map_err(io_at(&submodules))?;
+        let to = staging.join("submodule_store").join(entry.file_name());
+        std::fs::copy(entry.path(), &to).map_err(io_at(&to))?;
+    }
+    let mut not_carried = Vec::new();
+    for entry in std::fs::read_dir(repo_path).map_err(io_at(repo_path))? {
+        let entry = entry.map_err(io_at(repo_path))?;
+        let (from, to) = (entry.path(), staging.join(entry.file_name()));
+        match entry.file_name().to_str() {
+            Some(
+                "store" | "op_store" | "op_heads" | "index" | "workspace_store" | "submodule_store",
+            ) => {}
+            // `jj config --repo` finds the repository's settings by the id, or in the
+            // file or link jj used before that.
+            Some("config-id" | "config.toml") => {
+                match std::fs::remove_file(&to) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&to)(error)),
+                }
+                let link = entry.file_type().map_err(io_at(&from))?.is_symlink();
+                if link {
+                    let target = std::fs::read_link(&from).map_err(io_at(&from))?;
+                    std::os::unix::fs::symlink(target, &to).map_err(io_at(&to))?;
+                } else {
+                    std::fs::copy(&from, &to).map_err(io_at(&to))?;
+                }
+            }
+            _ => not_carried.push(entry.file_name().to_string_lossy().into_owned()),
+        }
+    }
+    not_carried.sort();
+    Ok(not_carried)
+}
+
+fn sync(path: &Path) -> Result<()> {
+    std::fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(io_at(path))
+}
+
+/// Syncs every directory and file of the staging repository that its writer did not: the
+/// object store syncs its own, and jj syncs what it writes in the operation store.
+fn sync_tree(staging: &Path) -> Result<()> {
+    let mut dirs = vec![staging.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(io_at(&dir))? {
+            let entry = entry.map_err(io_at(&dir))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(io_at(&path))?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && !path.starts_with(staging.join("op_store"))
+                && !path.starts_with(staging.join("store/reef"))
+            {
+                sync(&path)?;
+            }
+        }
+        sync(&dir)?;
+    }
+    Ok(())
 }

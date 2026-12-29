@@ -3934,6 +3934,7 @@ dependencies = [
  "pollster",
  "prost",
  "reef-error",
+ "reef-lib",
  "reef-objects",
  "reef-pack",
  "reef-testing",

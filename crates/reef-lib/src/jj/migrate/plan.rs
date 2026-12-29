@@ -130,8 +130,8 @@ impl Plan {
                         predecessors.extend(found[&id].predecessors.iter().copied());
                     }
                 }
-                Err(MigrateError::Missing { object, .. }) => {
-                    tracing::info!(%object, "omitting a predecessor git no longer has");
+                Err(MigrateError::Missing { .. }) => {
+                    tracing::info!(commit_id = %id, "omitting a predecessor git no longer has");
                 }
                 Err(error) => return Err(error),
             }
