@@ -519,6 +519,9 @@ async fn stale_diverges_when_dirty() {
         assert!(row_b.divergent);
         assert_eq!(row_b.attention(), Attention::Divergent);
         assert_eq!(row_a.change_id, row_b.change_id);
+        let logs = common::logs();
+        assert!(logs.has_line(&[&b.id, "had edits of its own"]));
+        assert!(!logs.has_line(&[&b.id, "had no edits"]));
 
         let error = open(&repo.root)
             .await
@@ -744,6 +747,9 @@ async fn a_clean_workspace_keeps_its_file_over_a_jj_undo() {
         let row = inspect(&daemon, &repo, &ws).await;
         assert!(row.divergent, "the change says it diverged");
         assert_eq!(row.attention(), Attention::Divergent);
+        let logs = common::logs();
+        assert!(logs.has_line(&[&ws.id, "had no edits, but did not follow"]));
+        assert!(!logs.has_line(&[&ws.id, "had edits"]));
         assert!(
             tree_has(&repo.root, &row.commit_id, "two.txt").await,
             "and its commit has the file"
