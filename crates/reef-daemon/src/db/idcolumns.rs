@@ -138,9 +138,9 @@ const ID_COLUMNS: &[IdColumn] = &[
         One(ConflictId),
         Keep,
     ),
-    // `commit_id` is rewritten in every row: a closed one still returns it,
-    // for `GetConflict` to read, and a conflicted commit's old id does not
-    // resolve. The other `Map` columns are rewritten in open rows, or an open
+    // `commit_id` and `closed_commit_id` are rewritten in every row: a closed
+    // one still returns both for people to open, and a conflicted commit's
+    // old id does not resolve. The other `Map` columns are rewritten in open rows, or an open
     // assignment would close and be handed out again; `conflict_id` also in
     // tree rows closed within `REOPEN_WINDOW`, which `reopenable_assignment`
     // finds by it.
@@ -152,12 +152,7 @@ const ID_COLUMNS: &[IdColumn] = &[
         One(ConflictId),
         Keep,
     ),
-    column(
-        "conflict_assignments",
-        "closed_commit_id",
-        One(Commit),
-        Keep,
-    ),
+    column("conflict_assignments", "closed_commit_id", One(Commit), Map),
     // Compared with `conflict_id` to decide whether to read the tier again.
     column(
         "conflict_assignments",
