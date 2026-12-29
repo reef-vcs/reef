@@ -4057,6 +4057,7 @@ dependencies = [
  "reef-evidence",
  "reef-objects",
  "ring",
+ "serde_json",
  "tonic",
  "tower",
 ]

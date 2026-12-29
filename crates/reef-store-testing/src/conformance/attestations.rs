@@ -249,7 +249,12 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
         "the earliest stored witness did not follow the preferred one",
     )?;
     link_caps(suite).await?;
-    acknowledged_form(suite).await
+    acknowledged_form(suite).await?;
+    late_certificate(suite).await?;
+    another_certificate(suite).await?;
+    late_links(suite).await?;
+    one_sequence_per_put(suite).await?;
+    listing_across_puts(suite).await
 }
 
 /// The witnesses a listed attestation carries.
@@ -413,6 +418,389 @@ async fn acknowledged_form(suite: &Suite) -> Result<(), CaseError> {
     ensure(
         by_id(suite, &repo.id, &id).await?.len() == 1,
         "the acknowledged id does not list the attestation",
+    )
+}
+
+const TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// `attestation` with a certificate for `signer` issued by `authority`.
+fn certified(
+    attestation: &v1::Attestation,
+    signer: &reef_evidence::SigningKey,
+    authority: &reef_evidence::SigningKey,
+) -> v1::Attestation {
+    v1::Attestation {
+        certificate: fixtures::certificate(signer, authority),
+        issuer_public_key: authority.public_key().spki().to_vec(),
+        ..attestation.clone()
+    }
+}
+
+/// One `PutAttestations` that must succeed.
+async fn put_ok(
+    suite: &Suite,
+    repo: &str,
+    attestations: &[&v1::Attestation],
+    change_ids: &[String],
+) -> Result<Vec<v1::StoredAttestation>, CaseError> {
+    let answer = ok(
+        "PutAttestations",
+        suite
+            .put_attestations(
+                &suite.tokens.write,
+                v1::PutAttestationsRequest {
+                    repository: repo.to_owned(),
+                    attestations: attestations.iter().copied().cloned().collect(),
+                    change_ids: change_ids.to_vec(),
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        answer.stored.len() == attestations.len(),
+        "PutAttestations answered the wrong count",
+    )?;
+    Ok(answer.stored)
+}
+
+/// What a listing after `after_sequence` answers.
+async fn listed_after(
+    suite: &Suite,
+    repo: &str,
+    after_sequence: u64,
+) -> Result<Vec<v1::StoredAttestation>, CaseError> {
+    let listed = ok(
+        "ListAttestations after sequence",
+        suite
+            .list_attestations(
+                &suite.tokens.read,
+                v1::ListAttestationsRequest {
+                    repository: repo.to_owned(),
+                    after_sequence,
+                    ..Default::default()
+                },
+            )
+            .await,
+    )?;
+    Ok(listed.attestations)
+}
+
+/// The repository's newest attestation sequence.
+async fn newest(suite: &Suite, repo: &str) -> Result<u64, CaseError> {
+    let answer = ok(
+        "GetRepository",
+        suite.get_repository(&suite.tokens.read, repo).await,
+    )?;
+    Ok(need(answer.repository, "GetRepository returned no repository")?.attestation_sequence)
+}
+
+/// A certificate sent for an attestation held without one is kept, under a
+/// new sequence, and sending it again changes nothing (`witness_caps`).
+async fn late_certificate(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("late-certificate", "").await?.id;
+    let (signer, authority) = (fixtures::key(45), fixtures::key(46));
+    let (id, bare) = fixtures::evidence_attestation(&signer, TREE, "certified late");
+    let first = put_ok(suite, &repo, &[&bare], &[]).await?[0].sequence;
+    let with_certificate = certified(&bare, &signer, &authority);
+    let second = put_ok(suite, &repo, &[&with_certificate], &[]).await?;
+    ensure(
+        second[0].sequence > first,
+        format!("a certificate that arrived later kept sequence {first}"),
+    )?;
+    let listed = listed_after(suite, &repo, first).await?;
+    ensure(
+        listed.len() == 1
+            && listed[0].id == id
+            && listed[0].attestation.as_ref() == Some(&with_certificate),
+        "a late certificate is not listed",
+    )?;
+
+    // A client that lost an answer sends the put again.
+    for again in [&with_certificate, &bare, &with_certificate] {
+        let answer = put_ok(suite, &repo, &[again], &[]).await?;
+        ensure(
+            answer == second,
+            format!("a put that adds nothing answered {answer:?}, not {second:?}"),
+        )?;
+    }
+    ensure(
+        newest(suite, &repo).await? == second[0].sequence,
+        "a put that adds nothing moved the attestation sequence",
+    )?;
+    let kept = by_id(suite, &repo, &id).await?;
+    ensure(
+        kept.len() == 1 && kept[0].attestation.as_ref() == Some(&with_certificate),
+        "a put without the certificate dropped it",
+    )
+}
+
+/// Another certificate than the one held, or another issuer's, refuses the
+/// whole call with `certificate_held`, also between two entries of one call,
+/// and the call without it succeeds; the same certificate spelled otherwise
+/// is the same one, listed in canonical form (`witness_caps`).
+async fn another_certificate(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("another-certificate", "").await?.id;
+    let (signer, authority) = (fixtures::key(52), fixtures::key(53));
+    let other_authority = fixtures::key(54);
+    let witness_key = fixtures::key(161);
+    let ids = fixtures::change_ids(1);
+    let (id, bare) = fixtures::evidence_attestation(&signer, TREE, "certified twice");
+    let held = certified(&bare, &signer, &authority);
+    let mut spelled = held.clone();
+    spelled.certificate.insert(0, b' ');
+    let first = put_ok(suite, &repo, &[&spelled], &[]).await?;
+    ensure(
+        by_id(suite, &repo, &id).await?[0].attestation.as_ref() == Some(&held),
+        "a certificate not in canonical form is not listed in it",
+    )?;
+    for again in [&held, &spelled] {
+        ensure(
+            put_ok(suite, &repo, &[again], &[]).await? == first,
+            "the same certificate again changed the attestation",
+        )?;
+    }
+
+    let (beside_id, beside) = fixtures::evidence_attestation(&signer, TREE, "beside another");
+    let mut other = certified(&bare, &signer, &other_authority);
+    other.witnesses = vec![fixtures::witness(&id, 1_700_000_000_000, &witness_key)];
+    let before = newest(suite, &repo).await?;
+    certificate_held(suite, &repo, &[&beside, &other], &ids, "1").await?;
+    ensure(
+        by_id(suite, &repo, &beside_id).await?.is_empty()
+            && newest(suite, &repo).await? == before
+            && by_id(suite, &repo, &id).await?[0].attestation.as_ref() == Some(&held),
+        "a call with another certificate stored something",
+    )?;
+    let without = v1::Attestation {
+        certificate: Vec::new(),
+        issuer_public_key: Vec::new(),
+        ..other
+    };
+    let answers = put_ok(suite, &repo, &[&beside, &without], &ids).await?;
+    let listed = by_id(suite, &repo, &id).await?;
+    ensure(
+        answers[1].change_ids == ids
+            && listed[0].attestation.as_ref()
+                == Some(&v1::Attestation {
+                    witnesses: without.witnesses.clone(),
+                    ..held.clone()
+                }),
+        "the refused call without its certificate did not add its witness and change id",
+    )?;
+
+    // Two entries of one call that disagree, for one not yet held.
+    let (new_id, new) = fixtures::evidence_attestation(&signer, TREE, "disagreeing entries");
+    let one = certified(&new, &signer, &authority);
+    let two = certified(&new, &signer, &other_authority);
+    certificate_held(suite, &repo, &[&one, &two], &[], "1").await?;
+    ensure(
+        by_id(suite, &repo, &new_id).await?.is_empty(),
+        "two certificates for one attestation in one call stored it",
+    )
+}
+
+/// A call refused with why `certificate_held` at entry `index`.
+async fn certificate_held(
+    suite: &Suite,
+    repo: &str,
+    attestations: &[&v1::Attestation],
+    change_ids: &[String],
+    index: &str,
+) -> Result<(), CaseError> {
+    let detail = expect_error(
+        "PutAttestations with another certificate",
+        suite
+            .put_attestations(
+                &suite.tokens.write,
+                v1::PutAttestationsRequest {
+                    repository: repo.to_owned(),
+                    attestations: attestations.iter().copied().cloned().collect(),
+                    change_ids: change_ids.to_vec(),
+                },
+            )
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("why").map(String::as_str) == Some("certificate_held")
+            && detail.metadata.get("index").map(String::as_str) == Some(index),
+        format!("another certificate's metadata is {:?}", detail.metadata),
+    )
+}
+
+/// Change ids that a put adds give a new sequence, so a listing from the last
+/// one finds them, and sending them again changes nothing (`witness_caps`).
+async fn late_links(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("late-links", "").await?.id;
+    let signer = fixtures::key(47);
+    let (id, att) = fixtures::evidence_attestation(&signer, TREE, "linked late");
+    let ids = fixtures::change_ids(2);
+    let first = put_ok(suite, &repo, &[&att], &ids[..1]).await?[0].sequence;
+    let second = put_ok(suite, &repo, &[&att], &ids).await?;
+    ensure(
+        second[0].sequence > first,
+        format!("a change id that arrived later kept sequence {first}"),
+    )?;
+    let listed = listed_after(suite, &repo, first).await?;
+    ensure(
+        listed.len() == 1 && listed[0].id == id && listed[0].change_ids == ids,
+        format!("a late change id is not listed: {listed:?}"),
+    )?;
+    for again in [&ids[..], &ids[..1], &[], &ids[1..]] {
+        let answer = put_ok(suite, &repo, &[&att], again).await?;
+        ensure(
+            answer == second,
+            format!("a put that adds no change id answered {answer:?}, not {second:?}"),
+        )?;
+    }
+    ensure(
+        newest(suite, &repo).await? == second[0].sequence,
+        "a put that adds no change id moved the attestation sequence",
+    )
+}
+
+/// A put gives an attestation one new sequence whatever it adds and however
+/// often it names it, and a refused batch adds nothing (`witness_caps`).
+async fn one_sequence_per_put(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("one-sequence", "").await?.id;
+    let (signer, authority) = (fixtures::key(48), fixtures::key(49));
+    let witness_key = fixtures::key(160);
+    let ids = fixtures::change_ids(limits::MAX_CHANGE_IDS + 1);
+    let witnessed = |id: &str, att: &v1::Attestation| v1::Attestation {
+        witnesses: vec![fixtures::witness(id, 1_700_000_000_000, &witness_key)],
+        ..att.clone()
+    };
+
+    let (id, bare) = fixtures::evidence_attestation(&signer, TREE, "everything at once");
+    let before = put_ok(suite, &repo, &[&bare], &[]).await?[0].sequence;
+    let everything = witnessed(&id, &certified(&bare, &signer, &authority));
+    let after = put_ok(suite, &repo, &[&everything], &ids[..1]).await?[0].sequence;
+    ensure(
+        after == before + 1 && newest(suite, &repo).await? == after,
+        format!("a certificate, a witness and a change id together moved {before} to {after}"),
+    )?;
+
+    let (id, bare) = fixtures::evidence_attestation(&signer, TREE, "twice in one batch");
+    let before = put_ok(suite, &repo, &[&bare], &[]).await?[0].sequence;
+    let twice = [
+        &witnessed(&id, &bare),
+        &certified(&bare, &signer, &authority),
+    ];
+    let answers = put_ok(suite, &repo, &twice, &ids[..1]).await?;
+    ensure(
+        answers[0] == answers[1]
+            && answers[0].sequence == before + 1
+            && newest(suite, &repo).await? == before + 1,
+        format!("one attestation twice in a put, after {before}, answered {answers:?}"),
+    )?;
+    let held = by_id(suite, &repo, &id).await?;
+    ensure(
+        held.len() == 1
+            && held[0].attestation.as_ref()
+                == Some(&witnessed(&id, &certified(&bare, &signer, &authority))),
+        "one attestation twice in a put does not hold what both entries brought",
+    )?;
+
+    let (full_id, full) = fixtures::evidence_attestation(&signer, TREE, "full of links");
+    put_ok(suite, &repo, &[&full], &ids[..limits::MAX_CHANGE_IDS]).await?;
+    let (bare_id, bare) = fixtures::evidence_attestation(&signer, TREE, "beside a refused one");
+    put_ok(suite, &repo, &[&bare], &[]).await?;
+    let held = by_id(suite, &repo, &bare_id).await?;
+    let before = newest(suite, &repo).await?;
+    let detail = expect_error(
+        "PutAttestations adding a certificate beside a 65th change id",
+        suite
+            .put_attestations(
+                &suite.tokens.write,
+                v1::PutAttestationsRequest {
+                    repository: repo.clone(),
+                    attestations: vec![certified(&bare, &signer, &authority), full],
+                    change_ids: ids[limits::MAX_CHANGE_IDS..].to_vec(),
+                },
+            )
+            .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("index").map(String::as_str) == Some("1"),
+        format!(
+            "the refusal of {full_id} has metadata {:?}",
+            detail.metadata
+        ),
+    )?;
+    ensure(
+        by_id(suite, &repo, &bare_id).await? == held && newest(suite, &repo).await? == before,
+        "a refused batch changed an attestation beside the refused one",
+    )
+}
+
+/// A listing from a sequence, one attestation per page, while puts give listed
+/// and unlisted attestations new sequences: each is seen as it now is
+/// (`witness_caps`).
+async fn listing_across_puts(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("paged-across-puts", "").await?.id;
+    let (signer, authority) = (fixtures::key(50), fixtures::key(51));
+    let ids = fixtures::change_ids(1);
+    let rows: Vec<(String, v1::Attestation)> = ["start", "a", "b", "c"]
+        .iter()
+        .map(|target| fixtures::evidence_attestation(&signer, TREE, target))
+        .collect();
+    let mut start = 0;
+    for (index, (_, att)) in rows.iter().enumerate() {
+        let sequence = put_ok(suite, &repo, &[att], &[]).await?[0].sequence;
+        if index == 0 {
+            start = sequence;
+        }
+    }
+    let mut request = v1::ListAttestationsRequest {
+        repository: repo.clone(),
+        after_sequence: start,
+        page_size: 1,
+        ..Default::default()
+    };
+    let mut seen = Vec::new();
+    loop {
+        let page = ok(
+            "ListAttestations one per page",
+            suite
+                .list_attestations(&suite.tokens.read, request.clone())
+                .await,
+        )?;
+        seen.extend(page.attestations);
+        if seen.len() == 1 && request.page_token.is_empty() {
+            // `a` is listed and `b` is not.
+            put_ok(suite, &repo, &[&rows[1].1], &ids).await?;
+            put_ok(
+                suite,
+                &repo,
+                &[&certified(&rows[2].1, &signer, &authority)],
+                &[],
+            )
+            .await?;
+        }
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        ensure(seen.len() < 8, "the listing does not end")?;
+        request.page_token = page.next_page_token;
+    }
+    let got: Vec<&str> = seen.iter().map(|stored| stored.id.as_str()).collect();
+    let [_, a, b, c] = [0, 1, 2, 3].map(|row: usize| rows[row].0.as_str());
+    ensure(
+        got == [a, c, a, b],
+        format!("a listing across puts saw {got:?}, not a, c, a, b"),
+    )?;
+    ensure(
+        seen[2].change_ids == ids
+            && seen[3]
+                .attestation
+                .as_ref()
+                .is_some_and(|att| !att.certificate.is_empty()),
+        "a listing across puts did not see what they added",
     )
 }
 

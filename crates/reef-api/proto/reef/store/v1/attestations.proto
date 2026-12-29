@@ -19,9 +19,21 @@ service AttestationService {
   // ids. The store checks each envelope, key, signature, payload,
   // certificate and witness as ADR 0055 decision 7 defines "valid", stamps
   // its own receipt time `added_at` and a per-repository sequence, and
-  // decides no trust. An attestation sent again with a witness the store did
-  // not hold gains it and gets a new sequence. Idempotent by content
-  // address: IDEMPOTENT.
+  // decides no trust. Idempotent by content address: IDEMPOTENT.
+  //
+  // A put that brings a certificate for an attestation held without one, a
+  // witness under a new key id or a new change id adds it and gives the
+  // attestation a new sequence: one per attestation per call, whatever it
+  // adds and however many entries name it. A put that adds nothing to an
+  // attestation changes nothing about it, however often it is repeated.
+  //
+  // An attestation keeps the first certificate it is sent. Another
+  // certificate or issuer key for it, in a later call or in the same one, is
+  // refused. The same one again (a daemon's compared in canonical form, a
+  // Sigstore bundle as JSON) and an entry with none are not. A refused caller
+  // sends the attestation again without its certificate, and checks whether
+  // it trusts the one held; one from an issuer it does not trust counts as
+  // none.
   //
   // Limits: 1 to 50 `attestations`; at most 3,145,728 bytes of their bytes
   // fields together; an envelope at most 65,536 bytes as sent and in
@@ -37,8 +49,10 @@ service AttestationService {
   // `index`, `witness` and `why`) for an invalid attestation or witness,
   // including a 17th witness (`why` `witnesses`), a 65th change id (`why`
   // `change_ids`), an `issuer_public_key` with no certificate (`why`
-  // `certificate`) and an envelope over 65,536 bytes as sent or in canonical
-  // form (`why` `size`), which refuses the whole call; INVALID_ARGUMENT with
+  // `certificate`), another certificate than the one held (`why`
+  // `certificate_held`), and an envelope over 65,536 bytes as sent or in
+  // canonical form or a certificate over that in canonical form (`why`
+  // `size`), which refuses the whole call; INVALID_ARGUMENT with
   // an empty reason for a change id that is not 32 lowercase hex digits, and
   // nothing is stored.
   rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
@@ -83,7 +97,9 @@ message Attestation {
   bytes envelope = 1;
   // DER SubjectPublicKeyInfo of the signer.
   bytes public_key = 2;
-  // A canonical envelope binding the key; empty when the key is uncertified.
+  // What binds the key: a daemon's canonical envelope, which a store keeps in
+  // that form, or a Sigstore bundle, kept as sent. Empty when the key is
+  // uncertified.
   bytes certificate = 3;
   // DER SubjectPublicKeyInfo of the certificate's signer; empty when there
   // is no certificate.
@@ -101,7 +117,8 @@ message StoredAttestation {
   // ignores this when they differ; after a put it checks this against the
   // envelope it sent.
   string id = 2;
-  // The store's sequence for it; new when the attestation gains a witness.
+  // The store's sequence for it; new when a put adds its certificate, a
+  // witness or a change id.
   uint64 sequence = 3;
   // The store's receipt time.
   google.protobuf.Timestamp added_at = 4;
@@ -130,7 +147,7 @@ message PutAttestationsRequest {
 }
 
 // What the store now holds, acknowledged in request order. An existing one
-// keeps its sequence unless it gains a witness.
+// keeps its sequence unless the call adds to it.
 message PutAttestationsResponse {
   // One per attestation of the request, in order, with `attestation` unset.
   repeated StoredAttestation stored = 1;

@@ -1027,6 +1027,31 @@ mod tests {
             Some(att.certificate.clone())
         );
 
+        // The same bundle spelled otherwise is the same certificate: the
+        // bytes first sent stay, and the chain with them.
+        let held = || {
+            let data = store.inner.shared.lock();
+            let held = &data.repos[&repo.id];
+            (held.att_chain, held.attestation_sequence)
+        };
+        let before = held();
+        let mut spelled = att.clone();
+        spelled.certificate.insert(0, b' ');
+        for again in [spelled, att.clone()] {
+            suite
+                .put_attestations(
+                    ADMIN,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations: vec![again],
+                        change_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("the same bundle again");
+        }
+        assert_eq!(held(), before);
+
         // A bundle that does not parse is refused with why certificate.
         let mut bad = att.clone();
         bad.certificate = b"not a Sigstore bundle".to_vec();

@@ -29,6 +29,7 @@ prost.workspace = true
 prost-types.workspace = true
 ring.workspace = true
 blake3.workspace = true
+serde_json.workspace = true
 tower.workspace = true
 
 [dev-dependencies]

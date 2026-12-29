@@ -36,7 +36,8 @@ pub struct Checked {
     pub canonical: Vec<u8>,
     /// Its signer's `SubjectPublicKeyInfo`.
     pub public_key: Vec<u8>,
-    /// Its certificate envelope, empty when uncertified.
+    /// Its certificate, empty when uncertified: a daemon's in canonical form,
+    /// a Sigstore bundle as sent.
     pub certificate: Vec<u8>,
     /// The certificate signer's `SubjectPublicKeyInfo`.
     pub issuer_public_key: Vec<u8>,
@@ -175,6 +176,7 @@ fn check_attestation(
             "issuer_public_key is set without a certificate".to_owned(),
         ));
     }
+    let mut certificate = att.certificate.clone();
     if !att.certificate.is_empty() {
         let signer = PublicKey::from_spki(&att.public_key)
             .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
@@ -199,6 +201,18 @@ fn check_attestation(
                 session::check_certificate(&att.certificate, &lookup).map_err(|error| {
                     attestation_invalid(index, None, "certificate", error.to_string())
                 })?;
+            if certified.canonical.len() > MAX_ENVELOPE_BYTES {
+                return Err(attestation_invalid(
+                    index,
+                    None,
+                    "size",
+                    format!(
+                        "the certificate is {} bytes in canonical form; at most {MAX_ENVELOPE_BYTES}",
+                        certified.canonical.len()
+                    ),
+                ));
+            }
+            certificate = certified.canonical;
             certified.binding.public_key.id().clone()
         };
         if bound_key_id != *signer.id() {
@@ -246,7 +260,7 @@ fn check_attestation(
         id,
         canonical,
         public_key: att.public_key.clone(),
-        certificate: att.certificate.clone(),
+        certificate,
         issuer_public_key: att.issuer_public_key.clone(),
         witnesses,
         subject_key,
@@ -317,6 +331,10 @@ pub struct Existing {
     pub key_ids: Vec<String>,
     /// Its stored change ids, in stored order.
     pub change_ids: Vec<String>,
+    /// Its stored certificate, empty when it holds none.
+    pub certificate: Vec<u8>,
+    /// The stored certificate signer's `SubjectPublicKeyInfo`.
+    pub issuer_public_key: Vec<u8>,
 }
 
 /// What merging one attestation does.
@@ -326,11 +344,28 @@ pub struct Merge {
     pub witnesses: Vec<CheckedWitness>,
     /// The attestation's change ids after the merge.
     pub change_ids: Vec<String>,
+    /// Whether the attestation keeps the certificate and issuer key sent: it
+    /// held none and these are one.
+    pub takes_certificate: bool,
     /// Whether the attestation takes a new sequence.
     pub new_sequence: bool,
 }
 
-/// Merges `checked` into an existing attestation, or creates one.
+/// Whether `checked` brings the certificate `existing` holds. A daemon's is
+/// compared by bytes, both being canonical; a Sigstore bundle, which has no
+/// canonical form, as JSON.
+fn same_certificate(existing: &Existing, checked: &Checked) -> bool {
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).ok();
+    existing.issuer_public_key == checked.issuer_public_key
+        && (existing.certificate == checked.certificate
+            || (checked.issuer_public_key.is_empty()
+                && json(&existing.certificate) == json(&checked.certificate)))
+}
+
+/// Merges `checked` into an existing attestation, or creates one. An
+/// attestation keeps the first certificate it is sent, and another one is
+/// refused. A caller that merges several of one put's rows into the same
+/// attestation gives it one new sequence for all of them.
 pub fn merge(
     index: usize,
     existing: Option<&Existing>,
@@ -350,10 +385,24 @@ pub fn merge(
             Ok(Merge {
                 witnesses: checked.witnesses.clone(),
                 change_ids: link(index, &[], change_ids)?,
+                takes_certificate: !checked.certificate.is_empty(),
                 new_sequence: true,
             })
         }
         Some(existing) => {
+            if !existing.certificate.is_empty()
+                && !checked.certificate.is_empty()
+                && !same_certificate(existing, checked)
+            {
+                return Err(attestation_invalid(
+                    index,
+                    None,
+                    "certificate_held",
+                    "the attestation is held with another certificate; send it again without \
+                     its certificate, and check that you trust the one held"
+                        .to_owned(),
+                ));
+            }
             let mut known: HashSet<String> = existing.key_ids.iter().cloned().collect();
             let mut added = Vec::new();
             for (witness_index, witness) in checked.witnesses.iter().enumerate() {
@@ -371,10 +420,15 @@ pub fn merge(
                 known.insert(witness.key_id.clone());
                 added.push(witness.clone());
             }
-            let new_sequence = !added.is_empty();
+            let linked = link(index, &existing.change_ids, change_ids)?;
+            let takes_certificate =
+                existing.certificate.is_empty() && !checked.certificate.is_empty();
+            let new_sequence =
+                takes_certificate || !added.is_empty() || linked.len() > existing.change_ids.len();
             Ok(Merge {
                 witnesses: added,
-                change_ids: link(index, &existing.change_ids, change_ids)?,
+                change_ids: linked,
+                takes_certificate,
                 new_sequence,
             })
         }
@@ -402,21 +456,37 @@ fn link(index: usize, stored: &[String], asked: &[String]) -> Result<Vec<String>
     Ok(linked)
 }
 
-/// The next attestation chain: `blake3(previous ‖ attestation id ‖ witness
-/// key ids)`, length-prefixed.
+/// The next attestation chain: `blake3` of the previous one and of what the
+/// attestation holds at its new sequence, so that no sequence stands for two
+/// histories (ADR 0129 decision 8's G1): its id, witness key ids in stored
+/// order, certificate, issuer key and change ids in byte order, each
+/// length-prefixed and each list counted.
 pub fn att_chain(
     previous: &[u8; 32],
     attestation_id: &str,
     witness_key_ids: &[String],
+    certificate: &[u8],
+    issuer_public_key: &[u8],
+    change_ids: &[String],
 ) -> [u8; 32] {
+    fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    let mut sorted: Vec<&String> = change_ids.iter().collect();
+    sorted.sort_unstable();
     let mut hasher = blake3::Hasher::new();
     hasher.update(previous);
-    hasher.update(&(attestation_id.len() as u64).to_be_bytes());
-    hasher.update(attestation_id.as_bytes());
+    field(&mut hasher, attestation_id.as_bytes());
     hasher.update(&(witness_key_ids.len() as u64).to_be_bytes());
     for key_id in witness_key_ids {
-        hasher.update(&(key_id.len() as u64).to_be_bytes());
-        hasher.update(key_id.as_bytes());
+        field(&mut hasher, key_id.as_bytes());
+    }
+    field(&mut hasher, certificate);
+    field(&mut hasher, issuer_public_key);
+    hasher.update(&(sorted.len() as u64).to_be_bytes());
+    for change_id in sorted {
+        field(&mut hasher, change_id.as_bytes());
     }
     *hasher.finalize().as_bytes()
 }
@@ -538,19 +608,78 @@ mod tests {
     }
 
     #[test]
-    fn att_chain_covers_witness_sets() {
+    fn att_chain_covers_all_that_takes_a_new_sequence() {
         let prev = [0u8; 32];
         let keys = vec!["aa".repeat(32), "bb".repeat(32)];
         let reversed = vec!["bb".repeat(32), "aa".repeat(32)];
-        let fewer = vec!["aa".repeat(32)];
-        let base = att_chain(&prev, "id", &keys);
-        assert_eq!(base, att_chain(&prev, "id", &keys));
-        assert_ne!(base, att_chain(&prev, "id", &reversed));
-        assert_ne!(base, att_chain(&prev, "id", &fewer));
-        assert_ne!(base, att_chain(&prev, "id", &[]));
-        assert_ne!(base, att_chain(&prev, "other", &keys));
-        assert_ne!(base, att_chain(&[1u8; 32], "id", &keys));
-        assert_eq!(base.len(), 32);
+        let links = vec!["c1".to_owned(), "c2".to_owned()];
+        let chain = |keys: &[String], certificate: &[u8], issuer: &[u8], links: &[String]| {
+            att_chain(&prev, "id", keys, certificate, issuer, links)
+        };
+        let base = chain(&keys, b"cert", b"key", &links);
+        for other in [
+            chain(&reversed, b"cert", b"key", &links),
+            chain(&keys[..1], b"cert", b"key", &links),
+            chain(&keys, b"", b"", &links),
+            chain(&keys, b"other", b"key", &links),
+            chain(&keys, b"cert", b"other", &links),
+            chain(&keys, b"certk", b"ey", &links),
+            chain(&keys, b"cert", b"key", &links[..1]),
+            att_chain(&prev, "other", &keys, b"cert", b"key", &links),
+            att_chain(&[1u8; 32], "id", &keys, b"cert", b"key", &links),
+        ] {
+            assert_ne!(base, other);
+        }
+        // The order change ids are stored in is not part of what is held.
+        let swapped = vec!["c2".to_owned(), "c1".to_owned()];
+        assert_eq!(base, chain(&keys, b"cert", b"key", &swapped));
+    }
+
+    #[test]
+    fn an_attestation_keeps_its_first_certificate_and_refuses_another() {
+        let held = |certificate: &[u8], issuer: &[u8]| Existing {
+            key_ids: Vec::new(),
+            change_ids: Vec::new(),
+            certificate: certificate.to_vec(),
+            issuer_public_key: issuer.to_vec(),
+        };
+        let sent = |certificate: &[u8], issuer: &[u8]| Checked {
+            certificate: certificate.to_vec(),
+            issuer_public_key: issuer.to_vec(),
+            ..checked("a", Vec::new())
+        };
+        let merged = merge(0, Some(&held(b"", b"")), &sent(b"one", b"key"), &[]).expect("late");
+        assert!(merged.takes_certificate && merged.new_sequence);
+        // The same one again, none at all, and a Sigstore bundle spelled
+        // otherwise add nothing.
+        for (existing, incoming) in [
+            (held(b"one", b"key"), sent(b"one", b"key")),
+            (held(b"one", b"key"), sent(b"", b"")),
+            (
+                held(br#"{"a":1,"b":2}"#, b""),
+                sent(br#"{ "b": 2, "a": 1 }"#, b""),
+            ),
+        ] {
+            let merged = merge(0, Some(&existing), &incoming, &[]).expect("the same");
+            assert!(!merged.takes_certificate && !merged.new_sequence);
+        }
+        for (existing, incoming) in [
+            (held(b"one", b"key"), sent(b"two", b"key")),
+            (held(b"one", b"key"), sent(b"one", b"other")),
+            (held(br#"{"a":1}"#, b""), sent(br#"{"a":2}"#, b"")),
+            (held(br#"{"a":1}"#, b""), sent(br#"{"a":1}"#, b"key")),
+            // Only a bundle is read as JSON.
+            (held(br#"{"a":1}"#, b"key"), sent(br#"{ "a": 1 }"#, b"key")),
+        ] {
+            let status = merge(2, Some(&existing), &incoming, &[]).expect_err("another");
+            let detail = reef_api::error::detail(&status).expect("ErrorDetail");
+            assert_eq!(detail.reason, reef_api::error::ATTESTATION_INVALID);
+            assert_eq!(
+                detail.metadata.get("why").map(String::as_str),
+                Some("certificate_held")
+            );
+            assert_eq!(detail.metadata.get("index").map(String::as_str), Some("2"));
+        }
     }
 
     #[test]
@@ -574,6 +703,8 @@ mod tests {
                 .map(|key| format!("{key:064x}"))
                 .collect(),
             change_ids: Vec::new(),
+            certificate: Vec::new(),
+            issuer_public_key: Vec::new(),
         };
         let added = checked("a", vec![witness(40)]);
         let status = merge(3, Some(&existing), &added, &[]).expect_err("17th key");
@@ -595,6 +726,8 @@ mod tests {
         let existing = Existing {
             key_ids: vec![witness(1).key_id],
             change_ids: vec!["c1".to_owned()],
+            certificate: Vec::new(),
+            issuer_public_key: Vec::new(),
         };
         let incoming = checked("a", vec![witness(1), witness(2)]);
         let merged = merge(
@@ -612,6 +745,8 @@ mod tests {
         let existing = Existing {
             key_ids: vec![witness(1).key_id, witness(2).key_id],
             change_ids: vec!["c1".to_owned(), "c2".to_owned()],
+            certificate: Vec::new(),
+            issuer_public_key: Vec::new(),
         };
         let merged = merge(0, Some(&existing), &incoming, &["c2".to_owned()]).expect("merges");
         assert_eq!(merged.witnesses.len(), 0);
@@ -629,6 +764,8 @@ mod tests {
         let existing = Existing {
             key_ids: vec![witness(1).key_id],
             change_ids: vec!["c2".to_owned(), "c1".to_owned()],
+            certificate: Vec::new(),
+            issuer_public_key: Vec::new(),
         };
         let merged = merge(
             0,
