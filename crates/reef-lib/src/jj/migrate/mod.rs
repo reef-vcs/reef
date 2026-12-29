@@ -10,6 +10,7 @@
 )]
 
 mod convert;
+mod operations;
 mod plan;
 mod source;
 
