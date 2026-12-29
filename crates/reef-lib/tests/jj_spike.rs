@@ -1269,6 +1269,23 @@ async fn a_reef_repository_with_jj_store_directories_still_opens() {
     assert!(repo.snapshot("test").await.unwrap().changed);
 }
 
+// Emptying the index by hand is how a damaged one is recovered, and a copy that drops empty
+// directories leaves it the same way. jj creates the directories inside it, not it.
+#[tokio::test]
+async fn a_reef_repository_opens_with_its_index_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_id = Repo::init_reef(dir.path(), &settings())
+        .await
+        .unwrap()
+        .op_id();
+    std::fs::remove_dir_all(dir.path().join(".jj/repo/index/reef")).unwrap();
+
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), op_id);
+    write(dir.path(), "a.txt", "a");
+    assert!(repo.snapshot("test").await.unwrap().changed);
+}
+
 #[tokio::test]
 async fn an_unknown_op_store_type_is_an_error_that_names_it() {
     let dir = tempfile::tempdir().unwrap();

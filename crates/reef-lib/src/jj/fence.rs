@@ -6,9 +6,11 @@
 //! head whose parent is not in the op store, its `gc` would delete the operations it did
 //! not list as reachable, its index link for the root operation, which both repositories
 //! have, would stop the other from opening, and its write of the workspace map would replace
-//! the other's. In a directory of its own, none of this reaches the other repository: each
-//! write fails, except git's index writes, which recreate `index/op_links` and its siblings,
-//! where a Reef repository does not read.
+//! the other's. In a directory of its own, none of this reaches the other repository. What a
+//! `jj` process can still write into a Reef repository is git's index directories and an
+//! empty `workspace_store/index`, neither of which Reef reads, and jj's store name over
+//! `workspace_store/type`, which `store_factories` answers with Reef's map. A Reef process
+//! that outlives an undo can still write a pack into the git repository (#742).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -240,8 +242,17 @@ impl ReefIndexStore {
         Ok(Self(store))
     }
 
-    pub(crate) fn load(index_path: &Path) -> Self {
-        Self(DefaultIndexStore::load(&Self::dir(index_path)))
+    pub(crate) fn load(index_path: &Path) -> Result<Self, BackendLoadError> {
+        let dir = Self::dir(index_path);
+        // jj creates the directories inside this one, not this one, so an emptied index would
+        // not open. No parent is created: between undo's renames there is no `.jj/repo`, and
+        // making one would stop the second rename.
+        match std::fs::create_dir(&dir) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                Err(BackendLoadError::new(error))
+            }
+            _ => Ok(Self(DefaultIndexStore::load(&dir))),
+        }
     }
 }
 
@@ -283,6 +294,11 @@ impl ReefWorkspaceStore {
         workspace_store_path.join("reef")
     }
 
+    /// Whether the `workspace_store` at `workspace_store_path` holds a Reef map.
+    pub(crate) fn is_in(workspace_store_path: &Path) -> bool {
+        Self::dir(workspace_store_path).is_dir()
+    }
+
     pub(crate) fn init(workspace_store_path: &Path) -> Result<Self, BackendInitError> {
         let dir = Self::dir(workspace_store_path);
         std::fs::create_dir(&dir).map_err(BackendInitError::new)?;
@@ -322,5 +338,17 @@ impl WorkspaceStore for ReefWorkspaceStore {
         workspace_name: &WorkspaceName,
     ) -> Result<Option<PathBuf>, WorkspaceStoreError> {
         self.0.get_workspace_path(workspace_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_the_index_store_creates_no_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ReefIndexStore::load(&dir.path().join("repo/index")).is_err());
+        assert!(!dir.path().join("repo").exists());
     }
 }

@@ -12,6 +12,7 @@ use jj_lib::backend::{Backend, BackendLoadError};
 use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::repo::StoreFactories;
 use jj_lib::simple_backend::SimpleBackend;
+use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use reef_pack::ObjectSource;
 use serde::{Deserialize, Serialize};
 
@@ -97,11 +98,23 @@ pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     );
     factories.add_index_store(
         ReefIndexStore::NAME,
-        Box::new(|_settings, store_path| Ok(Box::new(ReefIndexStore::load(store_path)))),
+        Box::new(|_settings, store_path| Ok(Box::new(ReefIndexStore::load(store_path)?))),
     );
     factories.add_workspace_store(
         ReefWorkspaceStore::NAME,
         Box::new(|_settings, store_path| Ok(Box::new(ReefWorkspaceStore::load(store_path)?))),
+    );
+    // jj writes its own name over a `workspace_store/type` it finds missing, as it can between
+    // migration's renames, so that name does not say whose map this is.
+    factories.add_workspace_store(
+        SimpleWorkspaceStore::NAME,
+        Box::new(|_settings, store_path| {
+            Ok(if ReefWorkspaceStore::is_in(store_path) {
+                Box::new(ReefWorkspaceStore::load(store_path)?)
+            } else {
+                Box::new(SimpleWorkspaceStore::load(store_path)?)
+            })
+        }),
     );
     factories.add_backend(
         ReefBackend::NAME,

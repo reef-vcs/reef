@@ -679,6 +679,69 @@ async fn gc_moves_a_users_jj_workspace() {
     }
 }
 
+/// A `jj` command that finds no `workspace_store/type`, as between migration's two renames,
+/// writes its own store's name there, over Reef's if the second rename has landed by then,
+/// and loads jj's store, which writes an empty map at jj's path (ADR 0128, amendment of
+/// 2026-12-29).
+#[tokio::test]
+async fn a_reef_repository_keeps_its_workspace_map_when_jj_overwrites_its_type() {
+    let (dir, mut repo) = old_history(TestBackend::Reef).await;
+    let other = tempfile::tempdir().unwrap();
+    let mine = other.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    Workspace::init_workspace_with_existing_repo(
+        &mine,
+        repo.repo_path(),
+        &repo.head().loader().load_at_head(None).await.unwrap(),
+        &*jj_lib::default_backend_factories::default_working_copy_factory(),
+        WorkspaceNameBuf::from("mine"),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut theirs = Repo::open(&mine, &settings()).await.unwrap();
+    write(&mine, "mine.txt", "before\n");
+    assert!(theirs.snapshot("mine").await.unwrap().changed);
+    recent_root_snapshot(&mut repo).await;
+
+    // jj's own loader, over no type file.
+    let store = repo.repo_path().join("workspace_store");
+    std::fs::remove_file(store.join("type")).unwrap();
+    jj_lib::default_backend_factories::default_backend_factories()
+        .load_workspace_store(&settings(), &store)
+        .unwrap();
+
+    let mut repo = Repo::open(dir.path(), &settings()).await.unwrap();
+    let head = repo.head();
+    for (name, root) in [("default", dir.path()), ("mine", mine.as_path())] {
+        let found = head
+            .loader()
+            .workspace_store()
+            .get_workspace_path(&WorkspaceNameBuf::from(name))
+            .unwrap();
+        assert_eq!(
+            found.map(|path| path.canonicalize().unwrap()),
+            Some(root.canonicalize().unwrap()),
+            "the path of `{name}`"
+        );
+    }
+    let outcome = repo.gc(keep()).await.unwrap();
+    assert!(outcome.operations_abandoned > 0);
+    assert!(
+        matches!(
+            &outcome.checkouts[..],
+            [_, CheckoutMove { workspace, outcome: CheckoutOutcome::Rewritten { .. }, .. }]
+                if workspace == "mine"
+        ),
+        "{:?}",
+        outcome.checkouts
+    );
+    let mut theirs = Repo::open(&mine, &settings()).await.unwrap();
+    theirs.reload_at_working_copy_op().await.unwrap();
+    write(&mine, "mine.txt", "after\n");
+    assert!(theirs.snapshot("after").await.unwrap().changed);
+}
+
 /// A root a 0.1 GC stranded (#94's state) is moved to the head by the
 /// next GC, which has nothing left to abandon.
 #[tokio::test]
