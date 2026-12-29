@@ -31,7 +31,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | --- | --- | --- | --- | --- |
 | R4.01 | [R4.01-store-protocol.md](R4.01-store-protocol.md) (three pull requests) | M | R2.01, R3.01, R3.03 | R4.02, R4.03 (its client and remote), and through them every other row |
 | R4.02 | [R4.02-store-server.md](R4.02-store-server.md) (seven pull requests, the second in three) | L | R4.01; R4.03's PR 4 (`reef-objects`) | R4.07, R4.09, R4.18; R4.03's PR 10 waits for its PR 1 |
-| R4.03 | [R4.03-reef-object-backend.md](R4.03-reef-object-backend.md) (nine pull requests) | L | R4.01, R0.04 | R4.04; R4.02 (through PR 4); the seams R4.11, R4.12 and R4.14 to R4.16 use |
+| R4.03 | [R4.03-reef-object-backend.md](R4.03-reef-object-backend.md) (PRs 4 to 12, PR 9 in seven) | L | R4.01, R0.04 | R4.04; R4.02 (through PR 4); the seams R4.11, R4.12 and R4.14 to R4.16 use |
 | R4.04 | not yet briefed (Lazy fetch client cache) | L | R4.03 | R4.05, R4.06 |
 | R4.05 | not yet briefed (Sparse profiles and prefetch hints) | M | R4.04 | none listed |
 | R4.06 | not yet briefed (Lazy-fetch workspace backends) | L | R4.04, R1.11 | none listed |
@@ -63,7 +63,7 @@ Twelve foundation pull requests, numbered as in the design record so the arena r
 | 6 | R4.03 | `ReefBackend`, local only; `store_factories` | 5 |
 | 7 | R4.03 | The daemon on a Reef-backend repository; `Repository.backend` | 6 |
 | 8 | R4.03 | `reefTree` and `reefCommit`, `evidence.digest`, executor protocol 2 | 1, 7 |
-| 9 | R4.03 | `db/idcolumns.rs`, migration, `reef repo migrate`, the alias rule, `resolved_from` | 8 |
+| 9 | R4.03 | Migration, in seven pull requests: the id registry (9a), executor file modes (9b), the op-heads fence (9c), old ids and the alias rule (9d), `reef repo migrate --check` (9e), the swap and undo (9f), `--finish` (9g) | 8; [the brief](R4.03-reef-object-backend.md#pr-9-migration-in-seven-pull-requests) orders them |
 | R4.02 PR 1 | R4.02 | `reef-store-core`, with `MemoryStore` driving it; `MemoryStore`'s `unreferenced_object_quota`; the edit to R4.03's brief for PR 10 | 3, 4 (both merged) |
 | 10 | R4.03 | `reef-sync`: the client, push, `check_position` | 3, 5, 7, R4.02 PR 1 |
 | 11 | R4.03 | Clone, the follower, `StoreSource`, `reef repo store-reset` | 10 |

@@ -30,6 +30,7 @@ use jj_lib::repo::Repo as _;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::Workspace;
 use reef_lib::jj::files::{Edit, EditAction};
+use reef_lib::jj::op_store_dir;
 use reef_lib::jj::oplog::{OpKind, OpMeta};
 use reef_lib::jj::settings::{
     Fsmonitor, Identity, SettingsSpec, user_settings, user_settings_from_spec,
@@ -109,8 +110,10 @@ fn settings_at(at: SystemTime) -> UserSettings {
 /// Sets the mtime of every operation and view file under `root` to `at`,
 /// which the operation store's GC prunes by.
 fn age_op_store(root: &Path, at: SystemTime) {
+    let jj = root.join(".jj/repo");
+    let store = jj.join(op_store_dir(&jj).unwrap());
     for dir in ["operations", "views"] {
-        let dir = root.join(".jj/repo/op_store").join(dir);
+        let dir = store.join(dir);
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             std::fs::File::open(&path)
@@ -173,7 +176,8 @@ async fn recent_root_snapshot(repo: &mut Repo) -> OperationIdHex {
 
 fn op_file(repo: &Repo, op: &OperationIdHex) -> PathBuf {
     repo.repo_path()
-        .join("op_store/operations")
+        .join(op_store_dir(repo.repo_path()).unwrap())
+        .join("operations")
         .join(op.as_str())
 }
 

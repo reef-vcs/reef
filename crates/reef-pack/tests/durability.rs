@@ -329,3 +329,38 @@ fn pending_entries_flush_at_the_count_limit() {
         "the flushed claims are committed"
     );
 }
+
+#[test]
+fn pending_pairings_flush_at_the_count_limit() {
+    let _serial = serial();
+    let _limit = FlushLimitGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let ids: Vec<ObjectId> = (0..4u64)
+        .map(|seed| {
+            cache
+                .insert(&blob(&pseudo_random(730 + seed, 64)).1, false)
+                .unwrap()
+        })
+        .collect();
+    cache.flush().unwrap();
+    testing::set_pending_entry_flush_limit(Some(4));
+
+    testing::reset_transactions();
+    for (index, id) in (0u8..).zip(&ids) {
+        assert_eq!(
+            testing::transactions(),
+            0,
+            "{index} pending pairings are below the limit"
+        );
+        cache
+            .git_map()
+            .record_checked(MapKind::File, &[index; 20], id)
+            .unwrap();
+    }
+    assert_eq!(
+        testing::transactions(),
+        1,
+        "the fourth pairing reaches the limit and flushes"
+    );
+}

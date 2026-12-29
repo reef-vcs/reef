@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::backup::{self, BackupStats};
 use crate::gc::{self, GcStats};
-use crate::gitmap::{GitMap, MapKind};
+use crate::gitmap::{self, GitMap, MapKind};
 use crate::hook::{self, HookPoint};
 use crate::index::Index;
 use crate::pack::{self, PACK_HEADER_LEN, PACK_SEAL_BYTES, RecordReadError};
@@ -171,6 +171,8 @@ pub(crate) struct WriterState {
     new_records: Vec<Prepared>,
     refreshes: Vec<Refresh>,
     pending_claims: usize,
+    /// Checked pairings waiting for the flush that saves their objects.
+    pub(crate) pairings: HashMap<(MapKind, Vec<u8>), ObjectId>,
     buffer_written: bool,
 }
 
@@ -182,6 +184,7 @@ impl WriterState {
             new_records: Vec::new(),
             refreshes: Vec::new(),
             pending_claims: 0,
+            pairings: HashMap::new(),
             buffer_written: false,
         }
     }
@@ -325,7 +328,7 @@ fn acquire_instance_lock(dir: &Path) -> Result<LockedFile, CacheError> {
     }
 }
 
-fn lock_writer(writer: &Mutex<WriterState>) -> MutexGuard<'_, WriterState> {
+pub(crate) fn lock_writer(writer: &Mutex<WriterState>) -> MutexGuard<'_, WriterState> {
     writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -541,6 +544,31 @@ impl ObjectCache {
         read_pending_sizes(&self.pending_sizes)
             .len()
             .saturating_add(writer.pending_claims)
+            .saturating_add(writer.pairings.len())
+    }
+
+    /// Whether the object is saved here, or pending in this instance's next flush. The empty
+    /// tree is never stored and always readable.
+    pub(crate) fn holds(&self, id: &ObjectId) -> Result<bool, CacheError> {
+        Ok(*id == ObjectId::EMPTY_TREE
+            || read_pending(&self.pending).contains_key(id)
+            || self.index.exists(id)?)
+    }
+
+    pub(crate) fn flush_if_full(&self, writer: &mut WriterState) -> Result<(), CacheError> {
+        if self.pending_entry_count(writer) >= pending_entry_flush_limit() {
+            self.flush_locked(writer)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes if a checked pairing is waiting, so a read of the committed tables sees it.
+    pub(crate) fn flush_pairings(&self) -> Result<(), CacheError> {
+        let mut writer = lock_writer(&self.writer);
+        if !writer.pairings.is_empty() {
+            self.flush_locked(&mut writer)?;
+        }
+        Ok(())
     }
 
     /// Gets an object's verified encoding: pending first, then the index and its pack.
@@ -718,9 +746,9 @@ impl ObjectCache {
         Ok(())
     }
 
-    /// Writes buffered records to the active pack, syncs it and commits their rows and pending
-    /// file sizes with `synchronous = FULL` (and `fullfsync` on macOS), so once it returns they
-    /// survive a power loss.
+    /// Writes buffered records to the active pack, syncs it and commits their rows, pending
+    /// file sizes and checked pairings with `synchronous = FULL` (and `fullfsync` on macOS),
+    /// so once it returns they survive a power loss.
     pub fn flush(&self) -> Result<(), CacheError> {
         let mut writer = lock_writer(&self.writer);
         self.flush_locked(&mut writer)
@@ -737,7 +765,7 @@ impl ObjectCache {
                 .map(|(&id, &size)| (id, size))
                 .collect();
         let has_objects = !writer.new_records.is_empty() || !writer.refreshes.is_empty();
-        if !has_objects && pending_sizes.is_empty() {
+        if !has_objects && pending_sizes.is_empty() && writer.pairings.is_empty() {
             return Ok(());
         }
         if has_objects && writer.pack.is_none() {
@@ -854,6 +882,10 @@ impl ObjectCache {
                     }
                 }
                 apply_pending_file_sizes(conn, &pending_sizes)?;
+                // After the object rows, so a pairing commits with or after its object.
+                for ((kind, git_id), reef) in &writer.pairings {
+                    gitmap::apply_pairing(conn, *kind, git_id, reef)?;
+                }
                 hook::hit(HookPoint::InsideTransaction);
                 Ok((added_len, added_live))
             })
@@ -868,6 +900,7 @@ impl ObjectCache {
                 writer.new_records.clear();
                 writer.refreshes.clear();
                 writer.pending_claims = 0;
+                writer.pairings.clear();
                 writer.buffer.clear();
                 writer.buffer_written = false;
                 write_pending(&self.pending).clear();
@@ -1085,7 +1118,7 @@ impl ObjectCache {
 
     /// The checked pairings and claims of this cache.
     pub fn git_map(&self) -> GitMap<'_> {
-        GitMap::new(&self.index)
+        GitMap::new(self)
     }
 
     /// The index connection's `PRAGMA synchronous` value (2 is FULL), for the durability test.

@@ -38,6 +38,7 @@ webpki.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
+tower.workspace = true
 
 [dev-dependencies]
 reef-testing.workspace = true

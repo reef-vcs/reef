@@ -21,6 +21,7 @@ pub mod conflict;
 pub mod diff;
 pub mod effects;
 pub mod factories;
+mod fence;
 pub mod fetch;
 pub mod files;
 pub mod gc;
@@ -50,6 +51,7 @@ pub mod undo;
 pub mod workspace;
 
 pub use factories::{BackendKind, NoSources, RemoteConfig, SourceResolver, store_factories};
+pub use fence::{op_heads_dir, op_store_dir};
 pub use gc::{
     AbandonBlocked, CHECKOUT_LOCK_WAIT, CheckoutMove, CheckoutOutcome, GcError, GcOutcome,
     WorkingCopyCheckError,

@@ -212,6 +212,8 @@ fn recover_pack(index: &Index, packs_dir: &Path, name: &str) -> Result<(), Cache
         pos = pos.saturating_add(record_len);
     }
     let new_length = pos;
+    // The dead writer may not have synced these records, and a row must not outlast its bytes.
+    file.sync_data()?;
     let mut added_live = 0i64;
     index.immediate(|conn| {
         for (id, kind, offset, stored, raw_len) in &recovered {

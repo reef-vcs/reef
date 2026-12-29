@@ -15,8 +15,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -333,22 +335,53 @@ fn client_config(pin: Option<&str>) -> Result<(ClientConfig, Arc<Mutex<Seen>>), 
     Ok((config, seen))
 }
 
+/// How long each step of connecting may take: looking the name up, reaching
+/// one address of it, and the handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `step`, or a time-out after [`CONNECT_TIMEOUT`].
+async fn in_time<T>(step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(CONNECT_TIMEOUT, step)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// What `connect` makes of the first address it reaches among those `lookup`
+/// answers, or why the last one was not reached.
+async fn first_reached<T, F: Future<Output = io::Result<T>>>(
+    lookup: impl Future<Output = io::Result<impl IntoIterator<Item = SocketAddr>>>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let addresses = in_time(lookup).await?;
+    let mut failed = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
+    for address in addresses {
+        match in_time(connect(address)).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
+}
+
 /// A verified TLS connection to `url`, or why it failed. `Err(Ok(_))` is
-/// a refusal of the daemon's certificate; `Err(Err(_))` an I/O failure
-/// before or during the handshake.
-pub(crate) async fn tls_connect(
+/// a refusal of the peer's certificate; `Err(Err(_))` an I/O failure
+/// before or during the handshake. The name lookup, each address of the
+/// name and the handshake have 30 s each.
+/// Nothing is sent over the connection.
+pub async fn tls_connect(
     url: &RemoteUrl,
     pin: Option<&str>,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Result<TlsFailure, io::Error>> {
     let (config, seen) = client_config(pin).map_err(Ok)?;
     let server_name = ServerName::try_from(url.host.clone())
         .map_err(|error| Err(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
-    let tcp = tokio::net::TcpStream::connect((url.host.as_str(), url.port))
+    let lookup = tokio::net::lookup_host((url.host.as_str(), url.port));
+    let tcp = first_reached(lookup, tokio::net::TcpStream::connect)
         .await
         .map_err(Err)?;
     tcp.set_nodelay(true).ok();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    match connector.connect(server_name, tcp).await {
+    match in_time(connector.connect(server_name, tcp)).await {
         Ok(stream) => Ok(stream),
         Err(error) => {
             let failure = seen
@@ -590,7 +623,7 @@ mod tests {
 
     /// A TLS server on loopback presenting `cert`, signing with `key`; its
     /// address.
-    async fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> std::net::SocketAddr {
+    async fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> SocketAddr {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let provider = provider();
         let signer = provider
@@ -632,7 +665,7 @@ mod tests {
             .unwrap();
         let der = cert.der().clone();
         let pin = fingerprint(&der).unwrap();
-        let url = |addr: std::net::SocketAddr| RemoteUrl {
+        let url = |addr: SocketAddr| RemoteUrl {
             host: "127.0.0.1".to_owned(),
             port: addr.port(),
         };
@@ -641,6 +674,54 @@ mod tests {
         let impostor = server(der, &other).await;
         let refused = tls_connect(&url(impostor), Some(&pin)).await;
         assert!(refused.is_err(), "the impostor's handshake was accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_does_not_use_up_the_next_ones_time() {
+        let [dead, live] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let started = tokio::time::Instant::now();
+        let reached = first_reached(async { Ok([dead, live]) }, |address| async move {
+            if address == dead {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            Ok(address)
+        })
+        .await;
+        assert_eq!(reached.unwrap(), live);
+        assert_eq!(started.elapsed(), Duration::from_secs(59));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_lookup_that_never_answers_is_given_up() {
+        let lookup = std::future::pending::<io::Result<[SocketAddr; 0]>>();
+        let reached = first_reached(lookup, |_| async { Ok(()) });
+        let ended = tokio::time::timeout(Duration::from_secs(120), reached).await;
+        let error = ended.expect("given up").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // The clock is paused only once the peer has the client's first byte: a
+    // paused clock jumps while a connection is still being made, which would
+    // end the call on the address's limit instead.
+    #[tokio::test]
+    async fn a_peer_that_never_answers_the_handshake_is_given_up() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RemoteUrl {
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let pin = format!("sha256:{}", "0".repeat(64));
+        let connecting = tokio::spawn(async move { tls_connect(&url, Some(&pin)).await });
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.read_exact(&mut [0]).await.unwrap();
+        tokio::time::pause();
+        let ended = tokio::time::timeout(Duration::from_secs(120), connecting).await;
+        match ended.expect("given up").unwrap() {
+            Err(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
