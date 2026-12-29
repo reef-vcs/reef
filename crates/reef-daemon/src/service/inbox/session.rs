@@ -214,6 +214,8 @@ impl Session {
                 continue;
             }
             let (items, left) = board::diff(sent.map(|sent| &*sent.board), now);
+            #[cfg(feature = "testing")]
+            self.state.inbox.digest_read(*repo);
             let (landed, digest_error) =
                 match super::digest(&self.state, *repo, &self.viewer, None, Some(&now.subjects))
                     .await

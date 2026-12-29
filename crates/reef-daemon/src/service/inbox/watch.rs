@@ -64,6 +64,8 @@ pub struct InboxWatch {
     shared: Arc<Mutex<Weak<Shared>>>,
     marks: watch::Sender<u64>,
     reads: Arc<AtomicU64>,
+    #[cfg(feature = "testing")]
+    digests: Mutex<HashMap<RepoId, u64>>,
 }
 
 impl Default for InboxWatch {
@@ -72,6 +74,8 @@ impl Default for InboxWatch {
             shared: Arc::new(Mutex::new(Weak::new())),
             marks: watch::Sender::new(0),
             reads: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "testing")]
+            digests: Mutex::default(),
         }
     }
 }
@@ -98,6 +102,20 @@ impl InboxWatch {
     #[cfg(feature = "testing")]
     pub fn read_count(&self) -> u64 {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    /// How many times the streams have read `repo`'s digest, for a test
+    /// that says which marks make a stream read.
+    #[cfg(feature = "testing")]
+    pub fn digest_reads(&self, repo: RepoId) -> u64 {
+        let digests = self.digests.lock().unwrap_or_else(PoisonError::into_inner);
+        digests.get(&repo).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn digest_read(&self, repo: RepoId) {
+        let mut digests = self.digests.lock().unwrap_or_else(PoisonError::into_inner);
+        *digests.entry(repo).or_default() += 1;
     }
 
     /// A watcher of the board, starting the task if none runs.
