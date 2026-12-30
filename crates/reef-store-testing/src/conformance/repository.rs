@@ -12,6 +12,73 @@ use crate::conformance::suite::{
     BAD_TOKEN, CaseError, Suite, ensure, expect_error, finish, need, ok,
 };
 
+/// What [`repository_references`] asks of a store. A store with no gRPC
+/// listener runs the case over its own handlers.
+#[tonic::async_trait]
+pub trait Repositories: Sync {
+    /// `CreateRepository` of `name`, in the default format.
+    async fn create(&self, name: &str) -> Result<v1::CreateRepositoryResponse, Status>;
+    /// `GetRepository` of `reference`.
+    async fn get(&self, reference: &str) -> Result<v1::GetRepositoryResponse, Status>;
+}
+
+#[tonic::async_trait]
+impl Repositories for Suite {
+    async fn create(&self, name: &str) -> Result<v1::CreateRepositoryResponse, Status> {
+        self.create_repository(&self.tokens.admin, name, 1, "")
+            .await
+    }
+
+    async fn get(&self, reference: &str) -> Result<v1::GetRepositoryResponse, Status> {
+        self.get_repository(&self.tokens.read, reference).await
+    }
+}
+
+/// `GetRepository` reads its reference as a repository's id, then as a name,
+/// and answers `NOT_FOUND` for text that is neither. `name` is 16 lowercase
+/// hex digits no repository of the store has: a name that reads like an id.
+pub async fn repository_references(store: &dyn Repositories, name: &str) -> Result<(), String> {
+    references(store, name)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn references(store: &dyn Repositories, name: &str) -> Result<(), CaseError> {
+    let first = need(
+        ok(
+            "CreateRepository of a name that reads like an id",
+            store.create(name).await,
+        )?
+        .repository,
+        "CreateRepository returned no repository",
+    )?;
+    // A repository named by another's id does not take that id from it.
+    ok(
+        "CreateRepository of a name that is another's id",
+        store.create(&first.id).await,
+    )?;
+    for reference in [name, first.id.as_str()] {
+        let found = ok(
+            &format!("GetRepository of {reference}"),
+            store.get(reference).await,
+        )?;
+        ensure(
+            found.repository.as_ref().map(|found| &found.id) == Some(&first.id),
+            format!("GetRepository of {reference} found {:?}", found.repository),
+        )?;
+    }
+    for reference in ["", "Upper", "a//b", "nul\0byte"] {
+        expect_error(
+            &format!("GetRepository of {reference:?}"),
+            store.get(reference).await,
+            tonic::Code::NotFound,
+            reef_api::v1::ErrorKind::NotFound,
+            reef_api::error::REPOSITORY_NOT_FOUND,
+        )?;
+    }
+    Ok(())
+}
+
 /// The request that makes `path` answer, with `repo` existing.
 async fn invoke(
     suite: &Suite,
@@ -356,6 +423,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
         reef_api::v1::ErrorKind::NotFound,
         reef_api::error::REPOSITORY_NOT_FOUND,
     )?;
+    repository_references(suite, &suite.unique_hex()).await?;
     // OBJECT_INVALID.
     let detail = expect_error(
         "PutObjects with bytes that do not decode",

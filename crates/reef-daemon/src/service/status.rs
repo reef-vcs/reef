@@ -369,10 +369,13 @@ impl StatusService for StatusHandler {
                         crate::overlap::messages(state, target.repo.id, read.overlaps);
                     // #424: its notice, and who is built on its change.
                     workspace.base_move = crate::base_moves::of_workspace(state, record.id);
-                    let (above, count) =
-                        crate::base_moves::above(state, &inspected.record, Some(above_head)).await;
-                    workspace.workspaces_above = above;
-                    workspace.workspaces_above_count = count;
+                    crate::base_moves::attach_above(
+                        state,
+                        &inspected.record,
+                        Some(above_head),
+                        workspace,
+                    )
+                    .await;
                     // R3.26: the change's open undone-operation mark.
                     let only = [record.change_id.clone()];
                     workspace.undone_operation =

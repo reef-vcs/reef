@@ -23,6 +23,18 @@ pub mod fields {
     pub const EPOCH: &str = "epoch";
     /// An error, with its source chain.
     pub const ERROR: &str = "error";
+    /// A file the operator named.
+    pub const PATH: &str = "path";
+    /// Which ledger: `log` or `att`.
+    pub const KIND: &str = "kind";
+    /// A schema migration, by its file's name.
+    pub const MIGRATION: &str = "migration";
+    /// A signing key, by its id.
+    pub const KEY_ID: &str = "key_id";
+    /// A database's oid.
+    pub const DATABASE_OID: &str = "database_oid";
+    /// A database cluster's system identifier.
+    pub const SYSTEM_IDENTIFIER: &str = "system_identifier";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -34,6 +46,12 @@ pub mod fields {
         OBJECT_ID,
         EPOCH,
         ERROR,
+        PATH,
+        KIND,
+        MIGRATION,
+        KEY_ID,
+        DATABASE_OID,
+        SYSTEM_IDENTIFIER,
     ];
 }
 

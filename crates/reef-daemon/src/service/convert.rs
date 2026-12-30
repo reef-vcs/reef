@@ -305,6 +305,7 @@ impl From<WorkspaceView<'_>> for v1::Workspace {
             base_move: None,
             workspaces_above: Vec::new(),
             workspaces_above_count: 0,
+            workspaces_above_unread: false,
             // Set by GetWorkspace for a store-missing workspace (#602).
             missing_stores: Vec::new(),
         }

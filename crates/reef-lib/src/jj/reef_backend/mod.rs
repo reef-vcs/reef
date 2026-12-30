@@ -7,6 +7,8 @@
 
 mod convert;
 
+pub(crate) use convert::{jj_commit_to_encoding, reef_commit_to_jj};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -240,7 +242,7 @@ fn check_tree_entry_name(name: &str, previous: Option<&[u8]>) -> BackendResult<(
     Ok(())
 }
 
-fn encoded_tree_len(entries: &[Entry<'_>]) -> usize {
+pub(crate) fn encoded_tree_len(entries: &[Entry<'_>]) -> usize {
     let mut encoded_len = 1 + convert::uvarint_len(entries.len() as u64);
     for entry in entries {
         let mut entry_len = convert::lbytes_len(entry.name.len()) + 1;
@@ -1031,7 +1033,7 @@ impl Backend for ReefBackend {
         let object_id = convert::commit_id(id)?;
         let bytes = self.object(object_id, "commit").await?;
         match decode(&bytes).map_err(|error| read_error("commit", id.hex(), error))? {
-            Object::Commit(commit) => convert::reef_commit_to_jj(&commit, &bytes)
+            Object::Commit(commit) => reef_commit_to_jj(&commit, &bytes)
                 .map_err(|error| read_error("commit", id.hex(), error)),
             _ => Err(wrong_kind(&object_id, "commit")),
         }
@@ -1054,13 +1056,13 @@ impl Backend for ReefBackend {
                 "Cannot write a commit with no parents".into(),
             ));
         }
-        let mut encoding = convert::jj_commit_to_encoding(&contents, &[])?;
+        let mut encoding = jj_commit_to_encoding(&contents, &[], &[])?;
         if let Some(sign) = sign_with {
             let prefix_len = reef_objects::Commit::signed_prefix_len(&encoding)
                 .map_err(|error| write_error("commit", error))?;
             let prefix = encoding[..prefix_len].to_vec();
             let sig = sign(&prefix).map_err(|error| write_error("commit", error))?;
-            encoding = convert::jj_commit_to_encoding(&contents, &sig)?;
+            encoding = jj_commit_to_encoding(&contents, &sig, &[])?;
             contents.secure_sig = Some(SecureSig { data: prefix, sig });
         }
         let id = self
