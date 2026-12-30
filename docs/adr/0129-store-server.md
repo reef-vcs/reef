@@ -1120,7 +1120,16 @@ Checks of decisions 3, 4 and 8 against a model, a database and a primary with it
 
 **The takeover (decision 8, PR 4).** `restore-finish --takeover` watches the record for 60 s and starts again on any change of its `ETag`. It commits `takeover_owner_id`, PUTs the record under it, and waits 60 s from the answer that shows the PUT in place. Only then does it raise the epoch and commit `owner_id`, `owner_generation` and `owner_write_id`. `--force` skips the watch and never the wait. Run again after a stop, it knows its record by `takeover_owner_id` and waits the whole 60 s again.
 
-**What remains.** Two databases that share one identity, such as an old primary left up under asynchronous replication, can both be owner-valid until one lands a beat and the other hears of it, about 15 s. A process stopped between its check and its request, or a virtual machine whose clock misses a pause, can send late. A cache before the bucket that answers with an old record breaks the lease; the startup probe finds one that is there at start.
+**What remains.** Two databases that share one identity, such as an old primary left up under asynchronous replication, are both owner-valid, since the record names them both. A beat that one lands shuts out the other once the other's replicas hear of it, within 5 s: their rows no longer cover the record, and a request under way takes the record again for each window of 1000 positions it keys. Nothing says which of the two lands it. Where the old primary does, it stays the owner for as long as it runs, and every write made there is lost with it. There is no bound on that, so stop it.
+
+A request can also be late. A process stopped between its check and its request sends late, as does a virtual machine whose clock misses a pause. The network can hold a request that was sent: a ledger PUT, with its 32-byte body, fits in a socket's send buffer, closing the connection does not recall it, and TCP goes on resending it until a partition heals or the system gives up. A late PUT of the record is refused by its `ETag`. A late ledger key under an epoch that is still current, as `restore-finish --same-history` keeps it, can put at a position the chain of a history that was left, and the repository is then blocked. A cache before the bucket that answers with an old record breaks the lease; the startup probe finds one that is there at start.
+
+**What the rule takes on trust.**
+
+- A GET never answers with an older object than one already replaced. `serve` and `init` probe for that at start.
+- A PUT that was given up lands within 30 s, or never. That is what a takeover leaves between the end of the last lease and its first write. The network can break it, as above.
+- The commit of a transaction that only took `FOR KEY SHARE` waits for the synchronous standby, as a write's does. Where the row is missing it does not, and there is nothing to key.
+- A row comes from the database that the oid and system identifier read with it name. With `ownership.system_identifier` configured, only the oid is read.
 
 An old primary left up that still acknowledges commits is not solved. Its acknowledgements say nothing of the new primary, so replicas can write there and lose those writes, and the ledger can key a position that the new primary never had. Stop it, or cut it off, before the promotion.
 

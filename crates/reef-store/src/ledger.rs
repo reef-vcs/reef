@@ -112,7 +112,7 @@ impl Ledger {
         if state.blocked {
             return Err(LedgerError::Blocked);
         }
-        let ensure = Ensure {
+        let mut ensure = Ensure {
             ledger: self,
             held: self.owner.held(),
             repo,
@@ -188,8 +188,8 @@ async fn committed_chains(
 /// One ensure's repository, kind and epoch.
 struct Ensure<'a> {
     ledger: &'a Ledger,
-    /// The record the keys are written under, taken once; `None` for a replica
-    /// that only reads them.
+    /// The record the keys are written under, taken again for each window;
+    /// `None` for a replica that only reads them.
     held: Option<Held>,
     repo: RepoId,
     kind: Kind,
@@ -318,11 +318,15 @@ impl Ensure<'_> {
     /// Creates or verifies the key of every position after `from` up to
     /// `position`, as far as the database holds them without a gap. Returns
     /// the last of the unbroken run that is keyed, and what stopped it.
-    async fn key(&self, from: Mark, position: u64) -> (Mark, Result<(), LedgerError>) {
+    async fn key(&mut self, from: Mark, position: u64) -> (Mark, Result<(), LedgerError>) {
         let mut keyed = from;
         let mut after = from.sequence;
         while after < position {
             let through = position.min(after.saturating_add(WINDOW));
+            // The record heard last, not the one this began with: a database of
+            // the same identity may have beaten since, and then these rows no
+            // longer cover the record.
+            self.held = self.ledger.owner.held();
             let mut window = match self.window(after, through).await {
                 Ok(window) => window,
                 Err(error) => return (keyed, Err(error)),
@@ -334,9 +338,10 @@ impl Ensure<'_> {
                 .count();
             let gap = (held as u64) < through - after;
             window.truncate(held);
+            let this = &*self;
             let mut puts = stream::iter(window)
                 .map(|(sequence, chain)| async move {
-                    (sequence, chain, self.put(sequence, chain).await)
+                    (sequence, chain, this.put(sequence, chain).await)
                 })
                 .buffered(IN_FLIGHT);
             while let Some((sequence, chain, put)) = puts.next().await {

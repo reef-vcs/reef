@@ -313,6 +313,43 @@ async fn a_mark_or_a_block_that_does_not_commit_is_not_waited_for() {
     .await;
 }
 
+/// A database of the same identity beats while a long history is keyed. From
+/// the next window on, this one's rows no longer cover the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_window_is_read_under_the_record_heard_last() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    create(&replica, "a").await.unwrap();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    // Past one window of 1000 positions above the mark.
+    add_operations(&store.sql().await, repo_id, 2, 1200, "long").await;
+    faults.fail(KeyMatch::Ledger, FailPoint::Stall(Duration::from_secs(3)));
+
+    let (answered, ()) = tokio::join!(get(&replica, "a"), async {
+        until("the first window is being keyed", async || {
+            store.object(&key(&hex, 10)).await.is_some()
+        })
+        .await;
+        let mut record = store.record().await;
+        let generation = record["generation"].as_u64().unwrap();
+        record["generation"] = (generation + 5).into();
+        let body = Bytes::from(serde_json::to_vec(&record).unwrap());
+        store
+            .client()
+            .put(&store.key("meta/owner"), body, Condition::None)
+            .await
+            .unwrap();
+        replica.hooks().poll().await;
+    });
+
+    assert_eq!(cause(&answered.unwrap_err()), "not_owner");
+    assert!(store.object(&key(&hex, 1001)).await.is_some());
+    assert!(store.object(&key(&hex, 1002)).await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fast_path_rechecks_the_chain() {
     let Some(services) = TestServices::from_env() else {
