@@ -31,9 +31,12 @@ use tokio::time::timeout;
 
 async fn get(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
     replica
-        .get_repository(v1::GetRepositoryRequest {
-            repository: name.to_owned(),
-        })
+        .get_repository(
+            &caller(),
+            v1::GetRepositoryRequest {
+                repository: name.to_owned(),
+            },
+        )
         .await
         .map(|response| response.repository.unwrap())
 }

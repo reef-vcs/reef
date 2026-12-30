@@ -14,6 +14,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reef_api::store::auth::ScopeAuthorizer;
 use reef_api::store::v1;
 use reef_store::Store;
 use reef_store::bucket::Condition;
@@ -25,7 +26,9 @@ use tokio::time::{Instant, sleep, timeout};
 
 use support::TestServices;
 use support::postgres::{OLD, Servers, session};
-use support::store::{BY_HAND, TestStore, add_operations, caller, cause, create_request, until};
+use support::store::{
+    BY_HAND, CALLER, TestStore, add_operations, caller, cause, create_request, until,
+};
 
 /// Loops that run often, with short limits on a turn and a poll.
 fn often() -> Knobs {
@@ -210,9 +213,12 @@ async fn a_cancelled_create_keeps_its_connection_until_postgres_answers() {
     give_up_on_a_held_create(&owner, &sql, &store).await;
 
     let read = || {
-        owner.get_repository(v1::GetRepositoryRequest {
-            repository: "absent".to_owned(),
-        })
+        owner.get_repository(
+            &CALLER,
+            v1::GetRepositoryRequest {
+                repository: "absent".to_owned(),
+            },
+        )
     };
     let answer = timeout(Duration::from_secs(5), read())
         .await
@@ -414,9 +420,12 @@ async fn commits_waiting_for_a_lost_standby_do_not_fill_the_server() {
     let writer = caller();
     let create = |name: &str| owner.create_repository(&writer, create_request(name));
     let get = |name: &str| {
-        owner.get_repository(v1::GetRepositoryRequest {
-            repository: name.to_owned(),
-        })
+        owner.get_repository(
+            &CALLER,
+            v1::GetRepositoryRequest {
+                repository: name.to_owned(),
+            },
+        )
     };
     create("keyed").await.unwrap();
     // Acknowledged and never keyed, so that showing it reads and commits.
@@ -492,15 +501,18 @@ async fn a_request_waits_2_s_for_a_pooled_connection() {
     .await
     .unwrap();
     // Both connections are made before the server's answers are lost.
-    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    let (one, other) = tokio::join!(replica.store_info(&CALLER), replica.store_info(&CALLER));
     one.and(other).unwrap();
     peer.deafen();
     let read = || async {
         let started = Instant::now();
         let answer = replica
-            .get_repository(v1::GetRepositoryRequest {
-                repository: "absent".to_owned(),
-            })
+            .get_repository(
+                &CALLER,
+                v1::GetRepositoryRequest {
+                    repository: "absent".to_owned(),
+                },
+            )
             .await;
         let answer = answer.expect_err("the server is not heard");
         assert_eq!(answer.code(), tonic::Code::Unavailable, "{answer:?}");
@@ -588,9 +600,12 @@ async fn a_server_that_refuses_writes_is_not_used() {
 
     assert!(!replica.hooks().poll().await, "polled a read-only server");
     let read = replica
-        .get_repository(v1::GetRepositoryRequest {
-            repository: "absent".to_owned(),
-        })
+        .get_repository(
+            &CALLER,
+            v1::GetRepositoryRequest {
+                repository: "absent".to_owned(),
+            },
+        )
         .await
         .expect_err("nothing is read from a read-only server");
     assert_eq!(read.code(), tonic::Code::Unavailable, "{read:?}");
@@ -600,9 +615,14 @@ async fn a_server_that_refuses_writes_is_not_used() {
     let initialized = reef_store::init(config, store.s3.clone(), &SystemClock, false)
         .await
         .map(drop);
-    let opened = Store::open(config, store.s3.clone(), Arc::new(SystemClock))
-        .await
-        .map(drop);
+    let opened = Store::open(
+        config,
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        Arc::new(ScopeAuthorizer),
+    )
+    .await
+    .map(drop);
     for (command, refused) in [
         ("migrate", migrated),
         ("init", initialized),
@@ -641,9 +661,12 @@ async fn a_poll_that_runs_out_drops_the_idle_connections() {
         .hold("LOCK TABLE repositories IN ACCESS EXCLUSIVE MODE")
         .await;
     let reads = futures::future::join_all((0..5).map(|_| {
-        replica.get_repository(v1::GetRepositoryRequest {
-            repository: "absent".to_owned(),
-        })
+        replica.get_repository(
+            &CALLER,
+            v1::GetRepositoryRequest {
+                repository: "absent".to_owned(),
+            },
+        )
     }));
     let release = async {
         store.until_blocked(5).await;
@@ -861,7 +884,7 @@ async fn the_database_is_reached_over_tls_and_only_by_its_certificate() {
     let replica = Store::open_with(&config, store.s3.clone(), Arc::new(SystemClock), often())
         .await
         .unwrap();
-    replica.store_info().await.unwrap();
+    replica.store_info(&CALLER).await.unwrap();
 
     let wrong_name = store.proxy(Some(trusted.server("db.example.org"))).await;
     for (refused, why) in [
@@ -899,7 +922,7 @@ async fn unanswered<T: std::fmt::Debug>(
         assert!(replica.hooks().poll().await);
     }
     // Two at once, so that a second connection waits in the pool.
-    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    let (one, other) = tokio::join!(replica.store_info(&CALLER), replica.store_info(&CALLER));
     one.and(other).unwrap();
     peer.deafen_from(sent);
     let asked = Instant::now();
@@ -927,7 +950,7 @@ async fn a_read_the_database_never_answers_is_given_up() {
     let owner = store.owner().await;
     for name in ["behind", "rewritten"] {
         owner
-            .create_repository(&caller(), create_request(name))
+            .create_repository(&CALLER, create_request(name))
             .await
             .unwrap();
     }
@@ -948,9 +971,12 @@ async fn a_read_the_database_never_answers_is_given_up() {
     .unwrap();
     let get = async |replica: &Store, name: &str| {
         replica
-            .get_repository(v1::GetRepositoryRequest {
-                repository: name.to_owned(),
-            })
+            .get_repository(
+                &CALLER,
+                v1::GetRepositoryRequest {
+                    repository: name.to_owned(),
+                },
+            )
             .await
     };
 
@@ -977,7 +1003,7 @@ async fn a_read_the_database_never_answers_is_given_up() {
             get(replica, "rewritten").await
         }),
         unanswered(&store, false, b"retired_at IS NULL", async |replica| {
-            replica.store_info().await
+            replica.store_info(&CALLER).await
         }),
     );
 }
@@ -992,7 +1018,7 @@ async fn the_positions_to_key_are_read_before_the_commit() {
     let store = store_reached_two_ways(&services).await;
     let owner = store.owner().await;
     owner
-        .create_repository(&caller(), create_request("behind"))
+        .create_repository(&CALLER, create_request("behind"))
         .await
         .unwrap();
     let sql = store.sql().await;
@@ -1014,9 +1040,12 @@ async fn the_positions_to_key_are_read_before_the_commit() {
     // The server runs the read, and the replica never sends what follows it.
     peer.deafen_from(b"sequence <= $3 ORDER BY 1");
 
-    let get = replica.get_repository(v1::GetRepositoryRequest {
-        repository: "behind".to_owned(),
-    });
+    let get = replica.get_repository(
+        &CALLER,
+        v1::GetRepositoryRequest {
+            repository: "behind".to_owned(),
+        },
+    );
     let mut state = String::new();
     let ((), answered) = tokio::join!(
         until("the positions are read", async || {
@@ -1047,7 +1076,7 @@ async fn a_row_behind_the_record_closes_the_idle_connections() {
     };
     let store = TestStore::start(&services).await;
     let replica = store.owner().await;
-    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    let (one, other) = tokio::join!(replica.store_info(&CALLER), replica.store_info(&CALLER));
     one.and(other).unwrap();
     let sql = store.sql().await;
     // Not the lock holder's session.

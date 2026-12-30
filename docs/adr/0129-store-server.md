@@ -811,7 +811,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
     - The `Control` hook `collect` runs the mark, the batches, the bytes pass, the sweep and the tidy for every repository at the store's clock.
 
 11. **The store's signing key: generated at first start, sealed in Postgres, rotated by command.**
-    - **Generation.** At first start (`serve` or `init`), a replica takes the lock `(0x52454546, 2)`. When `signing_keys` has no current row, it generates an ed25519 key with `reef_evidence::SigningKey::generate`, which returns the PKCS#8 PEM and the SPKI PEM (`crates/reef-evidence/src/keys.rs:236-245`; [0057](0057-operator-identities-and-session-keys.md) decision 2's generator, as 0127 decision 11 says). It seals the PEM with AES-256-GCM under the current KEK (`ring::aead`, a random 96-bit nonce, the key id as associated data) and inserts it.
+    - **Generation.** At first start (`serve` or `init`), a replica takes the lock `(0x52454546, 2)`. When `signing_keys` has no current row, it generates an ed25519 key with `reef_evidence::SigningKey::generate`, which returns the PKCS#8 PEM and the SPKI PEM (`crates/reef-evidence/src/keys.rs:236-245`; [0057](0057-operator-identities-and-session-keys.md) decision 2's generator, as 0127 decision 11 says). It seals the PEM with AES-256-GCM under the current KEK (`ring::aead`, a random 96-bit nonce, the key id as associated data) and inserts it. *(Replaced in part: see the amendment of 2026-12-30.)*
     - **KEKs.** `signing.kek_files` is a list of files (mode `0600`), each holding 32 random bytes. The first is current; the others open rows sealed under older KEKs, matched by `kek_id`.
       - The KEK is one secret shared by every replica: `init --create-kek` writes it once, and the operator distributes it.
       - `serve` never creates one.
@@ -833,7 +833,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - It compares `blake3::Hash` values, whose equality is constant-time, against the row's digest, or against a fixed dummy digest for an unknown id.
       - Only when the secret matches does it judge `Expired` or `Revoked`, as 0049 decision 5 does. Otherwise it answers `Unknown`.
       - A revocation takes effect on every replica with the notice, or within 30 s at worst, and ends the token's open streams (decision 9).
-    - **The authorizer** is `ScopeAuthorizer`. Handlers call `Authorizer::allow(&caller, Some(repo_id), access, method)` again once they have resolved the repository. That is a no-op under `ScopeAuthorizer`, so R4.09's per-repository roles replace one `Arc<dyn Authorizer>` without touching a handler.
+    - **The authorizer** is `ScopeAuthorizer`. Handlers call `Authorizer::allow(&caller, Some(repo_id), access, method)` again once they have resolved the repository. That is a no-op under `ScopeAuthorizer`, so R4.09's per-repository roles replace one `Arc<dyn Authorizer>` without touching a handler. *(Replaced in part: see the amendment of 2026-12-30.)*
     - **The seam.** `Server::start` takes both traits. R4.09 supplies its own, and adds its tables in its migrations. `Caller.identity_id` is `None`, and `owner_identity_id` is empty, until then.
 
 13. **The listener: one TLS port, bounded per connection, per token and per repository.**
@@ -1215,3 +1215,16 @@ A primary with `default_transaction_read_only` on, which some services set when 
 **Decision 11.** `reef_store::keys::Signer` is added with its first caller (R4.11, R4.12), not in this part.
 
 **The S3 server and the test names (decisions 16 and 17, and "Open questions").** The `store` job runs versitygw, not MinIO, whose images can no longer be pulled. R4.18 chooses the S3 server of the reference deployment. `conditional_writes_against_the_service` is in `tests/bucket.rs`, not `tests/repository.rs`.
+
+## Amendment, 2026-12-30 (R4.02 PR 2c-1): the first key, the authorizer and a lost KEK
+
+**Only `init` makes the first signing key (decision 11).** Decision 11 has `serve` or `init` make it at first start. `serve` makes none. A store whose key row is missing, because the database is the wrong one, was restored from before the key or lost rows, would be given a new identity without anybody asking for it, and clients may have pinned the old one. `serve` on a database with no signing key exits 2, makes no table in it, and says to check `database.url` first and to run `init` again only where `init` did not finish. The TLS identity is still made at the first `serve`, under the KEK the signing key is sealed under.
+
+**What `allow` is asked (decision 12).** `Authorizer::allow` takes a `Resource` in place of an optional repository id, since `None` meant two things: not read yet, the whole store, or this repository. The layer asks about a request it has not read; the handler asks again about the store or the repository before it answers. A handler reaches a repository through one function that asks, and what reads or writes a repository takes the value only that function makes. A repository the authorizer hides answers as one that does not exist, after the same read of the database. `AuthError` gains `NoRole`, answered `ROLE_REQUIRED` with metadata `role` and, for a role on one repository, `repository`, and `Hidden`. `ROLE_REQUIRED` is a reason this package did not have; it changes no message, so `STORE_REVISION` does not move, and `ScopeAuthorizer` never sends it.
+
+**A name that is taken.** `CreateRepository` asks about the whole store before it looks the name up, so a caller who may not create learns nothing about it. A name whose repository the authorizer hides cannot be answered as free: it is `ALREADY_EXISTS`, `REPOSITORY_EXISTS`, with nothing about the repository, in either object format. So a caller who may create repositories can learn that a name is taken.
+
+**A lost KEK (decisions 11 and 13).** The generated TLS identity is sealed as the signing key is, so with its KEK gone no replica would start. `key rotate --lost-kek` also deletes a sealed identity that no listed KEK opens, after printing its pin, and the next `serve` makes a new one, which every client has to pin. A row sealed under a listed KEK that does not open, or opens to what is no key, is damaged: nothing deletes it, and `serve` says so.
+
+**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2).
+

@@ -9,11 +9,13 @@
 
 mod support;
 
+use reef_api::store::auth::Scope;
 use reef_api::store::v1;
 use reef_evidence::KeyId;
-use reef_store::Store;
+use reef_store::{Seams, Server, Store};
 use reef_store_testing::conformance::{Repositories, repository_references};
 use support::TestServices;
+use support::client;
 use support::store::{TestStore, caller, create_request};
 
 fn reason(status: &tonic::Status) -> String {
@@ -53,17 +55,23 @@ async fn create_repository_is_idempotent_by_name() {
 
     for reference in ["team/a", repository.id.as_str()] {
         let found = owner
-            .get_repository(v1::GetRepositoryRequest {
-                repository: reference.to_owned(),
-            })
+            .get_repository(
+                &caller(),
+                v1::GetRepositoryRequest {
+                    repository: reference.to_owned(),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(found.repository, first.repository, "{reference}");
     }
     let missing = owner
-        .get_repository(v1::GetRepositoryRequest {
-            repository: "team/b".to_owned(),
-        })
+        .get_repository(
+            &caller(),
+            v1::GetRepositoryRequest {
+                repository: "team/b".to_owned(),
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(reason(&missing), reef_api::error::REPOSITORY_NOT_FOUND);
@@ -108,7 +116,7 @@ async fn get_store_info_reports_the_limits_and_key() {
     };
     let store = TestStore::start(&services).await;
     let replica = store.replica().await;
-    let info = replica.store_info().await.unwrap();
+    let info = replica.store_info(&caller()).await.unwrap();
     assert_eq!(info.store_revision, reef_api::STORE_REVISION);
     assert_eq!(info.api_revision, reef_api::API_REVISION);
     assert_eq!(info.object_formats, [1]);
@@ -137,9 +145,12 @@ impl Repositories for Direct<'_> {
 
     async fn get(&self, reference: &str) -> Result<v1::GetRepositoryResponse, tonic::Status> {
         self.0
-            .get_repository(v1::GetRepositoryRequest {
-                repository: reference.to_owned(),
-            })
+            .get_repository(
+                &caller(),
+                v1::GetRepositoryRequest {
+                    repository: reference.to_owned(),
+                },
+            )
             .await
     }
 }
@@ -154,4 +165,31 @@ async fn get_repository_reads_an_id_then_a_name() {
     repository_references(&Direct(&owner), "0123456789abcdef")
         .await
         .unwrap();
+}
+
+/// A store serves no `reef.api.v1` method yet, and says of a declared one that
+/// it is not implemented. The protocol's other services are not registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_v1_method_is_not_implemented() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Admin).await;
+    let server = Server::start(&store.config, Seams::default())
+        .await
+        .unwrap();
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+
+    let declared = reef_api::methods().next().expect("a v1 method");
+    let refused = client::call(&channel, &token, declared).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unimplemented, "{declared}");
+    assert_eq!(reason(&refused), reef_api::error::NOT_IMPLEMENTED);
+
+    let later = "/reef.store.v1.ObjectService/CheckObjects";
+    let refused = client::call(&channel, &token, later).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unimplemented);
+    server.shutdown().await;
 }

@@ -21,14 +21,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use reef_api::store::auth::{
-    AuthError, AuthLayer, Authenticator, Caller, Scope, ScopeAuthorizer, TokenState,
+    AuthError, AuthLayer, Authenticator, Authorizer, Caller, Scope, ScopeAuthorizer, TokenState,
 };
 use reef_api::store::v1;
 use reef_evidence::SigningKey;
 use reef_evidence::sigstore::TrustedRoot;
 use reef_objects::ObjectId;
 use reef_store_core::attest::CheckedWitness;
-use reef_store_core::errors::repository_not_found;
 use reef_store_core::grpc::NotImplementedLayer;
 use reef_store_core::limits::{MAX_BATCH_BYTES, MAX_BATCH_ENTRIES};
 use reef_store_core::log::op_chain;
@@ -46,6 +45,7 @@ use crate::memory::faults::{Fault, FaultLayer, Faults};
 use crate::memory::handlers::Store;
 pub(crate) use crate::memory::objects::{now_ms, ts};
 
+mod access;
 mod attest;
 mod faults;
 mod fetch;
@@ -191,6 +191,8 @@ impl Data {
 /// State shared by the services, the test hooks and the server.
 pub(crate) struct Shared {
     pub(crate) data: Mutex<Data>,
+    /// Who may call what, asked at the layer and again by each handler.
+    pub(crate) authorizer: Arc<dyn Authorizer>,
     pub(crate) signing: SigningKey,
     /// The root Sigstore-certified attestations are checked against.
     pub(crate) trusted_root: Arc<TrustedRoot>,
@@ -394,6 +396,7 @@ pub struct MemoryStoreBuilder {
     trusted_root: Option<String>,
     unreferenced_object_quota: Option<usize>,
     max_batch_entries: Option<usize>,
+    authorizer: Option<Arc<dyn Authorizer>>,
 }
 
 impl MemoryStoreBuilder {
@@ -436,6 +439,13 @@ impl MemoryStoreBuilder {
         self
     }
 
+    /// Who may call what (default: `ScopeAuthorizer`).
+    #[must_use]
+    pub fn authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
     /// Starts the store on a loopback port.
     pub async fn start(self) -> Result<MemoryStore, StoreError> {
         let (private, _) =
@@ -463,7 +473,9 @@ impl MemoryStoreBuilder {
                 )
             })
             .collect();
+        let authorizer = self.authorizer.unwrap_or_else(|| Arc::new(ScopeAuthorizer));
         let shared = Arc::new(Shared {
+            authorizer: Arc::clone(&authorizer),
             data: Mutex::new(Data {
                 epoch: 1,
                 next_repo: 1,
@@ -513,10 +525,7 @@ impl MemoryStoreBuilder {
                 async move { acceptor.accept(stream?).await.map(TlsConn) }
             })
         };
-        let auth = AuthLayer::new(
-            Arc::new(TokenAuthenticator { tokens }),
-            Arc::new(ScopeAuthorizer),
-        );
+        let auth = AuthLayer::new(Arc::new(TokenAuthenticator { tokens }), authorizer);
         let handler = Store {
             shared: Arc::clone(&shared),
         };
@@ -870,12 +879,6 @@ fn collect(data: &mut Data, now: i64) {
     }
 }
 
-/// The repository `reference` names, or `REPOSITORY_NOT_FOUND`.
-pub(crate) fn resolved_repo(data: &Data, reference: &str) -> Result<String, tonic::Status> {
-    data.repo_id(reference)
-        .ok_or_else(|| repository_not_found(reference))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -884,9 +887,13 @@ mod tests {
     use reef_evidence::sigstore::binding_payload;
     use reef_testing::sigstore::{Entry, Leaf, San, TestSigstore};
 
+    use reef_api::store::auth::Resource;
+    use reef_store_core::errors::repository_not_found;
+
     use super::*;
     use crate::conformance::Tokens;
     use crate::conformance::fixtures;
+    use crate::conformance::repository::invoke;
     use crate::conformance::suite::Suite;
     use crate::memory::objects::object_state;
 
@@ -1170,6 +1177,135 @@ mod tests {
             detail.metadata.get("why").map(String::as_str),
             Some("certificate")
         );
+        store.shutdown().await;
+    }
+
+    /// Refuses one repository with `answer`, allows everything else, and
+    /// records every question.
+    #[derive(Default)]
+    struct RefusesOne {
+        refused: Mutex<String>,
+        answer: Mutex<Option<AuthError>>,
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Authorizer for RefusesOne {
+        fn allow(
+            &self,
+            _caller: &Caller,
+            resource: Resource<'_>,
+            _access: reef_api::v1::Access,
+            method: &str,
+        ) -> Result<(), AuthError> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), format!("{resource:?}")));
+            match &*self.answer.lock().unwrap() {
+                Some(answer) if resource == Resource::Repository(&self.refused.lock().unwrap()) => {
+                    Err(answer.clone())
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// The calls that name no repository. Every other one names one, and a new
+    /// call is in neither list until it is added here.
+    const ON_THE_STORE: [&str; 2] = [
+        "/reef.store.v1.RepositoryService/CreateRepository",
+        "/reef.store.v1.RepositoryService/GetStoreInfo",
+    ];
+    const ON_A_REPOSITORY: [&str; 11] = [
+        "/reef.store.v1.AttestationService/ListAttestations",
+        "/reef.store.v1.AttestationService/PutAttestations",
+        "/reef.store.v1.LogService/ListStoreOperations",
+        "/reef.store.v1.LogService/SubscribeStoreOperations",
+        "/reef.store.v1.ObjectService/CheckObjects",
+        "/reef.store.v1.ObjectService/FetchCommits",
+        "/reef.store.v1.ObjectService/FetchObjects",
+        "/reef.store.v1.ObjectService/PutObjects",
+        "/reef.store.v1.RefService/ListRefs",
+        "/reef.store.v1.RefService/UpdateRefs",
+        "/reef.store.v1.RepositoryService/GetRepository",
+    ];
+
+    fn same(path: &str, got: Result<(), tonic::Status>, wanted: &tonic::Status) {
+        let got = got.expect_err(path);
+        assert_eq!(
+            (got.code(), got.message(), got.details()),
+            (wanted.code(), wanted.message(), wanted.details()),
+            "{path}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_call_asks_about_the_repository_it_names() {
+        let mut served: Vec<&str> = ON_THE_STORE.into_iter().chain(ON_A_REPOSITORY).collect();
+        served.sort_unstable();
+        assert_eq!(served, reef_api::store_methods().collect::<Vec<_>>());
+
+        let authorizer = Arc::new(RefusesOne::default());
+        let store = test_builder()
+            .authorizer(authorizer.clone())
+            .start()
+            .await
+            .expect("store starts");
+        let suite = Suite::connect(&store.endpoint(), &tokens(), Duration::from_secs(10))
+            .await
+            .expect("suite connects");
+        let kept = suite.fresh_repo("kept", "").await.expect("repository");
+        let refused = suite.fresh_repo("refused", "").await.expect("repository");
+        refused
+            .id
+            .clone_into(&mut authorizer.refused.lock().unwrap());
+        let denied = AuthError::NoRole {
+            repository: Some(refused.id.clone()),
+            needed: reef_api::store::auth::Role::Read,
+        };
+
+        for answer in [AuthError::Hidden, denied] {
+            *authorizer.answer.lock().unwrap() = Some(answer.clone());
+            // A hidden repository answers as one that does not exist.
+            let wanted = match &answer {
+                AuthError::Hidden => repository_not_found(&refused.id),
+                other => other.status(),
+            };
+            for path in ON_A_REPOSITORY {
+                authorizer.asked.lock().unwrap().clear();
+                same(path, invoke(&suite, ADMIN, &refused, path).await, &wanted);
+                let asked = authorizer.asked.lock().unwrap().clone();
+                let resource = |resource: Resource<'_>| (path.to_owned(), format!("{resource:?}"));
+                assert_eq!(
+                    asked,
+                    [
+                        resource(Resource::Unread),
+                        resource(Resource::Repository(&refused.id))
+                    ],
+                    "{path}"
+                );
+                invoke(&suite, ADMIN, &kept, path).await.expect(path);
+            }
+            for path in ON_THE_STORE {
+                authorizer.asked.lock().unwrap().clear();
+                invoke(&suite, ADMIN, &refused, path).await.expect(path);
+                let asked = authorizer.asked.lock().unwrap().clone();
+                assert_eq!(
+                    asked[1],
+                    (path.to_owned(), format!("{:?}", Resource::Store)),
+                    "{path}"
+                );
+            }
+            // Its name, to whoever may create repositories.
+            let wanted = match &answer {
+                AuthError::Hidden => reef_store_core::repository::name_taken(&refused.name),
+                other => other.status(),
+            };
+            let got = suite.create_repository(ADMIN, &refused.name, 1, "").await;
+            same("CreateRepository", got.map(|_| ()), &wanted);
+            let got = suite.create_repository(ADMIN, &refused.name, 2, "").await;
+            same("CreateRepository, format 2", got.map(|_| ()), &wanted);
+        }
         store.shutdown().await;
     }
 }

@@ -5,10 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use reef_api::store::auth::ScopeAuthorizer;
+
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::owner::Tick;
+use crate::server::Seams;
+pub use crate::server::Timings;
 pub use crate::store::Knobs;
 use crate::store::{StartError, Store};
 
@@ -49,12 +53,21 @@ impl Store {
         clock: Arc<dyn Clock>,
         knobs: Knobs,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, knobs).await
+        Self::start(config, bucket, clock, Arc::new(ScopeAuthorizer), knobs).await
     }
 
     /// The hooks into this replica.
     pub fn hooks(&self) -> Hooks<'_> {
         Hooks(self)
+    }
+}
+
+impl Seams {
+    /// Sets the server's intervals and limits.
+    #[must_use]
+    pub fn with_timings(mut self, timings: Timings) -> Self {
+        self.timings = timings;
+        self
     }
 }
 

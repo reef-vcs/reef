@@ -24,7 +24,7 @@ use reef_store::clock::{Clock, SystemClock};
 use reef_store::testing::{Knobs, ManualClock};
 use support::TestServices;
 use support::postgres::{NEW, OLD, Servers, session};
-use support::store::{BY_HAND, TestStore, add_operations, caller, create_request, until};
+use support::store::{BY_HAND, CALLER, TestStore, add_operations, caller, create_request, until};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -294,9 +294,12 @@ async fn run_2_an_unacknowledged_repository_is_never_keyed() {
 
     let shown = timeout(
         Duration::from_secs(10),
-        replica.get_repository(GetRepositoryRequest {
-            repository: "lost".to_owned(),
-        }),
+        replica.get_repository(
+            &CALLER,
+            GetRepositoryRequest {
+                repository: "lost".to_owned(),
+            },
+        ),
     )
     .await;
 
@@ -462,10 +465,12 @@ async fn run_5_a_replica_without_a_lease_blocks_nothing_on_the_new_primary() {
         let request = || GetRepositoryRequest {
             repository: name.to_owned(),
         };
-        futures::future::join_all(
-            (0..at_once)
-                .map(|_| timeout(Duration::from_secs(3), replica.get_repository(request()))),
-        )
+        futures::future::join_all((0..at_once).map(|_| {
+            timeout(
+                Duration::from_secs(3),
+                replica.get_repository(&CALLER, request()),
+            )
+        }))
         .await
     };
     // Connections to the old primary, which the reader's pool keeps.

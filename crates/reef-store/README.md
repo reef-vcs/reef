@@ -3,19 +3,47 @@
 The Reef store server (R4.02, ADR 0129): the `reef.store.v1` protocol over
 Postgres and an S3-compatible bucket.
 
-It is built in parts, and it does not serve the network yet. The crate holds:
+It is built in parts. `serve` answers `RepositoryService` (`GetStoreInfo`,
+`CreateRepository`, `GetRepository`) over TLS, on a loopback address only: it
+does not yet read PROXY protocol, back off an address that guesses tokens, limit
+connections or close one that shows no token, and it has no ops port. The other
+four services answer `UNIMPLEMENTED`. The crate also holds:
 
 - the bucket client: five S3 operations signed with SigV4, with timeouts,
   retries and a bound on requests in flight;
 - the schema and its migrations;
 - the proof of which database owns a bucket prefix, and the ledger that keeps
-  one position from being shown with two histories;
-- `CreateRepository`, `GetRepository` and `GetStoreInfo`, as calls on `Store`.
+  one position from being shown with two histories.
+
+## Starting a store
+
+With a Postgres database, an S3 bucket and a configuration (below):
+
+```sh
+reef-store --config store.toml init --create-kek
+reef-store --config store.toml serve &
+reef-store --config store.toml token create --scope admin --label first
+reef-store --config store.toml pin
+```
+
+A client connects with the token as `authorization: Bearer`, and trusts the
+server by the pin.
 
 ## Commands
 
 `reef-store --config <file> <command>`, or the file in `REEF_STORE_CONFIG`:
 
+- `serve` serves until SIGTERM or SIGINT. It then goes on accepting for
+  `shutdown.drain`, gives the calls in flight `shutdown.grace`, and exits 0. It
+  exits 1 by itself if one of its loops ends, since it could no longer keep its
+  ownership or hear of a revoked token. It exits 2 for what has to be changed
+  in the configuration, the keys or the bucket, else 1;
+- `token create --scope read|write|admin --label <text> [--expires <duration>]`
+  prints a token once; only a digest of its secret is kept. `token list` shows
+  every token without it, and `token revoke <id>` ends one. A serving replica
+  hears of both at once, and reads the tokens every 30 s besides;
+- `pin` prints the SPKI pin of the certificate `serve` presents. For a
+  generated identity that is one `serve` has made;
 - `migrate` brings the database's schema up to date;
 - `init [--create-kek]` makes a database and a bucket prefix into a store;
   run again after a failure, it finishes what is missing. `--create-kek` makes
@@ -23,13 +51,40 @@ It is built in parts, and it does not serve the network yet. The crate holds:
 - `key rotate` retires the signing key and writes a new one, sealed under the
   KEK that opened the old one. It refuses unless the KEKs here open the current
   key. `--lost-kek` is for a KEK that is gone for good: it retires the key
-  unopened and seals the new one under the first KEK;
-- `key rewrap` reseals every signing key under the first KEK, which every
-  replica must already list. It names each retired key it cannot open, moves
-  the rest, and exits 2.
+  unopened and seals the new one under the first KEK. It also deletes a
+  generated TLS identity that no listed KEK opens, printing the pin that goes
+  with it: the next `serve` makes a new one, which every client has to pin
+  again;
+- `key rewrap` reseals every signing key and the TLS identity under the first
+  KEK, which every replica must already list. It names each retired key it
+  cannot open, moves the rest, and exits 2.
 
 Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 `auto`, `pretty` or `json`.
+
+## Configuration
+
+The listener's keys; `migrate`, `init` and `serve` also read `[database]`,
+`[bucket]`, `[signing]` and `[ownership]`.
+
+```toml
+[listen]
+address = "127.0.0.1:7470"     # a loopback address; the default, 0.0.0.0:7470, is refused
+
+[tls]                          # with neither file, the store makes an identity and keeps it sealed
+# cert_file = "cert.pem"       # read again when the files change
+# key_file = "key.pem"
+# generated_names = ["store.internal"]   # besides localhost and 127.0.0.1; the same on every replica
+
+[database]
+migrate_on_start = true        # false: `serve` refuses a database that lacks a migration
+
+[shutdown]
+drain = "5s"
+grace = "20s"
+```
+
+A call has 30 s, a TLS handshake 10 s, with 256 under way at once.
 
 ## The database
 

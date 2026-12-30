@@ -732,9 +732,12 @@ async fn a_copy_of_the_database_never_becomes_owner() {
     assert_eq!(store.record().await["generation"], generation);
     // It still serves what production showed.
     let shown = restored
-        .get_repository(reef_api::store::v1::GetRepositoryRequest {
-            repository: "a".to_owned(),
-        })
+        .get_repository(
+            &caller(),
+            reef_api::store::v1::GetRepositoryRequest {
+                repository: "a".to_owned(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(shown.repository.unwrap().head_sequence, 1);

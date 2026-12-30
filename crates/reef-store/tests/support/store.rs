@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use prometheus_client::registry::Registry;
@@ -48,6 +48,9 @@ pub(crate) fn caller() -> Caller {
         scope: Scope::Write,
     }
 }
+
+/// The writer, where a request's future borrows its caller.
+pub(crate) static CALLER: LazyLock<Caller> = LazyLock::new(caller);
 
 pub(crate) fn create_request(name: &str) -> v1::CreateRepositoryRequest {
     v1::CreateRepositoryRequest {
@@ -146,6 +149,9 @@ impl TestStore {
         config.database.tls = DatabaseTls::Disable;
         config.database.max_connections = 8;
         config.signing.kek_files = vec![dir.path().join("kek")];
+        "127.0.0.1:0".clone_into(&mut config.listen.address);
+        config.shutdown.drain = Duration::from_millis(100);
+        config.shutdown.grace = Duration::from_secs(5);
         let s3 = Arc::new(S3Bucket::new(&config.bucket).unwrap());
         Self {
             config,

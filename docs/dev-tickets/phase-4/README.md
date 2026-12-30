@@ -70,14 +70,15 @@ Twelve foundation pull requests, numbered as in the design record so the arena r
 | 12 | R4.03 | `reef repo migrate --store`, `reef fsck`, the end-to-end test | 9, 11 |
 | R4.02 PR 2a | R4.02 | `reef-store`, library only: the bucket client, the configuration it reads and the clocks; `scripts/store-services.sh` and the `store` CI job | R4.02 PR 1 |
 | R4.02 PR 2b | R4.02 | Migration `0001_store.sql` whole, the signing key, the ownership fence and the ledger, `CreateRepository`'s rules in the core; `migrate`, `init` and `key` | R4.02 PR 2a |
-| R4.02 PR 2c | R4.02 | `serve`: tokens, TLS and PROXY protocol, the listener, the ops port, the feed's notices and `RepositoryService` | R4.02 PR 2b |
-| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c |
+| R4.02 PR 2c-1 | R4.02 | `serve` on a loopback address: tokens, TLS, the listener, the feed's notices and `RepositoryService` | R4.02 PR 2b |
+| R4.02 PR 2c-2 | R4.02 | PROXY protocol, the listener's limits and backoff, and the ops port, which lift the loopback rule | R4.02 PR 2c-1 |
+| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c-2 |
 | R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3 |
 | R4.02 PR 5 | R4.02 | Attestations | R4.02 PR 4 |
 | R4.02 PR 6 | R4.02 | Collection and retention; conformance 13 of 13; the differential test against `MemoryStore` | R4.02 PR 5 |
 | R4.02 PR 7 | R4.02 | The image, the release and the reference deployment | R4.02 PR 6 |
 
-So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → R4.02 PR 1 → 10 → 11, meeting at 12. R4.02 PR 1 also waits for PR 4, and PR 10 waits for it because the client's push in steps is tested against `MemoryStore`'s `unreferenced_object_quota`. R4.02 PR 2a to R4.02 PR 7 follow R4.02 PR 1 in a line, and no foundation PR waits for them. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. R4.02 changes no `reef.api.v1` message and no `reef.store.v1` message, field, RPC or reason, so it takes no API revision and `STORE_REVISION` stays 1. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
+So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → R4.02 PR 1 → 10 → 11, meeting at 12. R4.02 PR 1 also waits for PR 4, and PR 10 waits for it because the client's push in steps is tested against `MemoryStore`'s `unreferenced_object_quota`. R4.02 PR 2a to R4.02 PR 7 follow R4.02 PR 1 in a line, and no foundation PR waits for them. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. R4.02 changes no `reef.api.v1` message and no `reef.store.v1` message, field or RPC, so it takes no API revision and no store revision. PR 2c-1 adds one reason, `ROLE_REQUIRED`, which nothing sends until R4.09. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
 
 ## Departures from dev-phases.md
 

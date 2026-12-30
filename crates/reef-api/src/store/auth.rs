@@ -19,6 +19,7 @@
 //! until R4.11 and R4.13 serve them (with reason `NOT_IMPLEMENTED`), and
 //! undeclared methods answer `UNIMPLEMENTED` with reason `UNKNOWN_METHOD`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -104,8 +105,45 @@ impl TokenState {
     }
 }
 
+/// A caller's role on one repository, lowest first. Only an authorizer that
+/// keeps roles names one; `ScopeAuthorizer` keeps none (R4.09).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Role {
+    /// Reads the repository.
+    Read,
+    /// Also writes it.
+    Write,
+    /// Also manages it.
+    Maintain,
+}
+
+impl Role {
+    /// The `role` metadata value: `read`, `write` or `maintain`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Read => "read",
+            Role::Write => "write",
+            Role::Maintain => "maintain",
+        }
+    }
+}
+
+/// What an [`Authorizer`] is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource<'a> {
+    /// The request has not been read, so what it names is not known. Its
+    /// handler asks again, naming it, before it answers.
+    Unread,
+    /// The store as a whole: a call that names no repository.
+    Store,
+    /// The repository with this id, which exists.
+    Repository(&'a str),
+}
+
 /// Why a call was refused at the auth seam.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthError {
     /// The credential is missing, malformed, unknown, expired or revoked.
     TokenInvalid {
@@ -121,15 +159,49 @@ pub enum AuthError {
         /// The caller's scope.
         scope: Scope,
     },
+    /// The caller may see what it named and lacks the role the call needs.
+    NoRole {
+        /// The repository's id, or `None` for a role on the store as a whole.
+        repository: Option<String>,
+        /// The role the call needs.
+        needed: Role,
+    },
+    /// The caller may not know that the repository exists. A handler answers
+    /// it as it answers a repository that does not exist.
+    Hidden,
 }
 
 impl AuthError {
     /// The `tonic::Status` the seam returns: `PERMISSION_DENIED` with
-    /// reason `STORE_TOKEN_INVALID` for a bad token, and a
-    /// `PERMISSION_DENIED` refusal without a reason of this package for a
-    /// scope below the method's access.
+    /// reason `STORE_TOKEN_INVALID` for a bad token, with `ROLE_REQUIRED`
+    /// for a missing role, and without a reason of this package for a scope
+    /// below the method's access; `NOT_FOUND`, `REPOSITORY_NOT_FOUND`, for a
+    /// hidden repository.
     pub fn status(&self) -> Status {
         let (message, reason, metadata) = match self {
+            // A handler knows what the caller asked for and answers with its
+            // own "no such repository". This one names nothing.
+            AuthError::Hidden => {
+                let message = self.to_string();
+                let detail = v1::ErrorDetail {
+                    kind: v1::ErrorKind::NotFound.into(),
+                    reason: crate::error::REPOSITORY_NOT_FOUND.to_owned(),
+                    chain: vec![message.clone()],
+                    hint: String::new(),
+                    next: Vec::new(),
+                    metadata: BTreeMap::new(),
+                };
+                return crate::error::status(tonic::Code::NotFound, message, &detail);
+            }
+            AuthError::NoRole { repository, needed } => (
+                self.to_string(),
+                crate::error::ROLE_REQUIRED,
+                repository
+                    .iter()
+                    .map(|id| ("repository".to_owned(), id.clone()))
+                    .chain([("role".to_owned(), needed.as_str().to_owned())])
+                    .collect(),
+            ),
             AuthError::TokenInvalid { state } => (
                 format!("the store refused this token ({})", state.as_str()),
                 crate::error::STORE_TOKEN_INVALID,
@@ -185,6 +257,14 @@ impl fmt::Display for AuthError {
                 scope.as_str(),
                 access_name(*access)
             ),
+            AuthError::NoRole { repository, needed } => {
+                write!(f, "this call needs the {} role on ", needed.as_str())?;
+                match repository {
+                    Some(id) => write!(f, "repository {id}"),
+                    None => f.write_str("the store"),
+                }
+            }
+            AuthError::Hidden => f.write_str("no such repository"),
         }
     }
 }
@@ -204,14 +284,18 @@ pub trait Authenticator: Send + Sync + 'static {
 /// Decides whether a caller may call a method.
 pub trait Authorizer: Send + Sync + 'static {
     /// Whether `caller` may call `method` (a path such as
-    /// `/reef.store.v1.ObjectService/PutObjects`) on `repository_id`.
+    /// `/reef.store.v1.ObjectService/PutObjects`) on `resource`, with
+    /// `access`.
+    ///
     /// The interceptor sees only the request's metadata, before its body is
-    /// decoded, so it passes `None`; per-repository rules that need the
-    /// decoded request are the handlers' (ADR 0127 decision 4).
+    /// decoded, so it asks about [`Resource::Unread`]. The handler asks again
+    /// with the whole store or the repository it names, before it answers
+    /// (ADR 0127 decision 4). A call that passes the first question may be
+    /// refused at the second.
     fn allow(
         &self,
         caller: &Caller,
-        repository_id: Option<&str>,
+        resource: Resource<'_>,
         access: v1::Access,
         method: &str,
     ) -> Result<(), AuthError>;
@@ -226,7 +310,7 @@ impl Authorizer for ScopeAuthorizer {
     fn allow(
         &self,
         caller: &Caller,
-        _repository_id: Option<&str>,
+        _resource: Resource<'_>,
         access: v1::Access,
         method: &str,
     ) -> Result<(), AuthError> {
@@ -374,7 +458,8 @@ where
             })
             .and_then(|bearer| self.authenticator.authenticate(bearer))
             .and_then(|caller| {
-                self.authorizer.allow(&caller, None, access, &path)?;
+                self.authorizer
+                    .allow(&caller, Resource::Unread, access, &path)?;
                 Ok(caller)
             });
         match resolved {
@@ -445,7 +530,7 @@ mod tests {
         let denied = ScopeAuthorizer
             .allow(
                 &caller(Scope::Read),
-                Some("r"),
+                Resource::Repository("r"),
                 v1::Access::Write,
                 "/reef.store.v1.ObjectService/PutObjects",
             )
@@ -469,6 +554,35 @@ mod tests {
         );
         assert_eq!(detail.metadata["access"], "write");
         assert_eq!(detail.metadata["scope"], "read");
+    }
+
+    #[test]
+    fn a_missing_role_and_a_hidden_repository_name_their_reasons() {
+        let status = AuthError::NoRole {
+            repository: Some("00000000000000aa".to_owned()),
+            needed: Role::Maintain,
+        }
+        .status();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        let detail = crate::error::detail(&status).unwrap();
+        assert_eq!(detail.reason, crate::error::ROLE_REQUIRED);
+        assert_eq!(detail.metadata["repository"], "00000000000000aa");
+        assert_eq!(detail.metadata["role"], "maintain");
+
+        let status = AuthError::NoRole {
+            repository: None,
+            needed: Role::Write,
+        }
+        .status();
+        let detail = crate::error::detail(&status).unwrap();
+        assert!(!detail.metadata.contains_key("repository"), "{detail:?}");
+
+        let status = AuthError::Hidden.status();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        let detail = crate::error::detail(&status).unwrap();
+        assert_eq!(detail.kind, i32::from(v1::ErrorKind::NotFound));
+        assert_eq!(detail.reason, crate::error::REPOSITORY_NOT_FOUND);
+        assert!(detail.metadata.is_empty(), "{detail:?}");
     }
 
     #[test]

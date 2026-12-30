@@ -1439,6 +1439,9 @@ pub mod error {
     /// A store token that is not valid (R4.01, ADR 0127 decision 15).
     /// Metadata: `state`, as `REMOTE_TOKEN_INVALID` has.
     pub const STORE_TOKEN_INVALID: &str = "STORE_TOKEN_INVALID";
+    /// A store call that needs a role the caller does not have (R4.09).
+    /// Metadata: `role`, and `repository` for a role on one repository.
+    pub const ROLE_REQUIRED: &str = "ROLE_REQUIRED";
     /// `ResetStorePosition` on a repository with no `store_remotes` row of
     /// that name (R4.01, ADR 0127 decision 13; the brief's decision 4).
     pub const NOT_FOLLOWING_A_STORE: &str = "NOT_FOLLOWING_A_STORE";

@@ -28,6 +28,12 @@ pub enum MigrateError {
     /// A migration applied to it is not the file this build holds.
     #[error("migration {0} was applied from a file that differs from this build's")]
     Edited(&'static str),
+    /// It has not been brought up to date, and this replica does not do that.
+    #[error(
+        "the database lacks migration {0}: run `reef-store migrate`, or set \
+         database.migrate_on_start = true"
+    )]
+    Missing(&'static str),
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -37,6 +43,7 @@ impl Classify for MigrateError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Newer(_) | Self::Edited(_) => ErrorKind::Unsupported,
+            Self::Missing(_) => ErrorKind::Conflict,
             Self::Db(error) => error.kind(),
         }
     }
@@ -85,6 +92,19 @@ pub(crate) async fn check(
         return Err(MigrateError::Edited(name));
     }
     Ok(recorded)
+}
+
+/// Refuses a database that lacks a migration this build lists, as [`check`]
+/// refuses one that has another's. For a replica that does not migrate.
+pub(crate) async fn require_all(client: &impl GenericClient) -> Result<(), MigrateError> {
+    let recorded = check(client).await?;
+    match MIGRATIONS
+        .iter()
+        .find(|(name, _)| !recorded.contains_key(&version(name)))
+    {
+        Some((name, _)) => Err(MigrateError::Missing(name)),
+        None => Ok(()),
+    }
 }
 
 /// Applies the migrations the database lacks, and returns how many.

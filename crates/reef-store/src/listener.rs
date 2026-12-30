@@ -1,0 +1,198 @@
+//! The API listener's connections (ADR 0129 decision 13): accepted and
+//! handshaken off the accept loop, at most [`MAX_HANDSHAKES`] at once, each
+//! within its timeout.
+//!
+//! It serves a loopback address only, until it has PROXY protocol, backoff
+//! and a limit on connections that show no token.
+
+use std::future::Future as _;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tonic::transport::server::Connected;
+
+use crate::store::StartError;
+
+/// How many handshakes may be under way at once; accepting waits for a slot,
+/// and the kernel's backlog holds who waits.
+pub(crate) const MAX_HANDSHAKES: usize = 256;
+/// How long a handshake may take.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long accepting waits after it failed, as with no file descriptor left.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Between two warnings that accepting fails.
+const WARN_EVERY: Duration = Duration::from_secs(10);
+/// How long looking the listener's host name up may take.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The addresses `address` names, every one of them this machine's own.
+/// `resolved` stands in for the lookup.
+pub(crate) async fn loopback(
+    address: &str,
+    resolved: Option<Vec<SocketAddr>>,
+) -> Result<Vec<SocketAddr>, StartError> {
+    let unresolved = |why: String| StartError::Listen(format!("cannot look up {address}: {why}"));
+    let addresses: Vec<SocketAddr> = match resolved {
+        Some(addresses) => addresses,
+        None => timeout(RESOLVE_TIMEOUT, lookup_host(address))
+            .await
+            .map_err(|_| unresolved("no answer in time".to_owned()))?
+            .map_err(|error| unresolved(error.to_string()))?
+            .collect(),
+    };
+    if addresses.is_empty() {
+        return Err(unresolved("it names no address".to_owned()));
+    }
+    if let Some(open) = addresses
+        .iter()
+        .find(|address| !address.ip().to_canonical().is_loopback())
+    {
+        return Err(StartError::Listen(format!(
+            "{address} is {} which is not a loopback address. This build serves only its own \
+             machine: it does not yet read PROXY protocol, back off an address that guesses \
+             tokens or close a connection that shows none. Set listen.address to 127.0.0.1:7470 \
+             or [::1]:7470",
+            open.ip()
+        )));
+    }
+    Ok(addresses)
+}
+
+/// A connection that finished its handshake, ended when the server's time to
+/// stop is up.
+pub(crate) struct Conn {
+    stream: TlsStream<TcpStream>,
+    ended: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl Connected for Conn {
+    type ConnectInfo = ();
+
+    fn connect_info(&self) {}
+}
+
+impl Conn {
+    /// Whether the server ended the connection; registers the waker otherwise.
+    fn ended(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.ended.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the server is stopping",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.ended(cx)?;
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.ended(cx)?;
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.ended(cx)?;
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.ended(cx)?;
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// What the accept loop hands the server, and how it is told to stop.
+pub(crate) struct Intake {
+    pub(crate) listener: TcpListener,
+    pub(crate) acceptor: TlsAcceptor,
+    pub(crate) handshake_timeout: Duration,
+    /// Cancelled to stop accepting.
+    pub(crate) closing: CancellationToken,
+    /// Cancelled to end the connections that remain.
+    pub(crate) abort: CancellationToken,
+    pub(crate) connections: mpsc::Sender<io::Result<Conn>>,
+}
+
+/// Accepts until `closing`.
+pub(crate) async fn accept(intake: Intake) {
+    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let mut warned_at: Option<Instant> = None;
+    loop {
+        let accepted = tokio::select! {
+            () = intake.closing.cancelled() => return,
+            accepted = async {
+                let slot = Arc::clone(&handshakes).acquire_owned().await;
+                (slot, intake.listener.accept().await)
+            } => accepted,
+        };
+        let (slot, stream) = match accepted {
+            (Ok(slot), Ok((stream, _))) => (slot, stream),
+            // The semaphore is never closed.
+            (Err(_), _) => return,
+            (Ok(_), Err(error)) => {
+                if warned_at.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(error = %error, "accepting a connection failed; backing off");
+                    warned_at = Some(Instant::now());
+                }
+                sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        // Frames are small and answered at once.
+        let _ = stream.set_nodelay(true);
+        let acceptor = intake.acceptor.clone();
+        let connections = intake.connections.clone();
+        let ended = intake.abort.clone().cancelled_owned();
+        let within = intake.handshake_timeout;
+        tokio::spawn(async move {
+            let handshake = timeout(within, acceptor.accept(stream)).await;
+            drop(slot);
+            match handshake {
+                Ok(Ok(stream)) => {
+                    let ended = Box::pin(ended);
+                    let _ = connections.send(Ok(Conn { stream, ended })).await;
+                }
+                Ok(Err(error)) => tracing::debug!(error = %error, "a TLS handshake failed"),
+                Err(_) => tracing::debug!("a TLS handshake timed out"),
+            }
+        });
+    }
+}

@@ -7,6 +7,7 @@
     reason = "each test binary uses its own part of the helpers"
 )]
 
+pub(crate) mod client;
 pub(crate) mod postgres;
 pub(crate) mod proxy;
 pub(crate) mod store;

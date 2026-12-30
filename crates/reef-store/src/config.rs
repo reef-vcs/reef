@@ -4,10 +4,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::time::Duration;
 
 use hyper::Uri;
 use hyper::http::uri::{Authority, Scheme};
 use reef_error::{Classify, ErrorKind};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::config::Host;
 
@@ -16,6 +18,8 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
+    ("listen", &["address"]),
+    ("tls", &["cert_file", "key_file", "generated_names"]),
     (
         "database",
         &[
@@ -25,6 +29,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
             "plaintext_ok",
             "ca_file",
             "max_connections",
+            "migrate_on_start",
         ],
     ),
     (
@@ -44,12 +49,17 @@ pub const KEYS: &[(&str, &[&str])] = &[
     ("ops", &["address", "tls"]),
     ("signing", &["kek_files"]),
     ("ownership", &["instance", "system_identifier"]),
+    ("shutdown", &["drain", "grace"]),
 ];
 
 /// The whole file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// `[listen]`.
+    pub listen: ListenConfig,
+    /// `[tls]`.
+    pub tls: TlsConfig,
     /// `[database]`.
     pub database: DatabaseConfig,
     /// `[bucket]`.
@@ -60,6 +70,61 @@ pub struct Config {
     pub signing: SigningConfig,
     /// `[ownership]`.
     pub ownership: OwnershipConfig,
+    /// `[shutdown]`.
+    pub shutdown: ShutdownConfig,
+}
+
+/// `[listen]`: the API listener. Until it has PROXY protocol, backoff and a
+/// limit on connections with no token, it serves a loopback address only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ListenConfig {
+    /// `host:port`.
+    pub address: String,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            address: "0.0.0.0:7470".to_owned(),
+        }
+    }
+}
+
+/// `[tls]`: the listener's certificate. With neither file, the store makes an
+/// identity of its own and keeps it sealed in the database.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TlsConfig {
+    /// A PEM certificate chain.
+    pub cert_file: Option<PathBuf>,
+    /// Its PEM private key.
+    pub key_file: Option<PathBuf>,
+    /// DNS names and addresses the generated certificate names, besides
+    /// `localhost` and `127.0.0.1`.
+    pub generated_names: Vec<String>,
+}
+
+/// `[shutdown]`: how long a replica takes to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShutdownConfig {
+    /// How long it goes on accepting after it is told to stop, for a load
+    /// balancer to stop sending.
+    #[serde(with = "humantime_serde")]
+    pub drain: Duration,
+    /// How long the calls in flight then have before they are ended.
+    #[serde(with = "humantime_serde")]
+    pub grace: Duration,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self {
+            drain: Duration::from_secs(5),
+            grace: Duration::from_secs(20),
+        }
+    }
 }
 
 /// How the connection to Postgres is protected.
@@ -110,6 +175,8 @@ pub struct DatabaseConfig {
     pub ca_file: Option<PathBuf>,
     /// The most pooled connections a replica holds, at least 2.
     pub max_connections: usize,
+    /// Whether a replica brings the schema up to date as it starts.
+    pub migrate_on_start: bool,
 }
 
 impl Default for DatabaseConfig {
@@ -121,6 +188,7 @@ impl Default for DatabaseConfig {
             plaintext_ok: false,
             ca_file: None,
             max_connections: 32,
+            migrate_on_start: true,
         }
     }
 }
@@ -289,12 +357,39 @@ impl Config {
 
     /// Refuses values the store cannot serve safely.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let port = self.listen.address.rsplit_once(':').map(|(_, port)| port);
+        if port.is_none_or(|port| port.parse::<u16>().is_err()) {
+            return Err(invalid("listen.address", "needs the form host:port"));
+        }
+        self.tls.validate()?;
         self.database.validate()?;
         self.bucket.validate()?;
         if !self.ops.tls && !self.ops.address.ip().is_loopback() {
             return Err(invalid(
                 "ops.address",
                 "plaintext is served on a loopback address only; set ops.tls = true",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl TlsConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.cert_file.is_some() != self.key_file.is_some() {
+            return Err(invalid(
+                "tls.cert_file",
+                "and tls.key_file are set together, or neither is",
+            ));
+        }
+        if let Some(name) = self
+            .generated_names
+            .iter()
+            .find(|name| ServerName::try_from(name.as_str()).is_err())
+        {
+            return Err(invalid(
+                "tls.generated_names",
+                format!("{name:?} is no DNS name or IP address"),
             ));
         }
         Ok(())
@@ -437,6 +532,8 @@ mod tests {
 
     fn valid() -> Config {
         Config {
+            listen: ListenConfig::default(),
+            tls: TlsConfig::default(),
             database: DatabaseConfig {
                 url: "postgresql://reef@localhost/reef".to_owned(),
                 ..DatabaseConfig::default()
@@ -451,6 +548,7 @@ mod tests {
             ops: OpsConfig::default(),
             signing: SigningConfig::default(),
             ownership: OwnershipConfig::default(),
+            shutdown: ShutdownConfig::default(),
         }
     }
 
@@ -468,6 +566,8 @@ mod tests {
         full.bucket.ca_file = Some("/ca.pem".into());
         full.database.ca_file = Some("/ca.pem".into());
         full.database.password_file = Some("/run/secrets/pg".into());
+        full.tls.cert_file = Some("/cert.pem".into());
+        full.tls.key_file = Some("/key.pem".into());
         full.ownership = OwnershipConfig {
             instance: Some("production".to_owned()),
             system_identifier: Some(7),
@@ -687,6 +787,22 @@ mod tests {
             change(&mut config.bucket);
             assert_eq!(refused(&config), key);
         }
+    }
+
+    #[test]
+    fn a_listener_or_certificate_that_cannot_be_read_is_refused() {
+        let mut config = valid();
+        config.listen.address = "localhost".to_owned();
+        assert_eq!(refused(&config), "listen.address");
+        config.listen.address = "[::1]:7470".to_owned();
+        config.validate().unwrap();
+        config.tls.cert_file = Some("/cert.pem".into());
+        assert_eq!(refused(&config), "tls.cert_file");
+        config.tls.cert_file = None;
+        config.tls.generated_names = vec!["store.example".to_owned(), "10.0.0.5".to_owned()];
+        config.validate().unwrap();
+        config.tls.generated_names.push("not a name".to_owned());
+        assert_eq!(refused(&config), "tls.generated_names");
     }
 
     #[test]

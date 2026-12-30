@@ -1,19 +1,23 @@
-//! The operator's commands: `migrate`, `init` and `key`.
+//! The operator's commands: `migrate`, `init`, `key`, `token` and `pin`.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use hyper::body::Bytes;
 use prometheus_client::registry::Registry;
+use reef_api::store::auth::{Scope, TokenState};
 use reef_evidence::{KeyId, SigningKey};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Transaction};
 use zeroize::Zeroizing;
 
+use crate::auth::{self, is_token_id};
 use crate::bucket::{Bucket, Client, Condition, Key, Owned};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::db::keys::SigningKeyRow;
-use crate::db::{self, Database, DbError, commit, meta, migrate as migrations};
+use crate::db::tokens::TokenRow;
+use crate::db::{self, Database, DbError, POOL_SETTINGS, commit, meta, migrate as migrations};
 use crate::keys::{self, Keks, KeyError};
 use crate::locks::{FIRST_START_LOCK, LOCK_SPACE, OWNERSHIP_LOCK};
 use crate::owner::record::{DbIdentity, Id, OwnerRecord, Row};
@@ -21,6 +25,7 @@ use crate::owner::{self, record_body};
 use crate::store::{
     StartError, bucket_client, check_instance, read_record, record_key, system_time,
 };
+use crate::tls::{TlsError, pin_of, pin_of_file};
 
 /// The retention window a new store starts with: 14 days.
 const RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
@@ -261,16 +266,12 @@ async fn write_meta(
         .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()).into())
 }
 
-/// The database of an initialized store, for a command that changes its keys.
-async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError> {
+/// A session on the database of an initialized store, at a schema this build
+/// knows.
+async fn existing_store(config: &Config, options: &str) -> Result<db::Session, StartError> {
     config.validate()?;
-    let keks = Keks::load(&config.signing.kek_files)?;
-    let session = Database::new(&config.database)?.session(SESSION).await?;
-    let written = session
-        .query_one("SELECT to_regclass('store_meta') IS NOT NULL", &[])
-        .await
-        .map_err(DbError::from)?;
-    if !written.get::<_, bool>(0) {
+    let session = Database::new(&config.database)?.session(options).await?;
+    if !db::has_store(&*session).await? {
         return Err(StartError::NotInitialized);
     }
     migrations::check(&*session).await?;
@@ -278,7 +279,14 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
     if meta::read(&*session, configured).await?.is_none() {
         return Err(StartError::NotInitialized);
     }
-    Ok((keks, session))
+    Ok(session)
+}
+
+/// The database of an initialized store, for a command that changes its keys.
+async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError> {
+    config.validate()?;
+    let keks = Keks::load(&config.signing.kek_files)?;
+    Ok((keks, existing_store(config, SESSION).await?))
 }
 
 /// `reef-store key rotate`: retires the current signing key and writes a new
@@ -288,12 +296,14 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
 /// KEK they lack stops them all. It therefore refuses unless the KEKs here
 /// open the key it retires, and seals the new one under the KEK that did.
 /// Only `key rewrap` moves keys to another. `lost_kek` is for a KEK that is
-/// gone: it retires that key unopened, and seals under the first.
+/// gone: it retires that key unopened, and seals under the first. It also
+/// deletes a generated TLS identity that no listed KEK can open, without
+/// which no replica would start.
 pub async fn rotate_key(
     config: &Config,
     clock: &dyn Clock,
     lost_kek: bool,
-) -> Result<String, StartError> {
+) -> Result<Rotated, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let now = system_time(clock.now_ms());
     let tx = session.transaction().await.map_err(DbError::from)?;
@@ -318,6 +328,21 @@ pub async fn rotate_key(
     db::keys::retire_current(&tx, now).await?;
     db::keys::insert(&tx, &key, now).await?;
     db::keys::notify(&tx).await?;
+    let dropped_pin = match db::tls::current(&tx).await? {
+        Some(identity) if lost_kek && !keks.may_open(db::tls::SEALED_AS, &identity.sealed) => {
+            let pin = pin_of(&identity.certificate).unwrap_or_else(|| "unreadable".to_owned());
+            tracing::warn!(
+                target: "reef_store::audit",
+                method = "key rotate",
+                pin = %pin,
+                "deleting the TLS identity, which no KEK here opens: clients have to pin the \
+                 one the next `serve` makes"
+            );
+            db::tls::delete(&tx).await?;
+            Some(pin)
+        }
+        _ => None,
+    };
     commit(tx).await?;
     tracing::info!(
         target: "reef_store::audit",
@@ -325,12 +350,16 @@ pub async fn rotate_key(
         key_id = %key.key_id,
         "rotated the signing key"
     );
-    Ok(key.key_id)
+    Ok(Rotated {
+        key_id: key.key_id,
+        dropped_pin,
+    })
 }
 
-/// `reef-store key rewrap`: reseals every signing key under the first KEK,
-/// and returns how many it moved there. A retired key that no KEK here opens
-/// stays as it is and the rest still move; the error then names each.
+/// `reef-store key rewrap`: reseals every signing key and the TLS identity
+/// under the first KEK, and returns how many signing keys it moved there. A
+/// retired key that no KEK here opens stays as it is and the rest still move;
+/// the error then names each.
 pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let tx = session.transaction().await.map_err(DbError::from)?;
@@ -356,6 +385,15 @@ pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
         db::keys::reseal(&tx, &key.key_id, &sealed).await?;
         moved += 1;
     }
+    // Every replica needs the TLS identity to start, as it does the current
+    // signing key, so one that cannot be opened stops the whole run.
+    if let Some(mut identity) = db::tls::current(&tx).await?
+        && identity.sealed.kek_id != keks.first_id()
+    {
+        let secret = keks.open(db::tls::SEALED_AS, &identity.sealed)?;
+        identity.sealed = keks.seal(keks.first_id(), db::tls::SEALED_AS, &secret)?;
+        db::tls::put(&tx, &identity).await?;
+    }
     commit(tx).await?;
     tracing::info!(
         target: "reef_store::audit",
@@ -372,4 +410,162 @@ pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
             keys: left.join(", "),
         })
     }
+}
+
+/// What `key rotate` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Rotated {
+    /// The new signing key's id.
+    pub key_id: String,
+    /// The SPKI pin of the TLS identity it deleted, if it deleted one.
+    pub dropped_pin: Option<String>,
+}
+
+/// A token as `token create` leaves it. It has no `Debug`, so it is in no log.
+#[non_exhaustive]
+pub struct NewToken {
+    /// The id that `token revoke` takes.
+    pub token_id: String,
+    /// The whole token. The store keeps only a digest of its secret.
+    pub token: Zeroizing<String>,
+}
+
+/// A token as `token list` shows it, without anything of its secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TokenInfo {
+    /// The token's id.
+    pub token_id: String,
+    /// What it grants.
+    pub scope: Scope,
+    /// What the operator called it.
+    pub label: String,
+    /// When it was made.
+    pub created_at: SystemTime,
+    /// When it expires, if it does.
+    pub expires_at: Option<SystemTime>,
+    /// `None` while it is live.
+    pub ended: Option<TokenState>,
+}
+
+/// The longest label a token takes.
+const MAX_LABEL: usize = 200;
+
+/// `reef-store token create`: a new token of `scope`, good until revoked or
+/// for `expires`.
+pub async fn create_token(
+    config: &Config,
+    clock: &dyn Clock,
+    scope: Scope,
+    label: &str,
+    expires: Option<Duration>,
+) -> Result<NewToken, StartError> {
+    if label.trim().is_empty() || label.len() > MAX_LABEL || label.chars().any(char::is_control) {
+        return Err(StartError::Token(format!(
+            "a label is 1 to {MAX_LABEL} bytes with no control character"
+        )));
+    }
+    let now = system_time(clock.now_ms());
+    let expires_at = expires
+        .map(|life| {
+            now.checked_add(life)
+                .filter(|_| !life.is_zero() && life <= MAX_LIFE)
+                .ok_or_else(|| {
+                    StartError::Token("a token lives between 1 s and 100 years".to_owned())
+                })
+        })
+        .transpose()?;
+    let mut session = existing_store(config, POOL_SETTINGS).await?;
+    let minted = auth::mint().map_err(|_| KeyError::Random)?;
+    let row = TokenRow {
+        token_id: minted.token_id.clone(),
+        digest: minted.digest,
+        scope,
+        label: label.to_owned(),
+        created_at: now,
+        expires_at,
+        revoked_at: None,
+    };
+    let tx = session.transaction().await.map_err(DbError::from)?;
+    db::tokens::insert(&tx, &row).await?;
+    db::tokens::notify(&tx).await?;
+    commit(tx).await?;
+    tracing::info!(
+        target: "reef_store::audit",
+        method = "token create",
+        token_id = %minted.token_id,
+        "created a token"
+    );
+    Ok(NewToken {
+        token_id: minted.token_id,
+        token: minted.token,
+    })
+}
+
+/// The longest life `token create --expires` takes.
+const MAX_LIFE: Duration = Duration::from_hours(100 * 365 * 24);
+
+/// `reef-store token revoke`: ends a token; `false` when it was already
+/// revoked.
+pub async fn revoke_token(
+    config: &Config,
+    clock: &dyn Clock,
+    token_id: &str,
+) -> Result<bool, StartError> {
+    // The error repeats nothing: what was passed may be a whole token.
+    if !is_token_id(token_id) {
+        return Err(StartError::Token(
+            "`token revoke` takes a token's id, the 16 hex digits after `reef_`, as `token list` \
+             shows it"
+                .to_owned(),
+        ));
+    }
+    let mut session = existing_store(config, POOL_SETTINGS).await?;
+    let tx = session.transaction().await.map_err(DbError::from)?;
+    let revoked = db::tokens::revoke(&tx, token_id, system_time(clock.now_ms()))
+        .await?
+        .ok_or_else(|| StartError::NoSuchToken(token_id.to_owned()))?;
+    db::tokens::notify(&tx).await?;
+    commit(tx).await?;
+    tracing::info!(
+        target: "reef_store::audit",
+        method = "token revoke",
+        token_id = %token_id,
+        "revoked a token"
+    );
+    Ok(revoked)
+}
+
+/// `reef-store token list`: every token, oldest first.
+pub async fn list_tokens(config: &Config, clock: &dyn Clock) -> Result<Vec<TokenInfo>, StartError> {
+    let session = existing_store(config, POOL_SETTINGS).await?;
+    let now = system_time(clock.now_ms());
+    Ok(db::tokens::all(&*session)
+        .await?
+        .into_iter()
+        .map(|row| TokenInfo {
+            ended: auth::state_of(&row, now),
+            token_id: row.token_id,
+            scope: row.scope,
+            label: row.label,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        })
+        .collect())
+}
+
+/// `reef-store pin`: the SPKI pin clients compare, of the configured
+/// certificate or of the generated one.
+pub async fn pin(config: &Config) -> Result<String, StartError> {
+    config.validate()?;
+    if let Some(cert) = &config.tls.cert_file {
+        return Ok(pin_of_file(cert)?);
+    }
+    let session = existing_store(config, POOL_SETTINGS).await?;
+    let identity = db::tls::current(&*session)
+        .await?
+        .ok_or(StartError::NoIdentity)?;
+    pin_of(&identity.certificate)
+        .ok_or_else(|| TlsError::Damaged("its certificate does not parse".to_owned()).into())
 }
