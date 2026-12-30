@@ -53,7 +53,11 @@ A replica holds session state: a lock it keeps between transactions. A
 connection pooler in transaction mode is unsupported.
 
 A failover needs synchronous replication, so that the new primary holds every
-commit the old one acknowledged. Stop an old primary that still runs.
+commit the old one acknowledged. Stop an old primary that still runs. A
+`database.url` that names both servers, or a name that resolves to both, can
+hold one replica on the old primary while another beats on the new one. The
+replica left behind is refused its writes, and each write it gives up there
+stays a server process until the old primary is stopped.
 
 **Asynchronous replication with the old primary left up is not safe.** Both can
 act as the owner for some seconds, and the ledger can then hold a position the

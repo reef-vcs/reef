@@ -71,6 +71,13 @@ impl Lease {
             .is_some_and(|current| current.0.owner_id == held.0.owner_id)
     }
 
+    /// The generation of the last record heard, however long ago, where it
+    /// names the database `identity`.
+    pub(crate) fn generation(&self, identity: &DbIdentity) -> Option<u64> {
+        let record = self.heard.as_ref()?.record.as_ref()?;
+        (record.identity == *identity).then_some(record.generation)
+    }
+
     /// How much longer the lease runs; zero when there is none.
     #[cfg_attr(
         not(test),

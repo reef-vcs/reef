@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
 use crate::db::ledger::{self, Kind, Mark};
 use crate::db::{DbError, Pool, commit, meta};
-use crate::owner::{Held, Owner, STEP_LIMIT};
+use crate::owner::{Held, Owner, STEP_LIMIT, Writes};
 
 /// Positions read from the database at a time.
 const WINDOW: u64 = 1000;
@@ -56,6 +56,7 @@ enum Read {
 
 pub(crate) struct Ledger {
     pool: Pool,
+    writes: Arc<Writes>,
     bucket: Arc<Client>,
     prefix: String,
     owner: Arc<Owner>,
@@ -71,9 +72,16 @@ fn key_name(prefix: &str, repo: RepoId, kind: Kind, epoch: u64, sequence: u64) -
 }
 
 impl Ledger {
-    pub(crate) fn new(pool: Pool, bucket: Arc<Client>, prefix: String, owner: Arc<Owner>) -> Self {
+    pub(crate) fn new(
+        pool: Pool,
+        writes: Arc<Writes>,
+        bucket: Arc<Client>,
+        prefix: String,
+        owner: Arc<Owner>,
+    ) -> Self {
         Self {
             pool,
+            writes,
             bucket,
             prefix,
             owner,
@@ -123,10 +131,14 @@ impl Ledger {
         let (keyed, outcome) = ensure.key(from, position).await;
         // Only the owner's database records what is keyed.
         if keyed != state.mark && ensure.may_write() {
-            let client = self.pool.get().await?;
-            let marked = ledger::set_mark(&*client, repo, kind, state.mark, keyed).await;
-            client.answered();
-            marked?;
+            let mark = state.mark;
+            self.writes
+                .run(|client| async move {
+                    let marked = ledger::set_mark(&*client, repo, kind, mark, keyed).await;
+                    client.answered();
+                    marked
+                })
+                .await??;
         }
         outcome?;
         // The database may have lost rows since the head was read, and a
@@ -143,6 +155,28 @@ impl Ledger {
         }
         Ok(())
     }
+}
+
+/// The chains in `(after, through]`, committed, from a transaction whose row
+/// covers `held`; `None` where it does not.
+async fn committed_chains(
+    client: &mut tokio_postgres::Client,
+    owner: &Owner,
+    held: &Held,
+    repo: RepoId,
+    kind: Kind,
+    after: u64,
+    through: u64,
+) -> Result<Option<Vec<(u64, [u8; 32])>>, DbError> {
+    let tx = client.transaction().await?;
+    ledger::lock_head(&tx, repo).await?;
+    let row = meta::read(&tx).await?.map(|meta| meta.row);
+    if !row.is_some_and(|row| owner.covers(held, &row)) {
+        return Ok(None);
+    }
+    let chains = ledger::chains(&tx, repo, kind, after, through).await?;
+    commit(tx).await?;
+    Ok(Some(chains))
 }
 
 /// One ensure's repository, kind and epoch.
@@ -197,16 +231,13 @@ impl Ensure<'_> {
             sequence,
             "the ledger holds another history; the repository is blocked"
         );
-        let blocked = async {
-            let client = self.ledger.pool.get().await?;
-            let blocked = ledger::block(
-                &*client, self.repo, self.kind, self.epoch, sequence, self.now,
-            )
-            .await;
+        let (repo, kind, epoch, now) = (self.repo, self.kind, self.epoch, self.now);
+        let blocked = self.ledger.writes.run(|client| async move {
+            let blocked = ledger::block(&*client, repo, kind, epoch, sequence, now).await;
             client.answered();
             blocked
-        };
-        match blocked.await {
+        });
+        match blocked.await.and_then(|blocked| blocked) {
             Ok(()) => LedgerError::Blocked,
             Err(error) => error.into(),
         }
@@ -245,40 +276,30 @@ impl Ensure<'_> {
     /// they may be keyed, they are read from a row that covers the record, and
     /// the read is committed before any key is written from it.
     async fn window(&self, after: u64, through: u64) -> Result<Vec<(u64, [u8; 32])>, LedgerError> {
-        let mut client = self.ledger.pool.get().await?;
-        let Some(held) = &self.held else {
-            let chains = ledger::chains(&*client, self.repo, self.kind, after, through).await;
+        let (repo, kind) = (self.repo, self.kind);
+        let Some(held) = self.held.clone() else {
+            let client = self.ledger.pool.get().await?;
+            let chains = ledger::chains(&*client, repo, kind, after, through).await;
             client.answered();
             return Ok(chains?);
         };
-        let read = async {
-            let tx = client.transaction().await?;
-            ledger::lock_head(&tx, self.repo).await?;
-            let row = meta::read(&tx).await?.map(|meta| meta.row);
-            if !row.is_some_and(|row| self.ledger.owner.covers(held, &row)) {
-                return Ok(None);
+        let owner = self.ledger.owner.clone();
+        let read = self.ledger.writes.run(move |mut client| async move {
+            let read =
+                committed_chains(&mut client, &owner, &held, repo, kind, after, through).await;
+            // A connection to a server that is behind is closed, as every idle
+            // one has been.
+            if !matches!(read, Ok(None)) {
+                client.answered();
             }
-            let chains = ledger::chains(&tx, self.repo, self.kind, after, through).await?;
-            commit(tx).await?;
-            Ok::<_, DbError>(Some(chains))
-        };
+            read
+        });
         // The commit has no timeout of the server's.
         let Ok(read) = timeout(STEP_LIMIT, read).await else {
             self.ledger.pool.drop_idle();
             return Err(DbError::Unreachable("no answer in time".to_owned()).into());
         };
-        match read {
-            Ok(Some(chains)) => {
-                client.answered();
-                Ok(chains)
-            }
-            // Its connection is closed, as every idle one has been.
-            Ok(None) => Err(LedgerError::NotOwner),
-            Err(error) => {
-                client.answered();
-                Err(error.into())
-            }
-        }
+        read??.ok_or(LedgerError::NotOwner)
     }
 
     /// Creates or verifies the key of every position after `from` up to

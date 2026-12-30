@@ -140,7 +140,8 @@ impl Pair {
     }
 }
 
-/// `made`, `refused`, or `unanswered` within 3 s.
+/// `made`, `unanswered` within 3 s, `held back` because as many writes as may
+/// wait already do, or `refused` for any other reason.
 async fn create(replica: &Store, name: &str) -> &'static str {
     let request = create_request(name);
     let caller = caller();
@@ -152,14 +153,32 @@ async fn create(replica: &Store, name: &str) -> &'static str {
     {
         Err(_) => "unanswered",
         Ok(Ok(_)) => "made",
-        Ok(Err(_)) => "refused",
+        Ok(Err(status)) => {
+            let detail = reef_api::error::detail(&status);
+            match detail.and_then(|detail| detail.metadata.get("cause").cloned()) {
+                Some(cause) if cause == "writes_waiting" => "held back",
+                _ => "refused",
+            }
+        }
     }
 }
 
-async fn creations(replica: &Store, name: &str, count: usize) -> Vec<&'static str> {
+/// Creates `count` repositories in turn, and says when after `promoted` the
+/// first was made.
+async fn creations(
+    replica: &Store,
+    name: &str,
+    count: usize,
+    promoted: Instant,
+) -> Vec<&'static str> {
     let mut answers = Vec::new();
     for i in 0..count {
-        answers.push(create(replica, &format!("{name}-{i}")).await);
+        let answer = create(replica, &format!("{name}-{i}")).await;
+        if answer == "made" && !answers.contains(&"made") {
+            let after = promoted.elapsed().as_secs_f64();
+            println!("{name}: a create is made {after:.1} s after the promotion");
+        }
+        answers.push(answer);
         sleep(Duration::from_millis(200)).await;
     }
     answers
@@ -196,8 +215,12 @@ async fn two_replicas_asked_from(after: Duration) -> [Vec<&'static str>; 2] {
         .await;
     }
     pair.fail_over().await;
+    let promoted = Instant::now();
     sleep(after).await;
-    let (x, y) = tokio::join!(creations(&a, "a", 40), creations(&b, "b", 40));
+    let (x, y) = tokio::join!(
+        creations(&a, "a", 40, promoted),
+        creations(&b, "b", 40, promoted)
+    );
     println!("asked from {after:?}: A {:?}, B {:?}", runs(&x), runs(&y));
     [x, y]
 }
@@ -214,9 +237,19 @@ async fn run_1_a_holder_whose_pool_stayed_behind_writes_again() {
 #[ignore = "needs PG_BIN and the S3 server; see the README"]
 async fn run_1_from_the_promotion_on_only_the_first_requests_are_unanswered() {
     for answers in two_replicas_asked_from(Duration::from_secs(1)).await {
-        // A commit on the old primary is never acknowledged, and costs one of its
-        // connections. None is refused.
-        assert!(!answers.contains(&"refused"), "{:?}", runs(&answers));
+        // A commit on the old primary is never acknowledged, and keeps one of
+        // the four shares of a pool of 8 until the record has advanced twice.
+        // With all four kept, a create is held back until then.
+        let runs_of = runs(&answers);
+        let shape: Vec<_> = runs_of.iter().map(|(answer, _)| *answer).collect();
+        assert!(
+            matches!(
+                shape[..],
+                ["unanswered", "made"] | ["unanswered", "held back", "made"]
+            ),
+            "{runs_of:?}"
+        );
+        assert!(runs_of[0].1 <= 4, "{runs_of:?}");
         assert!(
             answers[20..].iter().all(|answer| *answer == "made"),
             "{:?}",

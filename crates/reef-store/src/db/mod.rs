@@ -31,7 +31,7 @@ const POOL_SETTINGS: &str = "-c statement_timeout=10s -c lock_timeout=2s \
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request waits for a pooled connection to come free (ADR 0129
 /// decision 13).
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why the database could not do what was asked.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +40,9 @@ pub enum DbError {
     /// A file or setting the connection is made from cannot be used.
     #[error("database: {0}")]
     Setup(String),
+    /// As many writes as may wait on the database at once already do.
+    #[error("the database has not answered the writes that already wait for it")]
+    Busy,
     /// No connection could be made.
     #[error("the database could not be reached: {0}")]
     Unreachable(String),
@@ -83,7 +86,9 @@ impl Classify for DbError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Setup(_) => ErrorKind::InvalidArgument,
-            Self::Unreachable(_) | Self::ReadOnly | Self::Query { .. } => ErrorKind::Unavailable,
+            Self::Busy | Self::Unreachable(_) | Self::ReadOnly | Self::Query { .. } => {
+                ErrorKind::Unavailable
+            }
             Self::Corrupt(_) => ErrorKind::Internal,
         }
     }

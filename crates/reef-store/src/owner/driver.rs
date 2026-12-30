@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper::body::Bytes;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::RECORD_LIMIT;
 use super::beat::{Answer, Ask, Beat, Found, Outcome};
@@ -25,6 +25,9 @@ use crate::locks::{LOCK_SPACE, OWNERSHIP_LOCK};
 const LOCK_SETTINGS: &str = "-c statement_timeout=5s -c lock_timeout=2s \
      -c idle_session_timeout=20s -c idle_in_transaction_session_timeout=10s \
      -c synchronous_commit=on";
+
+/// How often a write still unanswered looks at what has been heard.
+const MOVED_ON_CHECK: Duration = Duration::from_secs(1);
 
 /// The record's PUT and GET: one attempt, beside the replica's other requests.
 /// The next renewal or beat makes another.
@@ -221,6 +224,30 @@ impl Owner {
             self.pool.drop_idle();
         }
         covers
+    }
+
+    /// Resolves once the record has advanced two generations past the one
+    /// this replica knows now, which a write is about to be sent under.
+    ///
+    /// A beat's commit waits for the standby as any commit does, and a standby
+    /// acknowledges in log order. So a write still unanswered after two later
+    /// beats were acknowledged is not on the server that beats. The record
+    /// known now may be an old one, so a write on that server can be given up
+    /// once, which costs its caller an answer. With the standby gone no beat is
+    /// acknowledged: the record heard catches up once at most and then stands
+    /// still, so later writes keep their slots and their server processes stay
+    /// within them.
+    pub(crate) fn moved_on(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
+        let owner = self.clone();
+        let sent = self.lease().generation(&self.identity);
+        async move {
+            while sent
+                .zip(owner.lease().generation(&owner.identity))
+                .is_none_or(|(sent, now)| now < sent + 2)
+            {
+                sleep(MOVED_ON_CHECK).await;
+            }
+        }
     }
 
     fn fell_behind(&self) {

@@ -10,18 +10,21 @@
 
 mod support;
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_store::Store;
+use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
 use reef_store::testing::{Knobs, ManualClock};
 use tokio::time::{Instant, sleep, timeout};
 
 use support::TestServices;
-use support::store::{BY_HAND, TestStore, caller, create_request, until};
+use support::postgres::{OLD, Servers, session};
+use support::store::{BY_HAND, TestStore, caller, cause, create_request, until};
 
 /// Loops that run often, with short limits on a turn and a poll.
 fn often() -> Knobs {
@@ -175,27 +178,35 @@ async fn waiting_commit(sql: &tokio_postgres::Client, store: &TestStore) -> Opti
     .map(|row| row.get(0))
 }
 
+/// Waits until a create of `replica`'s is held at its commit, and drops it.
+async fn give_up_on_a_held_create(
+    replica: &Store,
+    sql: &tokio_postgres::Client,
+    store: &TestStore,
+) {
+    let writer = caller();
+    tokio::select! {
+        created = replica.create_repository(&writer, create_request("held")) => {
+            panic!("the commit was not held: {created:?}")
+        }
+        () = until("the commit waits", async || {
+            waiting_commit(sql, store).await.is_some()
+        }) => {}
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
+async fn a_cancelled_create_keeps_its_connection_until_postgres_answers() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let mut store = TestStore::new(&services).await;
-    store.config.database.max_connections = 1;
+    // One for the writes, and one for everything else.
+    store.config.database.max_connections = 2;
     store.init().await;
     let owner = store.owner().await;
     let sql = hold_commits(&store).await;
-
-    let writer = caller();
-    // The create is dropped once its commit is seen to wait.
-    tokio::select! {
-        created = owner.create_repository(&writer, create_request("held")) => {
-            panic!("the commit was not held: {created:?}")
-        }
-        () = until("the commit waits", async || {
-            waiting_commit(&sql, &store).await.is_some()
-        }) => {}
-    }
+    give_up_on_a_held_create(&owner, &sql, &store).await;
 
     let read = || {
         owner.get_repository(v1::GetRepositoryRequest {
@@ -207,7 +218,6 @@ async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
         .expect("the read does not queue behind the commit")
         .expect_err("nothing is named `absent`");
     assert_eq!(answer.code(), tonic::Code::NotFound, "{answer:?}");
-
     // A connection that was answered goes back to the pool: the same backend
     // answers the next read.
     let pooled = reading_backends(&store).await;
@@ -216,6 +226,232 @@ async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
         read().await.expect_err("nothing is named `absent`");
     }
     assert_eq!(reading_backends(&store).await, pooled);
+
+    // The held commit has the writes' share, so the next create is refused.
+    let writer = caller();
+    let refused = timeout(
+        Duration::from_secs(5),
+        owner.create_repository(&writer, create_request("next")),
+    )
+    .await
+    .expect("a create does not queue without end")
+    .expect_err("the writes' share is held");
+    assert_eq!(cause(&refused), "writes_waiting", "{refused:?}");
+    assert!(waiting_commit(&sql, &store).await.is_some());
+
+    sql.batch_execute("SELECT pg_advisory_unlock(1, 1)")
+        .await
+        .unwrap();
+    until("the writes' share is free", async || {
+        owner
+            .create_repository(&writer, create_request("next"))
+            .await
+            .is_ok()
+    })
+    .await;
+    let held = owner
+        .create_repository(&writer, create_request("held"))
+        .await
+        .unwrap();
+    assert!(held.already_existed, "the create went on after its caller");
+}
+
+/// A write goes on after its caller has left, but not after its replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_store_ends_the_writes_it_waits_for() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::new(&services).await;
+    store.init().await;
+    // So that a server process ends when its client closes the connection.
+    store
+        .sql()
+        .await
+        .batch_execute(&format!(
+            "ALTER ROLE {} SET client_connection_check_interval = '100ms'",
+            store.name()
+        ))
+        .await
+        .unwrap();
+    let owner = store.owner().await;
+    let sql = hold_commits(&store).await;
+    give_up_on_a_held_create(&owner, &sql, &store).await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        waiting_commit(&sql, &store).await.is_some(),
+        "the write ended with its caller"
+    );
+
+    drop(owner);
+
+    until("the connection is closed", async || {
+        sql.query_opt(
+            "SELECT 1 FROM pg_stat_activity WHERE usename = $1 AND query = 'COMMIT'",
+            &[&store.name()],
+        )
+        .await
+        .unwrap()
+        .is_none()
+    })
+    .await;
+}
+
+/// Two beats acknowledged after a write was sent show that it waits on a
+/// server the database has left. Its connection is closed and its share freed,
+/// and Postgres is sent no request to cancel, which would answer a waiting
+/// commit with success.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_is_given_up_once_the_record_has_advanced_twice() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.database.max_connections = 2;
+    store.init().await;
+    let owner = store.owner().await;
+    let sql = hold_commits(&store).await;
+    let waiting = async || {
+        sql.query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE usename = $1 AND wait_event = 'advisory' AND query = 'COMMIT'",
+            &[&store.name()],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    // A beat does not hear its own PUT: the next GET does.
+    assert!(owner.hooks().poll().await);
+    let writer = caller();
+    let mut held = pin!(owner.create_repository(&writer, create_request("held")));
+    tokio::select! {
+        created = &mut held => panic!("the commit was not held: {created:?}"),
+        () = until("the commit waits", async || waiting().await == 1) => {}
+    }
+
+    assert_eq!(owner.hooks().beat().await, "advanced");
+    assert!(owner.hooks().poll().await);
+    timeout(Duration::from_secs(2), &mut held)
+        .await
+        .expect_err("one beat does not give a write up");
+    assert_eq!(owner.hooks().beat().await, "advanced");
+    assert!(owner.hooks().poll().await);
+    let given_up = timeout(Duration::from_secs(5), &mut held)
+        .await
+        .expect("two beats give it up")
+        .expect_err("its outcome is unknown");
+    assert_eq!(given_up.code(), tonic::Code::Unavailable, "{given_up:?}");
+
+    // The next create has the share, and the first one's wait was not cancelled.
+    let next = owner.create_repository(&writer, create_request("next"));
+    tokio::select! {
+        created = next => panic!("the commit was not held: {created:?}"),
+        () = until("both commits wait", async || waiting().await == 2) => {}
+    }
+}
+
+/// Postgres goes on waiting for a standby that has gone after its client has
+/// left. The store keeps such a connection, for at most half the pool, so that
+/// callers that give up and retry do not fill the server, and reads go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_waiting_for_a_lost_standby_do_not_fill_the_server() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    // Its database goes with its server, which by then acknowledges nothing.
+    store.leave_database();
+    store.config.database.max_connections = 4;
+    store.init().await;
+    let faults = store.faults();
+    // Its own loops, which run many times as often as production's.
+    let owner = Store::open_with(
+        &store.config,
+        faults.clone(),
+        Arc::new(SystemClock),
+        often(),
+    )
+    .await
+    .unwrap();
+    until("it is owner-valid", async || owner.hooks().is_owner_valid()).await;
+    let writer = caller();
+    let create = |name: &str| owner.create_repository(&writer, create_request(name));
+    let get = |name: &str| {
+        owner.get_repository(v1::GetRepositoryRequest {
+            repository: name.to_owned(),
+        })
+    };
+    create("keyed").await.unwrap();
+    // Acknowledged and never keyed, so that showing it reads and commits.
+    for _ in 0..3 {
+        faults.fail(KeyMatch::Ledger, FailPoint::Put);
+    }
+    create("unkeyed").await.unwrap_err();
+    let admin = session(&server.superuser(OLD, store.name())).await;
+    for statement in [
+        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(statement).await.unwrap();
+    }
+    until("the setting is read", async || {
+        let set = admin
+            .query_one("SHOW synchronous_standby_names", &[])
+            .await
+            .unwrap();
+        set.get::<_, &str>(0) == "absent"
+    })
+    .await;
+
+    // Callers that give up soon, and ask again, over many beat intervals.
+    let waiting = async || {
+        admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event = 'SyncRep'
+                   AND pid NOT IN (SELECT pid FROM pg_locks
+                                   WHERE locktype = 'advisory' AND classid = 1380271430
+                                     AND objid = 3 AND granted)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    for round in 0..16 {
+        let soon = Duration::from_millis(300);
+        let name = format!("waits-{round}");
+        let (created, shown) =
+            tokio::join!(timeout(soon, create(&name)), timeout(soon, get("unkeyed")));
+        assert!(!matches!(created, Ok(Ok(_))), "{created:?}");
+        assert!(!matches!(shown, Ok(Ok(_))), "{shown:?}");
+        let waiting = waiting().await;
+        // The holder of the lock is the heartbeat's own, which is not counted.
+        assert!(
+            waiting <= 2,
+            "{waiting} server processes wait in round {round}, of a pool of 4"
+        );
+    }
+    assert!(waiting().await > 0, "no write waits");
+
+    timeout(Duration::from_secs(5), get("keyed"))
+        .await
+        .expect("a read is answered in time")
+        .expect("a read is answered");
+    let refused = timeout(Duration::from_secs(10), create("late"))
+        .await
+        .expect("a create does not queue without end")
+        .expect_err("the writes' share is held");
+    assert_eq!(cause(&refused), "writes_waiting", "{refused:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

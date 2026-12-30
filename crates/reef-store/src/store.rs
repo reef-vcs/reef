@@ -31,7 +31,7 @@ use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::{DbIdentity, OwnerRecord, Row};
 use crate::owner::{
-    self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick,
+    self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
 };
 
 /// What a refused caller waits before it tries again.
@@ -243,6 +243,7 @@ pub(crate) struct Replica {
     pub(crate) pool: Pool,
     pub(crate) owner: Arc<Owner>,
     ledger: Ledger,
+    writes: Arc<Writes>,
     clock: Arc<dyn Clock>,
 }
 
@@ -321,7 +322,12 @@ impl Store {
                 statement: knobs.statement_limit,
             },
         ));
-        let ledger = Ledger::new(pool.clone(), bucket, prefix, owner.clone());
+        let writes = Arc::new(Writes::new(
+            pool.clone(),
+            owner.clone(),
+            config.database.max_connections,
+        ));
+        let ledger = Ledger::new(pool.clone(), writes.clone(), bucket, prefix, owner.clone());
         let mut loops = JoinSet::new();
         if knobs.background {
             loops.spawn(heartbeat_loop(owner.clone(), knobs));
@@ -332,6 +338,7 @@ impl Store {
                 pool,
                 owner,
                 ledger,
+                writes,
                 clock,
             }),
             loops: Mutex::new(loops),
@@ -486,85 +493,92 @@ impl Replica {
         caller: &Caller,
         request: &v1::CreateRepositoryRequest,
     ) -> Result<Attempt, Status> {
-        let mut client = self.client().await?;
-        let attempt = self.create_on(&mut client, caller, request).await;
-        if !matches!(attempt, Ok(Attempt::OldServer)) {
-            client.answered();
-        }
-        attempt
-    }
-
-    /// One transaction of `CreateRepository`, on `client`.
-    async fn create_on(
-        &self,
-        client: &mut tokio_postgres::Client,
-        caller: &Caller,
-        request: &v1::CreateRepositoryRequest,
-    ) -> Result<Attempt, Status> {
-        let held = self.owner.held().ok_or_else(not_owner)?;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|error| database(error.into()))?;
-        let meta = meta::read(&tx)
+        let (owner, clock) = (self.owner.clone(), self.clock.clone());
+        let (caller, request) = (caller.clone(), request.clone());
+        self.writes
+            .run(|mut client| async move {
+                let attempt = create_on(&mut client, &owner, &*clock, &caller, &request).await;
+                if !matches!(attempt, Ok(Attempt::OldServer)) {
+                    client.answered();
+                }
+                attempt
+            })
             .await
             .map_err(database)?
-            .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
-        if !self.owner.covers(&held, &meta.row) {
-            return Ok(Attempt::OldServer);
-        }
-        let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
-            .await
-            .map_err(database)?;
-        if decide_create(existing.as_ref().map(|found| found.object_format), request)?
-            == Create::Existing
-            && let Some(existing) = existing
-        {
-            return Ok(Attempt::Existing(existing));
-        }
-        let mut random = [0_u8; 8];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| unavailable(RETRY_AFTER_MS))?;
-        let id = RepoId(u64::from_be_bytes(random));
-        let now_ms = self.clock.now_ms();
-        let now = system_time(now_ms);
-        let recorded_at = prost_types::Timestamp::from(now);
-        let (operation, chain) = create_operation(&id.to_string(), recorded_at, caller);
-        let new = repos::New {
-            id,
-            name: &request.name,
-            default_bookmark: &request.default_bookmark,
-            epoch: meta.epoch,
-            operation: &operation,
-            chain,
-            now,
-        };
-        match repos::insert(&tx, &new).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(Attempt::Again),
-            // 64 random bits met an id in use.
-            Err(error) if error.has_code(&SqlState::UNIQUE_VIOLATION) => {
-                return Ok(Attempt::Again);
-            }
-            Err(error) => return Err(database(error)),
-        }
-        commit(tx).await.map_err(database)?;
-        Ok(Attempt::Created(
-            Repository {
-                id,
-                name: request.name.clone(),
-                object_format: request.object_format,
-                default_bookmark: request.default_bookmark.clone(),
-                created_at: now,
-                epoch: meta.epoch,
-                head_sequence: 1,
-                attestation_sequence: 0,
-                blocked: false,
-            },
-            Box::new(operation),
-        ))
     }
+}
+
+/// One transaction of `CreateRepository`, on `client`.
+async fn create_on(
+    client: &mut tokio_postgres::Client,
+    owner: &Owner,
+    clock: &dyn Clock,
+    caller: &Caller,
+    request: &v1::CreateRepositoryRequest,
+) -> Result<Attempt, Status> {
+    let held = owner.held().ok_or_else(not_owner)?;
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| database(error.into()))?;
+    let meta = meta::read(&tx)
+        .await
+        .map_err(database)?
+        .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
+    if !owner.covers(&held, &meta.row) {
+        return Ok(Attempt::OldServer);
+    }
+    let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
+        .await
+        .map_err(database)?;
+    if decide_create(existing.as_ref().map(|found| found.object_format), request)?
+        == Create::Existing
+        && let Some(existing) = existing
+    {
+        return Ok(Attempt::Existing(existing));
+    }
+    let mut random = [0_u8; 8];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| unavailable(RETRY_AFTER_MS))?;
+    let id = RepoId(u64::from_be_bytes(random));
+    let now_ms = clock.now_ms();
+    let now = system_time(now_ms);
+    let recorded_at = prost_types::Timestamp::from(now);
+    let (operation, chain) = create_operation(&id.to_string(), recorded_at, caller);
+    let new = repos::New {
+        id,
+        name: &request.name,
+        default_bookmark: &request.default_bookmark,
+        epoch: meta.epoch,
+        operation: &operation,
+        chain,
+        now,
+    };
+    match repos::insert(&tx, &new).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(Attempt::Again),
+        // 64 random bits met an id in use.
+        Err(error) if error.has_code(&SqlState::UNIQUE_VIOLATION) => {
+            return Ok(Attempt::Again);
+        }
+        Err(error) => return Err(database(error)),
+    }
+    commit(tx).await.map_err(database)?;
+    Ok(Attempt::Created(
+        Repository {
+            id,
+            name: request.name.clone(),
+            object_format: request.object_format,
+            default_bookmark: request.default_bookmark.clone(),
+            created_at: now,
+            epoch: meta.epoch,
+            head_sequence: 1,
+            attestation_sequence: 0,
+            blocked: false,
+        },
+        Box::new(operation),
+    ))
 }
 
 fn not_owner() -> Status {
@@ -574,6 +588,9 @@ fn not_owner() -> Status {
 #[allow(clippy::needless_pass_by_value, reason = "it is `map_err`'s function")]
 fn database(error: DbError) -> Status {
     tracing::warn!(error = %error, "a request failed on the database");
+    if matches!(error, DbError::Busy) {
+        return unavailable_cause("writes_waiting", RETRY_AFTER_MS);
+    }
     unavailable(if error.is_contention() {
         100
     } else {

@@ -8,12 +8,14 @@ mod lease;
 #[cfg(test)]
 mod model;
 pub(crate) mod record;
+mod writes;
 
 use std::time::Duration;
 
 pub(crate) use beat::renamed;
 pub(crate) use driver::{Limits, Owner, Tick, identity, parse_record, record_body};
 pub(crate) use lease::Held;
+pub(crate) use writes::Writes;
 
 /// How often the holder of the lock advances the generation.
 pub(crate) const BEAT: Duration = Duration::from_secs(10);
