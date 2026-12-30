@@ -281,6 +281,18 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_another_owner_or_database_sends_nothing() {
+        let mut taken = found(5, id(1));
+        taken.record.owner_id = id(12);
+        let mut elsewhere = found(5, id(1));
+        elsewhere.record.identity.instance = "elsewhere".to_owned();
+        for record in [taken, elsewhere] {
+            let ask = judged(id(3), record.clone(), row(5, id(1))).1;
+            assert_eq!(ask, Ask::Done(Outcome::NotOwner), "{record:?}");
+        }
+    }
+
+    #[test]
     fn a_row_from_another_database_sends_nothing() {
         let copy = Row {
             database_oid: 16385,

@@ -400,16 +400,21 @@ async fn a_rollback_that_agrees_with_the_ledger_moves_the_mark_down() {
     .await
     .unwrap();
     add_operations(&sql, repo_id, 3, 2, "none").await;
-    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 2);
-    let mark: i64 = sql
-        .query_one(
+    let mark = async || {
+        sql.query_one(
             "SELECT log_sequence FROM ledger_heads WHERE repo_id = $1",
             &[&repo_id],
         )
         .await
         .unwrap()
-        .get(0);
-    assert_eq!(mark, 2);
+        .get::<_, i64>(0)
+    };
+    // A replica without a lease shows what the keys hold, and moves no mark.
+    let other = store.replica().await;
+    assert_eq!(get(&other, "a").await.unwrap().head_sequence, 2);
+    assert_eq!(mark().await, 3);
+    assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 2);
+    assert_eq!(mark().await, 2);
     // A sequence 3 of another history is caught when it is shown.
     add_operations(&sql, repo_id, 3, 3, "two").await;
     let status = get(&replica, "a").await.unwrap_err();

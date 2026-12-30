@@ -160,7 +160,9 @@ mod tests {
     fn a_lease_runs_from_when_its_get_was_sent() {
         // However late the answer came, the lease is of the GET sent at 100.
         let lease = heard(record(5), 100);
-        assert!(lease.held(&identity(), at(129)).is_some());
+        let held = lease.held(&identity(), at(129)).expect("a lease");
+        assert!(lease.still(&held, &identity(), at(129)));
+        assert!(!lease.still(&held, &identity(), at(130)));
         assert_eq!(lease.left(&identity(), at(129)), at(1));
         assert!(lease.held(&identity(), at(130)).is_none());
         assert_eq!(lease.left(&identity(), at(130)), Duration::ZERO);

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_store::Store;
+use reef_store::bucket::Condition;
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
@@ -351,6 +352,24 @@ async fn a_write_is_given_up_once_the_record_has_advanced_twice() {
     }
 }
 
+/// Has `admin`'s server wait for a standby it does not have.
+async fn lose_the_standby(admin: &tokio_postgres::Client) {
+    for statement in [
+        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(statement).await.unwrap();
+    }
+    until("the setting is read", async || {
+        let set = admin
+            .query_one("SHOW synchronous_standby_names", &[])
+            .await
+            .unwrap();
+        set.get::<_, &str>(0) == "absent"
+    })
+    .await;
+}
+
 /// Postgres goes on waiting for a standby that has gone after its client has
 /// left. The store keeps such a connection, for at most half the pool, so that
 /// callers that give up and retry do not fill the server, and reads go on.
@@ -372,6 +391,15 @@ async fn commits_waiting_for_a_lost_standby_do_not_fill_the_server() {
     store.leave_database();
     store.config.database.max_connections = 4;
     store.init().await;
+    // The store's sessions wait for the standby whatever the role says.
+    session(&server.superuser(OLD, "postgres"))
+        .await
+        .batch_execute(&format!(
+            "ALTER ROLE {} SET synchronous_commit = local",
+            store.name()
+        ))
+        .await
+        .unwrap();
     let faults = store.faults();
     // Its own loops, which run many times as often as production's.
     let owner = Store::open_with(
@@ -397,20 +425,12 @@ async fn commits_waiting_for_a_lost_standby_do_not_fill_the_server() {
     }
     create("unkeyed").await.unwrap_err();
     let admin = session(&server.superuser(OLD, store.name())).await;
-    for statement in [
-        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
-        "SELECT pg_reload_conf()",
-    ] {
-        admin.batch_execute(statement).await.unwrap();
-    }
-    until("the setting is read", async || {
-        let set = admin
-            .query_one("SHOW synchronous_standby_names", &[])
-            .await
-            .unwrap();
-        set.get::<_, &str>(0) == "absent"
-    })
-    .await;
+    lose_the_standby(&admin).await;
+
+    // No beat's commit is acknowledged either, so the record stays.
+    let generation = async || store.record().await["generation"].clone();
+    sleep(Duration::from_secs(1)).await;
+    let recorded = generation().await;
 
     // Callers that give up soon, and ask again, over many beat intervals.
     let waiting = async || {
@@ -442,6 +462,7 @@ async fn commits_waiting_for_a_lost_standby_do_not_fill_the_server() {
         );
     }
     assert!(waiting().await > 0, "no write waits");
+    assert_eq!(generation().await, recorded);
 
     timeout(Duration::from_secs(5), get("keyed"))
         .await
@@ -851,12 +872,13 @@ async fn the_database_is_reached_over_tls_and_only_by_its_certificate() {
 
 /// `call`, on a replica whose database stops answering at the statement that
 /// holds `sent`. A server that does not answer enforces none of its own
-/// timeouts. With `lease` the replica may write, so it reads to key.
+/// timeouts. With `lease` the replica may write, so it reads to key. Its other
+/// connections are closed too, so the same call is then answered.
 async fn unanswered<T: std::fmt::Debug>(
     store: &TestStore,
     lease: bool,
     sent: &'static [u8],
-    call: impl AsyncFnOnce(&Store) -> Result<T, tonic::Status>,
+    call: impl AsyncFn(&Store) -> Result<T, tonic::Status>,
 ) {
     let peer = store.proxy(None).await;
     let replica = Store::open_with(
@@ -870,6 +892,9 @@ async fn unanswered<T: std::fmt::Debug>(
     if lease {
         assert!(replica.hooks().poll().await);
     }
+    // Two at once, so that a second connection waits in the pool.
+    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    one.and(other).unwrap();
     peer.deafen_from(sent);
     let asked = Instant::now();
     let answered = timeout(Duration::from_secs(9), call(&replica)).await;
@@ -879,6 +904,11 @@ async fn unanswered<T: std::fmt::Debug>(
         asked.elapsed() >= Duration::from_secs(6),
         "{} was answered",
         String::from_utf8_lossy(sent)
+    );
+    drop(
+        timeout(Duration::from_secs(5), call(&replica))
+            .await
+            .expect("a new connection answers"),
     );
 }
 
@@ -944,4 +974,101 @@ async fn a_read_the_database_never_answers_is_given_up() {
             replica.store_info().await
         }),
     );
+}
+
+/// What is keyed was read by the transaction whose commit is then waited for:
+/// read after it, a position would be keyed that no standby has to have.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_positions_to_key_are_read_before_the_commit() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let owner = store.owner().await;
+    owner
+        .create_repository(&caller(), create_request("behind"))
+        .await
+        .unwrap();
+    let sql = store.sql().await;
+    let id = sql
+        .query_one("SELECT repo_id FROM repositories", &[])
+        .await
+        .unwrap();
+    add_operations(&sql, id.get(0), 2, 2, "unkeyed").await;
+    let peer = store.proxy(None).await;
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        BY_HAND,
+    )
+    .await
+    .unwrap();
+    assert!(replica.hooks().poll().await);
+    // The server runs the read, and the replica never sends what follows it.
+    peer.deafen_from(b"sequence <= $3 ORDER BY 1");
+
+    let get = replica.get_repository(v1::GetRepositoryRequest {
+        repository: "behind".to_owned(),
+    });
+    let mut state = String::new();
+    let ((), answered) = tokio::join!(
+        until("the positions are read", async || {
+            let found = sql
+                .query_opt(
+                    "SELECT state FROM pg_stat_activity
+                     WHERE query LIKE '%sequence <= $3 ORDER BY 1' AND state <> 'active'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            state = found.map(|row| row.get(0)).unwrap_or_default();
+            !state.is_empty()
+        }),
+        timeout(Duration::from_secs(9), get)
+    );
+    assert_eq!(state, "idle in transaction");
+    answered.expect("the read is given up").unwrap_err();
+}
+
+/// A row behind the record says that the server has been left, and every
+/// pooled connection was made over the same path to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_behind_the_record_closes_the_idle_connections() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.owner().await;
+    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    one.and(other).unwrap();
+    let sql = store.sql().await;
+    // Not the lock holder's session.
+    let pooled = async || {
+        sql.query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND application_name = 'reef-store'
+               AND pid NOT IN (SELECT pid FROM pg_locks
+                               WHERE locktype = 'advisory' AND classid = 1380271430
+                                 AND objid = 3 AND granted)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    assert!(pooled().await >= 2);
+
+    let mut record = store.record().await;
+    let generation = record["generation"].as_u64().unwrap();
+    record["generation"] = (generation + 10).into();
+    let body = serde_json::to_vec(&record).unwrap().into();
+    store
+        .client()
+        .put(&store.key("meta/owner"), body, Condition::None)
+        .await
+        .unwrap();
+    assert!(replica.hooks().poll().await);
+
+    until("they are closed", async || pooled().await == 0).await;
 }

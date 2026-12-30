@@ -13,19 +13,22 @@ mod support;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use hyper::body::Bytes;
 use prometheus_client::registry::Registry;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::fs::FsBucket;
 use reef_store::bucket::{
-    Bucket, BucketError, BucketMetrics, Client, Condition, Key, List, ListPage, Owned, ProbeError,
-    Put, S3Bucket,
+    Attempts, Bucket, BucketError, BucketMetrics, Client, Condition, Key, List, ListPage, Owned,
+    ProbeError, Put, S3Bucket, Slot,
 };
 use ring::rand::SecureRandom as _;
 use support::TestServices;
 use tokio::sync::Barrier;
+use tokio::time::sleep;
 
 fn client(bucket: Arc<dyn Bucket>) -> Client {
     Client::new(bucket, BucketMetrics::register(&mut Registry::default()))
@@ -274,6 +277,60 @@ async fn conditional_writes_against_the_service() {
         .unwrap();
     assert!(matches!(owned, Owned::Landed { .. }), "{owned:?}");
     client.delete(&key).await.unwrap();
+}
+
+/// A replica's lease can end while a PUT waits to be sent, whether for its
+/// retry or for one of the slots that are in flight.
+#[tokio::test]
+async fn a_put_is_allowed_only_at_the_moment_each_attempt_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(FaultBucket::new(Arc::new(FsBucket::new(dir.path()))));
+    let client = client(faults.clone());
+    let key = |name: &str| Key::new(name).unwrap();
+    let put = async |name: &str, slot: Slot, may_write: &(dyn Fn() -> bool + Send + Sync)| {
+        client
+            .put_own_with(
+                &key(name),
+                body(name),
+                Condition::IfNoneMatch,
+                |_| false,
+                Attempts {
+                    may_write,
+                    slot,
+                    ..Attempts::default()
+                },
+            )
+            .await
+    };
+
+    // The first attempt fails, and the lease has ended before the second.
+    faults.fail(KeyMatch::Any, FailPoint::Put);
+    let asked = AtomicUsize::new(0);
+    let once = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+    let retried = put("retried", Slot::Shared, &once).await;
+    assert!(matches!(retried, Err(BucketError::Withheld)), "{retried:?}");
+
+    // Both of the fence's slots are taken, and the lease ends while the third
+    // PUT waits for one.
+    for _ in 0..2 {
+        faults.fail(KeyMatch::Any, FailPoint::Stall(Duration::from_millis(500)));
+    }
+    let allowed = AtomicBool::new(true);
+    let may_write = || allowed.load(Ordering::SeqCst);
+    let always = || true;
+    let (first, second, queued, ()) = tokio::join!(
+        put("first", Slot::Fence, &always),
+        put("second", Slot::Fence, &always),
+        put("queued", Slot::Fence, &may_write),
+        async {
+            sleep(Duration::from_millis(100)).await;
+            allowed.store(false, Ordering::SeqCst);
+        }
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(matches!(queued, Err(BucketError::Withheld)), "{queued:?}");
+    assert_eq!(client.head(&key("queued")).await.unwrap(), None);
 }
 
 #[tokio::test]
