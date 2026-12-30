@@ -29,13 +29,30 @@ impl Drop for Servers {
     }
 }
 
-/// `$PG_BIN`, or else what `pg_config` names.
+/// `$PG_BIN`, or else what `pg_config` names, or else the newest server Debian
+/// has: its `pg_config` may be a client library's, of a version with no server.
 fn bin() -> Option<PathBuf> {
-    let named = std::env::var_os("PG_BIN").map(PathBuf::from).or_else(|| {
-        let found = Command::new("pg_config").arg("--bindir").output().ok()?;
-        Some(PathBuf::from(String::from_utf8(found.stdout).ok()?.trim()))
-    })?;
-    named.join("initdb").is_file().then_some(named)
+    let has_server = |dir: &PathBuf| dir.join("initdb").is_file();
+    if let Some(named) = std::env::var_os("PG_BIN") {
+        return Some(PathBuf::from(named)).filter(has_server);
+    }
+    let configured = Command::new("pg_config")
+        .arg("--bindir")
+        .output()
+        .ok()
+        .and_then(|found| String::from_utf8(found.stdout).ok())
+        .map(|path| PathBuf::from(path.trim()));
+    configured.filter(has_server).or_else(|| {
+        std::fs::read_dir("/usr/lib/postgresql")
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let version: u32 = entry.file_name().to_str()?.parse().ok()?;
+                Some((version, entry.path().join("bin"))).filter(|(_, bin)| has_server(bin))
+            })
+            .max()
+            .map(|(_, bin)| bin)
+    })
 }
 
 impl Servers {
