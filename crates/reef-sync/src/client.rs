@@ -460,7 +460,7 @@ impl Repository {
         &self.store.connection
     }
 
-    fn limits(&self) -> Limits {
+    pub(crate) fn limits(&self) -> Limits {
         self.store.info.limits
     }
 
