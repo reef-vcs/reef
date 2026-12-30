@@ -9,7 +9,9 @@
 //! 2. Check everything before writing anything: an existing database is
 //!    replaced only with `--force`, and so is a repository whose live op
 //!    heads are not all in the backup's `heads.json` (the live repository is
-//!    newer than the backup; restoring it goes back in time).
+//!    newer than the backup; restoring it goes back in time). A link in the
+//!    backup that leads out of it, and a live `.git` that a link keeps the
+//!    copy from writing into, are refused (#761).
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
@@ -52,7 +54,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
     Existing, HEADS_FILE, MANIFEST_VERSION, Manifest, ManifestError, RepoManifest, SQLITE_FILE,
-    copy_tree, copy_tree_with, read_op_heads, repo_dir,
+    check_copy, copy_tree, copy_tree_with, read_op_heads, repo_dir,
 };
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
 use crate::daemon::PrivateDirError;
@@ -176,6 +178,23 @@ pub enum RestoreError {
     /// `--root` with several repositories and no `--repo`.
     #[error("--root needs --repo: the backup has {0} repositories")]
     RootNeedsRepo(usize),
+    /// The backup holds a link out of itself where it should hold data.
+    #[error("{} is a link to {}: the backup does not hold what is there", link.display(), to.display())]
+    BackupLink {
+        /// The link, in the backup.
+        link: PathBuf,
+        /// What it says it leads to.
+        to: PathBuf,
+    },
+    /// A repository's live `.git` cannot be written into.
+    #[error("cannot restore into {}", path.display())]
+    LiveGit {
+        /// The `.git`.
+        path: PathBuf,
+        /// What is in the way.
+        #[source]
+        source: io::Error,
+    },
     /// A database exists and `--force` was not given.
     #[error("{} exists; restoring replaces it", .0.display())]
     DbExists(PathBuf),
@@ -237,6 +256,7 @@ impl Classify for RestoreError {
         match self {
             Self::Manifest(error) => error.kind(),
             Self::Incomplete(_)
+            | Self::BackupLink { .. }
             | Self::UnsupportedVersion { .. }
             | Self::RootNeedsRepo(_)
             | Self::BadManifest { .. }
@@ -244,7 +264,9 @@ impl Classify for RestoreError {
             Self::NoSuchRepo(_) => ErrorKind::NotFound,
             Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::DbExists(_) => ErrorKind::AlreadyExists,
-            Self::SchemaTooNew { .. } | Self::NewerLive { .. } => ErrorKind::Conflict,
+            Self::SchemaTooNew { .. } | Self::NewerLive { .. } | Self::LiveGit { .. } => {
+                ErrorKind::Conflict
+            }
             Self::Lock(error) => error.kind(),
             Self::Config(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
@@ -273,6 +295,12 @@ impl Advise for RestoreError {
             )),
             Self::Incomplete(_) => Some(Advice::hint(
                 "The backup did not finish; take a new one with `reef backup`.",
+            )),
+            Self::BackupLink { .. } => Some(Advice::hint(
+                "Nothing was changed. Replace the link in the backup with a copy of what it should hold, or replace the one in the repository and take a new backup. reef 0.5.1 and earlier wrote such links and could delete files behind them: recover those from a clone, a remote, or a system backup.",
+            )),
+            Self::LiveGit { .. } => Some(Advice::hint(
+                "Nothing was changed. Put a real directory where the link is, or restore into a new directory with --root (and --repo).",
             )),
             Self::SchemaTooNew { .. } | Self::UnsupportedVersion { .. } => Some(Advice::hint(
                 "A newer reef took this backup; restore it with that version.",
@@ -339,6 +367,9 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
 
     // 2.
     let targets = targets(src, &manifest, opts)?;
+    for target in &targets {
+        check_links(src, target)?;
+    }
     if paths.db.exists() && !opts.force {
         return Err(RestoreError::DbExists(paths.db.clone()));
     }
@@ -550,6 +581,33 @@ fn targets<'a>(
     Ok(targets)
 }
 
+/// Step 2's links (#761): every link in the repository's backup stays in it,
+/// and the copy can write all of its `.git` into the live one.
+fn check_links(src: &Path, target: &Target<'_>) -> Result<(), RestoreError> {
+    let held = repo_dir(src, target.id);
+    let real = fs::canonicalize(&held).map_err(io_at(&held))?;
+    for entry in walkdir::WalkDir::new(&held).min_depth(1) {
+        let entry = entry.map_err(|error| RestoreError::Io {
+            path: held.clone(),
+            source: error.into(),
+        })?;
+        if !entry.path_is_symlink() {
+            continue;
+        }
+        let link = entry.into_path();
+        if !fs::canonicalize(&link).is_ok_and(|to| to.starts_with(&real)) {
+            let to = fs::read_link(&link).map_err(io_at(&link))?;
+            return Err(RestoreError::BackupLink { link, to });
+        }
+    }
+    if target.entry.colocated {
+        let git = target.root.join(".git");
+        restore_git(&held.join("git"), &git, check_copy)
+            .map_err(|source| RestoreError::LiveGit { path: git, source })?;
+    }
+    Ok(())
+}
+
 /// `heads.json` in a repository's backup directory.
 fn backup_heads(dir: &Path) -> Result<Vec<OperationIdHex>, RestoreError> {
     let path = dir.join(HEADS_FILE);
@@ -690,37 +748,39 @@ fn swap_repo(
         swap(artifacts, &target.artifacts)?;
     }
     if target.entry.colocated {
-        restore_git(
-            &repo_dir(src, target.id).join("git"),
-            &target.root.join(".git"),
-        )?;
+        let git = target.root.join(".git");
+        restore_git(&repo_dir(src, target.id).join("git"), &git, copy_tree_with)
+            .map_err(io_at(&git))?;
     }
     tracing::debug!(repo = %target.id, path = %target.jj.display(), "repository restored");
     Ok(kept)
 }
+
+/// [`copy_tree_with`], or [`check_copy`].
+type CopyFn = fn(&Path, &Path, &[&str], Existing) -> io::Result<(u64, u64)>;
 
 /// A colocated repository's `.git` from the copy `from`: created whole if
 /// missing (without git's index, which jj's next colocated command writes);
 /// otherwise the copy's objects added (existing ones kept, none removed)
 /// and everything else of the copy (loose refs, `packed-refs`, `HEAD`,
 /// `config`) written over. Loose refs the copy lacks are left alone; a ref
-/// only in the live `packed-refs` is replaced with the copy's file.
-fn restore_git(from: &Path, to: &Path) -> Result<(), RestoreError> {
+/// only in the live `packed-refs` is replaced with the copy's file. With
+/// [`check_copy`] as `copy`, nothing is written.
+fn restore_git(from: &Path, to: &Path, copy: CopyFn) -> io::Result<()> {
     if !from.is_dir() {
         return Ok(());
     }
     if !to.exists() {
-        copy_tree(from, to, &[]).map_err(io_at(to))?;
+        copy(from, to, &[], Existing::Replace)?;
         return Ok(());
     }
-    copy_tree_with(
+    copy(
         &from.join("objects"),
         &to.join("objects"),
         &[],
         Existing::Keep,
-    )
-    .map_err(io_at(to))?;
-    copy_tree(from, to, &["objects"]).map_err(io_at(to))?;
+    )?;
+    copy(from, to, &["objects"], Existing::Replace)?;
     Ok(())
 }
 
