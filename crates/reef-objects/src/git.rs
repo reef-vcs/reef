@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::{File, Metadata};
 use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use reef_error::{Classify, ErrorKind};
@@ -227,10 +229,29 @@ pub fn blob_id(kind: GitHash, mut content: impl std::io::Read) -> std::io::Resul
     blob_of_bytes(kind, &bytes).map_err(std::io::Error::other)
 }
 
-/// The id of the blob in the file at `path`, read once.
+/// Opens the file at `path` to read it, for a caller that saw a regular file there: no
+/// symlink at `path` is followed, and a FIFO swapped in since does not block the open.
+/// `None` when what was opened is not a regular file. The metadata is the open file's, so
+/// it and the bytes read are one inode's.
+pub fn open_regular_file(path: &Path) -> std::io::Result<Option<(File, Metadata)>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok(meta.is_file().then_some((file, meta)))
+}
+
+/// The id of the blob in the regular file at `path`, read once. A symlink or anything else
+/// there is an error ([`open_regular_file`]).
 pub fn file_blob_id(kind: GitHash, path: &Path) -> std::io::Result<Result<ObjectId, TreeError>> {
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
+    let Some((mut file, meta)) = open_regular_file(path)? else {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    };
+    let size = meta.len();
     let mut hasher = BlobHasher::new(kind, size);
     let mut buffer = vec![0u8; 1 << 16];
     let mut read = 0u64;
@@ -598,6 +619,36 @@ mod tests {
 
     fn hello() -> ObjectId {
         parse_hex(HELLO_BLOB).expect("hello blob id")
+    }
+
+    /// [`file_blob_id`] on its own thread, so that an open that blocks fails the test
+    /// instead of hanging it.
+    fn hashed_within_ten_seconds(path: std::path::PathBuf) -> std::io::Result<ObjectId> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(file_blob_id(GitHash::Sha1, &path)));
+        receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the open blocked on a FIFO with no writer")
+            .map(|id| id.expect("no collision"))
+    }
+
+    // `disk_tree_id` hashes only what the directory read called a regular file, so only
+    // the open itself can be handed something swapped in since.
+    #[test]
+    fn file_blob_id_refuses_a_fifo_without_blocking() {
+        let work = tempfile::tempdir().expect("a directory");
+        let fifo = work.path().join("file.txt");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("a FIFO");
+        hashed_within_ten_seconds(fifo).expect_err("a FIFO was hashed");
+    }
+
+    #[test]
+    fn file_blob_id_does_not_follow_a_symlink() {
+        let work = tempfile::tempdir().expect("a directory");
+        std::fs::write(work.path().join("elsewhere"), b"hello\n").expect("the target");
+        let link = work.path().join("file.txt");
+        std::os::unix::fs::symlink("elsewhere", &link).expect("a link");
+        hashed_within_ten_seconds(link).expect_err("the link was followed");
     }
 
     #[test]

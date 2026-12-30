@@ -1050,24 +1050,14 @@ fn lay_out_reef(
 }
 
 /// Opens a file the directory read called regular, refusing it if it no
-/// longer is one; `O_NONBLOCK` keeps a FIFO swapped in since then from
-/// blocking the open. The metadata is the open file's, so the mode and the
-/// bytes read are one inode's.
+/// longer is one ([`git::open_regular_file`]).
 fn open_listed_file(
     on_disk: &Path,
     path: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata), MaterializeError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(on_disk)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(MaterializeError::Disk(format!(
-            "{path}: the disk entry is not a regular file"
-        )));
-    }
-    Ok((file, meta))
+    git::open_regular_file(on_disk)?.ok_or_else(|| {
+        MaterializeError::Disk(format!("{path}: the disk entry is not a regular file"))
+    })
 }
 
 /// Checks the laid-out Reef tree on disk the way git's `disk_tree_id`
@@ -1253,6 +1243,9 @@ mod tests {
     struct Fake {
         entries: Vec<v1::FileEntry>,
         api_revision: u32,
+        /// Pages of one entry, each starting at the cursor's own entry and
+        /// not after it.
+        repeats_cursor: bool,
     }
 
     const COMMIT: &str = "c0";
@@ -1266,11 +1259,20 @@ mod tests {
     impl FileService for Fake {
         async fn list_files(
             &self,
-            _: Request<v1::ListFilesRequest>,
+            request: Request<v1::ListFilesRequest>,
         ) -> Result<Response<v1::ListFilesResponse>, Status> {
+            let mut entries = self.entries.clone();
+            let mut next_page_token = String::new();
+            if self.repeats_cursor {
+                let cursor = request.into_inner().page_token;
+                entries.retain(|entry| entry.path >= cursor);
+                entries.truncate(1);
+                next_page_token = entries[0].path.clone();
+            }
             Ok(Response::new(v1::ListFilesResponse {
                 commit_id: COMMIT.to_owned(),
-                entries: self.entries.clone(),
+                entries,
+                next_page_token,
                 ..v1::ListFilesResponse::default()
             }))
         }
@@ -1439,6 +1441,7 @@ mod tests {
             let fake = Fake {
                 entries: vec![file_listed(bad, "")],
                 api_revision: reef_api::API_REVISION,
+                repeats_cursor: false,
             };
             let (result, into, cache) = materialize_listed(work.path(), fake, tree_id).await;
             let error = result.unwrap_err();
@@ -1454,10 +1457,84 @@ mod tests {
         let fake = Fake {
             entries: vec![file_listed("d/f", "")],
             api_revision: reef_api::API_REVISION,
+            repeats_cursor: false,
         };
         let (result, into, _) = materialize_listed(work.path(), fake, nested("", "")).await;
         result.unwrap();
         assert_eq!(std::fs::read(into.join("d/f")).unwrap(), CONTENT);
+    }
+
+    // The message is asserted: any of these accepted by the tree encoder
+    // would still be a `Listing` error, for its hash.
+    #[tokio::test]
+    async fn a_listing_that_repeats_or_contradicts_itself_is_refused() {
+        let link = |path: &str| v1::FileEntry {
+            r#type: EntryType::Symlink.into(),
+            file_id: reef_symlink_id(CONTENT).hex(),
+            ..file_listed(path, "")
+        };
+        let duplicate = "d: duplicate entry path";
+        let clash = "a path component is both a file and a directory";
+        for (case, entries, why) in [
+            (
+                "a directory twice",
+                vec![dir_listed("d", ""), dir_listed("d", "")],
+                duplicate,
+            ),
+            (
+                "a directory, then a file",
+                vec![dir_listed("d", ""), file_listed("d", "")],
+                duplicate,
+            ),
+            (
+                "a file, then a directory",
+                vec![file_listed("d", ""), dir_listed("d", "")],
+                clash,
+            ),
+            (
+                "a directory under a file",
+                vec![file_listed("d", ""), dir_listed("d/e", "")],
+                clash,
+            ),
+            (
+                "a directory under a symlink",
+                vec![link("d"), dir_listed("d/e", "")],
+                clash,
+            ),
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            let fake = Fake {
+                entries,
+                api_revision: reef_api::API_REVISION,
+                repeats_cursor: false,
+            };
+            let (result, into, _) = materialize_listed(work.path(), fake, "0".repeat(64)).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, MaterializeError::Listing(text) if text.contains(why)),
+                "{case}: {error}"
+            );
+            assert!(!into.exists(), "{case}: the job directory was written");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_page_that_makes_no_progress_is_an_error() {
+        let fake = Fake {
+            entries: vec![file_listed("a", ""), file_listed("b", "")],
+            api_revision: reef_api::API_REVISION,
+            repeats_cursor: true,
+        };
+        let work = tempfile::tempdir().unwrap();
+        let (result, into, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            materialize_listed(work.path(), fake, "0".repeat(64)),
+        )
+        .await
+        .expect("the listing never ended");
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("no progress"), "{error}");
+        assert!(!into.exists(), "the job directory was written");
     }
 
     // The tree holds `040000` on `d` and `100664` on `d/f`. The listing that
@@ -1468,6 +1545,7 @@ mod tests {
         let listed = |dir_mode: &str, file_mode: &str| Fake {
             entries: vec![dir_listed("d", dir_mode), file_listed("d/f", file_mode)],
             api_revision: reef_api::API_REVISION,
+            repeats_cursor: false,
         };
         let tree_id = nested("040000", "100664");
         let work = tempfile::tempdir().unwrap();
@@ -1524,6 +1602,7 @@ mod tests {
         let older = Fake {
             entries: vec![file_listed("d/f", "")],
             api_revision: GIT_MODE_REVISION - 1,
+            repeats_cursor: false,
         };
         let work = tempfile::tempdir().unwrap();
         let (result, into, _) =

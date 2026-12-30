@@ -21,7 +21,7 @@ bench = false
 [features]
 default = []
 # Git object id recomputation (`reef_objects::git`): collision-detecting SHA-1 and SHA-256.
-git = ["dep:sha1dc", "dep:sha2"]
+git = ["dep:libc", "dep:sha1dc", "dep:sha2"]
 
 # The executor and the store read and write objects without jj-lib, tokio, gRPC, protobuf or
 # SQLite; `reef-testing`'s crate_graph test keeps it that way (ADR 0128 decision 1).
@@ -29,6 +29,7 @@ git = ["dep:sha1dc", "dep:sha2"]
 blake3.workspace = true
 reef-error.workspace = true
 thiserror.workspace = true
+libc = { workspace = true, optional = true }  # O_NOFOLLOW and O_NONBLOCK
 sha1dc = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
@@ -38,6 +39,7 @@ sha2 = { workspace = true, optional = true }
 reef-objects = { path = ".", features = ["git"] }
 rand.workspace = true
 rand_chacha.workspace = true
+nix.workspace = true             # FIFOs for the git tests
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
