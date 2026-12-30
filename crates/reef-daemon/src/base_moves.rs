@@ -5,18 +5,20 @@
 //! The record is written off the repository thread by
 //! [`crate::workspace::base_moves`]; this module answers the messages.
 //! `workspaces_above` costs one `index().is_ancestor` lookup per other
-//! active workspace of the repository, and never a revset over the graph.
+//! active workspace of the repository, and a change lookup for one jj
+//! forgot, and never a revset over the graph.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use reef_api::v1;
-use reef_lib::jj::{CommitIdHex, ReadonlyRepo, revset, view_wc_commit};
+use reef_lib::jj::{ChangeIdHex, CommitIdHex, ReadonlyRepo, history, revset, view_wc_commit};
 
 use crate::daemon::AppState;
 use crate::db::BaseMoveRow;
 use crate::model::{WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::read::ReadError;
+use crate::repo::RepoHandle;
 use crate::service::convert::timestamp;
 use crate::workspace::MovedWorkspace;
 
@@ -100,35 +102,25 @@ async fn above(
         return Ok((Vec::new(), 0));
     }
     let handle = state.manager.handle(repo)?;
-    let head = match loaded {
-        Some(head) => head,
-        None => state.reads.current(&handle).await?,
+    let others = Arc::new(others);
+    let found = if let Some(head) = loaded {
+        built_on(state, &handle, head, record, &others).await?.ok()
+    } else {
+        None
     };
-    let record = record.clone();
-    let (stop, _guard) = state.reads.stop();
-    let found = state
-        .reads
-        .run(&handle, move || async move {
-            let mut descendants = Vec::new();
-            let Some(this) = working_copy(&head, &record).await? else {
-                return Ok(descendants);
-            };
-            for row in others {
-                if stop.requested() {
-                    return Err(ReadError::Cancelled.into());
-                }
-                let Some(commit) = working_copy(&head, &row).await? else {
-                    continue;
-                };
-                if revset::is_ancestor(&head, &this, &commit).await? {
-                    descendants.push(row);
-                }
-            }
-            Ok::<_, Box<dyn Error + Send + Sync>>(descendants)
-        })
-        .await??;
-    let count = u32::try_from(found.len()).unwrap_or(u32::MAX);
-    let mut rows = found;
+    // A status's view may be older than a row it cannot place, as after a
+    // forgotten workspace's next snapshot: the current one is asked then.
+    let mut rows = if let Some(rows) = found {
+        rows
+    } else {
+        let head = state.reads.current(&handle).await?;
+        built_on(state, &handle, head, record, &others)
+            .await?
+            .map_err(|unplaced| {
+                format!("the view knows neither the commit nor the change of workspace {unplaced}")
+            })?
+    };
+    let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
     // Newest created first, ties by id descending, as the lists order.
     rows.sort_by_key(|row| std::cmp::Reverse((row.created_at.0, row.id.as_hex())));
     rows.truncate(ABOVE_LIMIT);
@@ -143,22 +135,72 @@ async fn above(
     Ok((above, count))
 }
 
-/// `row`'s working-copy commit: the view's, not the row's (#738). A row
-/// names the commit from before a rebase until its workspace follows, and
-/// may be newer than `head`. A workspace the view has no working copy for
-/// (`jj workspace forget`) has only its row's; `None` when `head` does not
-/// know that commit either.
-async fn working_copy(
+/// The rows of `others` built on `record`'s change as `head` shows them, or
+/// the first workspace `head` cannot place.
+async fn built_on(
+    state: &Arc<AppState>,
+    handle: &RepoHandle,
+    head: Arc<ReadonlyRepo>,
+    record: &WorkspaceRecord,
+    others: &Arc<Vec<WorkspaceRecord>>,
+) -> Result<Result<Vec<WorkspaceRecord>, WorkspaceId>, Box<dyn Error + Send + Sync>> {
+    let (record, others) = (record.clone(), Arc::clone(others));
+    let (stop, _guard) = state.reads.stop();
+    state
+        .reads
+        .run(handle, move || async move {
+            let mut descendants = Vec::new();
+            let this = commits_of(&head, &record).await?;
+            if this.is_empty() {
+                return Ok(Err(record.id));
+            }
+            for row in others.iter() {
+                if stop.requested() {
+                    return Err(ReadError::Cancelled.into());
+                }
+                let commits = commits_of(&head, row).await?;
+                if commits.is_empty() {
+                    return Ok(Err(row.id));
+                }
+                'this: for below in &this {
+                    for commit in &commits {
+                        if revset::is_ancestor(&head, below, commit).await? {
+                            descendants.push(row.clone());
+                            break 'this;
+                        }
+                    }
+                }
+            }
+            Ok(Ok(descendants))
+        })
+        .await?
+}
+
+/// The commits `row`'s workspace is on in `head`; empty when `head` cannot
+/// tell. The view's working-copy commit comes first, not the row's (#738): a
+/// row names the commit from before a rebase until its workspace follows,
+/// and may be newer than `head`. A workspace the view has no working copy
+/// for (`jj workspace forget`) never follows, so its change's visible
+/// commits are asked next (#771), and its row's commit last.
+async fn commits_of(
     head: &ReadonlyRepo,
     row: &WorkspaceRecord,
-) -> Result<Option<CommitIdHex>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<CommitIdHex>, Box<dyn Error + Send + Sync>> {
     if let Some(commit) = view_wc_commit(head, &row.id.jj_workspace_name()) {
-        return Ok(Some(commit));
+        return Ok(vec![commit]);
     }
-    let Ok(commit) = row.commit_id.parse::<CommitIdHex>() else {
-        return Ok(None);
-    };
-    Ok(revset::has_commit(head, &commit).await?.then_some(commit))
+    let recorded = row.commit_id.parse::<CommitIdHex>()?;
+    let change = (row.change_id.parse::<ChangeIdHex>()?, recorded.clone());
+    let visible = history::change_states(head, &[change], None)
+        .await?
+        .into_iter()
+        .flat_map(|state| state.visible)
+        .collect::<Vec<_>>();
+    if !visible.is_empty() {
+        return Ok(visible);
+    }
+    let known = revset::has_commit(head, &recorded).await?;
+    Ok(known.then_some(recorded).into_iter().collect())
 }
 
 /// The workspaces a write moved, as its answer names them.

@@ -487,6 +487,48 @@ async fn a_status_whose_view_is_older_than_the_row_still_names_who_is_above() {
     assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
 }
 
+// #771: a forgotten workspace's next snapshot puts it on a new change. A
+// status that loaded its view before cannot place it, which is no failed read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_whose_view_cannot_place_a_workspace_reads_the_current_one() {
+    let f = fixture().await;
+    let state = f.daemon.handle.state();
+    forget_jj_workspace(&f.repo.root, &f.w2).await;
+    // With every read permit taken, the status loads its view and waits.
+    let mut permits = Vec::new();
+    while let Ok(permit) =
+        tokio::time::timeout(Duration::from_millis(100), state.reads.permit()).await
+    {
+        permits.push(permit.unwrap());
+    }
+    let status = {
+        let (client, repo, workspace) =
+            (f.daemon.client.clone(), f.repo.id.clone(), f.w1.id.clone());
+        tokio::spawn(async move {
+            client
+                .get_status(v1::GetStatusRequest {
+                    repo,
+                    workspace,
+                    skip_snapshot: true,
+                    ..v1::GetStatusRequest::default()
+                })
+                .await
+        })
+    };
+    // Time to get there. A status that had not loaded its view yet would
+    // pass without testing this.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    write(&f.w2, "b.txt", "b again\n");
+    snapshot(&f.daemon, &f.repo, &f.w2).await;
+    drop(permits);
+
+    let row = status.await.unwrap().unwrap().workspace_status.unwrap();
+    let row = row.workspace.unwrap();
+    assert!(!row.workspaces_above_unread, "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
+    assert_eq!(row.workspaces_above[0].workspace_id, f.w2.id);
+}
+
 // #738: a failed read is said, never answered as "nobody is above you", and
 // the rest of the answer stands.
 #[tokio::test(flavor = "multi_thread")]
@@ -519,9 +561,9 @@ async fn forget_jj_workspace(root: &Path, ws: &Workspace) {
 }
 
 // #738: the view has no working copy for a workspace jj forgot, on either
-// side of the comparison. Its row's commit stands for it.
+// side of the comparison.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_jj_forgot_is_compared_by_its_rows_commit() {
+async fn a_workspace_jj_forgot_is_still_named_above() {
     for upper in [true, false] {
         let f = fixture().await;
         forget_jj_workspace(&f.repo.root, if upper { &f.w2 } else { &f.w1 }).await;
@@ -532,26 +574,60 @@ async fn a_workspace_jj_forgot_is_compared_by_its_rows_commit() {
     }
 }
 
-// #738: a commit the view does not know is not above, which is no failed
-// read.
+// #771: the writer's snapshot rebases the forgotten workspace's change, and
+// its row keeps the commit from before for good.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forgotten_workspace_on_an_unknown_commit_is_not_above() {
+async fn a_forgotten_workspace_is_still_named_after_a_write_below_it() {
     let f = fixture().await;
     forget_jj_workspace(&f.repo.root, &f.w2).await;
+    write(&f.w1, "x.txt", "v2\n");
+    snapshot(&f.daemon, &f.repo, &f.w1).await;
+    let row = f.row(&f.w1).await;
+    assert!(!row.workspaces_above_unread, "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
+    assert_eq!(row.workspaces_above[0].workspace_id, f.w2.id);
+    let status = status_of(&f, &f.w1).await.workspace.unwrap();
+    assert_eq!(status.workspaces_above_count, 1, "{status:#?}");
+}
+
+/// Makes `ws`'s row name `change_id` and `commit_id`.
+fn record(f: &Fixture, ws: &Workspace, change_id: &str, commit_id: &str) {
     f.daemon
         .handle
         .state()
         .db
-        .set_workspace_commit(
-            f.w2.id.parse().unwrap(),
-            &f.w2.change_id,
-            &"f".repeat(40),
-            None,
-        )
+        .set_workspace_commit(ws.id.parse().unwrap(), change_id, commit_id, None)
         .unwrap();
-    let row = f.row(&f.w1).await;
-    assert!(!row.workspaces_above_unread, "{row:#?}");
-    assert_eq!(row.workspaces_above_count, 0, "{row:#?}");
+}
+
+// #771: either of a forgotten workspace's change and its row's commit places
+// it. With neither known, whether it is above cannot be told, on either side
+// of the comparison.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_workspace_nothing_places_is_said_to_be_unread() {
+    let (no_change, no_commit) = ("e".repeat(32), "f".repeat(40));
+    for upper in [true, false] {
+        let f = fixture().await;
+        let forgotten = if upper { &f.w2 } else { &f.w1 };
+        let row = f.row(forgotten).await;
+        forget_jj_workspace(&f.repo.root, forgotten).await;
+        for (change, commit, above) in [
+            (&no_change, &row.commit_id, Some(1)),
+            (&row.change_id, &no_commit, Some(1)),
+            (&no_change, &no_commit, None),
+        ] {
+            record(&f, forgotten, change, commit);
+            let answer = f.row(&f.w1).await;
+            assert_eq!(
+                (
+                    answer.workspaces_above_unread,
+                    answer.workspaces_above_count
+                ),
+                (above.is_none(), above.unwrap_or(0)),
+                "upper {upper}, {change} {commit}: {answer:#?}"
+            );
+        }
+    }
 }
 
 // 5
