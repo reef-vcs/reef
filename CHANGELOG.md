@@ -2,6 +2,82 @@
 
 All notable changes to Reef. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) once a release exists.
 
+## [0.6.0] - 2026-12-30
+
+Two urgent fixes, for bugs in 0.5.1 and earlier. **Before you replace the binaries, read [Upgrading from 0.5](#upgrading-from-05)**: the usual first step, `reef backup` with the old daemon, can delete your files.
+
+- **`reef backup` could delete a repository's files.** You are affected if `.git`, `.git/objects` or one of seven places under `.jj/repo` in a registered repository is a symbolic link; step 2 below checks. Every release through 0.5.1 has this bug, and their `reef restore` of a backup taken that way can delete files too (#761).
+- **A failed push or fetch over HTTP or HTTPS could store your credential** in Reef's errors and database. You are affected if one failed on 0.5.0 or 0.5.1 and the remote's credential is in a custom header, is a token used as the user name, or is a cookie the server set (#759).
+
+Also in this release, a `reef-policy.toml` that names the `budget` evidence kind no longer loads, `reef land` takes a request id so that a retry returns the first landing, and there are fixes to the executor, to sign-off approvals from the web UI and to the inbox. The API moves from revision 78 to 82 and the daemon's database from schema 45 to 47, one way only. The store protocol (`reef.store.v1`), the Reef object backend and the `reef-sync` store client are being built, and nobody can use them yet.
+
+### Upgrading from 0.5
+
+This is for 0.5.0 and 0.5.1. From 0.4 or earlier, also follow [Upgrading from 0.4](#upgrading-from-04), but replace its backup step with steps 2, 4 and 6 below: every earlier `reef backup` has the same bug.
+
+The first 0.6.0 daemon to open a 0.5 state directory migrates its database from schema 45 to 47: it adds what this release records (landing request ids, attestation witnesses, each evidence row's digest key and empty store tables) and empties every stored `git_stderr`. A 0.5 daemon then refuses that database, and 0.5's `reef restore` refuses a backup that 0.6.0 took, so the only way back is a copy made before the upgrade.
+
+If a failed push or fetch may have stored your credential (above), revoke that credential now, where it was issued. Give git the new one only at step 9: a 0.5 daemon that pushes or fetches with it can record it the same way.
+
+1. Stop your agents and quit the desktop app. Wait until `reef daemon status` shows `active_workspaces: 0`.
+2. Check for symbolic links. `reef repo list` names every registered repository. In the root of each one, run:
+
+   ```sh
+   find .git .git/objects .jj/repo/op_heads .jj/repo/op_store .jj/repo/store/extra .jj/repo/store/git .jj/repo/store/git/objects .jj/repo/submodule_store .jj/repo/workspace_store -maxdepth 0 -type l 2>/dev/null
+   ```
+
+   It prints only links. If it prints nothing, this repository is safe to back up.
+3. If a destination's `reef-policy.toml` names `budget` as an evidence kind, rename it and land that now (see below).
+4. **Only if step 2 printed nothing in every repository**, back up with the 0.5 daemon still running: `reef backup <dir>`, into a new or empty directory. If it printed anything, do not run `reef backup` until step 10. If you have already replaced the binaries, `reef backup` refuses the 0.5 daemon, and a backup taken after stopping it is no way back: make step 6's copies instead, whatever step 2 printed.
+5. Run `reef daemon status` and note `state_dir`, then run `reef daemon stop`. Run no other `reef` command until step 7 is done, since most of them start a daemon again.
+6. If step 2 printed anything, copy these by hand while the daemon is stopped, with `cp -a`, to a place outside all of them: the state directory, every registered repository, and every directory that a printed link leads to (`ls -ld <path>` shows it). The copy of a repository holds a link as a link, not what is behind it.
+7. Replace every `reef` and `reef-daemon` you have, the desktop app's included: rerun the installer, `brew upgrade reef-vcs/tap/reef`, or `cargo binstall`. `reef restore` does not go through the running daemon, so an old `reef` and `reef-daemon` left on your `PATH` can still delete files. `reef --version` and `reef-daemon --version` say 0.6.0.
+8. Only if a credential may be stored: remove the copies in the database, with the daemon still stopped:
+
+   ```sh
+   sqlite3 "<state_dir>/reef.sqlite3" 'UPDATE destination_pushes SET git_stderr = NULL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);'
+   ```
+
+   The new daemon empties that column too, but the text stays in the database file's freed pages until a `VACUUM`.
+9. Start the daemon with `reef daemon start`, and check that `reef daemon status` says `version: 0.6.0`. Now give git the new credential. A push that is waiting to retry goes at once with `reef landing push`, run in its repository.
+10. Back up with 0.6.0: `reef backup <dir>`, into another new or empty directory.
+11. When you no longer need a way back, delete step 4's backup and step 6's copies. If a credential was stored, they can hold it, and so can the other places listed under Security.
+
+**Going back to 0.5** brings both bugs back. Stop the daemon with `reef daemon stop` and reinstall 0.5. With step 4's backup, run `reef restore <dir> --force && reef daemon start`. With step 6's copies, move each current directory aside, put its copy in its place, then start the daemon. Everything recorded since the upgrade is lost. Never run 0.5's `reef restore` on a backup taken while a repository had one of step 2's links: it can delete files behind the link.
+
+**The `budget` evidence kind.** A `reef-policy.toml` that names it in `[[require]] kinds`, `[targets]`, `[[transfer]] kinds`, `[[signoff]] kinds` or `[[independent_tests]] kinds` no longer loads: `budget` is a person's raise of a spending budget, not a check's evidence or a sign-off (#468, #724). 0.5 accepts such a file, so search for the word yourself (`grep -n budget reef-policy.toml`; the `[budgets]` table is fine). Rename that check's or sign-off's kind, in the policy and in whatever signs its evidence, even if the policy has no `[budgets]` table; a sign-off can also drop `kinds` and take the default, `signoff`. A destination with such a policy is `invalid_policy` and lands nothing, its own fix included (`reef policy check` in 0.6.0 lists each place). If you upgraded first, propose the fix, then move the destination to it with `jj bookmark set main -r <change>` or `git merge --ff-only <commit>` (`main` being the destination). The next `reef land` reads the moved branch.
+
+### Added
+
+- `reef land --request-id <ID>` repeats a landing request safely: for 24 hours, the same id with the same arguments returns the first landing. The Rust client (`reef-client`) sends a new id with each landing request (#699).
+- A policy's CEL reads each evidence object's digest key as `e.digest`, which is `gitTree` in a git repository. A 0.5 daemon reports a policy that reads it as `invalid_policy` (R4.03).
+- API revision 82 adds `LandChangeRequest.request_id`, `Landing.receipt`, `ResetStorePosition` (not implemented yet), `Repository.backend`, `Evidence.tree_digest`, `ProvenanceRecord.commit_digest`, `JobSpec.tree_digest`, `ListFilesRequest.include_directories` and `FileEntry.git_mode`. The executor protocol is now 2; an executor that speaks protocol 1 still runs the jobs of git repositories (R4.01, R4.03).
+- Reef now promises that every import of one git history gives the same change ids, in a repository that jj has not used before and that has no replace refs, for commits whose `change-id` header jj wrote and commits without one ([ADR 0130](docs/adr/0130-change-ids-on-git-import.md)). Elsewhere you can see another change id than a colleague does, while the commit id agrees: a repository that jj older than 0.29 used before Reef keeps the ids that jj recorded, and a commit with a `refs/replace/` ref takes its id from the replacement. A commit that jj wrote without the header has its original change id only in its author's repository (R4.15).
+
+### Changed
+
+- Connecting to a remote daemon now gives up after 30 s on looking up its name, on each of the name's addresses before trying the next, and on the TLS handshake, instead of waiting on the operating system or for ever (#741).
+- The daemon signs a witness for each evidence and provenance row when it adds it, and once, in the background after its first start, for stored rows received since its current authority key was made. Each row is judged at its witness time, which for rows made on one machine is the time it arrived, so no verdict changes. `reef schema evidence` describes the statement, `urn:reef-vcs:witness:v1` (R4.01).
+
+### Security
+
+- **A credential in errors and in the database (0.5.0, 0.5.1).** The daemon turned git's curl trace on for every push and fetch, so a failed one over HTTP or HTTPS put request and response headers in its `git_stderr`. git hides the `Authorization` header and the cookies it sends, but not other headers (such as `PRIVATE-TOKEN: made-up-value` set with `http.extraHeader`), a user name, or a server's `Set-Cookie`. A landing push's text is also in the database, which `reef landing pushes` shows to anything running as your user and to any remote token, `read` scope included. If you are affected, replace the credential and follow [Upgrading from 0.5](#upgrading-from-05) (#759).
+- Copies of such a credential may remain until you delete them: in `reef backup` directories, in the databases `reef restore` set aside (`reef.sqlite3.replaced-*` in the state directory; delete every file that matches, because after a crash the `-wal` file beside one holds copies too), in system backups and disk snapshots of the state directory, in saved command output, and in agent transcripts and CI logs. A restored backup from before the upgrade brings the copies in the database back: run step 8 of the upgrade again.
+- The daemon now removes `GIT_CURL_VERBOSE` and every `GIT_TRACE*` variable from its environment when it starts, and turns `trace2` off for its pushes and fetches, so a `trace2` target in your git configuration no longer records them.
+- The desktop app on Linux moves to zbus 5.19.2 and zvariant 5.15.2, which closes ways for another program on the desktop bus to cut the app off or use up its memory (RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741, #712).
+
+### Fixed
+
+- **Data loss:** in 0.5.1 and earlier releases, `reef backup` deleted files of a repository that had a symbolic link at `.git`, `.git/objects`, `.jj/repo/op_heads`, `.jj/repo/op_store`, `.jj/repo/store/extra`, `.jj/repo/store/git`, `.jj/repo/store/git/objects`, `.jj/repo/submodule_store` or `.jj/repo/workspace_store`. With an absolute link target it still reported the backup complete; with a relative one it failed. Such a backup does not hold the data behind the link, and restoring it with 0.5.1 or earlier can delete files behind the link again. Recover deleted files from another clone, a remote or a system backup, then take a new backup with 0.6.0 (#761).
+- `reef backup` now copies a linked directory at those places as the directory it leads to, and refuses a daemon older than itself, since the daemon does the copying. A link further inside one of them is copied as a link, so the backup does not hold what is behind it (#761).
+- `reef restore` now refuses, before changing anything, a link out of the backup where the repository's data belongs (`.jj/repo`, the stored artifacts, `.git`, and its `objects`, `refs`, `reftable`, `packed-refs`, `HEAD` and `shallow` with all below them), a file or link that would replace a live directory, and a live `.git` or `.jj/repo` it cannot write into. Any other link is restored as a link, unless a live file or directory is in its place, which is kept; the result names both cases (`warnings` in JSON). The `.jj/repo/store/git` of a repository that is not colocated follows the rules of a `.git` (#761).
+- A sign-off approval requested from the web UI or a paired phone no longer records a `reef-agent` the page sends, as `requested_by_agent` or on the key it certifies (#365).
+- Marking an inbox seen no longer makes every other person's open `WatchInbox` stream read its digests again; streams of a caller with no identity still do (#391).
+- When a workspace diverges, the daemon's log says whether it had edits of its own, instead of always saying that another workspace rewrote its change while it had edits (#397).
+- The executor's disk check of a git tree no longer hangs on a file swapped for a FIFO while it runs, or reads through one swapped for a symlink (#725).
+- A file listing whose pages make no progress is now an error. Before, an executor's job followed it for ever, and `reef file list` ended at its 30 s timeout (#765).
+- A Sigstore bundle with a key repeated in one object, or nested more than 32 levels deep, is now refused, since two readers could take different certificates from it. A stored bundle like that now reads as invalid (#747).
+
 ## [0.5.1] - 2026-12-24
 
 A patch release of fixes found after 0.5.0, with the API revision (78) and the database schema (45) unchanged. A workspace's file watch that could not be attached now retries in the background and clears its inbox item on its own, a conflict resolved through MCP's `edit` tool keeps its resolver, `reef revert` no longer reverts a bookmark or tag named like a prefix of another change's id, and `reef history` dates fetched commits by their commit time. `reef here` and `reef ws run` warn about a cargo target directory shared across workspaces, and the web UI shows when a workspace's change moved onto a new parent.

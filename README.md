@@ -8,7 +8,7 @@ Reef keeps git's content-addressed storage and replaces git's working model with
 
 Reef runs on your existing git and [Jujutsu](https://github.com/jj-vcs/jj) repositories. Each agent gets its own copy-on-write workspace, leased to one process and snapshotted after every write, so an agent that dies loses nothing and leaves no worktree behind. Agents read and change history through a typed API, an MCP server, and a CLI whose errors name the next command. A change carries signed evidence of the checks that ran on its exact tree, and a repository's policy decides what lands. The landing service batches proposals, bisects a failing batch to its culprit, and can push landed history to an ordinary git remote. Agents resolve conflicts under tiers the policy sets. A person steers the fleet from a triage inbox in the browser, a desktop app, or a phone, and signs off with a passkey.
 
-> Status: [0.5.1](https://github.com/reef-vcs/reef/releases/tag/v0.5.1) (2026-12-24) is the latest release, with prebuilt binaries for macOS and Linux, a desktop app, and Python and TypeScript SDKs. It completes Phase 3 (evidence, proposals, and landing), and all ten of the phase's exit criteria are met. [docs/dev-phases.md](docs/dev-phases.md#phase-3-evidence-proposals-and-landing) lists the test for each and the real-phone check that the phone criterion still lacks. The CLI is not stable yet. Start with the [quickstart](docs/quickstart.md).
+> Status: [0.6.0](https://github.com/reef-vcs/reef/releases/tag/v0.6.0) (2026-12-30) is the latest release, with prebuilt binaries for macOS and Linux, a desktop app, and Python and TypeScript SDKs. Phase 3 (evidence, proposals, and landing) is complete, and all ten of its exit criteria are met. [docs/dev-phases.md](docs/dev-phases.md#phase-3-evidence-proposals-and-landing) lists the test for each and the real-phone check that the phone criterion still lacks. The CLI is not stable yet. Start with the [quickstart](docs/quickstart.md).
 
 ## Why
 
@@ -109,7 +109,7 @@ Install Reef from https://github.com/reef-vcs/reef, then run `reef init` in this
 
 The agent finds the installer below and runs it. `reef init` then registers the repository, starts Reef's daemon, and writes Reef's instructions for your agents. In a team's repository, `reef init --local` sets Reef up for you alone and edits no file git tracks ([quickstart](docs/quickstart.md#try-reef-in-a-shared-repository)). In the [onboarding benchmark](docs/onboarding-benchmark.md), Claude Code agents that had never seen Reef, given only that link, installed it and finished a task in a workspace in a median of five or six tool calls (measured before 0.1.0).
 
-**Or install it yourself.** 0.5.0's prebuilt binaries are for macOS and Linux on arm64 and x86_64. The Linux binaries are static, so they run in any container.
+**Or install it yourself.** The prebuilt binaries are for macOS and Linux on arm64 and x86_64. The Linux binaries are static, so they run in any container.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/reef-vcs/reef/main/install.sh | sh   # ~/.local/bin, no sudo
@@ -123,7 +123,7 @@ The installer checks the tarball against the release's `SHA256SUMS` and never pr
 
 **From source**, with Rust 1.97.1 or later: `cargo install --locked --git https://github.com/reef-vcs/reef reef-vcs reef-daemon` installs `reef` and `reef-daemon`, the daemon it runs. It builds `main`, which can be ahead of the release. A build from source has no web UI unless you run `just web-build` (Node 24) first.
 
-**Upgrading.** 0.5.0's daemon migrates its database one way. From 0.4, follow [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04) before you replace the binaries. From an older release, also follow the upgrade section of each release in between in the [CHANGELOG](CHANGELOG.md).
+**Upgrading.** A new release's daemon can migrate its database one way. From 0.5 or earlier, follow [Upgrading from 0.5](CHANGELOG.md#upgrading-from-05) before you replace the binaries: the old `reef backup` can delete files. From 0.4, also follow [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04). From an older release, also follow the upgrade section of each release in between in the [CHANGELOG](CHANGELOG.md).
 
 Once installed, in a git or jj repository, `reef ws run -- <your agent command>` runs an agent in a fresh workspace. `reef` alone prints the [agent guide](docs/agent-guide.md), `reef here` says which workspace you are in and what to do next, and `reef --help` lists the rest. Output is brief JSON when stdout is not a terminal (`-o json` for every field), and an error with a known fix carries it as `hint` and `next`, a command to run.
 
