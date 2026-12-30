@@ -1151,6 +1151,7 @@ A primary with `default_transaction_read_only` on, which some services set when 
 - The mark moves by compare-and-set, and may go down.
 - `ensure(p)` answers `UNAVAILABLE` unless it keyed every position through `p`. The database may have lost rows between the read of the head and the read of its chains, and a gap ends the keyed run.
 - A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
+- A conflict blocks the repository only while the replica's lease runs; else the call answers `not_owner`. Without a lease no row has been judged and nothing committed after the read, so what the replica read may be an old primary's, and its `UPDATE` could reach the new one.
 - `ledger_heads` records no epoch. Whatever raises a repository's epoch (PR 4) resets that repository's marks in the same transaction, or the fast path would show a position that has no key under the new epoch.
 
 **`init` (decision 8).** `init` commits `store_meta` at generation 1 with its `write_id`, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing. Where the record names this database under another `ownership.instance`, `init` and a replica both say so and print the record's identity, instead of "already initialized" from one and "run `reef-store init`" from the other.

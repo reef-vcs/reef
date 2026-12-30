@@ -68,6 +68,35 @@ pub(crate) fn cause(status: &tonic::Status) -> String {
         .unwrap_or_default()
 }
 
+/// Writes operations `from` to `through` into the database, unkeyed, as writes
+/// whose ledger PUTs never ran.
+pub(crate) async fn add_operations(
+    sql: &tokio_postgres::Client,
+    repo_id: i64,
+    from: i64,
+    through: i64,
+    history: &str,
+) {
+    for sequence in from..=through {
+        sql.execute(
+            "INSERT INTO operations (repo_id, sequence, id, kind, recorded_at, body)
+             VALUES ($1, $2, encode(sha256(convert_to($3, 'UTF8')), 'hex'), 2, clock_timestamp(), '')",
+            &[&repo_id, &sequence, &format!("{history} {sequence}")],
+        )
+        .await
+        .unwrap();
+    }
+    sql.execute(
+        "UPDATE log_heads SET head_sequence = $2,
+             chain = (SELECT decode(id, 'hex') FROM operations
+                      WHERE repo_id = $1 AND sequence = $2)
+         WHERE repo_id = $1",
+        &[&repo_id, &through],
+    )
+    .await
+    .unwrap();
+}
+
 pub(crate) struct TestStore {
     pub(crate) config: Config,
     /// The S3 server, without faults.

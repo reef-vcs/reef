@@ -24,7 +24,7 @@ use reef_store::clock::{Clock, SystemClock};
 use reef_store::testing::{Knobs, ManualClock};
 use support::TestServices;
 use support::postgres::{NEW, OLD, Servers, session};
-use support::store::{BY_HAND, TestStore, caller, create_request, until};
+use support::store::{BY_HAND, TestStore, add_operations, caller, create_request, until};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -443,4 +443,67 @@ async fn run_4_a_replica_behind_the_old_primarys_lock_beats_again() {
     );
     assert_eq!(lapsed, Duration::ZERO);
     assert_eq!(made, "made");
+}
+
+/// The old primary shows a position that no standby has, and the new primary's
+/// replica keys its own there. A replica whose lease has run out reads both
+/// servers, and what the old one says blocks nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PG_BIN and the S3 server; see the README"]
+async fn run_5_a_replica_without_a_lease_blocks_nothing_on_the_new_primary() {
+    let pair = Pair::start().await;
+    let clock = Arc::new(ManualClock::default());
+    let before = pair.open(BY_HAND, Arc::new(SystemClock)).await;
+    let reader = pair.open(BY_HAND, clock.clone()).await;
+    assert_eq!(before.hooks().beat().await, "advanced");
+    assert!(reader.hooks().poll().await);
+    assert_eq!(create(&before, "r").await, "made");
+    let gets = async |replica: &Store, name: &str, at_once: usize| {
+        let request = || GetRepositoryRequest {
+            repository: name.to_owned(),
+        };
+        futures::future::join_all(
+            (0..at_once)
+                .map(|_| timeout(Duration::from_secs(3), replica.get_repository(request()))),
+        )
+        .await
+    };
+    // Connections to the old primary, which the reader's pool keeps.
+    gets(&reader, "r", 4).await;
+    pair.fail_over().await;
+
+    let old = pair.sql(OLD).await;
+    old.batch_execute("SET synchronous_commit = local")
+        .await
+        .unwrap();
+    let new = pair.sql(NEW).await;
+    let id: i64 = new
+        .query_one("SELECT repo_id FROM repositories WHERE name = 'r'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    add_operations(&old, id, 2, 2, "never acknowledged").await;
+    add_operations(&new, id, 2, 2, "the new primary's").await;
+    let after = pair.open(BY_HAND, Arc::new(SystemClock)).await;
+    assert_eq!(after.hooks().beat().await, "advanced");
+    let shown = gets(&after, "r", 1).await.remove(0).unwrap().unwrap();
+    assert_eq!(shown.repository.unwrap().head_sequence, 2);
+
+    clock.advance(Duration::from_secs(31));
+    // More at once than the pool holds old connections, so it has both.
+    gets(&reader, "absent", 8).await;
+    for _ in 0..10 {
+        gets(&reader, "r", 5).await;
+    }
+
+    let blocked: Option<i64> = new
+        .query_one(
+            "SELECT blocked_sequence FROM repositories WHERE repo_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(blocked, None, "the new primary's repository is blocked");
+    gets(&after, "r", 1).await.remove(0).unwrap().unwrap();
 }

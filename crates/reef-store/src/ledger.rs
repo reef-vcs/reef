@@ -224,6 +224,11 @@ impl Ensure<'_> {
 
     /// Records that the bucket holds another history at `sequence`.
     async fn conflict(&self, sequence: u64) -> LedgerError {
+        // Without a lease nothing has judged the server the rows came from,
+        // and a block stays until `repo-reset`.
+        if !self.may_write() {
+            return LedgerError::NotOwner;
+        }
         tracing::error!(
             repository_id = %self.repo,
             kind = self.kind.as_str(),

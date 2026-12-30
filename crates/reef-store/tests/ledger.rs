@@ -24,7 +24,7 @@ use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Pu
 use reef_store::clock::SystemClock;
 use support::TestServices;
 use support::postgres::{OLD, Servers, session};
-use support::store::{TestStore, caller, cause, create_request, until};
+use support::store::{TestStore, add_operations, caller, cause, create_request, until};
 use tokio::time::timeout;
 
 async fn get(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
@@ -89,30 +89,6 @@ async fn chain(store: &TestStore, repo_id: i64, sequence: i64) -> Vec<u8> {
         .get(0)
 }
 
-/// Writes operations 2 to `through` into the database, unkeyed, as writes
-/// whose ledger PUTs never ran.
-async fn add_operations(store: &TestStore, repo_id: i64, from: i64, through: i64, history: &str) {
-    let sql = store.sql().await;
-    for sequence in from..=through {
-        sql.execute(
-            "INSERT INTO operations (repo_id, sequence, id, kind, recorded_at, body)
-             VALUES ($1, $2, encode(sha256(convert_to($3, 'UTF8')), 'hex'), 2, clock_timestamp(), '')",
-            &[&repo_id, &sequence, &format!("{history} {sequence}")],
-        )
-        .await
-        .unwrap();
-    }
-    sql.execute(
-        "UPDATE log_heads SET head_sequence = $2,
-             chain = (SELECT decode(id, 'hex') FROM operations
-                      WHERE repo_id = $1 AND sequence = $2)
-         WHERE repo_id = $1",
-        &[&repo_id, &through],
-    )
-    .await
-    .unwrap();
-}
-
 async fn blocked(store: &TestStore, repo_id: i64) -> Option<i64> {
     store
         .sql()
@@ -174,7 +150,8 @@ async fn get_repository_keys_every_position_before_showing_it() {
     let (replica, _) = owner(&store).await;
     create(&replica, "a").await.unwrap();
     let (repo_id, hex) = id_of(&store, "a").await;
-    add_operations(&store, repo_id, 2, 4, "one").await;
+    let sql = store.sql().await;
+    add_operations(&sql, repo_id, 2, 4, "one").await;
     assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 4);
     for sequence in 2..=4_i64 {
         assert_eq!(
@@ -237,6 +214,38 @@ async fn a_conflicting_key_blocks_only_its_repository() {
     assert_eq!(get(&replica, "b").await.unwrap().head_sequence, 1);
 }
 
+/// A replica without a lease reads rows that nothing has judged, maybe from a
+/// server the database has left, so another history there blocks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_without_a_lease_blocks_nothing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    fail_ledger_put(&faults);
+    create(&replica, "a").await.unwrap_err();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    store
+        .client()
+        .put(
+            &store.key(&key(&hex, 1)),
+            Bytes::from_static(&[7; 32]),
+            Condition::IfNoneMatch,
+        )
+        .await
+        .unwrap();
+    let other = store.replica().await;
+
+    let status = get(&other, "a").await.unwrap_err();
+
+    assert_eq!(cause(&status), "not_owner");
+    assert_eq!(blocked(&store, repo_id).await, None);
+    let status = get(&replica, "a").await.unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+    assert_eq!(blocked(&store, repo_id).await, Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fast_path_rechecks_the_chain() {
     let Some(services) = TestServices::from_env() else {
@@ -246,7 +255,8 @@ async fn the_fast_path_rechecks_the_chain() {
     let (replica, _) = owner(&store).await;
     create(&replica, "a").await.unwrap();
     let (repo_id, _) = id_of(&store, "a").await;
-    add_operations(&store, repo_id, 2, 3, "shown").await;
+    let sql = store.sql().await;
+    add_operations(&sql, repo_id, 2, 3, "shown").await;
     assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 3);
 
     // A hand rollback to sequence 2 with another history there, which keeps
@@ -260,7 +270,7 @@ async fn the_fast_path_rechecks_the_chain() {
         )
         .await
         .unwrap();
-    add_operations(&store, repo_id, 2, 2, "restored").await;
+    add_operations(&sql, repo_id, 2, 2, "restored").await;
     let status = get(&replica, "a").await.unwrap_err();
     assert_eq!(cause(&status), "repository_blocked");
     assert_eq!(blocked(&store, repo_id).await, Some(2));
@@ -275,17 +285,17 @@ async fn a_rollback_that_agrees_with_the_ledger_moves_the_mark_down() {
     let (replica, _) = owner(&store).await;
     create(&replica, "a").await.unwrap();
     let (repo_id, _) = id_of(&store, "a").await;
-    add_operations(&store, repo_id, 2, 3, "one").await;
+    let sql = store.sql().await;
+    add_operations(&sql, repo_id, 2, 3, "one").await;
     assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 3);
     // Sequence 3 is gone, and nothing else moved.
-    let sql = store.sql().await;
     sql.execute(
         "DELETE FROM operations WHERE repo_id = $1 AND sequence = 3",
         &[&repo_id],
     )
     .await
     .unwrap();
-    add_operations(&store, repo_id, 3, 2, "none").await;
+    add_operations(&sql, repo_id, 3, 2, "none").await;
     assert_eq!(get(&replica, "a").await.unwrap().head_sequence, 2);
     let mark: i64 = sql
         .query_one(
@@ -297,7 +307,7 @@ async fn a_rollback_that_agrees_with_the_ledger_moves_the_mark_down() {
         .get(0);
     assert_eq!(mark, 2);
     // A sequence 3 of another history is caught when it is shown.
-    add_operations(&store, repo_id, 3, 3, "two").await;
+    add_operations(&sql, repo_id, 3, 3, "two").await;
     let status = get(&replica, "a").await.unwrap_err();
     assert_eq!(cause(&status), "repository_blocked");
 }
@@ -359,7 +369,8 @@ async fn the_heartbeat_does_not_wait_for_the_replicas_other_requests() {
     assert_eq!(replica.hooks().beat().await, "advanced");
     create(&replica, "a").await.unwrap();
     let (repo, _) = id_of(&store, "a").await;
-    add_operations(&store, repo, 2, 100, "one").await;
+    let sql = store.sql().await;
+    add_operations(&sql, repo, 2, 100, "one").await;
 
     bucket.armed.store(true, Ordering::SeqCst);
     // Sixteen PUTs each: more than the replica's 64 slots.
@@ -395,7 +406,8 @@ async fn a_position_the_database_no_longer_holds_is_not_shown() {
     for (name, gone) in [("head", 3), ("hole", 2)] {
         create(&replica, name).await.unwrap();
         let (repo, id) = id_of(&store, name).await;
-        add_operations(&store, repo, 2, 3, name).await;
+        let sql = store.sql().await;
+        add_operations(&sql, repo, 2, 3, name).await;
         store
             .sql()
             .await
