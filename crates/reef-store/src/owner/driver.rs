@@ -54,6 +54,15 @@ impl From<tokio_postgres::Error> for FenceError {
     }
 }
 
+/// Why the record the bucket answers with gives this replica no lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Missing,
+    Unreadable,
+    /// It names another database.
+    Another,
+}
+
 /// What one turn at the lock did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tick {
@@ -104,6 +113,8 @@ pub(crate) struct Owner {
     clock: Arc<dyn Clock>,
     limits: Limits,
     lease: Mutex<Lease>,
+    /// What was last said of the record, so that each change is said once.
+    refused: Mutex<Option<Refusal>>,
     /// Whether the last row read did not cover the record, so that it is said
     /// once.
     behind: AtomicBool,
@@ -172,6 +183,7 @@ impl Owner {
             clock,
             limits,
             lease: Mutex::default(),
+            refused: Mutex::default(),
             behind: AtomicBool::new(false),
             holder: tokio::sync::Mutex::default(),
         }
@@ -310,7 +322,11 @@ impl Owner {
             Outcome::Advanced => Tick::Advanced,
             Outcome::Retry => Tick::Failed,
             Outcome::NotOwner => {
-                self.fell_behind();
+                // Where the beat's own read of the record ended the lease, that
+                // has been said; else it is the row that lacks the record.
+                if self.held().is_some() {
+                    self.fell_behind();
+                }
                 Tick::NotOwner
             }
         })
@@ -362,14 +378,50 @@ impl Owner {
     /// the GET was sent: before any wait for a slot.
     async fn read_record(&self) -> Result<Option<Found>, BucketError> {
         let sent = self.clock.boot_now();
-        let found = self
+        let answer = self
             .bucket
             .get_with(&self.record_key, None, RECORD_ATTEMPTS)
-            .await?
+            .await?;
+        let held_key = answer.is_some();
+        let found = answer
             .and_then(|(body, etag)| parse_record(&body).map(|record| Found { record, etag }));
-        self.lease()
+        let heard = self
+            .lease()
             .hear(found.as_ref().map(|found| found.record.clone()), sent);
+        if heard {
+            self.say(match &found {
+                None if held_key => Some(Refusal::Unreadable),
+                None => Some(Refusal::Missing),
+                Some(found) if found.record.identity != self.identity => Some(Refusal::Another),
+                Some(_) => None,
+            });
+        }
         Ok(found)
+    }
+
+    /// Logs a change in why the record gives no lease, or that it gives one
+    /// again.
+    fn say(&self, refusal: Option<Refusal>) {
+        let mut said = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        if *said == refusal {
+            return;
+        }
+        *said = refusal;
+        match refusal {
+            Some(Refusal::Missing) => tracing::warn!(
+                "the ownership record is missing from the bucket; this replica writes nothing \
+                 until it is restored"
+            ),
+            Some(Refusal::Unreadable) => tracing::warn!(
+                "meta/owner cannot be read as an ownership record; this replica writes nothing \
+                 until it is restored"
+            ),
+            Some(Refusal::Another) => tracing::warn!(
+                "the ownership record names another database; this replica writes nothing until \
+                 it names this one"
+            ),
+            None => tracing::info!("the ownership record names this database again"),
+        }
     }
 
     /// PUTs `record` over the object with `etag`; whether the key holds this

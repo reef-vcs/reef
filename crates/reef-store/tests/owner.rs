@@ -10,9 +10,10 @@
 
 mod support;
 
+use std::io::Write;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -242,6 +243,79 @@ async fn no_read_of_postgres_makes_a_replica_valid() {
     });
     assert_eq!(ended, "advanced", "the row was committed");
     assert!(!replica.hooks().is_owner_valid(), "after a beat");
+}
+
+/// The log lines a test's own thread has warned in.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl Warnings {
+    /// Collects from now until the guard is dropped.
+    fn collect(&self) -> tracing::subscriber::DefaultGuard {
+        let into = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || into.clone())
+                .finish(),
+        )
+    }
+
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl Write for Warnings {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A replica that loses the record says why, once, however many polls and beats
+/// find it so.
+#[tokio::test]
+async fn a_record_that_gives_no_lease_is_logged_once_for_each_change() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let warnings = Warnings::default();
+    let _collecting = warnings.collect();
+    let replica = store.replica().await;
+    let hooks = replica.hooks();
+    assert_eq!(hooks.beat().await, "advanced");
+    let mut theirs = store.record().await;
+    theirs["owner_id"] = "77".repeat(16).into();
+    theirs["identity"]["database_oid"] = 1.into();
+
+    for (record, said) in [
+        (Some(theirs), "names another database"),
+        (None, "missing from the bucket"),
+        (Some("no record".into()), "cannot be read"),
+    ] {
+        match record {
+            Some(record) => write_record(&store, &record).await,
+            None => store
+                .client()
+                .delete(&store.key("meta/owner"))
+                .await
+                .unwrap(),
+        }
+        warnings.take();
+        for _ in 0..3 {
+            assert!(hooks.poll().await);
+            assert_eq!(hooks.beat().await, "not_owner");
+        }
+        let log = warnings.take();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains(said), "{log}");
+    }
 }
 
 /// The takeover's PUT, as far as the old owner sees it. A replica that has not

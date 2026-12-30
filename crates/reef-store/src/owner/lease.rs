@@ -41,17 +41,19 @@ pub(crate) struct Lease {
 
 impl Lease {
     /// Takes in the answer to a GET sent at `sent`, unless the answer to a
-    /// later one has been heard. `None` is no record, which ends the lease.
+    /// later one has been heard, and says whether it did. `None` is no record,
+    /// which ends the lease.
     /// The order is of sending, not of generations: an operator may restore
     /// `meta/owner`, and a replica must not then refuse it for good.
-    pub(crate) fn hear(&mut self, record: Option<OwnerRecord>, sent: Duration) {
+    pub(crate) fn hear(&mut self, record: Option<OwnerRecord>, sent: Duration) -> bool {
         if self.heard.as_ref().is_some_and(|last| sent < last.sent) {
-            return;
+            return false;
         }
         if self.heard.as_ref().is_none_or(|last| last.record != record) {
             self.changed = sent;
         }
         self.heard = Some(Heard { record, sent });
+        true
     }
 
     /// The record, where it names the database `identity` and its GET was sent
