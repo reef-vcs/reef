@@ -46,13 +46,13 @@ pub struct Knobs {
     pub beat: Duration,
     /// After a heartbeat that failed.
     pub retry: Duration,
-    /// Between two reads of the generation, and two tries for the lock.
+    /// Between two renewals of the lease, and two tries for the lock.
     pub poll: Duration,
     /// Whether the replica runs the loops.
     pub background: bool,
     /// The longest one turn of the heartbeat may take.
     pub turn_limit: Duration,
-    /// The longest one poll may take.
+    /// The longest a renewal's read of the row may take.
     pub poll_limit: Duration,
     /// The longest one step on the lock's session may take.
     pub statement_limit: Duration,
@@ -279,7 +279,6 @@ impl Store {
             .ok_or(StartError::NotInitialized)?;
         let signing = db::keys::current(&*client).await?;
         client.answered();
-        let signing = signing.filter(|_| found.row.generation > 0);
         if let Some(signing) = &signing {
             keks.open(&signing.key_id, &signing.sealed)?;
         }
@@ -402,9 +401,6 @@ impl Store {
     ) -> Result<v1::CreateRepositoryResponse, Status> {
         validate_create(&request)?;
         let replica = &*self.replica;
-        if !replica.owner.is_valid() {
-            return Err(not_owner());
-        }
         loop {
             match replica.try_create(caller, &request).await? {
                 Attempt::Existing(found) => {
@@ -494,7 +490,7 @@ impl Replica {
         caller: &Caller,
         request: &v1::CreateRepositoryRequest,
     ) -> Result<Attempt, Status> {
-        let before = self.owner.before_write();
+        let held = self.owner.held().ok_or_else(not_owner)?;
         let tx = client
             .transaction()
             .await
@@ -503,7 +499,7 @@ impl Replica {
             .await
             .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
-        if !self.owner.admit(before, &meta) {
+        if !self.owner.covers(&held, &meta.row) {
             return Err(not_owner());
         }
         let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
@@ -593,8 +589,8 @@ async fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) {
         let tick = owner.beat().await;
         let wait = tick.wait(knobs.beat, knobs.retry, knobs.poll);
         if tick == Tick::Advanced {
-            // Validity runs from the read before a beat's PUT, so the next
-            // beat is counted from when this one started.
+            // Counted from when this beat started, so that a slow PUT does not
+            // also push the next one back.
             sleep_until(started + wait).await;
         } else {
             sleep(wait).await;
@@ -604,9 +600,10 @@ async fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) {
 
 async fn poll_loop(owner: Arc<Owner>, every: Duration) {
     loop {
-        sleep(every).await;
-        if let Err(error) = owner.poll().await {
-            tracing::warn!(error = %error, "the ownership poll failed");
+        let started = Instant::now();
+        if let Err(error) = owner.renew().await {
+            tracing::warn!(error = %error, "the ownership lease was not renewed");
         }
+        sleep_until(started + every).await;
     }
 }

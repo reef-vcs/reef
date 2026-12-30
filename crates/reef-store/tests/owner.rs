@@ -58,18 +58,23 @@ async fn holders(store: &TestStore) -> Vec<i32> {
 }
 
 /// Ends the lock holder's session, as a restarted server or a failed network
-/// does.
+/// does, and waits for its backend to exit.
 async fn end_lock_session(store: &TestStore) {
     let sql = store.sql().await;
     for pid in holders(store).await {
-        sql.execute("SELECT pg_terminate_backend($1)", &[&pid])
+        sql.execute("SELECT pg_terminate_backend($1, 5000)", &[&pid])
             .await
             .unwrap();
     }
 }
 
-async fn until_pair_is_pending(store: &TestStore) {
-    until("a pending pair", async || store.generation().await.1).await;
+/// Waits until a beat has committed a generation whose PUT has not landed.
+async fn until_row_is_ahead(store: &TestStore) {
+    until("a beat's commit", async || {
+        let record = store.record().await["generation"].as_i64().unwrap();
+        store.generation().await > record
+    })
+    .await;
 }
 
 /// The record's PUT: the one body a beat writes, longer than any other but
@@ -87,20 +92,6 @@ async fn write_record(store: &TestStore, record: &serde_json::Value) {
         )
         .await
         .unwrap();
-}
-
-/// `store_meta`'s pair's `write_id`, as hex.
-async fn pending_write_id(store: &TestStore) -> Option<String> {
-    store
-        .sql()
-        .await
-        .query_one(
-            "SELECT encode(owner_pending_write_id, 'hex') FROM store_meta",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -129,9 +120,9 @@ async fn the_heartbeat_advances_and_one_replica_holds_it() {
             .unwrap(),
         );
     }
-    let (first, _) = store.generation().await;
+    let first = store.generation().await;
     timeout(Duration::from_secs(10), async {
-        while store.generation().await.0 < first + 5 {
+        while store.generation().await < first + 5 {
             assert!(holders(&store).await.len() <= 1);
             sleep(Duration::from_millis(30)).await;
         }
@@ -143,7 +134,7 @@ async fn the_heartbeat_advances_and_one_replica_holds_it() {
         }
     })
     .await
-    .expect("the generation advances and both replicas see it");
+    .expect("the generation advances and both replicas hear of it");
     assert_eq!(holders(&store).await.len(), 1);
 }
 
@@ -164,7 +155,7 @@ async fn a_heartbeat_whose_put_landed_but_failed_keeps_ownership() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replica_writes_only_once_owner_valid() {
+async fn a_replica_writes_only_with_a_lease() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -172,20 +163,16 @@ async fn a_replica_writes_only_once_owner_valid() {
     let holder = store.replica().await;
     let other = store.replica().await;
     refused(&holder, "a").await;
-    refused(&other, "a").await;
-    // The holder dates its first advance from its own read before it.
     assert_eq!(holder.hooks().beat().await, "advanced");
     create(&holder, "a").await.unwrap();
-    other.hooks().poll().await;
+    // A replica's lease comes from a GET of its own.
     refused(&other, "b").await;
-    assert_eq!(holder.hooks().beat().await, "advanced");
-    assert_eq!(other.hooks().beat().await, "not_holder");
-    other.hooks().poll().await;
+    assert!(other.hooks().poll().await);
     create(&other, "b").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replica_that_sees_no_advance_for_30_s_stops_writing() {
+async fn a_lease_ends_30_s_after_its_get() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -196,10 +183,97 @@ async fn a_replica_that_sees_no_advance_for_30_s_stops_writing() {
     create(&replica, "a").await.unwrap();
     clock.advance(Duration::from_secs(31));
     refused(&replica, "b").await;
-    assert_eq!(replica.hooks().beat().await, "advanced");
+    assert!(replica.hooks().poll().await);
     create(&replica, "b").await.unwrap();
 }
 
+/// A GET that takes 25 s leaves 5 s of the lease it gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_get_gives_what_is_left_of_30_s() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let faults = store.faults();
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(faults.clone(), clock.clone()).await;
+    faults.fail(KeyMatch::Meta, FailPoint::Stall(Duration::from_secs(2)));
+    let hooks = replica.hooks();
+
+    let (polled, ()) = tokio::join!(hooks.poll(), async {
+        sleep(Duration::from_millis(500)).await;
+        clock.advance(Duration::from_secs(25));
+    });
+
+    assert!(polled);
+    assert!(replica.hooks().is_owner_valid());
+    clock.advance(Duration::from_secs(6));
+    assert!(!replica.hooks().is_owner_valid());
+}
+
+/// Neither a poll's read of the row nor a beat's commit gives a lease, however
+/// late it is: only the GET before them, from when it was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_read_of_postgres_makes_a_replica_valid() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
+    let hooks = replica.hooks();
+
+    let table = store
+        .hold("LOCK TABLE store_meta IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let (polled, ()) = tokio::join!(hooks.poll(), async {
+        store.until_blocked(1).await;
+        clock.advance(Duration::from_secs(31));
+        table.rollback().await;
+    });
+    assert!(polled, "the row was read");
+    assert!(!replica.hooks().is_owner_valid(), "after a poll");
+
+    let row = store.hold("SELECT 1 FROM store_meta FOR UPDATE").await;
+    let (ended, ()) = tokio::join!(hooks.beat(), async {
+        store.until_blocked(1).await;
+        clock.advance(Duration::from_secs(31));
+        row.rollback().await;
+    });
+    assert_eq!(ended, "advanced", "the row was committed");
+    assert!(!replica.hooks().is_owner_valid(), "after a beat");
+}
+
+/// The takeover's PUT, as far as the old owner sees it. A replica that has not
+/// heard of it writes until its lease ends, which the takeover waits out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_ends_the_old_owner_in_30_s() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let clock = Arc::new(ManualClock::default());
+    let deaf = store.replica_with(store.s3.clone(), clock.clone()).await;
+    let hears = store.replica().await;
+    assert_eq!(deaf.hooks().beat().await, "advanced");
+    assert!(hears.hooks().poll().await);
+
+    let mut taken = store.record().await;
+    taken["owner_id"] = "77".repeat(16).into();
+    taken["identity"]["database_oid"] = 1.into();
+    write_record(&store, &taken).await;
+
+    create(&deaf, "a").await.unwrap();
+    assert!(hears.hooks().poll().await);
+    refused(&hears, "b").await;
+    clock.advance(Duration::from_secs(30));
+    refused(&deaf, "c").await;
+    assert!(deaf.hooks().poll().await);
+    refused(&deaf, "d").await;
+}
+
+/// A replica's lease is of the record before the holder's last beats, and the
+/// row it reads is ahead of that record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_between_a_beat_and_the_next_poll_is_accepted() {
     let Some(services) = TestServices::from_env() else {
@@ -208,13 +282,12 @@ async fn a_write_between_a_beat_and_the_next_poll_is_accepted() {
     let store = TestStore::start(&services).await;
     let holder = store.owner().await;
     let other = store.replica().await;
-    other.hooks().poll().await;
-    assert_eq!(holder.hooks().beat().await, "advanced");
-    other.hooks().poll().await;
-    assert!(other.hooks().is_owner_valid());
-    // The holder beats, and the other replica has not polled since.
+    assert!(other.hooks().poll().await);
     assert_eq!(holder.hooks().beat().await, "advanced");
     create(&other, "a").await.unwrap();
+    assert_eq!(holder.hooks().beat().await, "advanced");
+    assert_eq!(holder.hooks().beat().await, "advanced");
+    create(&other, "b").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -281,7 +354,7 @@ async fn a_copy_of_the_database_never_becomes_owner() {
     assert_eq!(restored.hooks().beat().await, "not_owner");
     assert!(!restored.hooks().is_owner_valid());
     refused(&restored, "b").await;
-    // It gave the lock up.
+    // It never took the lock.
     assert_eq!(holders(&store).await, Vec::<i32>::new());
     assert_eq!(store.record().await["generation"], generation);
     // It still serves what production showed.
@@ -300,68 +373,48 @@ async fn a_copy_of_the_database_never_becomes_owner() {
         .unwrap();
 }
 
+/// The commit landed and its answer did not, so no PUT followed. The next beat
+/// sends the write the database committed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crash_between_the_record_and_the_database_is_finished() {
+async fn a_beat_put_again_after_a_lost_commit_answer_keeps_its_write_id() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    let store = TestStore::start(&services).await;
-    let faults = store.faults();
-    let dying = store
-        .replica_with(faults.clone(), Arc::new(SystemClock))
-        .await;
-    let (before, _) = store.generation().await;
-    // Its PUT lands after its session has gone, so step 4 never commits.
-    faults.fail(
-        KeyMatch::LargerThan(0),
-        FailPoint::Stall(Duration::from_secs(1)),
-    );
-    let hooks = dying.hooks();
-    let (ended, ()) = tokio::join!(hooks.beat(), async {
-        until_pair_is_pending(&store).await;
-        end_lock_session(&store).await;
-    });
-    assert_eq!(ended, "failed");
-    assert_eq!(store.generation().await, (before, true));
-    assert_eq!(store.record().await["generation"], before + 1);
-
-    let next = store.replica().await;
-    assert_eq!(next.hooks().beat().await, "recovered");
-    assert_eq!(store.generation().await, (before + 1, false));
-    assert_eq!(next.hooks().beat().await, "advanced");
-    assert!(next.hooks().is_owner_valid());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lost_step_four_is_recognized() {
-    let Some(services) = TestServices::from_env() else {
-        return;
+    let mut store = TestStore::new(&services).await;
+    store.config.ownership.instance = Some("behind-a-peer".to_owned());
+    store.init().await;
+    let peer = store.proxy(None).await;
+    let knobs = Knobs {
+        statement_limit: Duration::from_secs(1),
+        ..BY_HAND
     };
-    let store = TestStore::start(&services).await;
-    let owner = store.owner().await;
-    let (generation, _) = store.generation().await;
-    let write_id = store.record().await["write_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // A failover lost the last commit: the record is one ahead of the
-    // database, which still holds the pair.
-    store
-        .sql()
-        .await
-        .execute(
-            "UPDATE store_meta SET owner_generation = owner_generation - 1,
-                 owner_pending_generation = owner_generation,
-                 owner_pending_write_id = decode($1, 'hex')",
-            &[&write_id],
-        )
-        .await
-        .unwrap();
-    assert_eq!(owner.hooks().beat().await, "recovered");
-    assert_eq!(store.generation().await, (generation, false));
-    assert_eq!(owner.hooks().beat().await, "advanced");
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        knobs,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    let before = store.generation().await;
+    peer.deafen_from(b"COMMIT\0");
+    assert_eq!(replica.hooks().beat().await, "failed");
+    assert_eq!(store.generation().await, before + 1, "the commit landed");
+    assert_eq!(store.record().await["generation"], before, "and no PUT");
+    let committed = store.write_id().await;
+    // The peer keeps the server's end of the deaf session, and its lock.
+    end_lock_session(&store).await;
+
+    assert_eq!(replica.hooks().beat().await, "advanced");
+
+    let record = store.record().await;
+    assert_eq!(record["generation"], before + 1);
+    assert_eq!(record["write_id"], committed.as_str());
 }
 
+/// The old holder's PUT is still on its way when its session goes, and the new
+/// holder reads the record before it lands: both send the same write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_holder_finishes_the_old_holders_put() {
     let Some(services) = TestServices::from_env() else {
@@ -375,37 +428,19 @@ async fn a_new_holder_finishes_the_old_holders_put() {
     let new = store
         .replica_with(new_faults.clone(), Arc::new(SystemClock))
         .await;
-    let (before, _) = store.generation().await;
-    // The old holder's PUT is still on its way when its session goes. The new
-    // holder reads the record before it lands, and PUTs after.
-    old_faults.fail(
-        KeyMatch::LargerThan(0),
-        FailPoint::Stall(Duration::from_secs(1)),
-    );
-    new_faults.fail(
-        KeyMatch::LargerThan(0),
-        FailPoint::Stall(Duration::from_secs(3)),
-    );
+    let before = store.generation().await;
+    old_faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(1)));
+    new_faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(3)));
     let (old_hooks, new_hooks) = (old.hooks(), new.hooks());
     let (old_ended, new_ended) = tokio::join!(old_hooks.beat(), async {
-        until_pair_is_pending(&store).await;
+        until_row_is_ahead(&store).await;
         end_lock_session(&store).await;
-        timeout(Duration::from_secs(5), async {
-            while !holders(&store).await.is_empty() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the lock is free");
         new_hooks.beat().await
     });
-    assert_eq!(old_ended, "failed");
-    // It never saw the generation with no pair pending, so this advance gives
-    // it no validity.
-    assert_eq!(new_ended, "lapsed");
-    assert_eq!(store.generation().await, (before + 1, false));
+    assert_eq!((old_ended, new_ended), ("advanced", "advanced"));
+    assert_eq!(store.generation().await, before + 1);
+    assert_eq!(store.record().await["generation"], before + 1);
     assert_eq!(new.hooks().beat().await, "advanced");
-    assert!(new.hooks().is_owner_valid());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -426,9 +461,9 @@ async fn a_replica_stopped_by_not_owner_competes_again_once_the_record_is_back()
 
     write_record(&store, &record).await;
 
-    let (before, _) = store.generation().await;
+    let before = store.generation().await;
     assert_eq!(replica.hooks().beat().await, "advanced");
-    assert_eq!(store.generation().await, (before + 1, false));
+    assert_eq!(store.generation().await, before + 1);
 }
 
 // The driver's half of the fence: the statements and the requests a beat
@@ -444,12 +479,12 @@ async fn a_record_another_writer_replaced_is_not_overwritten() {
     let replica = store
         .replica_with(faults.clone(), Arc::new(SystemClock))
         .await;
-    let (before, _) = store.generation().await;
+    let before = store.generation().await;
     faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(1)));
     let hooks = replica.hooks();
 
     let (ended, foreign) = tokio::join!(hooks.beat(), async {
-        until_pair_is_pending(&store).await;
+        until_row_is_ahead(&store).await;
         let mut foreign = store.record().await;
         foreign["owner_id"] = "ff".repeat(16).into();
         write_record(&store, &foreign).await;
@@ -458,11 +493,7 @@ async fn a_record_another_writer_replaced_is_not_overwritten() {
 
     assert_eq!(ended, "failed");
     assert_eq!(store.record().await, foreign, "the PUT needs its ETag");
-    assert_eq!(
-        store.generation().await,
-        (before, true),
-        "a refused PUT leaves the pair: it may still land"
-    );
+    assert_eq!(store.generation().await, before + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -473,7 +504,7 @@ async fn no_put_follows_a_commit_that_failed() {
     let store = TestStore::start(&services).await;
     let replica = store.replica().await;
     let record = store.record().await;
-    let (before, _) = store.generation().await;
+    let before = store.generation().await;
     store
         .sql()
         .await
@@ -489,28 +520,28 @@ async fn no_put_follows_a_commit_that_failed() {
     assert_eq!(replica.hooks().beat().await, "failed");
 
     assert_eq!(store.record().await, record);
-    assert_eq!(store.generation().await, (before, false));
+    assert_eq!(store.generation().await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn step_2_leaves_a_row_that_moved_since_it_was_read() {
+async fn a_commit_leaves_a_row_that_moved_since_it_was_read() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let store = TestStore::start(&services).await;
     let replica = store.replica().await;
     let record = store.record().await;
-    let (mut generation, _) = store.generation().await;
-    let other = "ab".repeat(16);
-    // Another holder's pair, then another holder's whole beat.
+    // Another holder's whole commit, then another write of the same generation.
     for moved in [
         format!(
-            "UPDATE store_meta SET owner_pending_generation = owner_generation + 1,
-                 owner_pending_write_id = decode('{other}', 'hex')"
+            "UPDATE store_meta SET owner_generation = owner_generation + 1,
+                 owner_write_id = decode('{}', 'hex')",
+            "ab".repeat(16)
         ),
-        "UPDATE store_meta SET owner_generation = owner_generation + 1,
-             owner_pending_generation = NULL, owner_pending_write_id = NULL"
-            .to_owned(),
+        format!(
+            "UPDATE store_meta SET owner_write_id = decode('{}', 'hex')",
+            "cd".repeat(16)
+        ),
     ] {
         let row = store.hold(&moved).await;
         let hooks = replica.hooks();
@@ -525,195 +556,8 @@ async fn step_2_leaves_a_row_that_moved_since_it_was_read() {
             "the lock is kept: {moved}"
         );
         assert_eq!(store.record().await, record, "no PUT: {moved}");
-        let (now, pending) = store.generation().await;
-        if pending {
-            assert_eq!(pending_write_id(&store).await, Some(other.clone()));
-            store
-                .sql()
-                .await
-                .batch_execute(
-                    "UPDATE store_meta SET owner_pending_generation = NULL,
-                         owner_pending_write_id = NULL",
-                )
-                .await
-                .unwrap();
-        } else {
-            generation += 1;
-            assert_eq!(now, generation);
-        }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn step_4_leaves_a_row_that_moved_since_step_2() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let faults = store.faults();
-    let replica = store
-        .replica_with(faults.clone(), Arc::new(SystemClock))
-        .await;
-    let (before, _) = store.generation().await;
-    faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(1)));
-    let other = "ab".repeat(16);
-    let hooks = replica.hooks();
-
-    let (ended, ()) = tokio::join!(hooks.beat(), async {
-        until_pair_is_pending(&store).await;
-        store
-            .sql()
-            .await
-            .execute(
-                "UPDATE store_meta SET owner_pending_write_id = decode($1::text, 'hex')",
-                &[&other],
-            )
-            .await
-            .unwrap();
-    });
-
-    assert_eq!(ended, "failed");
-    assert_eq!(store.generation().await, (before, true));
-    assert_eq!(pending_write_id(&store).await, Some(other));
-}
-
-/// Beats once, with `clock` moved 31 s between the read that dates the advance
-/// and the record's PUT: step 2 waits on the row's lock meanwhile.
-async fn beat_delayed_past_validity(
-    store: &TestStore,
-    replica: &Store,
-    clock: &ManualClock,
-) -> &'static str {
-    let row = store.hold("SELECT 1 FROM store_meta FOR UPDATE").await;
-    let hooks = replica.hooks();
-    let (ended, ()) = tokio::join!(hooks.beat(), async {
-        store.until_blocked(1).await;
-        clock.advance(Duration::from_secs(31));
-        row.rollback().await;
-    });
-    ended
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_advance_is_dated_before_its_put() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let clock = Arc::new(ManualClock::default());
-    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
-
-    let ended = beat_delayed_past_validity(&store, &replica, &clock).await;
-
-    assert!(!replica.hooks().is_owner_valid(), "{ended}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn only_one_beat_is_hurried_after_an_advance_worth_nothing() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let clock = Arc::new(ManualClock::default());
-    let replica = store.replica_with(store.s3.clone(), clock.clone()).await;
-
-    assert_eq!(
-        beat_delayed_past_validity(&store, &replica, &clock).await,
-        "lapsed"
-    );
-    // The next one is worth nothing too, and waits as any advance does.
-    assert_eq!(
-        beat_delayed_past_validity(&store, &replica, &clock).await,
-        "advanced"
-    );
-    assert!(!replica.hooks().is_owner_valid());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_advance_worth_nothing_is_followed_at_once() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let faults = store.faults();
-    let clock = Arc::new(ManualClock::default());
-    // The first beat's PUT fails, which leaves its pair pending.
-    faults.fail(RECORD_PUT, FailPoint::Put);
-    let knobs = Knobs {
-        beat: Duration::from_secs(3600),
-        retry: Duration::from_secs(3),
-        poll: Duration::from_secs(3600),
-        background: true,
-        ..Knobs::default()
-    };
-    let replica = Store::open_with(&store.config, faults.clone(), clock.clone(), knobs)
-        .await
-        .unwrap();
-    until_pair_is_pending(&store).await;
-    // The outage lasts past the validity: the retry's advance is dated before it.
-    clock.advance(Duration::from_secs(31));
-
-    until("the replica is owner-valid", async || {
-        replica.hooks().is_owner_valid()
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_poll_is_dated_before_its_statement() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let writer = store.owner().await;
-    let clock = Arc::new(ManualClock::default());
-    let follower = store.replica_with(store.s3.clone(), clock.clone()).await;
-    assert!(follower.hooks().poll().await);
-
-    // A poll whose answer takes 25 s of the follower's clock.
-    let table = store
-        .hold("LOCK TABLE store_meta IN ACCESS EXCLUSIVE MODE")
-        .await;
-    let hooks = follower.hooks();
-    let (polled, ()) = tokio::join!(hooks.poll(), async {
-        store.until_blocked(1).await;
-        clock.advance(Duration::from_secs(25));
-        table.rollback().await;
-    });
-    assert!(polled);
-
-    assert_eq!(writer.hooks().beat().await, "advanced");
-    assert!(follower.hooks().poll().await);
-    assert!(follower.hooks().is_owner_valid());
-    clock.advance(Duration::from_secs(6));
-    assert!(!follower.hooks().is_owner_valid());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_poll_that_sees_a_pending_pair_does_not_move_the_date() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let faults = store.faults();
-    let writer = store
-        .replica_with(faults.clone(), Arc::new(SystemClock))
-        .await;
-    assert_eq!(writer.hooks().beat().await, "advanced");
-    let clock = Arc::new(ManualClock::default());
-    let follower = store.replica_with(store.s3.clone(), clock.clone()).await;
-    assert!(follower.hooks().poll().await);
-
-    faults.fail(RECORD_PUT, FailPoint::Put);
-    assert_eq!(writer.hooks().beat().await, "failed");
-    clock.advance(Duration::from_secs(25));
-    assert!(follower.hooks().poll().await);
-
-    assert_eq!(writer.hooks().beat().await, "advanced");
-    assert!(follower.hooks().poll().await);
-    assert!(follower.hooks().is_owner_valid());
-    clock.advance(Duration::from_secs(6));
-    assert!(!follower.hooks().is_owner_valid());
+    assert_eq!(store.write_id().await, "cd".repeat(16));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -757,64 +601,8 @@ async fn a_stopped_replica_reads_the_record_before_it_asks_for_the_lock() {
     assert_eq!(replica.hooks().beat().await, "not_owner");
 }
 
-/// Has every later session of the store read the server's start time from a
-/// table, so that a test can make one server look like another.
-async fn a_server_that_can_change(store: &TestStore) {
-    let role = store.name();
-    store
-        .sql()
-        .await
-        .batch_execute(&format!(
-            "CREATE SCHEMA shadow;
-             CREATE TABLE shadow.run AS SELECT pg_postmaster_start_time() AS started;
-             CREATE FUNCTION shadow.pg_postmaster_start_time() RETURNS timestamptz
-                 LANGUAGE sql STABLE AS 'SELECT started FROM shadow.run';
-             GRANT USAGE ON SCHEMA shadow TO {role};
-             GRANT SELECT ON shadow.run TO {role};
-             ALTER ROLE {role} IN DATABASE {role}
-                 SET search_path = public, shadow, pg_catalog"
-        ))
-        .await
-        .unwrap();
-}
-
-async fn fail_over(store: &TestStore) {
-    store
-        .sql()
-        .await
-        .batch_execute("UPDATE shadow.run SET started = started + interval '1 minute'")
-        .await
-        .unwrap();
-}
-
-/// The read before the advance came from a server that may have gone on
-/// answering long after the advance was made elsewhere.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_advance_first_seen_from_another_server_gives_no_validity() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    a_server_that_can_change(&store).await;
-    let holder = store.replica().await;
-    let (polls, writes) = (store.replica().await, store.replica().await);
-    assert!(polls.hooks().poll().await);
-    assert!(writes.hooks().poll().await);
-    assert_eq!(holder.hooks().beat().await, "advanced");
-
-    fail_over(&store).await;
-
-    assert!(polls.hooks().poll().await);
-    assert!(!polls.hooks().is_owner_valid());
-    refused(&writes, "made").await;
-
-    assert_eq!(holder.hooks().beat().await, "advanced");
-    assert!(polls.hooks().poll().await);
-    assert!(polls.hooks().is_owner_valid());
-}
-
-/// Validity runs from the read before a beat's PUT, so a slow PUT must not
-/// also push the next beat back.
+/// A record unchanged for 30 s makes every replica connect again, so a slow
+/// PUT must not also push the next beat back.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_beat_is_counted_from_the_start_of_the_last() {
     let Some(services) = TestServices::from_env() else {
@@ -835,12 +623,12 @@ async fn the_next_beat_is_counted_from_the_start_of_the_last() {
         .unwrap();
     let advance_past = async |generation: i64| {
         until("the generation advances", async || {
-            store.generation().await.0 > generation
+            store.generation().await > generation
         })
         .await;
-        (store.generation().await.0, Instant::now())
+        (store.generation().await, Instant::now())
     };
-    let (first, at_first) = advance_past(store.generation().await.0).await;
+    let (first, at_first) = advance_past(store.generation().await).await;
     let (second, _) = advance_past(first).await;
     let (_, at_third) = advance_past(second).await;
 

@@ -18,7 +18,7 @@ use reef_store_core::names::RepoId;
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
 use crate::db::ledger::{self, Kind, Mark};
 use crate::db::{DbError, Pool};
-use crate::owner::Owner;
+use crate::owner::{Held, Owner};
 
 /// Positions read from the database at a time.
 const WINDOW: u64 = 1000;
@@ -102,6 +102,7 @@ impl Ledger {
         }
         let ensure = Ensure {
             ledger: self,
+            held: self.owner.held(),
             repo,
             kind,
             epoch,
@@ -120,7 +121,7 @@ impl Ledger {
         };
         let (keyed, outcome) = ensure.key(from, position).await;
         // Only the owner's database records what is keyed.
-        if keyed != state.mark && self.owner.is_valid() {
+        if keyed != state.mark && ensure.may_write() {
             let client = self.pool.get().await?;
             let marked = ledger::set_mark(&*client, repo, kind, state.mark, keyed).await;
             client.answered();
@@ -146,6 +147,9 @@ impl Ledger {
 /// One ensure's repository, kind and epoch.
 struct Ensure<'a> {
     ledger: &'a Ledger,
+    /// The record the keys are written under, taken once; `None` for a replica
+    /// that only reads them.
+    held: Option<Held>,
     repo: RepoId,
     kind: Kind,
     epoch: u64,
@@ -153,6 +157,12 @@ struct Ensure<'a> {
 }
 
 impl Ensure<'_> {
+    fn may_write(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|held| self.ledger.owner.still(held))
+    }
+
     fn key_at(&self, sequence: u64) -> Result<Key, BucketError> {
         let name = key_name(
             &self.ledger.prefix,
@@ -284,8 +294,7 @@ impl Ensure<'_> {
     /// Whether the key at `sequence` holds `chain`, creating it if this
     /// replica may. A replica that may not only reads it.
     async fn put(&self, sequence: u64, chain: [u8; 32]) -> Result<bool, BucketError> {
-        let owner = &self.ledger.owner;
-        let may_write = || owner.is_valid();
+        let may_write = || self.may_write();
         let written = self
             .ledger
             .bucket

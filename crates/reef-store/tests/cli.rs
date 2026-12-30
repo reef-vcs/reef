@@ -367,7 +367,7 @@ async fn init_creates_the_ownership_record() {
     let database = sql
         .query_one(
             "SELECT encode(store_id, 'hex'), encode(owner_id, 'hex'), owner_generation,
-                    owner_pending_generation,
+                    encode(owner_write_id, 'hex'),
                     (SELECT system_identifier::text FROM pg_control_system()),
                     (SELECT oid::bigint FROM pg_database WHERE datname = current_database())
              FROM store_meta",
@@ -380,7 +380,7 @@ async fn init_creates_the_ownership_record() {
     assert_eq!(record["owner_id"], database.get::<_, String>(1).as_str());
     assert_eq!(record["generation"], 1);
     assert_eq!(database.get::<_, i64>(2), 1);
-    assert_eq!(database.get::<_, Option<i64>>(3), None);
+    assert_eq!(record["write_id"], database.get::<_, String>(3).as_str());
     let identity = &record["identity"];
     assert_eq!(
         identity["system_identifier"].to_string(),
@@ -429,16 +429,9 @@ async fn init_run_again_finishes_what_is_missing() {
     let client = store.client();
     let record = store.record().await;
 
-    // Stopped after the record's PUT, before the row, the marker and the key.
+    // Stopped after the record's PUT, before the marker and the key.
     client.delete(&store.key("meta/epoch")).await.unwrap();
     sql.batch_execute("DELETE FROM signing_keys").await.unwrap();
-    let write_id = record["write_id"].as_str().unwrap();
-    sql.batch_execute(&format!(
-        "UPDATE store_meta SET owner_generation = 0, owner_pending_generation = 1,
-             owner_pending_write_id = decode('{write_id}', 'hex')"
-    ))
-    .await
-    .unwrap();
 
     let mut elsewhere = store.config.clone();
     elsewhere.ownership.instance = Some("elsewhere".to_owned());
@@ -451,25 +444,20 @@ async fn init_run_again_finishes_what_is_missing() {
     store.init().await;
 
     assert_eq!(store.record().await, record);
-    assert_eq!(store.generation().await, (1, false));
+    assert_eq!(store.generation().await, 1);
     assert!(store.object("meta/epoch").await.is_some());
 
     // Stopped before the record's PUT.
     client.delete(&store.key("meta/owner")).await.unwrap();
     client.delete(&store.key("meta/epoch")).await.unwrap();
-    sql.batch_execute(&format!(
-        "UPDATE store_meta SET owner_generation = 0, owner_pending_generation = 1,
-             owner_pending_write_id = decode('{write_id}', 'hex')"
-    ))
-    .await
-    .unwrap();
+    sql.batch_execute("DELETE FROM signing_keys").await.unwrap();
 
     store.init().await;
 
     let written = store.record().await;
     assert_eq!(written["write_id"], record["write_id"]);
     assert_eq!(written["owner_id"], record["owner_id"]);
-    assert_eq!(store.generation().await, (1, false));
+    assert_eq!(store.generation().await, 1);
 }
 
 /// A listing that omits the newest key would let the sweeps delete what a

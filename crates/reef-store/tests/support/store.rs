@@ -81,6 +81,8 @@ pub(crate) struct TestStore {
     /// Holds the password, the KEK, the bucket's credential files and the
     /// configuration file.
     dir: tempfile::TempDir,
+    /// Whether the database outlives this, for a server that is removed anyway.
+    keep_database: bool,
 }
 
 impl TestStore {
@@ -124,7 +126,13 @@ impl TestStore {
             role: name.clone(),
             login: name,
             dir,
+            keep_database: false,
         }
+    }
+
+    /// Leaves the database and its role behind, on a server that is removed with its test.
+    pub(crate) fn leave_database(&mut self) {
+        self.keep_database = true;
     }
 
     /// The configuration as a file, for the binary.
@@ -274,18 +282,24 @@ impl TestStore {
         )
     }
 
-    /// `store_meta`'s generation and whether a pair is pending.
-    pub(crate) async fn generation(&self) -> (i64, bool) {
-        let row = self
-            .sql()
+    /// `store_meta`'s generation.
+    pub(crate) async fn generation(&self) -> i64 {
+        self.sql()
             .await
-            .query_one(
-                "SELECT owner_generation, owner_pending_generation IS NOT NULL FROM store_meta",
-                &[],
-            )
+            .query_one("SELECT owner_generation FROM store_meta", &[])
             .await
-            .unwrap();
-        (row.get(0), row.get(1))
+            .unwrap()
+            .get(0)
+    }
+
+    /// `store_meta`'s `write_id`, as hex.
+    pub(crate) async fn write_id(&self) -> String {
+        self.sql()
+            .await
+            .query_one("SELECT encode(owner_write_id, 'hex') FROM store_meta", &[])
+            .await
+            .unwrap()
+            .get(0)
     }
 
     /// The ownership record, as JSON.
@@ -296,6 +310,9 @@ impl TestStore {
 
 impl Drop for TestStore {
     fn drop(&mut self) {
+        if self.keep_database {
+            return;
+        }
         let server = self.server.clone();
         let mut statements = vec![
             format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.database),

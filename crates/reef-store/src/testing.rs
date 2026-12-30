@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
@@ -63,36 +63,29 @@ impl Store {
 pub struct Hooks<'a>(&'a Store);
 
 impl Hooks<'_> {
-    /// Takes lock 3 if it is free and beats once: `advanced`, `lapsed`,
-    /// `recovered`, `not_owner`, `not_holder` or `failed`.
+    /// Takes lock 3 if it is free and beats once: `advanced`, `not_owner`,
+    /// `not_holder` or `failed`.
     pub async fn beat(&self) -> &'static str {
         match self.0.replica.owner.beat().await {
             Tick::Advanced => "advanced",
-            Tick::Lapsed => "lapsed",
-            Tick::Recovered => "recovered",
             Tick::NotOwner => "not_owner",
             Tick::NotHolder => "not_holder",
             Tick::Failed => "failed",
         }
     }
 
-    /// Reads the generation once; whether it was read.
+    /// Renews the lease once, as the poll loop does; whether the record and
+    /// the row were read.
     pub async fn poll(&self) -> bool {
-        let polled = self.0.replica.owner.poll().await;
-        if let Err(error) = &polled {
-            tracing::warn!(error = %error, "the ownership poll failed");
+        let renewed = self.0.replica.owner.renew().await;
+        if let Err(error) = &renewed {
+            tracing::warn!(error = %error, "the ownership lease was not renewed");
         }
-        polled.is_ok()
-    }
-
-    /// Has this replica take the backend with `pid` that started at `started`
-    /// for the one that held the lock in a session it gave up.
-    pub async fn give_up_backend(&self, pid: i32, started: SystemTime) {
-        self.0.replica.owner.give_up_backend(pid, started).await;
+        renewed.is_ok()
     }
 
     /// Whether this replica may write now.
     pub fn is_owner_valid(&self) -> bool {
-        self.0.replica.owner.is_valid()
+        self.0.replica.owner.held().is_some()
     }
 }

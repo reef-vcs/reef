@@ -11,7 +11,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_store::Store;
@@ -46,9 +46,9 @@ async fn store_reached_two_ways(services: &TestServices) -> TestStore {
 }
 
 async fn advances(store: &TestStore) {
-    let before = store.generation().await.0;
+    let before = store.generation().await;
     until("the generation advances", async || {
-        store.generation().await.0 > before
+        store.generation().await > before
     })
     .await;
 }
@@ -430,150 +430,6 @@ async fn a_silent_lock_session_fails_the_beat_before_the_turn_does() {
     assert_eq!(replica.hooks().beat().await, "advanced");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lock_session_whose_answers_are_lost_is_ended_by_the_next() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = store_reached_two_ways(&services).await;
-    let peer = store.proxy(None).await;
-    let knobs = Knobs {
-        statement_limit: Duration::from_secs(1),
-        ..BY_HAND
-    };
-    let replica = Store::open_with(
-        &store.through(&peer),
-        store.s3.clone(),
-        Arc::new(SystemClock),
-        knobs,
-    )
-    .await
-    .unwrap();
-    assert_eq!(replica.hooks().beat().await, "advanced");
-
-    // The server runs the next statement and keeps the session, and its lock.
-    peer.deafen();
-
-    assert_eq!(replica.hooks().beat().await, "failed");
-    assert_eq!(replica.hooks().beat().await, "advanced");
-}
-
-/// Makes every commit that writes `store_meta` wait, as it does for a
-/// synchronous standby, until the session returned lets it go.
-async fn hold_fence_commits(store: &TestStore) -> tokio_postgres::Client {
-    let sql = store.sql().await;
-    sql.batch_execute(
-        "CREATE FUNCTION hold_fence_commit() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN
-                    PERFORM set_config('lock_timeout', '0', true);
-                    PERFORM pg_advisory_xact_lock(1, 2);
-                    RETURN NULL;
-                END $$;
-         CREATE CONSTRAINT TRIGGER hold_fence_commit AFTER UPDATE ON store_meta
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_fence_commit();
-         SELECT pg_advisory_lock(1, 2);",
-    )
-    .await
-    .unwrap();
-    sql
-}
-
-/// The state of backend `pid`, if it is still there.
-async fn state_of(sql: &tokio_postgres::Client, pid: i32) -> Option<String> {
-    sql.query_opt("SELECT state FROM pg_stat_activity WHERE pid = $1", &[&pid])
-        .await
-        .unwrap()
-        .map(|row| row.get(0))
-}
-
-/// A commit that waits on a standby has happened here, so ending its session
-/// would cut the wait short. The next beat leaves it, and a later one, which
-/// finds it idle and still holding the lock, ends it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_busy_lock_session_is_left_to_finish_and_ended_once_it_has() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = store_reached_two_ways(&services).await;
-    let peer = store.proxy(None).await;
-    let knobs = Knobs {
-        statement_limit: Duration::from_secs(1),
-        ..BY_HAND
-    };
-    let replica = Store::open_with(
-        &store.through(&peer),
-        store.s3.clone(),
-        Arc::new(SystemClock),
-        knobs,
-    )
-    .await
-    .unwrap();
-    assert_eq!(replica.hooks().beat().await, "advanced");
-    let sql = hold_fence_commits(&store).await;
-    // The server is left running the commit, and the replica hears no more.
-    peer.deafen_from(b"COMMIT\0");
-    assert_eq!(replica.hooks().beat().await, "failed");
-    let mut busy = None;
-    until("the commit waits", async || {
-        busy = waiting_commit(&sql, &store).await;
-        busy.is_some()
-    })
-    .await;
-    let busy = busy.unwrap();
-
-    assert_eq!(replica.hooks().beat().await, "not_holder");
-    assert_eq!(state_of(&sql, busy).await.as_deref(), Some("active"));
-
-    sql.batch_execute(
-        "SELECT pg_advisory_unlock(1, 2); DROP TRIGGER hold_fence_commit ON store_meta",
-    )
-    .await
-    .unwrap();
-    until("the commit returns", async || {
-        state_of(&sql, busy).await.as_deref() == Some("idle")
-    })
-    .await;
-    assert_eq!(replica.hooks().beat().await, "advanced");
-}
-
-/// A process id comes round again, so the time the backend started tells the
-/// one that held the lock from a later one.
-#[tokio::test(flavor = "multi_thread")]
-async fn only_the_backend_that_held_the_lock_is_ended() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let bystander = store.as_the_store().await;
-    let row = bystander
-        .query_one(
-            "SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()",
-            &[],
-        )
-        .await
-        .unwrap();
-    let (pid, started): (i32, SystemTime) = (row.get(0), row.get(1));
-
-    let first = store.replica().await;
-    first
-        .hooks()
-        .give_up_backend(pid, started - Duration::from_secs(1))
-        .await;
-    assert_eq!(first.hooks().beat().await, "advanced");
-    bystander
-        .simple_query("SELECT 1")
-        .await
-        .expect("a backend with another start time is not ended");
-
-    let second = store.replica().await;
-    second.hooks().give_up_backend(pid, started).await;
-    assert_eq!(second.hooks().beat().await, "not_holder");
-    until("the backend named is ended", async || {
-        bystander.simple_query("SELECT 1").await.is_err()
-    })
-    .await;
-}
-
 /// Every backend of the store's role, and the one that holds the ownership
 /// lock.
 async fn backends(store: &TestStore) -> (Vec<i32>, Option<i32>) {
@@ -601,10 +457,12 @@ async fn backends(store: &TestStore) -> (Vec<i32>, Option<i32>) {
     (every, holder)
 }
 
-/// A server the database has left takes connections and answers them, so a
-/// replica that may not write cannot tell it is on one: it connects again.
+/// A server the database has left takes connections and answers them, and a
+/// dead holder's backend there still has the lock. So a replica that hears the
+/// same record for 30 s connects again. The wait is shorter than
+/// `idle_session_timeout`, which would close the lock session anyway.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replica_that_may_not_write_connects_again_at_a_poll() {
+async fn a_quiet_record_reopens_the_lock_session() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -621,25 +479,27 @@ async fn a_replica_that_may_not_write_connects_again_at_a_poll() {
     let (old, _) = backends(&store).await;
     assert_eq!(old.len(), 2, "the lock session and a pooled connection");
 
-    // It has only just started: it has had no time to see an advance.
+    // The record has not been the same for 30 s yet.
     assert!(replica.hooks().poll().await);
     assert_eq!(backends(&store).await.0, old);
 
     clock.advance(Duration::from_secs(31));
     assert!(replica.hooks().poll().await);
 
-    until("the old connections close", async || {
+    let closed = until("the old connections close", async || {
         backends(&store)
             .await
             .0
             .iter()
             .all(|pid| !old.contains(pid))
-    })
-    .await;
+    });
+    timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("sooner than `idle_session_timeout`");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replica_keeps_a_lock_it_holds_and_the_connections_it_may_write_on() {
+async fn a_replica_keeps_a_lock_it_holds_while_the_record_is_quiet() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -657,7 +517,6 @@ async fn a_replica_keeps_a_lock_it_holds_and_the_connections_it_may_write_on() {
     assert_eq!(backends(&store).await.0, kept);
 
     clock.advance(Duration::from_secs(31));
-    assert!(!replica.hooks().is_owner_valid());
     assert!(replica.hooks().poll().await);
 
     until("the pooled connection closes", async || {

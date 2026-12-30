@@ -133,7 +133,7 @@ impl From<deadpool_postgres::PoolError> for DbError {
 /// is lost, has no answer: the outcome is unknown, not "failed". The commit
 /// may be durable here and reach the standby later. Whatever retries has to
 /// find what it committed, as `CreateRepository` does by name and the
-/// heartbeat does by the pending pair.
+/// heartbeat does by the row being ahead of the record.
 pub(crate) async fn commit(tx: Transaction<'_>) -> Result<(), DbError> {
     tx.batch_execute("SET LOCAL statement_timeout = 0").await?;
     Ok(tx.commit().await?)

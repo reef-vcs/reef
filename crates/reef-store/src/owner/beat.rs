@@ -1,18 +1,14 @@
 //! One heartbeat, as a step function that does no I/O (ADR 0129 decision 8):
 //! it asks for a read or a write and is told the answer. The driver runs it
 //! against Postgres and the bucket, and the model in `owner/model.rs` runs it
-//! against every interleaving of two replicas.
+//! against interleavings of two sessions and two servers.
 //!
-//! The two database writes are compare-and-sets on what the beat read:
-//!
-//! - [`Ask::Prepare`] sets the pending pair `pending`, where the generation
-//!   is still `pending.generation - 1` and the pair's `write_id` is still
-//!   `seen`'s;
-//! - [`Ask::Finish`] sets the generation to `pending.generation` and clears
-//!   the pair, where the generation is still one below and the pair is still
-//!   `pending`.
+//! It commits the next generation and a fresh `write_id` to the row, and once
+//! that commit is acknowledged PUTs the same two over the record it read. A row
+//! one ahead of the record is a PUT that has not landed: the same pair is
+//! committed again, on this server, and sent again.
 
-use super::record::{DbIdentity, Id, OwnerRecord, Pending, Row};
+use super::record::{DbIdentity, Id, OwnerRecord, Row};
 
 /// The record as read, with the `ETag` an `If-Match` PUT needs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,20 +22,16 @@ pub(crate) struct Found {
 pub(crate) enum Ask {
     /// GET `meta/owner`.
     ReadRecord,
-    /// Read [`Row`] in one statement. The answer is also an observation.
+    /// Read [`Row`] in one statement.
     ReadRow,
-    /// Commit the pending pair.
-    Prepare {
-        owner_id: Id,
-        pending: Pending,
-        seen: Option<Id>,
-    },
+    /// Commit `record`'s generation and `write_id`, where the row is still
+    /// `from`. It is sent when the two are the row's already: its
+    /// acknowledgement is what counts.
+    Commit { from: Row, record: OwnerRecord },
     /// PUT `record` with `If-Match: etag`, and recognize its own `write_id`
-    /// after a 412 or a lost answer. Sent only after [`Ask::Prepare`]
-    /// committed.
+    /// after a 412 or a lost answer. Asked only after [`Ask::Commit`] was
+    /// acknowledged.
     Put { record: OwnerRecord, etag: String },
-    /// Commit the generation.
-    Finish { owner_id: Id, pending: Pending },
     /// The beat is over.
     Done(Outcome),
 }
@@ -50,26 +42,22 @@ pub(crate) enum Ask {
 pub(crate) enum Answer {
     Record(Option<Found>),
     Row(Row),
-    /// Whether the pair was committed.
-    Prepared(bool),
+    /// Whether the commit found the row as it was read.
+    Committed(bool),
     /// Whether the record holds this beat's write; false when another
     /// writer's is there.
     Put(bool),
-    /// Whether the generation was committed.
-    Finished(bool),
 }
 
 /// How a beat ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Outcome {
-    /// The generation advanced.
+    /// The record holds the next generation.
     Advanced,
-    /// A step 4 that was lost is committed. Beat again at once: this advance
-    /// may give no validity.
-    Recovered,
-    /// The record does not name this database. Release the lock.
+    /// The record does not name this database, or this server's row lacks the
+    /// record's commit.
     NotOwner,
-    /// Something moved underneath. Release the lock and try again.
+    /// Something moved underneath.
     Retry,
 }
 
@@ -77,15 +65,13 @@ pub(crate) enum Outcome {
 enum State {
     Record,
     Row { found: Option<Found> },
-    RecordAgain { row: Row },
-    Prepare { record: OwnerRecord, etag: String },
-    Put { owner_id: Id, pending: Pending },
-    Finish { recovered: bool },
+    Commit { record: OwnerRecord, etag: String },
+    Put,
     Done,
 }
 
 /// Whether `record` names the database that `row` and `identity` are of.
-pub(crate) fn names(record: &OwnerRecord, row: &Row, identity: &DbIdentity) -> bool {
+fn names(record: &OwnerRecord, row: &Row, identity: &DbIdentity) -> bool {
     record.store_id == row.store_id
         && record.owner_id == row.owner_id
         && record.identity == *identity
@@ -105,7 +91,7 @@ pub(crate) fn renamed(record: &OwnerRecord, row: &Row, identity: &DbIdentity) ->
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Beat {
     identity: DbIdentity,
-    /// The `write_id` of a pair, where none is pending.
+    /// The `write_id` of a new generation.
     fresh: Id,
     now_ms: i64,
     state: State,
@@ -128,138 +114,51 @@ impl Beat {
     pub(crate) fn step(&mut self, answer: Answer) -> Ask {
         let (state, ask) = match (std::mem::replace(&mut self.state, State::Done), answer) {
             (State::Record, Answer::Record(found)) => (State::Row { found }, Ask::ReadRow),
-            (State::Row { found }, Answer::Row(row)) => {
-                // A record behind the row was read before the row's last
-                // commit, unless it is still behind when read again. The
-                // record is read first so that a record ahead of the row is
-                // never ahead only because it was read later.
-                if found
-                    .as_ref()
-                    .is_some_and(|found| found.record.generation < row.generation)
-                {
-                    (State::RecordAgain { row }, Ask::ReadRecord)
-                } else {
-                    self.judge(found, row)
-                }
+            (State::Row { found }, Answer::Row(row)) => self.judge(found, row),
+            (State::Commit { record, etag }, Answer::Committed(true)) => {
+                (State::Put, Ask::Put { record, etag })
             }
-            (State::RecordAgain { row }, Answer::Record(found)) => self.judge(found, row),
-            (State::Prepare { record, etag }, Answer::Prepared(true)) => (
-                State::Put {
-                    owner_id: record.owner_id,
-                    pending: Pending {
-                        generation: record.generation,
-                        write_id: record.write_id,
-                    },
-                },
-                Ask::Put { record, etag },
-            ),
-            (State::Put { owner_id, pending }, Answer::Put(true)) => (
-                State::Finish { recovered: false },
-                Ask::Finish { owner_id, pending },
-            ),
-            (State::Finish { recovered }, Answer::Finished(true)) => {
-                let outcome = if recovered {
-                    Outcome::Recovered
-                } else {
-                    Outcome::Advanced
-                };
-                (State::Done, Ask::Done(outcome))
-            }
+            (State::Put, Answer::Put(true)) => (State::Done, Ask::Done(Outcome::Advanced)),
             _ => (State::Done, Ask::Done(Outcome::Retry)),
         };
         self.state = state;
         ask
     }
 
-    /// Step 1: the record must name this database.
+    /// The record must name this database, and the row holds what the record
+    /// does or one generation more.
     fn judge(&self, found: Option<Found>, row: Row) -> (State, Ask) {
-        let not_owner = (State::Done, Ask::Done(Outcome::NotOwner));
+        let done = |outcome| (State::Done, Ask::Done(outcome));
         let Some(Found { record, etag }) = found else {
-            return not_owner;
+            return done(Outcome::NotOwner);
         };
         if !names(&record, &row, &self.identity) {
-            return not_owner;
+            return done(Outcome::NotOwner);
         }
-        if record.generation == row.generation {
-            // A pair already pending for this generation may have a PUT in
-            // flight. Its `write_id` is kept, so that whichever PUT lands,
-            // the record holds the write the database is waiting for.
-            let write_id = match row.pending {
-                Some(pair) if pair.generation == row.generation + 1 => pair.write_id,
-                _ => self.fresh,
-            };
-            let pending = Pending {
-                generation: row.generation + 1,
-                write_id,
-            };
-            let next = OwnerRecord {
-                generation: pending.generation,
-                write_id: pending.write_id,
-                heartbeat_ms: self.now_ms,
-                ..record
-            };
-            let ask = Ask::Prepare {
-                owner_id: row.owner_id,
-                pending,
-                seen: row.pending.map(|pending| pending.write_id),
-            };
-            return (State::Prepare { record: next, etag }, ask);
-        }
-        let landed = Pending {
-            generation: record.generation,
-            write_id: record.write_id,
+        let next = record.generation + 1;
+        let write_id = if row.generation == record.generation && row.write_id == record.write_id {
+            self.fresh
+        } else if row.generation == next {
+            // Its PUT may still be on its way: whichever lands, the record
+            // holds the write the database committed.
+            row.write_id
+        } else if row.generation > next {
+            // The record was read before another holder's beats.
+            return done(Outcome::Retry);
+        } else {
+            return done(Outcome::NotOwner);
         };
-        if record.generation == row.generation + 1 && row.pending == Some(landed) {
-            let ask = Ask::Finish {
-                owner_id: row.owner_id,
-                pending: landed,
-            };
-            return (State::Finish { recovered: true }, ask);
-        }
-        not_owner
-    }
-}
-
-#[cfg(test)]
-impl Beat {
-    pub(super) fn visit(&mut self, visit: &mut impl super::record::Visit) {
-        visit.write_id(&mut self.fresh);
-        match &mut self.state {
-            State::Row { found: Some(found) } => {
-                visit.record(&mut found.record);
-                visit.etag(&mut found.etag);
-            }
-            State::RecordAgain { row } => {
-                visit.generation(&mut row.generation);
-                row.pending.iter_mut().for_each(|p| visit.pending(p));
-            }
-            State::Prepare { record, etag } => {
-                visit.record(record);
-                visit.etag(etag);
-            }
-            State::Put { pending, .. } => visit.pending(pending),
-            State::Record | State::Row { found: None } | State::Finish { .. } | State::Done => {}
-        }
-    }
-}
-
-#[cfg(test)]
-impl Ask {
-    pub(super) fn visit(&mut self, visit: &mut impl super::record::Visit) {
-        match self {
-            Self::Prepare { pending, seen, .. } => {
-                visit.pending(pending);
-                for id in seen.iter_mut() {
-                    visit.write_id(id);
-                }
-            }
-            Self::Put { record, etag } => {
-                visit.record(record);
-                visit.etag(etag);
-            }
-            Self::Finish { pending, .. } => visit.pending(pending),
-            Self::ReadRecord | Self::ReadRow | Self::Done(_) => {}
-        }
+        let record = OwnerRecord {
+            generation: next,
+            write_id,
+            heartbeat_ms: self.now_ms,
+            ..record
+        };
+        let ask = Ask::Commit {
+            from: row,
+            record: record.clone(),
+        };
+        (State::Commit { record, etag }, ask)
     }
 }
 
@@ -279,12 +178,12 @@ mod tests {
         }
     }
 
-    fn row(generation: u64, pending: Option<Pending>) -> Row {
+    fn row(generation: u64, write_id: Id) -> Row {
         Row {
             store_id: id(10),
             owner_id: id(11),
             generation,
-            pending,
+            write_id,
         }
     }
 
@@ -302,37 +201,70 @@ mod tests {
         }
     }
 
-    /// A beat from the record and row to the PUT it asks for.
-    fn up_to_the_put(fresh: Id, record: Option<Found>, row: Row) -> (Beat, Pending, OwnerRecord) {
+    /// The first ask after the record and the row.
+    fn judged(fresh: Id, record: Found, row: Row) -> (Beat, Ask) {
         let (mut beat, _) = Beat::start(identity(), fresh, 0);
-        assert_eq!(beat.step(Answer::Record(record)), Ask::ReadRow);
-        let Ask::Prepare { pending, .. } = beat.step(Answer::Row(row)) else {
-            panic!("the record names this database");
-        };
-        let Ask::Put { record, .. } = beat.step(Answer::Prepared(true)) else {
-            panic!("a prepared beat PUTs");
-        };
-        (beat, pending, record)
+        assert_eq!(beat.step(Answer::Record(Some(record))), Ask::ReadRow);
+        let ask = beat.step(Answer::Row(row));
+        (beat, ask)
     }
 
     #[test]
-    fn a_new_holder_finishes_the_old_holders_put() {
-        // A commits its pair and sends its PUT, then loses the lock.
-        let (_, pair, a_put) = up_to_the_put(id(1), Some(found(1, id(0))), row(1, None));
-
-        // B takes the lock before the PUT lands.
-        let (mut b, _, b_put) = up_to_the_put(id(2), Some(found(1, id(0))), row(1, Some(pair)));
-
-        // A's PUT lands first, so B's gets 412, and B reads A's write there.
-        let ask = b.step(Answer::Put(a_put.write_id == b_put.write_id));
+    fn the_put_follows_the_commits_acknowledgement() {
+        let (mut beat, ask) = judged(id(2), found(5, id(1)), row(5, id(1)));
+        let Ask::Commit { from, record } = ask else {
+            panic!("{ask:?}");
+        };
+        assert_eq!(from, row(5, id(1)));
+        assert_eq!((record.generation, record.write_id), (6, id(2)));
+        let ask = beat.step(Answer::Committed(true));
         assert_eq!(
             ask,
-            Ask::Finish {
-                owner_id: id(11),
-                pending: pair
-            },
-            "B must take A's write for its own, or no replica can ever advance again"
+            Ask::Put {
+                record,
+                etag: "1".to_owned()
+            }
         );
-        assert_eq!(b.step(Answer::Finished(true)), Ask::Done(Outcome::Advanced));
+        assert_eq!(beat.step(Answer::Put(true)), Ask::Done(Outcome::Advanced));
+    }
+
+    /// The other holder's PUT may still land, so the write it committed is the
+    /// one to send, or no replica's PUT would be the database's own again.
+    #[test]
+    fn a_row_one_ahead_is_committed_and_sent_again() {
+        let (mut beat, ask) = judged(id(3), found(5, id(1)), row(6, id(2)));
+        let Ask::Commit { from, record } = ask else {
+            panic!("{ask:?}");
+        };
+        assert_eq!(from, row(6, id(2)), "committed where nothing changes");
+        assert_eq!((record.generation, record.write_id), (6, id(2)));
+        assert!(matches!(
+            beat.step(Answer::Committed(true)),
+            Ask::Put { .. }
+        ));
+    }
+
+    #[test]
+    fn a_row_that_is_not_the_records_or_one_ahead_sends_nothing() {
+        for (row, outcome) in [
+            (row(4, id(1)), Outcome::NotOwner),
+            (row(5, id(2)), Outcome::NotOwner),
+            (row(7, id(2)), Outcome::Retry),
+        ] {
+            assert_eq!(
+                judged(id(3), found(5, id(1)), row).1,
+                Ask::Done(outcome),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_put_follows_a_row_that_moved() {
+        let (mut beat, _) = judged(id(2), found(5, id(1)), row(5, id(1)));
+        assert_eq!(
+            beat.step(Answer::Committed(false)),
+            Ask::Done(Outcome::Retry)
+        );
     }
 }

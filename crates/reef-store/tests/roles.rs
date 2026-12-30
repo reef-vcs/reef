@@ -9,8 +9,7 @@
 
 mod support;
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reef_api::store::v1;
@@ -29,49 +28,9 @@ async fn new_store(services: &TestServices) -> TestStore {
     store
 }
 
-/// What a role that cannot end a lost lock session is told while none is lost.
-const COULD_NOT: &str = "if this replica loses its ownership session";
-/// What it is told once one is.
-const DID_NOT: &str = "a lost ownership session";
-
-/// The log lines a test's own thread has warned in.
-#[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<u8>>>);
-
-impl Warnings {
-    /// Collects from now until the guard is dropped.
-    fn collect(&self) -> tracing::subscriber::DefaultGuard {
-        let into = self.clone();
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_writer(move || into.clone())
-                .finish(),
-        )
-    }
-
-    fn take(&self) -> String {
-        String::from_utf8(std::mem::take(&mut self.0.lock().unwrap())).unwrap()
-    }
-}
-
-impl Write for Warnings {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A replica of `store` becomes owner-valid and creates a repository. Then it
-/// loses its lock session, which it is still to end, and takes the lock again.
-/// Returns what it warned of before the loss, and after it.
-async fn writes_and_takes_the_lock_again(store: &TestStore) -> (String, String) {
-    let warnings = Warnings::default();
-    let _collecting = warnings.collect();
+/// loses its lock session and takes the lock again.
+async fn writes_and_takes_the_lock_again(store: &TestStore) {
     let peer = store.proxy(None).await;
     let knobs = Knobs {
         statement_limit: Duration::from_secs(1),
@@ -98,22 +57,10 @@ async fn writes_and_takes_the_lock_again(store: &TestStore) -> (String, String) 
         .await
         .unwrap();
 
-    let before = warnings.take();
-
     peer.cut();
 
     assert_eq!(replica.hooks().beat().await, "failed");
     assert_eq!(replica.hooks().beat().await, "advanced");
-    (before, warnings.take())
-}
-
-/// The first beat of a role that is not shown its own backend says what would
-/// happen, and nothing later says a session could not be ended.
-fn assert_told_at_the_start(before: &str, after: &str, why: &str) {
-    assert!(before.contains(COULD_NOT), "{before}");
-    assert!(before.contains(why), "{before}");
-    assert!(!before.contains(DID_NOT), "{before}");
-    assert!(!after.contains(COULD_NOT), "said twice: {after}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,89 +72,7 @@ async fn a_login_that_switches_to_the_owning_role_writes() {
     store.log_in_through_a_member().await;
     store.init().await;
 
-    let (before, after) = writes_and_takes_the_lock_again(&store).await;
-    assert_told_at_the_start(&before, &after, "does not show this session");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_role_that_may_not_read_pg_stat_activity_writes() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = new_store(&services).await;
-    store.init().await;
-    store
-        .sql()
-        .await
-        .batch_execute("REVOKE SELECT ON pg_catalog.pg_stat_activity FROM PUBLIC")
-        .await
-        .unwrap();
-
-    let (before, after) = writes_and_takes_the_lock_again(&store).await;
-    assert_told_at_the_start(&before, &after, "pg_stat_activity");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_role_with_track_activities_off_is_told_at_the_start() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = new_store(&services).await;
-    store.init().await;
-    store
-        .admin()
-        .await
-        .batch_execute(&format!(
-            "ALTER ROLE {} SET track_activities = off",
-            store.name()
-        ))
-        .await
-        .unwrap();
-
-    let (before, after) = writes_and_takes_the_lock_again(&store).await;
-    assert_told_at_the_start(&before, &after, "track_activities");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_role_that_may_not_end_a_backend_writes() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = new_store(&services).await;
-    store.init().await;
-    store
-        .sql()
-        .await
-        .batch_execute(
-            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_terminate_backend(integer, bigint)
-             FROM PUBLIC",
-        )
-        .await
-        .unwrap();
-
-    let (before, after) = writes_and_takes_the_lock_again(&store).await;
-    assert!(!before.contains("ownership session"), "{before}");
-    assert!(after.contains(DID_NOT), "{after}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_role_that_may_not_ask_when_the_server_started_does_not_start() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = new_store(&services).await;
-    store.init().await;
-    store
-        .sql()
-        .await
-        .batch_execute(
-            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_postmaster_start_time() FROM PUBLIC",
-        )
-        .await
-        .unwrap();
-
-    let opened = Store::open(&store.config, store.s3.clone(), Arc::new(SystemClock)).await;
-    assert!(opened.is_err(), "a replica opened that cannot date a read");
+    writes_and_takes_the_lock_again(&store).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -281,11 +146,7 @@ async fn the_grants_the_readme_names_are_enough_and_each_is_needed() {
     reef_store::migrate(&store.config, &SystemClock)
         .await
         .unwrap();
-    let (before, after) = writes_and_takes_the_lock_again(&store).await;
-    assert!(
-        !before.contains("ownership session") && !after.contains("cannot"),
-        "a plain owner was warned: {before}{after}"
-    );
+    writes_and_takes_the_lock_again(&store).await;
     reef_store::rotate_key(&store.config, &SystemClock, false)
         .await
         .unwrap();

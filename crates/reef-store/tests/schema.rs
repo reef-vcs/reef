@@ -43,6 +43,7 @@ const BASE: &[(&str, Columns)] = &[
             ("store_id", "decode(repeat('00', 16), 'hex')"),
             ("owner_id", "decode(repeat('00', 16), 'hex')"),
             ("owner_generation", "0"),
+            ("owner_write_id", "decode(repeat('00', 16), 'hex')"),
             ("epoch", "1"),
             ("retention_window_secs", "86400"),
             ("created_at", "now()"),
@@ -237,28 +238,16 @@ const CASES: &[Case] = &[
         &[("owner_id", "decode(repeat('00', 17), 'hex')")],
     ),
     (
-        "store_meta_owner_pending_write_id_check",
-        "store_meta",
-        &[
-            ("owner_pending_generation", "1"),
-            ("owner_pending_write_id", "decode(repeat('00', 16), 'hex')"),
-        ],
-        &[
-            ("owner_pending_generation", "1"),
-            ("owner_pending_write_id", "decode(repeat('00', 15), 'hex')"),
-        ],
-    ),
-    (
-        "store_meta_owner_pending_owner_id_check",
-        "store_meta",
-        &[("owner_pending_owner_id", "decode(repeat('00', 16), 'hex')")],
-        &[("owner_pending_owner_id", "decode(repeat('00', 15), 'hex')")],
-    ),
-    (
-        "store_meta_pending_pair",
+        "store_meta_owner_write_id_check",
         "store_meta",
         &[],
-        &[("owner_pending_generation", "1")],
+        &[("owner_write_id", "decode(repeat('00', 15), 'hex')")],
+    ),
+    (
+        "store_meta_takeover_owner_id_check",
+        "store_meta",
+        &[("takeover_owner_id", "decode(repeat('00', 16), 'hex')")],
+        &[("takeover_owner_id", "decode(repeat('00', 15), 'hex')")],
     ),
     (
         "store_meta_epoch_check",

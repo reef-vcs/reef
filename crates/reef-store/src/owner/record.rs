@@ -85,38 +85,13 @@ pub(crate) struct OwnerRecord {
     pub(crate) heartbeat_ms: i64,
 }
 
-/// A generation and `write_id` committed to the database before the PUT that
-/// carries them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Pending {
-    pub(crate) generation: u64,
-    pub(crate) write_id: Id,
-}
-
 /// The ownership fields of `store_meta`, read in one statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Row {
     pub(crate) store_id: Id,
     pub(crate) owner_id: Id,
+    /// The generation and `write_id` this database last committed, whose PUT
+    /// may not have landed.
     pub(crate) generation: u64,
-    pub(crate) pending: Option<Pending>,
-}
-
-/// What the model renumbers, so that two states that differ only in their
-/// numbers are one.
-#[cfg(test)]
-pub(crate) trait Visit {
-    fn generation(&mut self, generation: &mut u64);
-    fn write_id(&mut self, write_id: &mut Id);
-    fn etag(&mut self, etag: &mut String);
-
-    fn record(&mut self, record: &mut OwnerRecord) {
-        self.generation(&mut record.generation);
-        self.write_id(&mut record.write_id);
-    }
-
-    fn pending(&mut self, pending: &mut Pending) {
-        self.generation(&mut pending.generation);
-        self.write_id(&mut pending.write_id);
-    }
+    pub(crate) write_id: Id,
 }

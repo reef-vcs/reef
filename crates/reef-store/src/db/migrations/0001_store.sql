@@ -6,17 +6,14 @@ CREATE TABLE store_meta (                             -- one row, written by ini
     id                       smallint PRIMARY KEY CHECK (id = 1),
     store_id                 bytea NOT NULL CHECK (length(store_id) = 16),   -- also in meta/owner
     owner_id                 bytea NOT NULL CHECK (length(owner_id) = 16),   -- this database's fence identity
-    owner_generation         bigint NOT NULL,                                -- advanced by the heartbeat
-    owner_pending_generation bigint,                                         -- set before the record's PUT
-    owner_pending_write_id   bytea CHECK (length(owner_pending_write_id) = 16),
-    owner_pending_owner_id   bytea CHECK (length(owner_pending_owner_id) = 16),  -- a takeover's, set before its PUT
+    owner_generation         bigint NOT NULL,                                -- committed before the record's PUT
+    owner_write_id           bytea NOT NULL CHECK (length(owner_write_id) = 16),
+    takeover_owner_id        bytea CHECK (length(takeover_owner_id) = 16),   -- set before a takeover's PUT
     epoch                    bigint NOT NULL CHECK (epoch >= 1),   -- the store's floor; GetStoreInfo reports it
     retention_window_secs    bigint NOT NULL CHECK (retention_window_secs >= 86400),
     retention_pending_secs   bigint CHECK (retention_pending_secs >= 86400), -- a reduction waiting out the old window
     retention_pending_at     timestamptz,
-    created_at               timestamptz NOT NULL,
-    CONSTRAINT store_meta_pending_pair
-        CHECK ((owner_pending_generation IS NULL) = (owner_pending_write_id IS NULL))
+    created_at               timestamptz NOT NULL
 );
 
 CREATE TABLE signing_keys (

@@ -50,6 +50,15 @@ impl TestServices {
         })
     }
 
+    /// The same S3 server, with the Postgres whose socket for `port` is in `dir`.
+    pub(crate) fn on_socket(self, dir: &Path, port: u16) -> Self {
+        let dir = dir.display().to_string().replace('/', "%2F");
+        Self {
+            database_url: format!("postgresql://postgres@{dir}:{port}/postgres"),
+            ..self
+        }
+    }
+
     /// The `[bucket]` section for the test bucket, its credential files
     /// written into `dir`.
     pub(crate) fn bucket_config(&self, dir: &Path) -> BucketConfig {

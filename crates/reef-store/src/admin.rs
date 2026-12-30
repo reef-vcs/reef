@@ -16,7 +16,7 @@ use crate::db::keys::SigningKeyRow;
 use crate::db::{self, Database, DbError, commit, meta, migrate as migrations};
 use crate::keys::{self, Keks, KeyError};
 use crate::locks::{FIRST_START_LOCK, LOCK_SPACE, OWNERSHIP_LOCK};
-use crate::owner::record::{DbIdentity, Id, OwnerRecord, Pending, Row};
+use crate::owner::record::{DbIdentity, Id, OwnerRecord, Row};
 use crate::owner::{self, record_body};
 use crate::store::{
     StartError, bucket_client, check_instance, read_record, record_key, system_time,
@@ -160,7 +160,7 @@ pub async fn init(
     let has_key = db::keys::current(&*session).await?.is_some();
     if let (Some(record), Some(found)) = (&record, &existing) {
         check_instance(record, found.row, &identity)?;
-        let complete = found.row.generation > 0 && has_marker && has_key;
+        let complete = has_marker && has_key;
         // Only the database the record names may finish what is missing.
         let names_this = record.owner_id == found.row.owner_id && record.identity == identity;
         if complete || !names_this {
@@ -178,15 +178,12 @@ pub async fn init(
         None => write_meta(&*session, clock).await?,
     };
     let row = found.row;
-    let unfinished = row.generation == 0;
 
-    if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms())?
+    // The signing key is `init`'s last step.
+    if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms(), !has_key)?
         && !create(&bucket, &record_key(prefix)?, record_body(&first)).await?
     {
         return Err(StartError::OtherStore("written meanwhile".to_owned()));
-    }
-    if unfinished && let Some(pending) = row.pending {
-        meta::finish(&*session, row.owner_id, pending).await?;
     }
     if !has_marker {
         let body = EpochMarker {
@@ -214,51 +211,44 @@ fn unwritten_record(
     row: Row,
     identity: DbIdentity,
     now_ms: i64,
+    unfinished: bool,
 ) -> Result<Option<OwnerRecord>, StartError> {
-    let unfinished = row.generation == 0;
-    match (record, row.pending) {
-        (Some(record), Some(pending))
+    match record {
+        Some(record)
             if unfinished
-                && (record.generation != pending.generation
-                    || record.write_id != pending.write_id) =>
+                && (record.generation != row.generation || record.write_id != row.write_id) =>
         {
             Err(StartError::Record(
                 "meta/owner is not the record this database's init wrote".to_owned(),
             ))
         }
-        (Some(_), _) => Ok(None),
-        (None, Some(pending)) if unfinished => Ok(Some(OwnerRecord {
+        Some(_) => Ok(None),
+        None if unfinished => Ok(Some(OwnerRecord {
             store_id: row.store_id,
             owner_id: row.owner_id,
-            generation: pending.generation,
-            write_id: pending.write_id,
+            generation: row.generation,
+            write_id: row.write_id,
             identity,
             heartbeat_ms: now_ms,
         })),
-        (None, _) => Err(StartError::Record(
+        None => Err(StartError::Record(
             "meta/owner is missing: restore the bucket's meta/".to_owned(),
         )),
     }
 }
 
-/// The row of a new store, the first record's pair pending.
+/// The row of a new store, whose record `init` creates next.
 async fn write_meta(
     client: &impl GenericClient,
     clock: &dyn Clock,
 ) -> Result<meta::Meta, StartError> {
-    let pending = Pending {
+    let row = Row {
+        store_id: random_id()?,
+        owner_id: random_id()?,
         generation: 1,
         write_id: random_id()?,
     };
-    meta::insert(
-        client,
-        random_id()?,
-        random_id()?,
-        pending,
-        RETENTION_SECS,
-        system_time(clock.now_ms()),
-    )
-    .await?;
+    meta::insert(client, row, RETENTION_SECS, system_time(clock.now_ms())).await?;
     meta::read(client)
         .await?
         .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()).into())
