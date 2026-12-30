@@ -1126,7 +1126,7 @@ fn assert_unchanged(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBu
     assert!(changed.is_empty(), "changed: {changed:#?}");
 }
 
-fn git(at: &Path, args: &[&str]) {
+fn git(at: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(at)
@@ -1140,6 +1140,7 @@ fn git(at: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 /// A daemon and a colocated repository at `tmp/colocated`, not registered.
@@ -1313,6 +1314,7 @@ async fn a_backup_holding_a_link_is_refused_and_changes_nothing() {
         ("repo/store/extra", root.join(".jj/repo/store/extra")),
         ("repo/store/type", root.join(".jj/repo/store/type")),
         ("git/HEAD", root.join(".git/HEAD")),
+        ("git/HEAD", PathBuf::from("refs/../../gone")),
         ("git/refs", unrelated.clone()),
         ("git/refs/heads", unrelated.clone()),
         ("git/objects/pack", root.join(".git/objects/pack")),
@@ -1468,6 +1470,53 @@ async fn a_live_file_or_directory_wins_over_a_link_that_is_not_data() {
     }
     assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), config);
     assert_unchanged(&before, &tree(&[&kept[1], &kept[2], &outside]));
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// A kept `.git/info` is only that directory: `objects/info`, whose
+/// `alternates` lists where borrowed objects are, is restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_info_directory_does_not_leave_out_objects_info() {
+    let (daemon, root) = colocated().await;
+    let donor = daemon.tmp.path().join("donor");
+    std::fs::create_dir(&donor).unwrap();
+    git(&donor, &["init", "--quiet"]);
+    git(
+        &donor,
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "lent",
+        ],
+    );
+    let lent = git(&donor, &["rev-parse", "HEAD"]);
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let alternates = std::fs::canonicalize(&donor).unwrap().join(".git/objects");
+    std::fs::write(
+        root.join(".git/objects/info/alternates"),
+        format!("{}\n", alternates.display()),
+    )
+    .unwrap();
+    git(&root, &["update-ref", "refs/heads/borrowed", &lent]);
+    let info = daemon.tmp.path().join("info");
+    std::fs::rename(root.join(".git/info"), &info).unwrap();
+    std::os::unix::fs::symlink(&info, root.join(".git/info")).unwrap();
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+
+    let stopped = daemon.stop_keeping().await;
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    git(&root, &["init", "--quiet"]);
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:#?}", report.warnings);
     git(&root, &["fsck", "--full", "--strict"]);
 }
 

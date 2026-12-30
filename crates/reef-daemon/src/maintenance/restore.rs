@@ -688,9 +688,12 @@ fn holds_data(path: &Path) -> bool {
 
 /// Whether the link at `path`, below a git directory, is a symbolic ref, as
 /// `core.preferSymlinkRefs` writes one: its text is a ref's name, which leads
-/// nowhere as a path once the ref is packed, or from below `refs`.
+/// nowhere as a path once the ref is packed, or from below `refs`. git writes
+/// no `..` in one.
 fn is_symbolic_ref(path: &Path, to: &Path) -> bool {
-    to.starts_with("refs") && (path.ends_with("HEAD") || path.iter().any(|name| name == "refs"))
+    to.starts_with("refs")
+        && to.iter().all(|name| name != "..")
+        && (path.ends_with("HEAD") || path.iter().any(|name| name == "refs"))
 }
 
 fn not_held(link: &Path, to: &Path) -> String {
@@ -884,20 +887,21 @@ fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Res
         .iter()
         .filter_map(|path| path.strip_prefix("git").ok())
         .collect();
-    let copy = |from: &Path, to: &Path, skip: &[&str], existing| {
-        walk_copy(from, to, skip, &kept, existing, write)
-    };
     if !to.exists() {
-        copy(&from, to, &[], Existing::Replace)?;
+        walk_copy(&from, to, &[], &kept, Existing::Replace, write)?;
         return Ok(());
     }
-    copy(
+    // `kept` names paths below `from`, none of them below `objects`: matched
+    // there, a kept `info` would also leave out `objects/info`.
+    walk_copy(
         &from.join("objects"),
         &to.join("objects"),
         &[],
+        &[],
         Existing::Keep,
+        write,
     )?;
-    copy(&from, to, &["objects"], Existing::Replace)?;
+    walk_copy(&from, to, &["objects"], &kept, Existing::Replace, write)?;
     Ok(())
 }
 
