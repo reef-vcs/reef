@@ -49,6 +49,9 @@ The role needs no superuser or replication privilege. It needs:
 - `EXECUTE` on `pg_control_system()`, which every role has unless it is
   revoked. Where it is, set `ownership.system_identifier`.
 
+A replica holds session state: a lock it keeps between transactions. A
+connection pooler in transaction mode is unsupported.
+
 A failover needs synchronous replication, so that the new primary holds every
 commit the old one acknowledged. Stop an old primary that still runs.
 
@@ -62,6 +65,11 @@ commit waits until the standby has it. `pg_cancel_backend` ends that wait and
 Postgres reports success, so the store would act on a write the standby may not
 hold. To free such a session, end it with `pg_terminate_backend`, which leaves
 the commit unanswered.
+
+Emptying `synchronous_standby_names` and reloading, the usual way out of a lost
+standby, reports success to every waiting commit at once. Replication is
+asynchronous from then on, so let the old standby catch up before you promote
+it.
 
 ADR 0129's amendment, "What the fence assumes about the database", says what
 the store checks itself.

@@ -133,7 +133,8 @@ impl From<deadpool_postgres::PoolError> for DbError {
 /// while it waits (seen on Postgres 19), but its documentation promises no such
 /// order, so the timeout is set to 0 all the same. A cancel request or
 /// `pg_cancel_backend` does end the wait: the store sends neither, and an
-/// operator must not (ADR 0129's amendment of 2026-12-29).
+/// operator must not. Emptying `synchronous_standby_names` ends it too (ADR
+/// 0129's amendment of 2026-12-29).
 ///
 /// So this may not return. A caller that stops waiting, or whose connection
 /// is lost, has no answer: the outcome is unknown, not "failed". The commit
