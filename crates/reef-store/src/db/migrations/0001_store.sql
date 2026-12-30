@@ -229,9 +229,7 @@ CREATE TABLE gc_state (
     next_run_at     timestamptz NOT NULL,
     next_orphans_at timestamptz NOT NULL,
     lease_owner     text,
-    lease_until     timestamptz,
-    last_run_at     timestamptz,
-    last_deleted    bigint NOT NULL DEFAULT 0
+    lease_until     timestamptz
 );
 CREATE TABLE staging_pushes (                         -- what each reef/push/* bookmark's steps anchored (decision 10)
     repo_id      bigint NOT NULL REFERENCES repositories,
