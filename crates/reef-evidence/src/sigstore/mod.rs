@@ -42,7 +42,7 @@ use crate::session::{
     Actor, Binding, Custody, IdentityRef, Issuer, IssuerKind, Presence, PresenceProof,
     agent_problem, is_session_id, known, names, string, subject_digest,
 };
-use crate::verify::statement_value;
+use crate::verify::{statement_value, strict_json};
 use crate::{Invalid, PAYLOAD_TYPE, STATEMENT_TYPE};
 
 /// The binding statement's predicate type.
@@ -420,7 +420,8 @@ fn step_of(error: &VerifyError) -> Step {
 }
 
 /// Checks a keyless session key's bundle in this order: the size; the
-/// bundle's JSON and media type, a DSSE envelope and a certificate; then,
+/// bundle's JSON, with no key repeated in one object, and media type, a DSSE
+/// envelope and a certificate; then,
 /// through `sigstore-verify`, the certificate chain to a Fulcio CA of `root`
 /// valid at the signing time, its SCT, the transparency log entry
 /// (inclusion proof, checkpoint, SET), the signing time within the leaf's
@@ -455,6 +456,9 @@ pub fn check_sigstore_bundle(
             "media type {media_type:?} is not a Sigstore bundle v0.3"
         )));
     }
+    // Of two `certificate` keys `sigstore-types` reads the first, and a JSON
+    // reader that compares two bundles keeps the last.
+    strict_json(bundle).map_err(|problem| json(problem.to_string()))?;
     let parsed = Bundle::from_json(text).map_err(|error| json(error.to_string()))?;
     let SignatureContent::DsseEnvelope(envelope) = &parsed.content else {
         return Err(json("its content is not a DSSE envelope".into()));
