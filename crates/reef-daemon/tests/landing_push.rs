@@ -31,7 +31,9 @@ use reef_api::v1::{
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::db::SCHEMA_VERSION;
+use reef_daemon::maintenance::restore::{RestoreOptions, restore};
+use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
 use reef_evidence::{Artifact, Claim, Outcome as EvidenceOutcome, SigningKey, TreeDigest};
 use reef_lib::jj::settings::Identity;
 use reef_testing::git::init_repo;
@@ -134,7 +136,7 @@ fn load_jj(root: &Path) -> std::sync::Arc<ReadonlyRepo> {
     use jj_lib::default_backend_factories::{
         default_backend_factories, default_working_copy_factories,
     };
-    let settings = reef_daemon::testing::test_settings();
+    let settings = test_settings();
     let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
         .create(root)
         .unwrap()
@@ -647,6 +649,92 @@ async fn refused_by_remote() {
     let refused = fx.wait_for(PushState::Refused).await;
     assert_eq!(refused.reason, "REMOTE_REJECTED");
     assert!(refused.next_attempt_at.is_none());
+}
+
+/// Puts the retry of the only push row in the database at `path` off by an
+/// hour, so that no attempt rewrites the row while a test reads it.
+fn put_off_retry(path: &Path) {
+    let rows = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE destination_pushes SET next_attempt_at = next_attempt_at + 3600000",
+            [],
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Makes the database at `path` one a daemon without migration 0057 wrote,
+/// its push row holding `stderr`.
+fn without_0057(path: &Path, stderr: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let records = conn
+        .execute(
+            "DELETE FROM meta WHERE key = 'migration:0057_clear_push_stderr'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(records, 1);
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+        .unwrap();
+    let rows = conn
+        .execute("UPDATE destination_pushes SET git_stderr = ?1", [stderr])
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+// Through 0.5.1 a push row's `git_stderr` could hold a credential. Opening
+// the database empties it, in a restored older backup too, and leaves the
+// rest of the failure and its retry schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_clears_stored_git_stderr() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    fx.offline();
+    let change = fx.change(&fx.base, "a.txt").await;
+    fx.land(&change.commit_id).await.unwrap();
+    fx.wait_for(PushState::Retrying).await;
+    let repo = fx.repo.id.clone();
+    let stopped = fx.daemon.stop_keeping().await;
+    let database = stopped.config.paths.db.clone();
+    put_off_retry(&database);
+
+    let daemon = stopped.start().await;
+    let mut cleared = daemon.client.list_pushes(&repo).await.unwrap().remove(0);
+    cleared.git_stderr = String::new();
+    assert_ne!(cleared.reason, "");
+    assert_ne!(cleared.message, "");
+    assert!(cleared.next_attempt_at.is_some());
+    let backup = daemon.tmp.path().join("backup");
+    let mut steps = daemon.client.backup(&backup, "").await.unwrap();
+    while steps.message().await.unwrap().is_some() {}
+    let stopped = daemon.stop_keeping().await;
+
+    let stored = "made-up stored trace";
+    without_0057(&database, stored);
+    without_0057(&backup.join("reef.sqlite3"), stored);
+    let daemon = stopped.start().await;
+    let pushes = daemon.client.list_pushes(&repo).await.unwrap();
+    assert_eq!(pushes, [cleared.clone()]);
+    let stopped = daemon.stop_keeping().await;
+
+    let options = RestoreOptions {
+        into: stopped.config.paths.state_dir.clone(),
+        repo: None,
+        root: None,
+        force: true,
+        lease: stopped.config.file.lease.clone(),
+        settings: test_settings(),
+    };
+    tokio::task::spawn_blocking(move || restore(&backup, &options))
+        .await
+        .unwrap()
+        .unwrap();
+    let daemon = stopped.start().await;
+    let pushes = daemon.client.list_pushes(&repo).await.unwrap();
+    assert_eq!(pushes, [cleared]);
 }
 
 // 12. A push whose record was lost (the remote already at the head, Reef's
