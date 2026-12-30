@@ -117,7 +117,7 @@ pub(crate) fn put_attestations(
         row.chain = att_chain(
             &repo.att_chain,
             &row.id,
-            &key_ids(row),
+            &row.witnesses,
             &row.certificate,
             &row.issuer_public_key,
             &row.change_ids,

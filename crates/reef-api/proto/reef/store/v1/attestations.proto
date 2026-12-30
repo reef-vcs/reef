@@ -35,6 +35,12 @@ service AttestationService {
   // it trusts the one held; one from an issuer it does not trust counts as
   // none.
   //
+  // A success does not keep one thing: a witness under a key id the
+  // attestation already has one under is skipped, also when it states
+  // something else, and the first is kept. Only that key's holder can make
+  // one. Evidence is judged at its earliest trusted witness, so when the later
+  // statement arrives first, the earlier one cannot be added.
+  //
   // Limits: 1 to 50 `attestations`; at most 3,145,728 bytes of their bytes
   // fields together; an envelope at most 65,536 bytes as sent and in
   // canonical form; a witness envelope at most 4,096 bytes; at most 16

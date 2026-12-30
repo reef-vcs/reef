@@ -458,13 +458,13 @@ fn link(index: usize, stored: &[String], asked: &[String]) -> Result<Vec<String>
 
 /// The next attestation chain: `blake3` of the previous one and of what the
 /// attestation holds at its new sequence, so that no sequence stands for two
-/// histories (ADR 0129 decision 8's G1): its id, witness key ids in stored
-/// order, certificate, issuer key and change ids in byte order, each
-/// length-prefixed and each list counted.
+/// histories (ADR 0129 decision 8's G1): its id, each witness's key id and
+/// envelope in stored order, certificate, issuer key and change ids in byte
+/// order, each length-prefixed and each list counted.
 pub fn att_chain(
     previous: &[u8; 32],
     attestation_id: &str,
-    witness_key_ids: &[String],
+    witnesses: &[CheckedWitness],
     certificate: &[u8],
     issuer_public_key: &[u8],
     change_ids: &[String],
@@ -478,9 +478,10 @@ pub fn att_chain(
     let mut hasher = blake3::Hasher::new();
     hasher.update(previous);
     field(&mut hasher, attestation_id.as_bytes());
-    hasher.update(&(witness_key_ids.len() as u64).to_be_bytes());
-    for key_id in witness_key_ids {
-        field(&mut hasher, key_id.as_bytes());
+    hasher.update(&(witnesses.len() as u64).to_be_bytes());
+    for witness in witnesses {
+        field(&mut hasher, witness.key_id.as_bytes());
+        field(&mut hasher, &witness.envelope);
     }
     field(&mut hasher, certificate);
     field(&mut hasher, issuer_public_key);
@@ -610,16 +611,24 @@ mod tests {
     #[test]
     fn att_chain_covers_all_that_takes_a_new_sequence() {
         let prev = [0u8; 32];
-        let keys = vec!["aa".repeat(32), "bb".repeat(32)];
-        let reversed = vec!["bb".repeat(32), "aa".repeat(32)];
-        let links = vec!["c1".to_owned(), "c2".to_owned()];
-        let chain = |keys: &[String], certificate: &[u8], issuer: &[u8], links: &[String]| {
-            att_chain(&prev, "id", keys, certificate, issuer, links)
+        let witness = |key: &str, envelope: &[u8]| CheckedWitness {
+            key_id: key.repeat(32),
+            envelope: envelope.to_vec(),
+            public_key: Vec::new(),
         };
+        let keys = vec![witness("aa", b"early"), witness("bb", b"early")];
+        let reversed = vec![keys[1].clone(), keys[0].clone()];
+        let restated = vec![witness("aa", b"late"), keys[1].clone()];
+        let links = vec!["c1".to_owned(), "c2".to_owned()];
+        let chain =
+            |keys: &[CheckedWitness], certificate: &[u8], issuer: &[u8], links: &[String]| {
+                att_chain(&prev, "id", keys, certificate, issuer, links)
+            };
         let base = chain(&keys, b"cert", b"key", &links);
         for other in [
             chain(&reversed, b"cert", b"key", &links),
             chain(&keys[..1], b"cert", b"key", &links),
+            chain(&restated, b"cert", b"key", &links),
             chain(&keys, b"", b"", &links),
             chain(&keys, b"other", b"key", &links),
             chain(&keys, b"cert", b"other", &links),

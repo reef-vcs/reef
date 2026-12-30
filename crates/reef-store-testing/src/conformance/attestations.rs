@@ -534,7 +534,7 @@ async fn late_certificate(suite: &Suite) -> Result<(), CaseError> {
     )
 }
 
-/// Another certificate than the one held, or another issuer's, refuses the
+/// Another certificate than the one held, from the same issuer too, refuses the
 /// whole call with `certificate_held`, also between two entries of one call,
 /// and the call without it succeeds; the same certificate spelled otherwise
 /// is the same one, listed in canonical form (`witness_caps`).
@@ -571,6 +571,11 @@ async fn another_certificate(suite: &Suite) -> Result<(), CaseError> {
             && by_id(suite, &repo, &id).await?[0].attestation.as_ref() == Some(&held),
         "a call with another certificate stored something",
     )?;
+    let reissued = v1::Attestation {
+        certificate: fixtures::reissued_certificate(&signer, &authority),
+        ..held.clone()
+    };
+    certificate_held(suite, &repo, &[&reissued], &[], "0").await?;
     let without = v1::Attestation {
         certificate: Vec::new(),
         issuer_public_key: Vec::new(),
