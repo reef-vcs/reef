@@ -1349,6 +1349,53 @@ async fn backup_then_restore_refuses_a_running_daemon() {
     );
 }
 
+/// #746: `reef backup` and `reef restore` name the git data a backup does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_and_restore_name_what_they_leave_out() {
+    let (daemon, repo) = with_repo().await;
+    let borrowed = daemon.tmp.path().join("borrowed");
+    std::fs::create_dir(&borrowed).unwrap();
+    let borrowed = std::fs::canonicalize(borrowed).unwrap();
+    let objects_info = repo.root.join(".jj/repo/store/git/objects/info");
+    std::fs::create_dir_all(&objects_info).unwrap();
+    let listed = format!("{}\n", borrowed.display());
+    std::fs::write(objects_info.join("alternates"), listed).unwrap();
+    let named = borrowed.display().to_string();
+
+    let dest = daemon.tmp.path().join("backup");
+    let output = run(reef(&daemon), &["backup", dest.to_str().unwrap()]).await;
+    let manifest = json(&output);
+    assert_eq!(
+        manifest["repos"][0]["left_out"][0],
+        named.as_str(),
+        "{manifest}"
+    );
+    let said = stderr(&output);
+    assert!(said.contains("warning: repository "), "{said}");
+    assert!(said.contains(&named), "{said}");
+
+    let into = daemon.tmp.path().join("restored");
+    let output = run(
+        reef(&daemon),
+        &[
+            "restore",
+            dest.to_str().unwrap(),
+            "--into",
+            into.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let report = json(&output);
+    assert_eq!(
+        report["repos"][0]["left_out"][0],
+        named.as_str(),
+        "{report}"
+    );
+    let said = stderr(&output);
+    assert!(said.contains("warning: repository "), "{said}");
+    assert!(said.contains(&named), "{said}");
+}
+
 /// #746: a backup that leaves a repository out prints its manifest, names
 /// the repository, and exits 8; `reef restore` says it was not restored.
 #[tokio::test(flavor = "multi_thread")]

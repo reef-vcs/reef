@@ -4896,6 +4896,9 @@ pub struct RestoredRepo {
     pub id: String,
     /// Its `.jj/repo`.
     pub jj_repo_path: String,
+    /// Git data it uses that the backup does not hold, which must be where it was.
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 #[cfg(test)]

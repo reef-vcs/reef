@@ -109,6 +109,16 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<ExitCode, CliError> {
         begun.elapsed().as_secs_f64()
     );
     ctx.out.done(&manifest, &note)?;
+    for repo in &manifest.repos {
+        for path in &repo.left_out {
+            ctx.out.error_line(&format!(
+                "warning: repository {} at {} uses {}, which is not in the backup: a restore needs it there",
+                repo.id,
+                repo.root.display(),
+                path.display()
+            ));
+        }
+    }
     let Some(partial) = partial else {
         return Ok(ExitCode::SUCCESS);
     };

@@ -56,7 +56,8 @@ pub struct RepoManifest {
     pub root: PathBuf,
     /// Its `.jj/repo` when backed up.
     pub jj_repo_path: PathBuf,
-    /// Whether jj and git share the working copy (`git/` holds `.git`).
+    /// Whether jj and git shared the working copy when it was backed up (`git/` holds
+    /// `.git`).
     pub colocated: bool,
     /// The operation heads, as `heads.json` has them.
     pub op_heads: Vec<String>,
@@ -73,6 +74,11 @@ pub struct RepoManifest {
     /// Their bytes.
     #[serde(default)]
     pub artifact_bytes: u64,
+    /// Git data the repository uses that the backup does not hold: a git directory
+    /// elsewhere, and object directories it borrows from. A restore reads them where they
+    /// are.
+    #[serde(default)]
+    pub left_out: Vec<PathBuf>,
 }
 
 /// A repository the backup could not copy.

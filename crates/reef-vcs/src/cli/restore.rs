@@ -79,5 +79,13 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
             repo.error
         ));
     }
+    for repo in &restored.repos {
+        for path in &repo.left_out {
+            out.error_line(&format!(
+                "warning: repository {} uses {path}, which is not in the backup: it must be where it was",
+                repo.id
+            ));
+        }
+    }
     Ok(())
 }

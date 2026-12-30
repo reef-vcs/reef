@@ -11,7 +11,8 @@
 //!    heads cannot be read, or are not all in the backup's `heads.json` (the
 //!    live repository is newer than the backup; restoring it goes back in
 //!    time). A repository the manifest lists as `missing` is not touched;
-//!    the report names it.
+//!    the report names it, and the git data a restored one uses that the
+//!    backup does not hold (`left_out`).
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
@@ -133,6 +134,9 @@ pub struct RestoreReport {
     /// The repositories the backup has no copy of; empty when `--repo` named
     /// one it has.
     pub missing: Vec<MissingRepo>,
+    /// Git data the restored repositories use that the backup does not hold
+    /// ([`RepoManifest::left_out`]): each one's id and path.
+    pub left_out: Vec<(RepoId, PathBuf)>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -444,6 +448,13 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
             Some(_) => Vec::new(),
             None => manifest.missing.clone(),
         },
+        left_out: targets
+            .iter()
+            .flat_map(|target| {
+                let paths = target.entry.left_out.iter();
+                paths.map(|path| (target.id, path.clone()))
+            })
+            .collect(),
         replaced,
         workspaces_kept: u64::try_from(workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(leases_extended).unwrap_or(u64::MAX),

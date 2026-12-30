@@ -9,6 +9,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -70,6 +71,31 @@ pub fn no_automatic_snapshots(config: &mut Config) {
     watcher.fallback_interval = Duration::from_hours(2);
     watcher.watched_fallback_interval = Duration::from_hours(2);
     watcher.notify_attach_background = false;
+}
+
+/// What [`on_backup_copy`] runs.
+type CopyHook = Box<dyn FnMut(&Path) + Send>;
+
+static BACKUP_COPY_HOOK: Mutex<Option<CopyHook>> = Mutex::new(None);
+
+/// Runs `hook` with each file a backup or a restore is about to copy, on the thread that
+/// copies it, which waits: a test changes a repository at a known point of its copy.
+/// Nextest runs each test in its own process.
+pub fn on_backup_copy(hook: impl FnMut(&Path) + Send + 'static) {
+    *BACKUP_COPY_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+/// Runs the [`on_backup_copy`] hook on `path`.
+pub(crate) fn before_copy(path: &Path) {
+    if let Some(hook) = BACKUP_COPY_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        hook(path);
+    }
 }
 
 /// Where [`hold_creates`] holds a create.

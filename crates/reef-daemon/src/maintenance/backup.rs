@@ -17,9 +17,14 @@
 //! A repository that cannot be read, or whose copy lacks what a restore
 //! opens, is left out: its directory is removed, the manifest names it in
 //! `missing` (and takes version 2), and [`run`] fails with
-//! [`BackupError::Partial`] after the rest is written. A failure of the
+//! [`BackupError::Partial`] after the rest is written. So is one whose `.jj/repo` or git
+//! directory is moved, replaced or removed while it is copied. A failure of the
 //! destination, the disk, or the database copy stops the whole backup.
 //! Sockets, FIFOs and devices are not copied.
+//!
+//! The git directory is the one `store/git_target` names when the backup reads it. One
+//! elsewhere is not copied, nor are the object directories a repository borrows from:
+//! the manifest's `left_out` names them.
 //!
 //! `repo/` is a `.jj/repo` jj can open as it is: its `index/` holds only its
 //! `type` file and empty directories, which jj rebuilds into on first load,
@@ -54,11 +59,12 @@
 //!    The pause copies what was written since the first pass, and lists
 //!    (without copying) the rest; it is never proportional to the object
 //!    count.
-//! 4. Without the pause: the git repository (`store/git`, or a colocated
-//!    `.git`), refs first and objects after, so every copied ref names a
-//!    copied object, mtimes preserved so R1.17's `git gc --prune` sees the
-//!    same ages after a restore. Objects written meanwhile are harmless
-//!    extras: jj writes objects before the operations naming them.
+//! 4. Without the pause: the git repository `store/git_target` names
+//!    (`store/git`, or a colocated `.git`), refs first and objects after, so
+//!    every copied ref names a copied object, mtimes preserved so R1.17's
+//!    `git gc --prune` sees the same ages after a restore. Objects written
+//!    meanwhile are harmless extras: jj writes objects before the operations
+//!    naming them.
 //! 5. The heads read at step 3 into `repo/` and `heads.json`. After every
 //!    repository, every file and directory of the backup is synced, then
 //!    the manifest again with `complete: true` and synced too (`seal`),
@@ -68,9 +74,11 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -255,32 +263,48 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + use<> {
     move |source| BackupError::Io { path, source }
 }
 
-/// The directory a backup writes, held open from the start so that no other
-/// can take its inode.
-struct Destination {
+/// A directory held open from the start of its use, so that no other can take its inode.
+struct Held {
     path: PathBuf,
     began: fs::File,
 }
 
-impl Destination {
-    fn open(path: &Path) -> Result<Self, BackupError> {
+impl Held {
+    fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             path: path.to_owned(),
-            began: fs::File::open(path).map_err(io_at(path))?,
+            began: fs::File::open(path)?,
         })
+    }
+
+    /// Whether the path still names the directory held.
+    fn is_in_place(&self) -> bool {
+        match (self.began.metadata(), fs::metadata(&self.path)) {
+            (Ok(began), Ok(now)) => (began.dev(), began.ino()) == (now.dev(), now.ino()),
+            _ => false,
+        }
+    }
+}
+
+/// The directory a backup writes.
+struct Destination(Held);
+
+impl Destination {
+    fn open(path: &Path) -> Result<Self, BackupError> {
+        Held::open(path).map(Self).map_err(io_at(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0.path
     }
 
     /// Fails unless the path still names the directory the backup began in,
     /// and the database is in it.
     fn check(&self) -> Result<(), BackupError> {
-        let same = match (self.began.metadata(), fs::metadata(&self.path)) {
-            (Ok(began), Ok(now)) => (began.dev(), began.ino()) == (now.dev(), now.ino()),
-            _ => false,
-        };
-        if same && self.path.join(SQLITE_FILE).is_file() {
+        if self.0.is_in_place() && self.path().join(SQLITE_FILE).is_file() {
             Ok(())
         } else {
-            Err(BackupError::DestinationLost(self.path.clone()))
+            Err(BackupError::DestinationLost(self.path().to_owned()))
         }
     }
 }
@@ -341,13 +365,13 @@ fn seal(
     dest: &Destination,
 ) -> Result<Manifest, BackupError> {
     dest.check()?;
-    sync_tree(disk, &dest.path)?;
+    sync_tree(disk, dest.path())?;
     dest.check()?;
     manifest.complete = true;
-    write_manifest(&manifest, &dest.path)?;
-    disk.fsync(&dest.path.join(MANIFEST_FILE))?;
-    disk.fsync(&dest.path)?;
-    disk.flush(&dest.path)?;
+    write_manifest(&manifest, dest.path())?;
+    disk.fsync(&dest.path().join(MANIFEST_FILE))?;
+    disk.fsync(dest.path())?;
+    disk.flush(dest.path())?;
     Ok(manifest)
 }
 
@@ -608,7 +632,7 @@ fn leave_out(
     // A repository is not blamed for a destination that went away.
     destination.check()?;
     tracing::error!(repo = %record.id, %error, "repository not backed up");
-    let dir = repo_dir(&destination.path, record.id);
+    let dir = repo_dir(destination.path(), record.id);
     match crate::backend::fs_util::remove_all(&dir) {
         Err(source) if source.kind() != io::ErrorKind::NotFound => {
             Err(BackupError::Io { path: dir, source })
@@ -754,14 +778,151 @@ impl RepoHeads {
     }
 }
 
-/// Steps 3 and 4 for one repository.
+/// Where the git directory of a git store is, as a backup treats it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitPlace {
+    /// `<root>/.git`: copied to `git/`.
+    Colocated,
+    /// `.jj/repo/store/git`: copied with `repo/`.
+    Internal,
+    /// Elsewhere: not copied.
+    Outside,
+}
+
+/// The git directory `store/git_target` names when the backup reads it, which
+/// `jj git colocation` changes after the repository is registered.
+#[derive(Clone, Debug)]
+struct GitDir {
+    /// What `store/git_target` holds.
+    target: Vec<u8>,
+    place: GitPlace,
+    /// The directory; one elsewhere by its canonical path.
+    path: PathBuf,
+}
+
+impl GitDir {
+    fn read(root: &Path, jj: &Path) -> Result<Self, Failure> {
+        let file = jj.join("store/git_target");
+        let target = fs::read(&file).map_err(|error| unreadable(&file, error))?;
+        // As jj resolves it.
+        let named = jj.join("store").join(OsStr::from_bytes(&target));
+        let real = fs::canonicalize(&named)
+            .map_err(|error| unreadable(&lexical(&named).join("objects"), error))?;
+        let is = |dir: &Path| fs::canonicalize(dir).is_ok_and(|dir| dir == real);
+        let (place, path) = if is(&root.join(".git")) {
+            (GitPlace::Colocated, root.join(".git"))
+        } else if is(&jj.join("store/git")) {
+            (GitPlace::Internal, jj.join("store/git"))
+        } else {
+            (GitPlace::Outside, real)
+        };
+        Ok(Self {
+            target,
+            place,
+            path,
+        })
+    }
+
+    /// Where its copy goes under `dir`, one repository's directory of the backup; one
+    /// elsewhere has none.
+    fn copy_in(&self, dir: &Path) -> Option<PathBuf> {
+        match self.place {
+            GitPlace::Colocated => Some(dir.join("git")),
+            GitPlace::Internal => Some(dir.join("repo/store/git")),
+            GitPlace::Outside => None,
+        }
+    }
+}
+
+/// `path` with each `..` taking the name before it, for an error to name a path that is not
+/// there.
+fn lexical(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
+/// What one repository is copied from, held from the start.
+struct Sources {
+    /// `.jj/repo`, and the git directory of a git store.
+    held: Vec<Held>,
+    /// The git store's directory; a Reef repository has none.
+    git: Option<GitDir>,
+}
+
+impl Sources {
+    fn open(root: &Path, jj: &Path, backend: Option<BackendKind>) -> Result<Self, Failure> {
+        let open = |path: &Path| Held::open(path).map_err(|error| unreadable(path, error));
+        let mut held = vec![open(jj)?];
+        // Without the store type, which objects to copy cannot be told.
+        let Some(backend) = backend else {
+            return Err(Failure::Repository(format!(
+                "{}: missing, unreadable or not a store type Reef has",
+                jj.join("store/type").display()
+            )));
+        };
+        let git = match backend {
+            BackendKind::Git => Some(GitDir::read(root, jj)?),
+            BackendKind::Reef => None,
+        };
+        if let Some(git) = &git {
+            held.push(open(&git.path)?);
+        }
+        Ok(Self { held, git })
+    }
+
+    /// Fails unless each path still names the directory the copy began on: the walk takes
+    /// what went away for files removed meanwhile.
+    fn check(&self) -> Result<(), Failure> {
+        match self.held.iter().find(|held| !held.is_in_place()) {
+            None => Ok(()),
+            Some(held) => Err(Failure::Repository(format!(
+                "{}: moved, replaced or removed while it was backed up",
+                held.path.display()
+            ))),
+        }
+    }
+}
+
+/// Steps 3 and 4 for one repository. One whose directories are no longer where the copy
+/// began is missing for that, whatever else stopped the copy.
+async fn backup_repo(
+    state: &AppState,
+    record: &RepositoryRecord,
+    dest: &Path,
+    report: &impl Fn(BackupStep, Option<RepoId>, u64, u64),
+) -> Result<(RepoManifest, RepoHeads), Failure> {
+    let backend = if let Some(handle) = state.repos.get(record.id) {
+        Some(handle.backend_kind())
+    } else {
+        let jj = record.jj_repo_path.clone();
+        tokio::task::spawn_blocking(move || crate::repo::read_store_type(&jj)).await?
+    };
+    let sources = {
+        let (root, jj) = (record.root.clone(), record.jj_repo_path.clone());
+        tokio::task::spawn_blocking(move || Sources::open(&root, &jj, backend)).await??
+    };
+    let copied = copy_repo(state, record, sources.git.as_ref(), dest, report).await;
+    sources.check()?;
+    copied
+}
+
+/// [`backup_repo`]'s copy: of the git directory `git`, or without one of the Reef cache.
 #[allow(
     clippy::too_many_lines,
     reason = "steps 3 and 4 for one repository, git and Reef backends in order"
 )]
-async fn backup_repo(
+async fn copy_repo(
     state: &AppState,
     record: &RepositoryRecord,
+    git: Option<&GitDir>,
     dest: &Path,
     report: &impl Fn(BackupStep, Option<RepoId>, u64, u64),
 ) -> Result<(RepoManifest, RepoHeads), Failure> {
@@ -851,20 +1012,17 @@ async fn backup_repo(
     report(BackupStep::Operations, Some(id), files, bytes);
 
     // 4.
-    let backend = if let Some(handle) = state.repos.get(id) {
-        Some(handle.backend_kind())
+    if let Some(git) = git {
+        // A tree that is not there copies as nothing, which `check_copy` finds.
+        if let Some(into) = git.copy_in(&dir) {
+            let (root, from) = (root.clone(), git.path.clone());
+            let (git_files, git_bytes) =
+                tokio::task::spawn_blocking(move || copy_git(&root, &from, &into)).await??;
+            files += git_files;
+            bytes += git_bytes;
+            report(BackupStep::Objects, Some(id), git_files, git_bytes);
+        }
     } else {
-        let jj = jj.clone();
-        tokio::task::spawn_blocking(move || crate::repo::read_store_type(&jj)).await?
-    };
-    // Without the store type, which objects to copy cannot be told.
-    let Some(backend) = backend else {
-        return Err(Failure::Repository(format!(
-            "{}: missing, unreadable or not a store type Reef has",
-            jj.join("store/type").display()
-        )));
-    };
-    if backend == BackendKind::Reef {
         let (root, from, dest_reef) = (root.clone(), jj.clone(), to.join("store/reef"));
         let copied = tokio::task::spawn_blocking(move || {
             // The live cache's index connection was flushed above and is now
@@ -886,55 +1044,48 @@ async fn backup_repo(
         files += copied.0;
         bytes += copied.1;
         report(BackupStep::Objects, Some(id), copied.0, copied.1);
-    } else {
-        // A tree that is not there copies as nothing, which `check_copy` finds.
-        let git = if record.colocated {
-            Some((record.root.join(".git"), dir.join("git")))
-        } else {
-            let internal = jj.join("store/git");
-            internal.is_dir().then(|| (internal, to.join("store/git")))
-        };
-        if let Some((from, into)) = git {
-            let root = root.clone();
-            let (git_files, git_bytes) =
-                tokio::task::spawn_blocking(move || copy_git(&root, &from, &into)).await??;
-            files += git_files;
-            bytes += git_bytes;
-            report(BackupStep::Objects, Some(id), git_files, git_bytes);
-        }
     }
-    {
-        let (dir, record, op_heads) = (dir.clone(), record.clone(), heads.op_heads.clone());
-        tokio::task::spawn_blocking(move || check_copy(&dir, &record, backend, &op_heads))
-            .await??;
+    let left_out = {
+        let (dir, jj, git, op_heads) = (
+            dir.clone(),
+            jj.clone(),
+            git.cloned(),
+            heads.op_heads.clone(),
+        );
+        tokio::task::spawn_blocking(move || check_copy(&dir, &jj, git.as_ref(), &op_heads))
+            .await??
+    };
+    for path in &left_out {
+        tracing::warn!(repo = %id, path = %path.display(), "not in the backup");
     }
     let entry = RepoManifest {
         id: id.as_hex(),
         root: record.root.clone(),
         jj_repo_path: jj,
-        colocated: record.colocated,
+        colocated: git.is_some_and(|git| git.place == GitPlace::Colocated),
         op_heads: heads.op_heads.clone(),
         files,
         bytes,
         pause_ms,
         artifact_files,
         artifact_bytes,
+        left_out,
     };
     Ok((entry, heads))
 }
 
-/// Checks that `dir`, the copy of one repository, holds what a restore of it
-/// opens: an operation head, each head's operation and view, and for a git
-/// store `git_target` and the git directory's `objects`. Reads only. A
-/// failure names the repository's own file.
+/// Checks that `dir`, the copy of the repository whose `.jj/repo` is `jj`, holds what a
+/// restore of it opens: an operation head, each head's operation and view, every `type`
+/// file, and for a git store what [`check_git_copy`] does. Reads only. A failure names the
+/// repository's own file. Returns the git data the restore reads where it is.
 fn check_copy(
     dir: &Path,
-    record: &RepositoryRecord,
-    backend: BackendKind,
+    jj: &Path,
+    git: Option<&GitDir>,
     op_heads: &[String],
-) -> Result<(), Failure> {
+) -> Result<Vec<PathBuf>, Failure> {
     let copy = dir.join("repo");
-    let jj = &record.jj_repo_path;
+    let failed = |file: &str, error| reading_copy(&copy.join(file), &jj.join(file), error);
     let heads: Vec<OperationIdHex> = op_heads
         .iter()
         .filter_map(|head| head.parse().ok())
@@ -945,59 +1096,177 @@ fn check_copy(
             jj.join("op_heads").display()
         )));
     }
-    let store =
-        op_store_dir(&copy).map_err(|error| unreadable(&jj.join("op_store/type"), error))?;
-    let written = |file: &str| {
-        let path = copy.join(file);
-        match fs::metadata(&path) {
-            Ok(found) if found.is_file() && found.len() > 0 => Ok(()),
-            Ok(_) => Err(Failure::Repository(format!(
-                "{}: empty, or not a file",
-                jj.join(file).display()
-            ))),
-            Err(error) => Err(not_in_copy(&path, &jj.join(file), error)),
-        }
+    reef_lib::stored::check_store_types(&copy).map_err(|(file, error)| failed(file, error))?;
+    let store = op_store_dir(&copy).map_err(|error| failed("op_store/type", error))?;
+    let written = |file: &str| match fs::metadata(copy.join(file)) {
+        Ok(found) if found.is_file() && found.len() > 0 => Ok(()),
+        Ok(_) => Err(Failure::Repository(format!(
+            "{}: empty, or not a file",
+            jj.join(file).display()
+        ))),
+        Err(error) => Err(failed(file, error)),
     };
-    for head in &heads {
+    for head in heads
+        .iter()
+        .filter(|head| !reef_lib::stored::is_root_operation(head))
+    {
         let operation = format!("{store}/operations/{}", head.as_str());
         written(&operation)?;
         let view = pollster::block_on(reef_lib::stored::view_of(&copy.join(store), head))
-            .map_err(|error| unreadable(&jj.join(&operation), error))?;
+            .map_err(|error| reading_copy(&copy.join(&operation), &jj.join(&operation), error))?;
         written(&format!("{store}/views/{view}"))?;
     }
-    if backend == BackendKind::Reef {
-        return Ok(());
-    }
-    let target_file = copy.join("store/git_target");
-    let target = fs::read_to_string(&target_file)
-        .map_err(|error| not_in_copy(&target_file, &jj.join("store/git_target"), error))?;
-    let (objects, live) = if record.colocated {
-        (dir.join("git/objects"), record.root.join(".git/objects"))
-    } else if target.trim() == "git" {
-        (copy.join("store/git/objects"), jj.join("store/git/objects"))
-    } else {
-        // A git repository elsewhere is not copied; a restore opens it there.
-        let live = jj.join("store").join(target.trim()).join("objects");
-        (live.clone(), live)
-    };
-    match fs::metadata(&objects) {
-        Ok(found) if found.is_dir() => Ok(()),
-        Ok(_) => Err(Failure::Repository(format!(
-            "{}: not a directory",
-            live.display()
-        ))),
-        Err(error) => Err(not_in_copy(&objects, &live, error)),
+    match git {
+        Some(git) => check_git_copy(dir, jj, git),
+        None => Ok(Vec::new()),
     }
 }
 
-/// The failure to find `copy`, the copy of the repository's `live`: the
-/// repository's if it is not there, the backup's if it cannot be read.
-fn not_in_copy(copy: &Path, live: &Path, error: io::Error) -> Failure {
-    match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+/// The git side of [`check_copy`]: the copy's `git_target` is the one `git` was found by,
+/// and its `objects` is there with what that links to. Returns what is not copied: a git
+/// directory elsewhere, and the object directories borrowed from.
+fn check_git_copy(dir: &Path, jj: &Path, git: &GitDir) -> Result<Vec<PathBuf>, Failure> {
+    let target_copy = dir.join("repo/store/git_target");
+    let target_live = jj.join("store/git_target");
+    let target =
+        fs::read(&target_copy).map_err(|error| reading_copy(&target_copy, &target_live, error))?;
+    if target != git.target {
+        return Err(Failure::Repository(format!(
+            "{}: changed while it was backed up",
+            target_live.display()
+        )));
+    }
+    let live = git.path.join("objects");
+    let not_a_directory = || Failure::Repository(format!("{}: not a directory", live.display()));
+    let Some(copy) = git.copy_in(dir) else {
+        // Read where it is, so a failure to is the repository's.
+        let found = fs::metadata(&live).map_err(|error| unreadable(&live, error))?;
+        if !found.is_dir() {
+            return Err(not_a_directory());
+        }
+        let mut outside = vec![git.path.clone()];
+        outside.extend(borrowed(&live, &live, &git.path)?);
+        return Ok(outside);
+    };
+    let objects = copy.join("objects");
+    match fs::metadata(&objects) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Err(not_a_directory()),
+        Err(error) => return Err(reading_copy(&objects, &live, error)),
+    }
+    check_links(&copy, &git.path)?;
+    borrowed(&objects, &live, &git.path)
+}
+
+/// Fails unless what each symlink in the `objects` of `copy` names is in `copy` too: the
+/// backup holds a link out of it as a link, not as what it names. `live` is the git
+/// directory copied.
+fn check_links(copy: &Path, live: &Path) -> Result<(), Failure> {
+    let within = fs::canonicalize(copy).map_err(|error| Failure::Backup(io_at(copy)(error)))?;
+    let walk = walkdir::WalkDir::new(copy.join("objects"))
+        .follow_root_links(false)
+        .sort_by_file_name();
+    for entry in walk {
+        let entry = entry.map_err(|error| Failure::Backup(io_at(copy)(error.into())))?;
+        if !entry.path_is_symlink() {
+            continue;
+        }
+        let named = live.join(entry.path().strip_prefix(copy).unwrap_or(entry.path()));
+        match fs::canonicalize(entry.path()) {
+            Ok(to) if to.starts_with(&within) => {}
+            Err(error) if !is_of_content(&error) => {
+                return Err(Failure::Backup(io_at(entry.path())(error)));
+            }
+            _ => {
+                return Err(Failure::Repository(format!(
+                    "{}: a link to data the backup does not have",
+                    named.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The object directories that `objects` borrows from, in its `info/alternates` and theirs
+/// in turn, which are not under the git directory `git`. `objects` is the directory a
+/// restore reads, the copy's or the live one, and `live` the one it was copied from, which
+/// its relative lines start at.
+fn borrowed(objects: &Path, live: &Path, git: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let within = fs::canonicalize(git).map_err(|error| unreadable(git, error))?;
+    let first = objects.join("info/alternates");
+    let mut list = match fs::read(&first) {
+        Ok(list) => list,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if objects == live => return Err(unreadable(&first, error)),
+        Err(error) => return Err(reading_copy(&first, &live.join("info/alternates"), error)),
+    };
+    let mut base = live.to_owned();
+    let mut outside: Vec<PathBuf> = Vec::new();
+    for read in 0.. {
+        // As git reads it: a directory a line, `#` for a comment.
+        for line in list.split(|byte| *byte == b'\n') {
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let entry = line
+                .strip_prefix(b"\"")
+                .and_then(|line| line.strip_suffix(b"\""))
+                .unwrap_or(line);
+            let named = base.join(OsStr::from_bytes(entry));
+            let path = fs::canonicalize(&named).unwrap_or(named);
+            if !path.starts_with(&within) && !outside.contains(&path) {
+                outside.push(path);
+            }
+        }
+        let Some(next) = outside.get(read) else { break };
+        base.clone_from(next);
+        let file = base.join("info/alternates");
+        list = match fs::read(&file) {
+            Ok(list) => list,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(unreadable(&file, error)),
+        };
+    }
+    Ok(outside)
+}
+
+/// Whether `error` says what is on disk, not that the disk cannot be read.
+fn is_of_content(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, IsADirectory, NotADirectory, NotFound, UnexpectedEof};
+    matches!(
+        error.kind(),
+        NotFound | NotADirectory | IsADirectory | InvalidData | UnexpectedEof
+    ) || error.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// What `error`, met reading `copy`, the copy of the repository's `live`, means: the
+/// repository's failure if the copy does not hold it, or holds something else; the backup's
+/// if the copy cannot be read.
+fn reading_copy(copy: &Path, live: &Path, error: impl Error + Send + Sync + 'static) -> Failure {
+    let mut current: Option<&(dyn Error + 'static)> = Some(&error);
+    let mut found = None;
+    while let Some(cause) = current {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            found = Some(io);
+            break;
+        }
+        current = cause.source();
+    }
+    match found {
+        Some(io) if !is_of_content(io) => {
+            let kind = io.kind();
+            Failure::Backup(io_at(copy)(io::Error::new(kind, error)))
+        }
+        Some(io)
+            if matches!(
+                io.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             Failure::Repository(format!("{}: missing from the copy", live.display()))
         }
-        _ => Failure::Backup(io_at(copy)(error)),
+        _ => Failure::Repository(format!("{}: {}", live.display(), ErrorChain(&error))),
     }
 }
 
@@ -1082,7 +1351,7 @@ fn copy_operations(dest: &Path, jj: &Path, to: &Path) -> Result<(RepoHeads, u64,
     ] {
         add(copy(file, &[])?);
     }
-    let index = index_dir(jj).map_err(io_at(&jj.join("index/type")))?;
+    let index = index_dir(jj).map_err(|error| unreadable(&jj.join("index/type"), error))?;
     for dir in INDEX_DIRS {
         let path = to.join(index).join(dir);
         make_dirs(Some(dest), &path).map_err(io_at(&path))?;
@@ -1277,6 +1546,8 @@ fn walk_copy(
             Err(error) => return Err(walk_failed(error)),
         };
         let source = |error| Source(entry.path().to_owned(), error);
+        #[cfg(feature = "testing")]
+        crate::testing::before_copy(entry.path());
         if exists {
             // A read-only file (a git object) cannot be opened for writing;
             // replace it instead.
@@ -1491,6 +1762,8 @@ mod tests {
         manifest: PathBuf,
         calls: std::cell::RefCell<Vec<(&'static str, PathBuf, bool)>>,
         fail: Option<(PathBuf, io::ErrorKind)>,
+        /// Run by the first flush.
+        on_flush: std::cell::Cell<Option<Box<dyn FnOnce()>>>,
     }
 
     impl Recorder {
@@ -1513,14 +1786,16 @@ mod tests {
         }
 
         fn flush(&self, path: &Path) -> Result<(), BackupError> {
+            if let Some(change) = self.on_flush.take() {
+                change();
+            }
             self.record("flush", path)
         }
     }
 
-    #[test]
-    fn complete_is_written_after_the_syncs_and_then_synced() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = fs::canonicalize(tmp.path()).unwrap().join("backup");
+    /// A backup directory as `seal` finds it: a file, the database, and the manifest, not yet
+    /// `complete`.
+    fn ready_to_seal(dest: &Path) -> Manifest {
         fs::create_dir_all(dest.join("repos")).unwrap();
         fs::write(dest.join("repos/file"), "content").unwrap();
         fs::write(dest.join(SQLITE_FILE), "db").unwrap();
@@ -1536,7 +1811,15 @@ mod tests {
             sqlite: SqliteManifest { pages: 1, bytes: 2 },
             complete: false,
         };
-        write_manifest(&manifest, &dest).unwrap();
+        write_manifest(&manifest, dest).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn complete_is_written_after_the_syncs_and_then_synced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = fs::canonicalize(tmp.path()).unwrap().join("backup");
+        let manifest = ready_to_seal(&dest);
         let disk = Recorder {
             manifest: dest.join(MANIFEST_FILE),
             ..Recorder::default()
@@ -1565,6 +1848,71 @@ mod tests {
                 ("flush", dest.clone(), true),
             ]
         );
+    }
+
+    /// Moves `dest` away and makes another directory at its path, with a database.
+    fn replace(dest: &Path) {
+        fs::rename(dest, dest.with_extension("moved")).unwrap();
+        ready_to_seal(dest);
+    }
+
+    /// `seal` neither syncs nor marks a directory that is not the one the backup began in,
+    /// whether it was replaced before the sync or during it.
+    #[test]
+    fn a_replaced_destination_is_not_sealed() {
+        for during in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = fs::canonicalize(tmp.path()).unwrap().join("backup");
+            let manifest = ready_to_seal(&dest);
+            let destination = Destination::open(&dest).unwrap();
+            let disk = Recorder {
+                manifest: dest.join(MANIFEST_FILE),
+                ..Recorder::default()
+            };
+            if during {
+                let dest = dest.clone();
+                disk.on_flush.set(Some(Box::new(move || replace(&dest))));
+            } else {
+                replace(&dest);
+            }
+
+            let sealed = seal(&disk, manifest, &destination);
+
+            assert!(
+                matches!(sealed, Err(BackupError::DestinationLost(_))),
+                "{during}: {sealed:?}"
+            );
+            assert_eq!(disk.calls.into_inner().is_empty(), !during);
+            let written = fs::read_to_string(dest.join(MANIFEST_FILE)).unwrap();
+            assert!(!written.contains("\"complete\": true"), "{written}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_removed_from_a_replaced_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("backup");
+        ready_to_seal(&dest);
+        let destination = Destination::open(&dest).unwrap();
+        replace(&dest);
+        let record = RepositoryRecord {
+            id: RepoId::generate(),
+            root: PathBuf::from("/repo"),
+            jj_repo_path: PathBuf::from("/repo/.jj/repo"),
+            colocated: false,
+            registered_at: Timestamp::now(),
+            tracked_files: None,
+        };
+        let theirs = repo_dir(&dest, record.id);
+        fs::create_dir_all(&theirs).unwrap();
+
+        let left = leave_out(&destination, &record, "damaged".to_owned());
+
+        assert!(
+            matches!(left, Err(BackupError::DestinationLost(_))),
+            "{left:?}"
+        );
+        assert!(theirs.is_dir());
     }
 
     #[test]

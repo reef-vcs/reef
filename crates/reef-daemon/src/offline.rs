@@ -223,6 +223,12 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
             .map(|(id, path)| RestoredRepo {
                 id: id.as_hex(),
                 jj_repo_path: path.display().to_string(),
+                left_out: report
+                    .left_out
+                    .iter()
+                    .filter(|(of, _)| of == id)
+                    .map(|(_, path)| path.display().to_string())
+                    .collect(),
             })
             .collect(),
         missing: report.missing,
