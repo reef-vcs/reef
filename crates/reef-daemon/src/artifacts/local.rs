@@ -14,6 +14,10 @@
 //! 64 KiB reads); a commit then makes it read-only and renames it into
 //! `sha256/`, and fsyncs the directory.
 //!
+//! A commit does not take the append's mutex. Instead an append never
+//! opens a complete partial upload, which may be read-only already, and it
+//! looks for the stored file before it starts a partial one.
+//!
 //! Directories are made one level at a time under `<dir>`, and `<dir>`
 //! only inside an existing repository directory: nothing here recreates a
 //! forgotten repository's state directory.
@@ -31,12 +35,30 @@ use super::store::{AppendError, ArtifactBytes, CommitError};
 /// How many mutexes appends are spread over.
 const STRIPES: usize = 32;
 
+/// Run inside every commit, between making the partial upload read-only and
+/// renaming it: a test pauses there.
+#[cfg(any(test, feature = "testing"))]
+pub type CommitHold = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// The [`CommitHold`] that the stores sharing it run, when one is set.
+#[cfg(any(test, feature = "testing"))]
+pub(super) type CommitHolds = std::sync::Arc<Mutex<Option<CommitHold>>>;
+
 /// The store of one repository's artifacts, rooted at its `artifacts/`
 /// directory.
-#[derive(Debug)]
 pub struct LocalArtifacts {
     dir: PathBuf,
     stripes: [Mutex<()>; STRIPES],
+    #[cfg(any(test, feature = "testing"))]
+    commit_holds: CommitHolds,
+}
+
+impl std::fmt::Debug for LocalArtifacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalArtifacts")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalArtifacts {
@@ -45,7 +67,16 @@ impl LocalArtifacts {
         LocalArtifacts {
             dir,
             stripes: std::array::from_fn(|_| Mutex::new(())),
+            #[cfg(any(test, feature = "testing"))]
+            commit_holds: CommitHolds::default(),
         }
+    }
+
+    /// This store, running the holds set on `holds`.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn holding(mut self, holds: &CommitHolds) -> LocalArtifacts {
+        self.commit_holds = CommitHolds::clone(holds);
+        self
     }
 
     /// Where stored bytes of `digest` live.
@@ -123,6 +154,24 @@ impl ArtifactBytes for LocalArtifacts {
         }
         let path = self.incoming_path(digest, size);
         let _held = self.stripe(digest, size);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() == size => {
+                return if offset == size {
+                    Ok(size)
+                } else {
+                    Err(AppendError::Offset { received: size })
+                };
+            }
+            Ok(_) => {}
+            // Looked for after the partial upload: a commit renames one
+            // into the other.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if self.stat(digest)? == Some(size) {
+                    return Err(AppendError::Stored);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.make_dirs(&["incoming"])?;
         let mut file = OpenOptions::new()
             .append(true)
@@ -141,16 +190,20 @@ impl ArtifactBytes for LocalArtifacts {
 
     fn check(&self, digest: &Digest, size: u64) -> Result<(), CommitError> {
         let path = self.incoming_path(digest, size);
-        if size == 0 && !path.exists() {
+        if size == 0 {
             // A zero-byte artifact needs no chunk: its partial upload is
-            // made here.
+            // made here. Another call's, read-only or not, is left alone.
             self.make_dirs(&["incoming"])?;
-            OpenOptions::new()
+            match OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let file = match File::open(&path) {
             Ok(file) => file,
@@ -190,6 +243,17 @@ impl ArtifactBytes for LocalArtifacts {
             return Err(CommitError::Incomplete { received, size });
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let hold = self
+                .commit_holds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hold) = hold {
+                hold();
+            }
+        }
         let fan = self.make_dirs(&["sha256", &digest.as_str()[..2]])?;
         fs::rename(&path, self.stored_path(digest))?;
         sync_dir(&fan)?;
