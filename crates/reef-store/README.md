@@ -54,18 +54,22 @@ The role needs no superuser or replication privilege. It needs:
 A replica holds session state: a lock it keeps between transactions. A
 connection pooler in transaction mode is unsupported.
 
-**Before every promotion, stop the old primary, or cut it off from every
-client and standby.** A failover needs synchronous replication too, so that the
-new primary holds every commit the old one acknowledged.
+**To fail over, in this order:**
 
-There is one exception: a single synchronous standby that is itself promoted.
-The old primary then has nothing to acknowledge its commits, and may be stopped
-after the promotion. With a second standby still attached to it, with
-`synchronous_standby_names` emptied, or with asynchronous replication, it goes
-on acknowledging: replicas can stay on it, and every write they make there is
-lost when it is stopped. Under asynchronous replication two databases can also
-act as the owner, and the ledger can then hold a position the new primary never
-had.
+1. **Stop the old primary**, or cut it off from every client, standby and other
+   reader of its log.
+2. **Promote a standby that has every commit the old one acknowledged.** This
+   needs synchronous replication. With a quorum, such as `ANY 1`, promote the
+   standby that is furthest ahead (`pg_last_wal_receive_lsn()`).
+
+One case may stop the old primary afterwards: a single synchronous standby that
+is itself promoted, when nothing else that streams from the old primary matches
+its `synchronous_standby_names`, `pg_receivewal` and `pg_recvlogical`
+included. The old primary then has nothing to acknowledge its commits. In every
+other case it goes on acknowledging: replicas can stay on it, and every write
+they make there is lost when it is stopped. Under asynchronous replication two
+databases can also act as the owner, and the ledger can then hold a position
+the new primary never had.
 
 In the exceptional case, a `database.url` that names both servers, or a name
 that resolves to both, can hold one replica on the old primary while another
