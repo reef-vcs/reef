@@ -129,8 +129,6 @@ pub async fn init(
 
     let database = Database::new(&config.database)?;
     migrations::run(&database, system_time(clock.now_ms())).await?;
-    let pool = database.pool(1)?;
-    let identity = owner::identity(&database, &pool, &config.ownership).await?;
 
     let mut session = database.session(SESSION).await?;
     let locked = session
@@ -143,7 +141,8 @@ pub async fn init(
     let locked = locked.get::<_, bool>(0);
 
     let record = read_record(&bucket, prefix).await?;
-    let existing = meta::read(&*session).await?;
+    let configured = config.ownership.system_identifier;
+    let existing = meta::read(&*session, configured).await?;
     if let Some(record) = &record
         && existing
             .as_ref()
@@ -157,6 +156,7 @@ pub async fn init(
     let has_marker = bucket.get(&marker, None).await?.is_some();
     let has_key = db::keys::current(&*session).await?.is_some();
     if let (Some(record), Some(found)) = (&record, &existing) {
+        let identity = owner::identity(found.row, &database, &config.ownership);
         check_instance(record, found.row, &identity)?;
         let complete = has_marker && has_key;
         // Only the database the record names may finish what is missing.
@@ -178,9 +178,10 @@ pub async fn init(
     let keks = Keks::load(&config.signing.kek_files)?;
     let found = match existing {
         Some(found) => found,
-        None => write_meta(&*session, clock).await?,
+        None => write_meta(&*session, configured, clock).await?,
     };
     let row = found.row;
+    let identity = owner::identity(row, &database, &config.ownership);
 
     // The signing key is `init`'s last step.
     if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms(), !has_key)?
@@ -243,16 +244,12 @@ fn unwritten_record(
 /// The row of a new store, whose record `init` creates next.
 async fn write_meta(
     client: &impl GenericClient,
+    system_identifier: Option<u64>,
     clock: &dyn Clock,
 ) -> Result<meta::Meta, StartError> {
-    let row = Row {
-        store_id: random_id()?,
-        owner_id: random_id()?,
-        generation: 1,
-        write_id: random_id()?,
-    };
-    meta::insert(client, row, RETENTION_SECS, system_time(clock.now_ms())).await?;
-    meta::read(client)
+    let ids = [random_id()?, random_id()?, random_id()?];
+    meta::insert(client, ids, RETENTION_SECS, system_time(clock.now_ms())).await?;
+    meta::read(client, system_identifier)
         .await?
         .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()).into())
 }
@@ -270,7 +267,8 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
         return Err(StartError::NotInitialized);
     }
     migrations::check(&*session).await?;
-    if meta::read(&*session).await?.is_none() {
+    let configured = config.ownership.system_identifier;
+    if meta::read(&*session, configured).await?.is_none() {
         return Err(StartError::NotInitialized);
     }
     Ok((keks, session))

@@ -13,7 +13,7 @@ mod writes;
 use std::time::Duration;
 
 pub(crate) use beat::renamed;
-pub(crate) use driver::{Limits, Owner, Tick, identity, parse_record, record_body};
+pub(crate) use driver::{Home, Limits, Owner, Tick, identity, parse_record, record_body};
 pub(crate) use lease::Held;
 pub(crate) use writes::Writes;
 

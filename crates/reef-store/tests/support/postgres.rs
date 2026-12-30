@@ -97,6 +97,17 @@ impl Servers {
         Some(servers)
     }
 
+    /// `program` of the servers' version, as the superuser of the one on
+    /// `port`.
+    pub(crate) fn command(&self, program: &str, port: u16) -> Command {
+        let mut command = Command::new(self.bin.join(program));
+        command
+            .arg("-h")
+            .arg(self.dir())
+            .args(["-p", &port.to_string(), "-U", "postgres"]);
+        command
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         self.dir.path()
     }

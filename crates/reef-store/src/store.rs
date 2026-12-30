@@ -31,7 +31,7 @@ use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::{DbIdentity, OwnerRecord, Row};
 use crate::owner::{
-    self, BEAT, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
+    self, BEAT, Home, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
 };
 
 /// What a refused caller waits before it tries again.
@@ -277,7 +277,7 @@ impl Store {
         let pool = database.pool(config.database.max_connections)?;
 
         let client = pool.get().await?;
-        let found = meta::read(&*client)
+        let found = meta::read(&*client, config.ownership.system_identifier)
             .await?
             .ok_or(StartError::NotInitialized)?;
         let signing = db::keys::current(&*client).await?;
@@ -295,7 +295,7 @@ impl Store {
         {
             return Err(StartError::OtherStore(format!("store {}", record.store_id)));
         }
-        let identity = owner::identity(&database, &pool, &config.ownership).await?;
+        let identity = owner::identity(found.row, &database, &config.ownership);
         let renamed = record.as_ref().map_or(Ok(()), |record| {
             check_instance(record, found.row, &identity)
         });
@@ -314,7 +314,10 @@ impl Store {
             pool.clone(),
             bucket.clone(),
             record_key(&prefix)?,
-            identity,
+            Home {
+                identity,
+                system_identifier: config.ownership.system_identifier,
+            },
             clock.clone(),
             Limits {
                 turn: knobs.turn_limit,
@@ -360,7 +363,7 @@ impl Store {
     /// `GetStoreInfo`.
     pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status> {
         let client = self.replica.client().await?;
-        let found = meta::read(&*client).await;
+        let found = self.replica.owner.read_row(&*client).await;
         let signing = db::keys::current(&*client).await;
         client.answered();
         let found = found
@@ -521,7 +524,8 @@ async fn create_on(
         .transaction()
         .await
         .map_err(|error| database(error.into()))?;
-    let meta = meta::read(&tx)
+    let meta = owner
+        .read_row(&tx)
         .await
         .map_err(database)?
         .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;

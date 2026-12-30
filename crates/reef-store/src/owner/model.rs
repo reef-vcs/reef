@@ -79,6 +79,8 @@ fn row(mark: Mark) -> Row {
         owner_id: OWNER,
         generation: mark.generation.into(),
         write_id: write_id(mark.by),
+        system_identifier: identity().system_identifier,
+        database_oid: identity().database_oid,
     }
 }
 

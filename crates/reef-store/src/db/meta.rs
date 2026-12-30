@@ -4,6 +4,7 @@
 use std::time::SystemTime;
 
 use tokio_postgres::GenericClient;
+use tokio_postgres::types::ToSql;
 
 use super::DbError;
 use crate::owner::record::{Id, Row};
@@ -28,13 +29,32 @@ fn signed(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The row, read in one statement; `None` before `init` writes it.
-pub(crate) async fn read(client: &impl GenericClient) -> Result<Option<Meta>, DbError> {
+/// The row, read in one statement with the identity of the database that
+/// answers; `None` before `init` writes it. `system_identifier` is
+/// `ownership.system_identifier`, for a role that may not ask the server.
+pub(crate) async fn read(
+    client: &impl GenericClient,
+    system_identifier: Option<u64>,
+) -> Result<Option<Meta>, DbError> {
+    let configured = system_identifier.map(u64::cast_signed);
+    let mut parameters: Vec<&(dyn ToSql + Sync)> = Vec::new();
+    // Naming the function needs the right to call it, so it is named only
+    // where it is asked.
+    let identifier = if let Some(configured) = &configured {
+        parameters.push(configured);
+        "$1::int8"
+    } else {
+        "(SELECT system_identifier FROM pg_control_system())"
+    };
     let found = client
         .query_opt(
-            "SELECT store_id, owner_id, owner_generation, owner_write_id, epoch
-             FROM store_meta WHERE id = 1",
-            &[],
+            &format!(
+                "SELECT store_id, owner_id, owner_generation, owner_write_id, epoch,
+                     {identifier},
+                     (SELECT oid FROM pg_database WHERE datname = current_database())
+                 FROM store_meta WHERE id = 1"
+            ),
+            &parameters,
         )
         .await?;
     let Some(found) = found else {
@@ -46,15 +66,17 @@ pub(crate) async fn read(client: &impl GenericClient) -> Result<Option<Meta>, Db
             owner_id: id(found.get(1))?,
             generation: counter(found.get(2))?,
             write_id: id(found.get(3))?,
+            system_identifier: found.get::<_, i64>(5).cast_unsigned(),
+            database_oid: found.get(6),
         },
         epoch: counter(found.get(4))?,
     }))
 }
 
-/// The row `init` starts from.
+/// The row `init` starts from, at generation 1.
 pub(crate) async fn insert(
     client: &impl GenericClient,
-    row: Row,
+    [store_id, owner_id, write_id]: [Id; 3],
     retention_secs: i64,
     now: SystemTime,
 ) -> Result<(), DbError> {
@@ -62,12 +84,11 @@ pub(crate) async fn insert(
         .execute(
             "INSERT INTO store_meta (id, store_id, owner_id, owner_generation, owner_write_id,
                  epoch, retention_window_secs, created_at)
-             VALUES (1, $1, $2, $3, $4, 1, $5, $6)",
+             VALUES (1, $1, $2, 1, $3, 1, $4, $5)",
             &[
-                &&row.store_id.0[..],
-                &&row.owner_id.0[..],
-                &signed(row.generation),
-                &&row.write_id.0[..],
+                &&store_id.0[..],
+                &&owner_id.0[..],
+                &&write_id.0[..],
                 &retention_secs,
                 &now,
             ],

@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
 use crate::db::ledger::{self, Kind, Mark};
-use crate::db::{DbError, Pool, commit, meta};
+use crate::db::{DbError, Pool, commit};
 use crate::owner::{Held, Owner, STEP_LIMIT, Writes};
 
 /// Positions read from the database at a time.
@@ -170,7 +170,7 @@ async fn committed_chains(
 ) -> Result<Option<Vec<(u64, [u8; 32])>>, DbError> {
     let tx = client.transaction().await?;
     ledger::lock_head(&tx, repo).await?;
-    let row = meta::read(&tx).await?.map(|meta| meta.row);
+    let row = owner.read_row(&tx).await?.map(|meta| meta.row);
     if !row.is_some_and(|row| owner.covers(held, &row)) {
         return Ok(None);
     }

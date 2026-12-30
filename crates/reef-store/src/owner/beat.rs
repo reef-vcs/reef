@@ -75,6 +75,7 @@ fn names(record: &OwnerRecord, row: &Row, identity: &DbIdentity) -> bool {
     record.store_id == row.store_id
         && record.owner_id == row.owner_id
         && record.identity == *identity
+        && row.is_of(identity)
 }
 
 /// Whether `record` names this database, but under another
@@ -184,6 +185,8 @@ mod tests {
             owner_id: id(11),
             generation,
             write_id,
+            system_identifier: 7,
+            database_oid: 16384,
         }
     }
 
@@ -257,6 +260,16 @@ mod tests {
                 "{row:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_row_from_another_database_sends_nothing() {
+        let copy = Row {
+            database_oid: 16385,
+            ..row(5, id(1))
+        };
+        let ask = judged(id(3), found(5, id(1)), copy).1;
+        assert_eq!(ask, Ask::Done(Outcome::NotOwner));
     }
 
     #[test]

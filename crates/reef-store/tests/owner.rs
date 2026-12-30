@@ -24,6 +24,7 @@ use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Pu
 use reef_store::clock::SystemClock;
 use reef_store::testing::{Knobs, ManualClock};
 use support::TestServices;
+use support::postgres::{OLD, Servers, session};
 use support::store::{BY_HAND, TestStore, caller, cause, create_request, until};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -345,6 +346,156 @@ async fn a_row_that_cannot_be_read_is_not_logged_as_a_lease_not_renewed() {
     );
     assert!(!log.contains("was not renewed"), "{log}");
     assert!(replica.hooks().is_owner_valid());
+}
+
+/// How a database is copied into its own name.
+#[derive(Clone, Copy)]
+enum CopiedBy {
+    /// Copied beside it, and the two renamed.
+    Rename,
+    /// Dumped, and restored into a new database of its name.
+    Dump,
+}
+
+/// Ends `database`'s sessions and renames it, as an operator has to.
+async fn rename(admin: &tokio_postgres::Client, from: &str, to: &str) {
+    end_sessions(admin, from).await;
+    admin
+        .batch_execute(&format!("ALTER DATABASE {from} RENAME TO {to}"))
+        .await
+        .unwrap();
+}
+
+async fn end_sessions(admin: &tokio_postgres::Client, database: &str) {
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .await
+        .unwrap();
+}
+
+/// Puts a copy of the database `name` under that name, and leaves the original
+/// as `{name}_original`.
+async fn copy_into_place(
+    by: CopiedBy,
+    server: &Servers,
+    admin: &tokio_postgres::Client,
+    name: &str,
+) {
+    let original = format!("{name}_original");
+    match by {
+        CopiedBy::Rename => {
+            end_sessions(admin, name).await;
+            admin
+                .batch_execute(&format!(
+                    "CREATE DATABASE {name}_copy TEMPLATE {name} OWNER {name}"
+                ))
+                .await
+                .unwrap();
+            rename(admin, name, &original).await;
+            rename(admin, &format!("{name}_copy"), name).await;
+        }
+        CopiedBy::Dump => {
+            rename(admin, name, &original).await;
+            admin
+                .batch_execute(&format!("CREATE DATABASE {name} OWNER {name}"))
+                .await
+                .unwrap();
+            let dump = server.dir().join("dump.sql");
+            let run = |program: &str, database: &str, extra: &[&str]| {
+                let done = server
+                    .command(program, OLD)
+                    .args(["-d", database, "-f"])
+                    .arg(&dump)
+                    .args(extra)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&done.stderr);
+                assert!(done.status.success(), "{program}: {said}");
+            };
+            run("pg_dump", &original, &[]);
+            run("psql", name, &["--set=ON_ERROR_STOP=1"]);
+        }
+    }
+}
+
+/// A replica runs while its database is copied into its name, and a second
+/// one starts on the original. Both are one database by address, and the copy
+/// holds the record's row: only what each database says of itself differs.
+async fn only_the_database_the_record_names_writes(by: CopiedBy) {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    // Its server, which holds every database made here, goes with it.
+    store.leave_database();
+    store.config.ownership.instance = Some("production".to_owned());
+    store.init().await;
+    let warnings = Warnings::default();
+    let _collecting = warnings.collect();
+    let running = store.owner().await;
+    create(&running, "a").await.unwrap();
+    let name = store.name().to_owned();
+    let original = format!("{name}_original");
+    let admin = session(&server.superuser(OLD, "postgres")).await;
+    copy_into_place(by, &server, &admin, &name).await;
+    let on_the_original = Store::open_with(
+        &store.over_database(&original),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        BY_HAND,
+    )
+    .await
+    .unwrap();
+
+    warnings.take();
+    running.hooks().poll().await;
+    assert!(on_the_original.hooks().poll().await);
+    // The one that reaches the copy beats first.
+    assert_eq!(running.hooks().beat().await, "not_owner");
+    assert_eq!(on_the_original.hooks().beat().await, "advanced");
+    for _ in 0..2 {
+        assert!(running.hooks().poll().await);
+        assert!(on_the_original.hooks().poll().await);
+        refused(&running, "b").await;
+        assert_eq!(running.hooks().beat().await, "not_owner");
+    }
+    create(&on_the_original, "c").await.unwrap();
+    let log = warnings.take();
+    let said = log
+        .lines()
+        .filter(|line| line.contains("not the one this replica was started on"));
+    assert_eq!(said.count(), 1, "{log}");
+
+    // The name reaches the replica's own database again.
+    drop(on_the_original);
+    rename(&admin, &name, &format!("{name}_left")).await;
+    rename(&admin, &original, &name).await;
+    until("it reaches its own database again", async || {
+        running.hooks().poll().await;
+        create(&running, "d").await.is_ok()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_renamed_into_place_does_not_write() {
+    only_the_database_the_record_names_writes(CopiedBy::Rename).await;
+}
+
+#[tokio::test]
+async fn a_dump_restored_under_the_same_name_does_not_write() {
+    only_the_database_the_record_names_writes(CopiedBy::Dump).await;
 }
 
 /// The takeover's PUT, as far as the old owner sees it. A replica that has not

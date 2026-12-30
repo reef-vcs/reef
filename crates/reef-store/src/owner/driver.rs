@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use hyper::body::Bytes;
 use tokio::time::{sleep, timeout};
+use tokio_postgres::GenericClient;
 
 use super::RECORD_LIMIT;
 use super::beat::{Answer, Ask, Beat, Found, Outcome};
@@ -16,7 +17,8 @@ use super::record::{DbIdentity, Id, OwnerRecord, Row};
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned, Slot};
 use crate::clock::Clock;
 use crate::config::OwnershipConfig;
-use crate::db::{Database, DbError, Pool, Session, commit, meta};
+use crate::db::meta::{self, Meta};
+use crate::db::{Database, DbError, Pool, Session, commit};
 use crate::locks::{LOCK_SPACE, OWNERSHIP_LOCK};
 
 /// What the lock's session sets. The timeouts give up a stalled holder's lock.
@@ -116,6 +118,11 @@ pub(crate) struct Owner {
     bucket: Arc<Client>,
     record_key: Key,
     identity: DbIdentity,
+    /// `ownership.system_identifier`, for reading a row.
+    system_identifier: Option<u64>,
+    /// Whether the last row read came from another database, so that it is
+    /// said once.
+    elsewhere: AtomicBool,
     clock: Arc<dyn Clock>,
     limits: Limits,
     lease: Mutex<Lease>,
@@ -127,36 +134,23 @@ pub(crate) struct Owner {
     holder: tokio::sync::Mutex<Holder>,
 }
 
-/// What tells this database from a copy of it (ADR 0129 decision 8).
-pub(crate) async fn identity(
-    database: &Database,
-    pool: &Pool,
-    config: &OwnershipConfig,
-) -> Result<DbIdentity, DbError> {
-    let client = pool.get().await?;
-    let system_identifier = if let Some(identifier) = config.system_identifier {
-        identifier
-    } else {
-        let row = client
-            .query_one("SELECT system_identifier FROM pg_control_system()", &[])
-            .await?;
-        row.get::<_, i64>(0).cast_unsigned()
-    };
-    let row = client
-        .query_one(
-            "SELECT oid FROM pg_database WHERE datname = current_database()",
-            &[],
-        )
-        .await?;
-    client.answered();
-    Ok(DbIdentity {
-        system_identifier,
-        database_oid: row.get(0),
+/// The database a replica was started on, and how it is asked who it is.
+pub(crate) struct Home {
+    pub(crate) identity: DbIdentity,
+    /// `ownership.system_identifier`, for a role that may not ask the server.
+    pub(crate) system_identifier: Option<u64>,
+}
+
+/// What the database `row` came from is, to the fence.
+pub(crate) fn identity(row: Row, database: &Database, config: &OwnershipConfig) -> DbIdentity {
+    DbIdentity {
+        system_identifier: row.system_identifier,
+        database_oid: row.database_oid,
         instance: config
             .instance
             .clone()
             .unwrap_or_else(|| database.address()),
-    })
+    }
 }
 
 /// The record in `body`; `None` for what is not one.
@@ -176,7 +170,7 @@ impl Owner {
         pool: Pool,
         bucket: Arc<Client>,
         record_key: Key,
-        identity: DbIdentity,
+        home: Home,
         clock: Arc<dyn Clock>,
         limits: Limits,
     ) -> Self {
@@ -185,7 +179,9 @@ impl Owner {
             pool,
             bucket,
             record_key,
-            identity,
+            identity: home.identity,
+            system_identifier: home.system_identifier,
+            elsewhere: AtomicBool::new(false),
             clock,
             limits,
             lease: Mutex::default(),
@@ -212,10 +208,45 @@ impl Owner {
             .still(held, &self.identity, self.clock.boot_now())
     }
 
-    /// Whether a transaction that read `row` is on a server that holds
-    /// `held`'s commit. If not, no idle connection is trusted either; the
-    /// caller closes its own.
+    /// Reads the row, and which database answers.
+    pub(crate) async fn read_row(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<Option<Meta>, DbError> {
+        let found = meta::read(client, self.system_identifier).await?;
+        if let Some(found) = &found {
+            self.saw(&found.row);
+        }
+        Ok(found)
+    }
+
+    /// Logs a change between reaching the database this replica was started
+    /// on and reaching another.
+    fn saw(&self, row: &Row) {
+        let elsewhere = !row.is_of(&self.identity);
+        if self.elsewhere.swap(elsewhere, Ordering::Relaxed) == elsewhere {
+            return;
+        }
+        if elsewhere {
+            tracing::warn!(
+                database_oid = row.database_oid,
+                system_identifier = row.system_identifier,
+                "the database that answers is not the one this replica was started on; it \
+                 writes nothing until it is restarted or reaches its own again"
+            );
+        } else {
+            tracing::info!("this replica reaches the database it was started on again");
+        }
+    }
+
+    /// Whether a transaction that read `row` is on the database this replica
+    /// was started on, on a server that holds `held`'s commit. If not, no idle
+    /// connection is trusted either; the caller closes its own.
     pub(crate) fn covers(&self, held: &Held, row: &Row) -> bool {
+        if !row.is_of(&self.identity) {
+            self.pool.drop_idle();
+            return false;
+        }
         let covers = held.covers(row);
         if covers {
             self.behind.store(false, Ordering::Relaxed);
@@ -279,7 +310,7 @@ impl Owner {
         };
         let check = async {
             let client = self.pool.get().await?;
-            let found = meta::read(&*client).await;
+            let found = self.read_row(&*client).await;
             let elsewhere = matches!(&found, Ok(Some(found)) if !self.covers(&held, &found.row));
             if !elsewhere {
                 client.answered();
@@ -371,7 +402,7 @@ impl Owner {
             Outcome::NotOwner => {
                 // Where the beat's own read of the record ended the lease, that
                 // has been said; else it is the row that lacks the record.
-                if self.held().is_some() {
+                if self.held().is_some() && !self.elsewhere.load(Ordering::Relaxed) {
                     self.fell_behind();
                 }
                 Tick::NotOwner
@@ -399,7 +430,7 @@ impl Owner {
             let answer = match ask {
                 Ask::ReadRecord => Answer::Record(self.read_record().await?),
                 Ask::ReadRow => Answer::Row(
-                    self.step(meta::read(&**session))
+                    self.step(self.read_row(&**session))
                         .await?
                         .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?
                         .row,

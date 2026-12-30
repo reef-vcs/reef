@@ -47,7 +47,9 @@ The role needs no superuser or replication privilege. It needs:
   A login role that switches to that role with
   `ALTER ROLE … SET role` works;
 - `EXECUTE` on `pg_control_system()`, which every role has unless it is
-  revoked. Where it is, set `ownership.system_identifier`.
+  revoked. Each read of the store's row asks it. Where it is revoked, set
+  `ownership.system_identifier`: a database moved to another cluster under the
+  same oid is then not told apart by it.
 
 A replica holds session state: a lock it keeps between transactions. A
 connection pooler in transaction mode is unsupported.

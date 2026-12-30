@@ -85,7 +85,8 @@ pub(crate) struct OwnerRecord {
     pub(crate) heartbeat_ms: i64,
 }
 
-/// The ownership fields of `store_meta`, read in one statement.
+/// The ownership fields of `store_meta`, read in one statement with what the
+/// database that answers says it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Row {
     pub(crate) store_id: Id,
@@ -94,4 +95,16 @@ pub(crate) struct Row {
     /// may not have landed.
     pub(crate) generation: u64,
     pub(crate) write_id: Id,
+    /// [`DbIdentity::system_identifier`].
+    pub(crate) system_identifier: u64,
+    /// [`DbIdentity::database_oid`].
+    pub(crate) database_oid: u32,
+}
+
+impl Row {
+    /// Whether the database this row came from is the one `identity` is of.
+    pub(crate) fn is_of(&self, identity: &DbIdentity) -> bool {
+        self.database_oid == identity.database_oid
+            && self.system_identifier == identity.system_identifier
+    }
 }

@@ -13,11 +13,12 @@ pub(crate) const LEASE: Duration = Duration::from_secs(30);
 pub(crate) struct Held(OwnerRecord);
 
 impl Held {
-    /// Whether `row` is of the database the record names, and holds the commit
+    /// Whether `row` came from the database the record names, and holds the commit
     /// that came before the record's PUT. A row that does not is an old
     /// server's, a rewound database's or another owner's.
     pub(crate) fn covers(&self, row: &Row) -> bool {
-        self.0.store_id == row.store_id
+        row.is_of(&self.0.identity)
+            && self.0.store_id == row.store_id
             && self.0.owner_id == row.owner_id
             && (row.generation > self.0.generation
                 || (row.generation == self.0.generation && row.write_id == self.0.write_id))
@@ -215,8 +216,26 @@ mod tests {
             owner_id: id(11),
             generation,
             write_id,
+            system_identifier: 7,
+            database_oid: 16384,
         };
         for (covers, case, row) in [
+            (
+                false,
+                "another database",
+                Row {
+                    database_oid: 16385,
+                    ..row(6, id(2))
+                },
+            ),
+            (
+                false,
+                "another cluster",
+                Row {
+                    system_identifier: 8,
+                    ..row(6, id(2))
+                },
+            ),
             (false, "lower", row(4, id(1))),
             (false, "equal, another write", row(5, id(2))),
             (true, "equal", row(5, id(1))),
