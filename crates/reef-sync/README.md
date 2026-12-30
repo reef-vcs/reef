@@ -18,5 +18,9 @@ A store is not trusted to behave. The client:
   the repository's head does not show it, and otherwise says that the outcome
   is unknown.
 
-It links no jj-lib and no `reef-lib`, and it does not push: ordering the
-objects of a push is the caller's job.
+It also pushes: the objects a commit reaches go from a `reef-pack` cache
+children first, the ref moves last, and a push that was cut off resumes. It
+stages under `reef/push/` when a store's quota is full. It marks nothing
+`on_store`: that is the caller's job.
+
+It links no jj-lib and no `reef-lib`.

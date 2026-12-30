@@ -26,6 +26,7 @@ reef-client.workspace = true     # the pinned TLS connection, the URL and the to
 reef-error.workspace = true
 reef-evidence.workspace = true   # the envelope limit
 reef-objects.workspace = true
+reef-pack.workspace = true       # the cache a push reads
 reef-store-core.workspace = true # the protocol's limits and name rules
 tokio.workspace = true
 tonic.workspace = true
@@ -38,7 +39,9 @@ rand.workspace = true            # full jitter between retries
 thiserror.workspace = true
 
 [dev-dependencies]
+rand_chacha.workspace = true
 reef-store-testing.workspace = true
+tempfile.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

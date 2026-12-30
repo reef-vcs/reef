@@ -366,6 +366,7 @@ fn crate_edges() {
             "reef-error",
             "reef-evidence",
             "reef-objects",
+            "reef-pack",
             "reef-store-core"
         ]
     );
@@ -564,7 +565,8 @@ fn reef_store_links_no_jj_or_daemon() {
     assert!(reached > 5, "reef-store: only {reached} packages reached");
 }
 
-/// R4.03: the store client links no jj-lib, reef-lib, reef-daemon or SQLite.
+/// R4.03: the store client links no jj-lib, reef-lib or reef-daemon. It pushes from
+/// `reef-pack`'s cache, whose index is SQLite.
 #[test]
 fn reef_sync_links_no_jj_lib_or_daemon() {
     let metadata = resolved_metadata();
@@ -579,7 +581,6 @@ fn reef_sync_links_no_jj_lib_or_daemon() {
             "jj-git-backend",
             "jj-local-util",
             "gix",
-            "rusqlite",
             "reef-lib",
             "reef-daemon",
         ],
