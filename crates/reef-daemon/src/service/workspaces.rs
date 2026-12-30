@@ -790,7 +790,7 @@ impl WorkspaceService for WorkspacesService {
             // #424: its notice, and who is built on its change.
             workspace.base_move = crate::base_moves::of_workspace(&self.state, inspected.record.id);
             let (above, count) =
-                crate::base_moves::above(&self.state, &inspected.record, None).await;
+                crate::base_moves::above(&self.state, &inspected.record, None).await?;
             workspace.workspaces_above = above;
             workspace.workspaces_above_count = count;
             // #602: the stores it has not mounted.

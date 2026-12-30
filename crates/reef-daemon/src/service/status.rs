@@ -370,7 +370,8 @@ impl StatusService for StatusHandler {
                     // #424: its notice, and who is built on its change.
                     workspace.base_move = crate::base_moves::of_workspace(state, record.id);
                     let (above, count) =
-                        crate::base_moves::above(state, &inspected.record, Some(above_head)).await;
+                        crate::base_moves::above(state, &inspected.record, Some(above_head))
+                            .await?;
                     workspace.workspaces_above = above;
                     workspace.workspaces_above_count = count;
                     // R3.26: the change's open undone-operation mark.
