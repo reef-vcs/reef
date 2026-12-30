@@ -2,13 +2,13 @@
 //! into a new or empty directory, taken while agents keep writing. Progress
 //! goes to stderr; the result is the backup's manifest.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use reef_api::v1::BackupStep;
 use reef_client::ClientError;
-use reef_client::backup::Manifest;
+use reef_client::backup::{Manifest, RepoManifest};
 
 use super::render::size;
 use super::repo::missing;
@@ -46,7 +46,7 @@ fn step_name(step: BackupStep) -> &'static str {
 
 pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<ExitCode, CliError> {
     let ctx = &connect(global, out).await?;
-    daemon::refuse_older(global, ctx).await?;
+    daemon::refuse_older(ctx).await?;
     let begun = Instant::now();
     let dest = absolute(&args.dir)?;
     let deadline = ctx.timeout_flag.unwrap_or(BACKUP_TIMEOUT);
@@ -113,12 +113,7 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<ExitCo
     ctx.out.done(&manifest, &note)?;
     for repo in &manifest.repos {
         for path in &repo.left_out {
-            ctx.out.error_line(&format!(
-                "warning: repository {} at {} uses {}, which is not in the backup: a restore needs it there",
-                repo.id,
-                repo.root.display(),
-                path.display()
-            ));
+            ctx.out.error_line(&left_out_warning(&manifest, repo, path));
         }
     }
     let Some(partial) = partial else {
@@ -136,4 +131,75 @@ pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<ExitCo
         ctx.out.error_line(&format!("hint: {}", advice.hint));
     }
     Ok(ExitCode::from(partial.exit_code()))
+}
+
+/// What to say of `path`, which `repo` uses and its own copy does not hold.
+fn left_out_warning(manifest: &Manifest, repo: &RepoManifest, path: &Path) -> String {
+    let uses = format!(
+        "warning: repository {} at {} uses {}",
+        repo.id,
+        repo.root.display(),
+        path.display()
+    );
+    // The `.git` of another root that is backed up is in the backup, with that one.
+    let held = |other: &&RepoManifest| other.colocated && other.root.join(".git") == path;
+    match manifest.repos.iter().find(held) {
+        Some(other) => format!(
+            "{uses}, which this backup holds with repository {}: a restore needs it there",
+            other.id
+        ),
+        None => format!(
+            "{uses}, which is not in the backup: the commits and other git objects there are not backed up, so keep a copy of it; a restore needs it there"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use reef_client::backup::{Manifest, RepoManifest, SqliteManifest};
+
+    use super::left_out_warning;
+
+    #[test]
+    fn a_warning_says_whether_the_backup_holds_what_is_left_out() {
+        let repo = |id: &str, root: &str, colocated| RepoManifest {
+            id: id.into(),
+            root: root.into(),
+            jj_repo_path: "/main/.jj/repo".into(),
+            colocated,
+            op_heads: Vec::new(),
+            files: 0,
+            bytes: 0,
+            pause_ms: 0,
+            artifact_files: 0,
+            artifact_bytes: 0,
+            left_out: Vec::new(),
+        };
+        let second = repo("second", "/second", false);
+        let mut manifest = Manifest {
+            version: 1,
+            created_at: String::new(),
+            daemon_instance_id: String::new(),
+            reef_version: String::new(),
+            jj_lib_version: String::new(),
+            state_dir: "/state".into(),
+            repos: vec![second.clone()],
+            missing: Vec::new(),
+            sqlite: SqliteManifest { pages: 0, bytes: 0 },
+            complete: true,
+        };
+        let git = Path::new("/main/.git");
+        let said = left_out_warning(&manifest, &second, git);
+        assert!(
+            said.contains("git objects there are not backed up"),
+            "{said}"
+        );
+        assert!(said.contains("keep a copy"), "{said}");
+
+        manifest.repos.push(repo("main", "/main", true));
+        let said = left_out_warning(&manifest, &second, git);
+        assert!(said.contains("holds with repository main"), "{said}");
+    }
 }

@@ -2217,8 +2217,9 @@ linked_directory_tests! {
     linked_store_extra_relative: ".jj/repo/store/extra", true;
 }
 
-/// A link deeper in `.git/objects` is copied as a link: the backup deletes
-/// nothing, does not hold what is behind it, and a restore says so.
+/// A link deeper in `.git/objects` leads to data the backup does not hold: the
+/// backup deletes nothing and lists the repository as missing. A backup that
+/// holds such a link, as earlier releases wrote one, a restore refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linked_directory_inside_objects_is_kept_and_refused_at_restore() {
     for relative in [false, true] {
@@ -2235,12 +2236,28 @@ async fn a_linked_directory_inside_objects_is_kept_and_refused_at_restore() {
 
         for name in ["pack", two_digit.as_str()] {
             let inner = format!(".git/objects/{name}");
+            let dest = daemon.tmp.path().join(format!("backup-{name}"));
+            backup(&daemon, &dest, &repo).await;
             let moved = link_out(&daemon, &root, &inner, relative);
             let before = tree(&[&root, &moved]);
             assert!(before.keys().any(|path| path.starts_with(&moved)));
-            let dest = daemon.tmp.path().join(format!("backup-{name}"));
-            backup(&daemon, &dest, &repo).await;
+            let partial = daemon.tmp.path().join(format!("partial-{name}"));
+            let error = backup_error(&daemon, &partial).await;
+            assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+            let manifest = Manifest::read(&partial).unwrap();
+            let why = why_missing(&manifest, &repo);
+            assert!(why.contains("a link to data"), "{why}");
             assert_unchanged(&before, &tree(&[&root, &moved]));
+
+            // What an earlier release wrote: the link itself.
+            let held = dest
+                .join("repos")
+                .join(&repo)
+                .join("git/objects")
+                .join(name);
+            std::fs::remove_dir_all(&held).unwrap();
+            let target = std::fs::read_link(root.join(&inner)).unwrap();
+            std::os::unix::fs::symlink(target, &held).unwrap();
 
             let mut opts = options(&daemon.config, &daemon.tmp.path().join("new-state"));
             let new_root = daemon.tmp.path().join("new-root");
@@ -2286,6 +2303,8 @@ async fn a_backup_holding_a_link_is_refused_and_changes_nothing() {
         ("git/refs/heads", unrelated.clone()),
         ("git/objects/pack", root.join(".git/objects/pack")),
         ("git/shallow", unrelated.join("exclude")),
+        ("git/packed-refs", unrelated.join("exclude")),
+        ("git/reftable", unrelated.clone()),
         ("git", PathBuf::from("../../../colocated/.git")),
         ("git/objects", stopped.tmp.path().join("gone")),
     ] {
@@ -2713,4 +2732,403 @@ async fn restoring_over_a_linked_git_writes_into_it_or_refuses() {
         assert!(matches!(&error, RestoreError::LivePath { .. }), "{error:?}");
         assert_unchanged(&before, &tree(&[&root, &moved, &state_dir]));
     }
+}
+
+/// A `.git` that is a `gitdir:` file, as in a git worktree or a submodule, has
+/// its git data elsewhere: the repository is missing, not backed up as that file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_whose_git_is_a_gitdir_file_is_missing() {
+    GIT_ONLY.announce();
+    let (daemon, good) = fixture_on(GIT_ONLY).await;
+    let repo = register(&daemon, "absorbed", init_colocated).await;
+    let elsewhere = daemon.tmp.path().join("elsewhere.git");
+    std::fs::rename(repo.root.join(".git"), &elsewhere).unwrap();
+    let file = format!("gitdir: {}\n", elsewhere.display());
+    std::fs::write(repo.root.join(".git"), file).unwrap();
+
+    let dest = daemon.tmp.path().join("backup");
+    let error = backup_error(&daemon, &dest).await;
+    assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+    let manifest = Manifest::read(&dest).unwrap();
+    let why = why_missing(&manifest, &repo.id);
+    assert!(why.contains("`gitdir:` file"), "{why}");
+    assert!(manifest.repo(&good.id).is_some(), "{manifest:?}");
+    assert!(!dest.join("repos").join(&repo.id).exists());
+}
+
+/// A `.git` that links into `.jj/repo` goes with it: the backup holds the
+/// `store/git` that `git_target` names, so it restores into an empty place, and
+/// a restore over the link is refused before anything changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_that_links_into_jj_repo_restores_elsewhere_and_is_not_restored_over() {
+    let (daemon, _) = colocated().await;
+    let root = daemon.tmp.path().join("linked");
+    std::fs::create_dir(&root).unwrap();
+    let at = root.clone();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(Repo::init_internal_git(&at, &test_settings())).unwrap();
+    })
+    .await
+    .unwrap();
+    std::os::unix::fs::symlink(".jj/repo/store/git", root.join(".git")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    let (_, manifest) = backup(&daemon, &dest, &repo).await;
+    assert!(!manifest.repos[0].colocated, "{manifest:?}");
+
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let empty = stopped.tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let mut opts = options(&stopped.config, &stopped.tmp.path().join("another-state"));
+    opts.root = Some(empty.clone());
+    run_restore(&dest, opts).await.unwrap();
+    assert!(has_commit(&empty, &commit).await);
+
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    let before = tree(&[&root, &state_dir]);
+    let error = run_restore(&dest, opts.clone()).await.unwrap_err();
+    let RestoreError::LivePath { source, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        source.to_string().contains("leads into .jj/repo"),
+        "{source}"
+    );
+    assert_unchanged(&before, &tree(&[&root, &state_dir]));
+
+    std::fs::remove_file(root.join(".git")).unwrap();
+    run_restore(&dest, opts).await.unwrap();
+    assert!(has_commit(&root, &commit).await);
+}
+
+/// A backup inside a directory the restore moves aside would be moved away from
+/// under it: refused before anything changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_inside_what_a_restore_moves_is_refused() {
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let inside_jj = root.join(".jj/repo/backup");
+    backup(&daemon, &inside_jj, &repo).await;
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    let link = stopped.tmp.path().join("link-to-backup");
+    std::os::unix::fs::symlink(&inside_jj, &link).unwrap();
+
+    // Reading the backup's database leaves SQLite's files beside it.
+    let unchanged_but_for_sqlite = || {
+        let mut files = tree(&[&root, &state_dir]);
+        files.retain(|path, _| {
+            let name = path.to_string_lossy();
+            !(name.ends_with("-wal") || name.ends_with("-shm"))
+        });
+        files
+    };
+    let refused = async |from: &Path| {
+        let before = unchanged_but_for_sqlite();
+        let error = run_restore(from, opts.clone()).await.unwrap_err();
+        assert!(
+            matches!(&error, RestoreError::BackupInTheWay { .. }),
+            "{error:?}"
+        );
+        assert_unchanged(&before, &unchanged_but_for_sqlite());
+    };
+    refused(&inside_jj).await;
+    refused(&link).await;
+
+    let artifacts = state_dir.join("repos").join(&repo).join("artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::rename(&inside_jj, artifacts.join("backup")).unwrap();
+    refused(&artifacts.join("backup")).await;
+}
+
+/// A restore that fails once it has replaced things says it is not finished and
+/// names what it set aside; run again, it finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_after_the_swap_names_what_it_set_aside() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (daemon, root) = colocated().await;
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    git(&root, &["update-ref", "refs/heads/foo", &commit]);
+    // Restored after the one that fails.
+    let later = colocated_at(&daemon.tmp.path().join("later")).await;
+    register_with_work(&daemon, &later).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+
+    // As `refs/heads` is after a `sudo git`: the check cannot see it.
+    let heads = root.join(".git/refs/heads");
+    let mode = |mode| std::fs::set_permissions(&heads, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    if std::fs::write(heads.join("probe"), "").is_ok() {
+        return; // Root writes anyway.
+    }
+    let error = run_restore(&dest, opts.clone()).await.unwrap_err();
+    mode(0o755).unwrap();
+
+    let RestoreError::Unfinished { replaced, .. } = &error else {
+        panic!("{error:?}");
+    };
+    let aside = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".replaced-"))
+            .collect::<Vec<_>>()
+    };
+    let on_disk = [aside(&state_dir), aside(&root.join(".jj"))].concat();
+    assert_eq!(on_disk.len(), replaced.len(), "{on_disk:?} {replaced:?}");
+    let said = error.to_string();
+    assert!(said.contains("not finished"), "{said}");
+    let not_restored = format!("not restored: {}, {}", root.display(), later.display());
+    assert!(said.contains(&not_restored), "{repo}: {said}");
+    let staged: Vec<_> = std::fs::read_dir(later.join(".jj"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("repo."))
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+    for path in &on_disk {
+        assert!(said.contains(path.to_str().unwrap()), "{said}");
+    }
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error:?}");
+
+    run_restore(&dest, opts).await.unwrap();
+    assert!(has_commit(&root, &commit).await);
+}
+
+/// A live directory or link of a `store/git` that is kept in place of the
+/// backup's link is kept whole: lock and temporary files, modes, and the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_in_the_internal_git_store_is_kept_whole() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (daemon, _) = colocated().await;
+    let root = daemon.tmp.path().join("internal");
+    std::fs::create_dir(&root).unwrap();
+    let at = root.clone();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(Repo::init_internal_git(&at, &test_settings())).unwrap();
+    })
+    .await
+    .unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let outside = std::fs::canonicalize(daemon.tmp.path()).unwrap();
+    let git_dir = root.join(".jj/repo/store/git");
+    let (info, config) = (git_dir.join("info"), git_dir.join("config"));
+    for (live, away) in [(&info, "info"), (&config, "config")] {
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::rename(live, outside.join(away)).unwrap();
+        std::os::unix::fs::symlink(outside.join(away), live).unwrap();
+    }
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+    let stopped = daemon.stop_keeping().await;
+
+    std::fs::remove_file(&info).unwrap();
+    std::fs::create_dir_all(info.join("deeper")).unwrap();
+    let names = ["a.lock", ".tmp-a", "deeper/b.lock"];
+    for name in names {
+        std::fs::write(info.join(name), "live\n").unwrap();
+    }
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&info.join("deeper"), 0o500);
+    set(&info, 0o700);
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(outside.join("another-config"), &config).unwrap();
+
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.warnings.len(), 2, "{:#?}", report.warnings);
+    assert!(report.warnings.iter().all(|it| it.contains("is kept")));
+    for name in names {
+        assert!(info.join(name).is_file(), "{name}");
+    }
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&info), mode(&info.join("deeper"))), (0o700, 0o500));
+    assert_eq!(
+        std::fs::read_link(&config).unwrap(),
+        outside.join("another-config")
+    );
+    set(&info.join("deeper"), 0o700);
+}
+
+/// A live `config` that is a link of its own stays; the backup's link does not
+/// replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_link_wins_over_a_link_that_is_not_data() {
+    let (daemon, root) = colocated().await;
+    let tmp = std::fs::canonicalize(daemon.tmp.path()).unwrap();
+    let config = root.join(".git/config");
+    std::fs::rename(&config, tmp.join("config")).unwrap();
+    std::os::unix::fs::symlink(tmp.join("config"), &config).unwrap();
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+    let stopped = daemon.stop_keeping().await;
+    std::fs::copy(tmp.join("config"), tmp.join("new-config")).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(tmp.join("new-config"), &config).unwrap();
+
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(std::fs::read_link(&config).unwrap(), tmp.join("new-config"));
+    assert_eq!(report.warnings.len(), 1, "{:#?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("is kept as it is"),
+        "{:#?}",
+        report.warnings
+    );
+}
+
+/// A link out of the repository where a restore needs data, at any depth, would
+/// be refused by the restore: the repository is missing from the backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_a_restore_would_refuse_makes_the_repository_missing() {
+    GIT_ONLY.announce();
+    let (daemon, good) = fixture_on(GIT_ONLY).await;
+    let outside = daemon.tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let mut linked = Vec::new();
+    for (name, inner) in [
+        ("refs", ".git/refs/heads"),
+        ("operations", ".jj/repo/op_store/operations"),
+    ] {
+        let repo = register(&daemon, name, init_colocated).await;
+        let path = repo.root.join(inner);
+        std::fs::rename(&path, outside.join(name)).unwrap();
+        std::os::unix::fs::symlink(outside.join(name), &path).unwrap();
+        linked.push((repo, inner));
+    }
+
+    let dest = daemon.tmp.path().join("backup");
+    let error = backup_error(&daemon, &dest).await;
+    assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+    let manifest = Manifest::read(&dest).unwrap();
+    for (repo, inner) in linked {
+        let why = why_missing(&manifest, &repo.id);
+        assert!(why.contains(inner), "{why}");
+        assert!(why.contains("a link to data"), "{why}");
+    }
+    assert!(manifest.repo(&good.id).is_some(), "{manifest:?}");
+}
+
+/// Adds the jj workspace `second` to the repository at `main`.
+fn add_jj_workspace(main: &Path, second: &Path) {
+    std::fs::create_dir(second).unwrap();
+    pollster::block_on(async {
+        let repo = Repo::open(main, &test_settings()).await.unwrap();
+        let at = repo.head().loader().load_at_head(None).await.unwrap();
+        jj_lib::workspace::Workspace::init_workspace_with_existing_repo(
+            second,
+            repo.repo_path(),
+            &at,
+            &*jj_lib::default_backend_factories::default_working_copy_factory(),
+            jj_lib::ref_name::WorkspaceNameBuf::from("second"),
+            None,
+        )
+        .await
+        .unwrap();
+    });
+}
+
+/// #773: a second jj workspace of a colocated repository, registered by itself,
+/// has its git data in the first one's `.git`, outside its root. It is listed,
+/// and the manifest names what the backup does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_workspace_of_a_colocated_repository_names_its_git_directory() {
+    GIT_ONLY.announce();
+    let (daemon, _) = fixture_on(GIT_ONLY).await;
+    let main = daemon.tmp.path().join("main");
+    let at = main.clone();
+    let second = register(&daemon, "second", move |second| {
+        init_colocated(&at);
+        add_jj_workspace(&at, second);
+    })
+    .await;
+
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let manifest = Manifest::read(&dest).unwrap();
+    let entry = manifest.repo(&second.id).unwrap();
+    let git_dir = std::fs::canonicalize(&main).unwrap().join(".git");
+    assert!(!entry.colocated);
+    assert_eq!(entry.left_out, [git_dir]);
+    assert!(!dest.join("repos").join(&second.id).join("git").exists());
+}
+
+/// #773: a repository `jj git init --git-repo <elsewhere>` made, registered from
+/// its only workspace, is listed with its git directory left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_on_an_outside_git_repository_names_it() {
+    GIT_ONLY.announce();
+    let (daemon, _) = fixture_on(GIT_ONLY).await;
+    let elsewhere = daemon.tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    git(&elsewhere, &["init", "--quiet"]);
+    let git_dir = std::fs::canonicalize(&elsewhere).unwrap().join(".git");
+    let at = git_dir.clone();
+    let repo = register(&daemon, "on-elsewhere", move |root| {
+        std::fs::create_dir(root).unwrap();
+        pollster::block_on(jj_lib::workspace::Workspace::init_external_git(
+            &test_settings(),
+            root,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+            &at,
+        ))
+        .unwrap();
+    })
+    .await;
+
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let manifest = Manifest::read(&dest).unwrap();
+    assert_eq!(manifest.repo(&repo.id).unwrap().left_out, [git_dir]);
+}
+
+/// #774: two registered workspaces of one repository share its `.jj/repo`, which
+/// a whole restore puts back once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_two_workspaces_of_one_repository_restores_it_once() {
+    GIT_ONLY.announce();
+    let (daemon, _) = fixture_on(GIT_ONLY).await;
+    let main = register(&daemon, "main", init_colocated).await;
+    let at = main.root.clone();
+    register(&daemon, "second", move |second| {
+        add_jj_workspace(&at, second);
+    })
+    .await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    // `.jj/repo` comes from the copy made with `.git`, whichever was copied last.
+    let copy = dest.join("repos").join(&main.id).join("repo");
+    std::fs::write(copy.join("from-the-colocated-copy"), "").unwrap();
+
+    let stopped = daemon.stop_keeping().await;
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.repos.len(), 3);
+    let aside = std::fs::read_dir(main.root.join(".jj"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("repo."))
+        .collect::<Vec<_>>();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert!(aside[0].starts_with("repo.replaced-"), "{aside:?}");
+    assert!(main.root.join(".jj/repo/from-the-colocated-copy").exists());
+    open(&main.root).await;
+    git(&main.root, &["fsck", "--full", "--strict"]);
 }

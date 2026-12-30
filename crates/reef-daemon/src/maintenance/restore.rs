@@ -17,7 +17,9 @@
 //!    repository's data belongs (`holds_data`). Any other link is not copied
 //!    over a live file or directory, and one that leads out of the backup is
 //!    restored as a link; the report names both. git's symbolic refs stored
-//!    as links are restored as they are (#761).
+//!    as links are restored as they are (#761). Refused too: a backup inside a
+//!    directory the restore moves aside, and a live `.git` that leads into the
+//!    live `.jj/repo`.
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
@@ -26,10 +28,13 @@
 //!    cannot replay them over the copy. A backup from before R3.02 has no
 //!    artifacts, and its evidence reads them as absent.
 //! 4. Each staged copy renamed into place, the live one renamed aside first.
-//!    What was replaced is kept under `.replaced-<nanos>` names and listed
-//!    in the report: the way back from a `--force`. A colocated
-//!    repository's `.git` is created from the copy if missing; otherwise the
-//!    backup's objects are added (none removed) and its refs written over.
+//!    A failure from here, or once the old database is aside, says the restore
+//!    is not finished and names what was set aside; the staged copies not yet
+//!    in place are removed. What was replaced is kept under `.replaced-<nanos>`
+//!    names and listed in the report: the way back from a `--force`. A
+//!    colocated repository's `.git` is created from the copy if missing;
+//!    otherwise the backup's objects are added (none removed) and its refs
+//!    written over.
 //!    With `--root` on a directory without a working copy, jj's `default`
 //!    working copy is recreated there and its files checked out.
 //! 5. In the restored database: the repository's new paths with `--root`;
@@ -62,8 +67,10 @@ use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
     Existing, HEADS_FILE, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest, ManifestError,
-    MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, read_op_heads, repo_dir, walk_copy,
+    MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, is_within, read_op_heads, repo_dir,
+    walk_copy,
 };
+use crate::backend::fs_util::restore_mtime;
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
 use crate::daemon::PrivateDirError;
 use crate::db::{
@@ -219,6 +226,25 @@ pub enum RestoreError {
         #[source]
         source: io::Error,
     },
+    /// The backup is inside a directory the restore moves aside.
+    #[error("the backup at {} is inside {}, which the restore moves aside", backup.display(), moved.display())]
+    BackupInTheWay {
+        /// The backup.
+        backup: PathBuf,
+        /// The directory it is in.
+        moved: PathBuf,
+    },
+    /// A step failed after the restore had begun to replace things.
+    #[error("the restore is not finished; {}", left_as(replaced, not_restored))]
+    Unfinished {
+        /// What it had renamed aside, as [`RestoreReport::replaced`] lists it.
+        replaced: Vec<PathBuf>,
+        /// The roots of the repositories it had not finished.
+        not_restored: Vec<PathBuf>,
+        /// The step that failed.
+        #[source]
+        source: Box<RestoreError>,
+    },
     /// A database exists and `--force` was not given.
     #[error("{} exists; restoring replaces it", .0.display())]
     DbExists(PathBuf),
@@ -295,6 +321,7 @@ impl Classify for RestoreError {
             Self::Manifest(error) => error.kind(),
             Self::Incomplete(_)
             | Self::BackupLink { .. }
+            | Self::BackupInTheWay { .. }
             | Self::UnsupportedVersion { .. }
             | Self::RootNeedsRepo(_)
             | Self::BadManifest { .. }
@@ -312,6 +339,7 @@ impl Classify for RestoreError {
             Self::Db(error) => error.kind(),
             Self::Leases(error) => error.kind(),
             Self::WorkingCopy { source, .. } => source.kind(),
+            Self::Unfinished { source, .. } => source.kind(),
         }
     }
 }
@@ -354,6 +382,12 @@ impl Advise for RestoreError {
             Self::LivePath { .. } => Some(Advice::hint(
                 "Nothing was changed. Move the path the error names out of the way, or restore that repository into a new directory with --root and --repo. --repo also restores the backup's other repositories.",
             )),
+            Self::BackupInTheWay { .. } => Some(Advice::hint(
+                "Nothing was changed. Move the backup out of that directory and restore it from there.",
+            )),
+            Self::Unfinished { .. } => Some(Advice::hint(
+                "Some of the restore is in place and some is not. Fix what failed, then run the same restore again with --force. What was set aside stays where it is; no copy of a .git is set aside.",
+            )),
             Self::SchemaTooNew { .. } | Self::UnsupportedVersion { .. } => Some(Advice::hint(
                 "A newer reef took this backup; restore it with that version.",
             )),
@@ -384,8 +418,8 @@ struct Target<'a> {
 
 /// A repository's staged copies.
 struct Staged {
-    /// `.jj/repo`'s.
-    jj: PathBuf,
+    /// `.jj/repo`'s; none where another entry's replaces the same directory.
+    jj: Option<PathBuf>,
     /// The artifacts', when the backup has them.
     artifacts: Option<PathBuf>,
 }
@@ -435,56 +469,47 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_nanos();
-    let mut staged: Vec<Staged> = Vec::with_capacity(targets.len());
-    for target in &targets {
-        match stage_repo(src, target, stamp) {
-            Ok(copies) => staged.push(copies),
-            Err(error) => {
-                for copies in &staged {
-                    let _ = crate::backend::fs_util::remove_all(&copies.jj);
-                    if let Some(artifacts) = &copies.artifacts {
-                        let _ = crate::backend::fs_util::remove_all(artifacts);
-                    }
-                }
-                return Err(error);
-            }
-        }
-    }
+    let staged = stage_all(src, &targets, stamp)?;
+    // From here a failure names what was set aside.
     let mut replaced = Vec::new();
-    replaced.extend(restore_db(&src.join(SQLITE_FILE), &paths.db, stamp)?);
-
-    // 4.
-    let mut repos = Vec::with_capacity(targets.len());
-    let mut default_workspace_recreated = false;
-    for (target, staged) in targets.iter().zip(staged) {
-        replaced.extend(swap_repo(src, target, &staged, stamp)?);
-        if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
-            pollster::block_on(Repo::recreate_default_working_copy(
-                &target.root,
-                &opts.settings,
-            ))
-            .map_err(|source| RestoreError::WorkingCopy {
-                root: target.root.clone(),
-                source,
-            })?;
-            default_workspace_recreated = true;
+    let mut restored = 0;
+    let unfinished = |replaced: &[PathBuf], restored: usize, error| {
+        remove_staged(&staged);
+        RestoreError::Unfinished {
+            replaced: replaced.to_vec(),
+            not_restored: targets[restored..]
+                .iter()
+                .map(|target| target.root.clone())
+                .collect(),
+            source: Box::new(error),
         }
-        repos.push((target.id, target.jj.clone()));
+    };
+    if let Err(error) = restore_db(&src.join(SQLITE_FILE), &paths.db, stamp, &mut replaced) {
+        return Err(if replaced.is_empty() {
+            error
+        } else {
+            unfinished(&replaced, 0, error)
+        });
     }
 
-    // 5.
-    let (workspaces_kept, leases_extended) = finish_db(src, &manifest, &targets, &paths, opts)?;
-    tracing::debug!(
-        src = %src.display(),
-        into = %paths.state_dir.display(),
-        repo_count = repos.len(),
-        workspaces_kept,
-        leases_extended,
-        default_workspace_recreated,
-        "restored from backup"
-    );
+    // 4. and 5.
+    let applied = apply(
+        src,
+        &manifest,
+        &targets,
+        &staged,
+        &paths,
+        opts,
+        stamp,
+        &mut replaced,
+        &mut restored,
+    )
+    .map_err(|error| unfinished(&replaced, restored, error))?;
     Ok(RestoreReport {
-        repos,
+        repos: targets
+            .iter()
+            .map(|target| (target.id, target.jj.clone()))
+            .collect(),
         missing: match opts.repo {
             Some(_) => Vec::new(),
             None => manifest.missing.clone(),
@@ -497,11 +522,120 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
             })
             .collect(),
         replaced,
-        workspaces_kept: u64::try_from(workspaces_kept).unwrap_or(u64::MAX),
-        leases_extended: u64::try_from(leases_extended).unwrap_or(u64::MAX),
-        default_workspace_recreated,
+        workspaces_kept: u64::try_from(applied.workspaces_kept).unwrap_or(u64::MAX),
+        leases_extended: u64::try_from(applied.leases_extended).unwrap_or(u64::MAX),
+        default_workspace_recreated: applied.default_workspace_recreated,
         warnings,
     })
+}
+
+/// Step 3 for every repository. A failure removes what was staged.
+fn stage_all(src: &Path, targets: &[Target<'_>], stamp: u128) -> Result<Vec<Staged>, RestoreError> {
+    let mut staged: Vec<Staged> = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        // Workspaces of one repository share its `.jj/repo` (#774): one entry's replaces
+        // it, the one whose `.git` was copied with it, or else the last copied.
+        let shares = |other: &Target<'_>| other.jj == target.jj;
+        let from = targets
+            .iter()
+            .position(|other| shares(other) && other.entry.colocated)
+            .or_else(|| targets.iter().rposition(shares));
+        match stage_repo(src, target, stamp, from == Some(index)) {
+            Ok(copies) => staged.push(copies),
+            Err(error) => {
+                remove_staged(&staged);
+                return Err(error);
+            }
+        }
+    }
+    Ok(staged)
+}
+
+/// Removes the staged copies that are not in place, as far as it can.
+fn remove_staged(staged: &[Staged]) {
+    for copy in staged
+        .iter()
+        .flat_map(|copies| [&copies.jj, &copies.artifacts])
+        .flatten()
+    {
+        let _ = crate::backend::fs_util::remove_all(copy);
+    }
+}
+
+/// What steps 4 and 5 did.
+struct Applied {
+    workspaces_kept: usize,
+    leases_extended: usize,
+    default_workspace_recreated: bool,
+}
+
+/// Steps 4 and 5. What is renamed aside goes on `replaced` as it happens, and
+/// `restored` counts the repositories done.
+#[allow(clippy::too_many_arguments, reason = "the parts of one restore")]
+fn apply(
+    src: &Path,
+    manifest: &Manifest,
+    targets: &[Target<'_>],
+    staged: &[Staged],
+    paths: &StateFiles,
+    opts: &RestoreOptions,
+    stamp: u128,
+    replaced: &mut Vec<PathBuf>,
+    restored: &mut usize,
+) -> Result<Applied, RestoreError> {
+    let mut default_workspace_recreated = false;
+    for (target, staged) in targets.iter().zip(staged) {
+        swap_repo(src, target, staged, stamp, replaced)?;
+        if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
+            pollster::block_on(Repo::recreate_default_working_copy(
+                &target.root,
+                &opts.settings,
+            ))
+            .map_err(|source| RestoreError::WorkingCopy {
+                root: target.root.clone(),
+                source,
+            })?;
+            default_workspace_recreated = true;
+        }
+        *restored += 1;
+    }
+
+    // 5.
+    let (workspaces_kept, leases_extended) = finish_db(src, manifest, targets, paths, opts)?;
+    tracing::debug!(
+        src = %src.display(),
+        into = %paths.state_dir.display(),
+        repo_count = targets.len(),
+        workspaces_kept,
+        leases_extended,
+        default_workspace_recreated,
+        "restored from backup"
+    );
+    Ok(Applied {
+        workspaces_kept,
+        leases_extended,
+        default_workspace_recreated,
+    })
+}
+
+/// The last part of [`RestoreError::Unfinished`].
+fn left_as(replaced: &[PathBuf], not_restored: &[PathBuf]) -> String {
+    let names = |paths: &[PathBuf]| {
+        let names: Vec<String> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        names.join(", ")
+    };
+    let mut said = if replaced.is_empty() {
+        "nothing had been set aside".to_owned()
+    } else {
+        format!("set aside: {}", names(replaced))
+    };
+    if !not_restored.is_empty() {
+        said = format!("{said}; not restored: {}", names(not_restored));
+    }
+    said
 }
 
 /// `~/.reef` in its spellings (as given and canonical), unless `to` is the
@@ -624,6 +758,7 @@ fn targets<'a>(
     if opts.root.is_some() && opts.repo.is_none() && registered > 1 {
         return Err(RestoreError::RootNeedsRepo(registered));
     }
+    let backup = fs::canonicalize(src).map_err(io_at(src))?;
     let mut targets = Vec::with_capacity(chosen.len());
     for entry in chosen {
         let id: RepoId = entry.id.parse().map_err(|_| RestoreError::BadManifest {
@@ -634,6 +769,19 @@ fn targets<'a>(
             Some(root) => (root.clone(), root.join(".jj/repo")),
             None => (entry.root.clone(), entry.jj_repo_path.clone()),
         };
+        let artifacts = opts
+            .into
+            .join("repos")
+            .join(id.to_string())
+            .join(crate::artifacts::ARTIFACTS_DIR);
+        for moved in [&jj, &artifacts] {
+            if is_within(&backup, moved).map_err(io_at(moved))? {
+                return Err(RestoreError::BackupInTheWay {
+                    backup: src.to_owned(),
+                    moved: moved.clone(),
+                });
+            }
+        }
         if fs::symlink_metadata(&jj).is_ok() && !opts.force {
             if !jj.exists() {
                 let source = io::Error::new(
@@ -653,11 +801,7 @@ fn targets<'a>(
             id,
             jj,
             root,
-            artifacts: opts
-                .into
-                .join("repos")
-                .join(id.to_string())
-                .join(crate::artifacts::ARTIFACTS_DIR),
+            artifacts,
             kept: Vec::new(),
         });
     }
@@ -683,12 +827,23 @@ fn live_heads(
 }
 
 /// Step 2's links (#761): refuses a link out of the backup where the
-/// repository's data belongs, and a live `.git` the copy cannot write all of
-/// into. Fills `target.kept`, and returns a warning for each of those and
-/// for each other link that leads out of the backup or to nothing.
+/// repository's data belongs, a live `.git` that leads into the live
+/// `.jj/repo`, and one the copy cannot write all of into. Fills `target.kept`,
+/// and returns a warning for each live path it keeps and for each other link
+/// that leads out of the backup or to nothing.
 fn check_links(src: &Path, target: &mut Target<'_>) -> Result<Vec<String>, RestoreError> {
     let held = repo_dir(src, target.id);
     let real = fs::canonicalize(&held).map_err(io_at(&held))?;
+    // The swap moves `.jj/repo` aside, and such a `.git` with it.
+    let dot_git = target.root.join(".git");
+    if let Ok(led_to) = fs::canonicalize(&dot_git)
+        && is_within(&led_to, &target.jj).map_err(io_at(&target.jj))?
+    {
+        return Err(RestoreError::LivePath {
+            path: dot_git,
+            source: io::Error::other("it leads into .jj/repo, which the restore moves aside"),
+        });
+    }
     let mut warnings = Vec::new();
     for entry in walkdir::WalkDir::new(&held)
         .min_depth(1)
@@ -720,7 +875,9 @@ fn check_links(src: &Path, target: &mut Target<'_>) -> Result<Vec<String>, Resto
         } else {
             target.jj.join("store/git").join(path)
         };
-        if fs::symlink_metadata(&live).is_ok_and(|live| !live.is_symlink()) {
+        // Anything live stays, a link included, unless it is this same link.
+        let same = fs::read_link(&live).is_ok_and(|live| live == to);
+        if fs::symlink_metadata(&live).is_ok() && !same {
             warnings.push(format!(
                 "{} is kept as it is, not replaced by the backup's link to {}",
                 live.display(),
@@ -742,7 +899,7 @@ fn check_links(src: &Path, target: &mut Target<'_>) -> Result<Vec<String>, Resto
 /// The git directory `path`, in a repository's backup directory, is in or
 /// is, and the path below it: a colocated repository's `.git`, or the
 /// `store/git` of one that is not.
-fn in_git(path: &Path) -> Option<(&'static str, &Path)> {
+pub(crate) fn in_git(path: &Path) -> Option<(&'static str, &Path)> {
     ["git", "repo/store/git"]
         .into_iter()
         .find_map(|dir| Some((dir, path.strip_prefix(dir).ok()?)))
@@ -753,7 +910,7 @@ fn in_git(path: &Path) -> Option<(&'static str, &Path)> {
 /// what says where history ends. A submodule's, under `modules`, is not: no
 /// reef release wrote a link there itself, so one is the repository's own
 /// layout.
-fn holds_data(path: &Path) -> bool {
+pub(crate) fn holds_data(path: &Path) -> bool {
     const DATA: &[&str] = &[
         "objects",
         "refs",
@@ -771,7 +928,7 @@ fn holds_data(path: &Path) -> bool {
 /// `core.preferSymlinkRefs` writes one: its text is a ref's name, which leads
 /// nowhere as a path once the ref is packed, or from below `refs`. git writes
 /// no `..` in one.
-fn is_symbolic_ref(path: &Path, to: &Path) -> bool {
+pub(crate) fn is_symbolic_ref(path: &Path, to: &Path) -> bool {
     to.starts_with("refs")
         && to.iter().all(|name| name != "..")
         && (path.ends_with("HEAD") || path.iter().any(|name| name == "refs"))
@@ -816,9 +973,14 @@ fn backup_schema(db: &Path) -> Result<u32, RestoreError> {
 
 /// Step 3: the database copy at `to`, through a temporary file. An old
 /// database is renamed aside with its `-wal` and `-shm`, so SQLite cannot
-/// replay them over the copy and the old one still opens; returns its new
-/// path.
-fn restore_db(from: &Path, to: &Path, stamp: u128) -> Result<Option<PathBuf>, RestoreError> {
+/// replay them over the copy and the old one still opens; its new path goes
+/// on `replaced`.
+fn restore_db(
+    from: &Path,
+    to: &Path,
+    stamp: u128,
+    replaced: &mut Vec<PathBuf>,
+) -> Result<(), RestoreError> {
     let tmp = to.with_extension("sqlite3.restore");
     // Not written through, should a link be left there (#761).
     match fs::remove_file(&tmp) {
@@ -828,12 +990,10 @@ fn restore_db(from: &Path, to: &Path, stamp: u128) -> Result<Option<PathBuf>, Re
     }
     fs::copy(from, &tmp).map_err(io_at(&tmp))?;
     let aside = sibling(to, &format!("replaced-{stamp}"));
-    let kept = if to.exists() {
+    if to.exists() {
         fs::rename(to, &aside).map_err(io_at(to))?;
-        Some(aside.clone())
-    } else {
-        None
-    };
+        replaced.push(aside.clone());
+    }
     for suffix in ["-wal", "-shm"] {
         let (mut old, mut new) = (to.as_os_str().to_owned(), aside.as_os_str().to_owned());
         old.push(suffix);
@@ -850,7 +1010,7 @@ fn restore_db(from: &Path, to: &Path, stamp: u128) -> Result<Option<PathBuf>, Re
         }
     }
     fs::rename(&tmp, to).map_err(io_at(to))?;
-    Ok(kept)
+    Ok(())
 }
 
 /// `path` with `.<suffix>` appended to its file name.
@@ -861,9 +1021,44 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Step 3 for one repository: its `.jj/repo` copied beside the target,
-/// and its artifacts beside theirs. Returns the staged copies.
-fn stage_repo(src: &Path, target: &Target<'_>, stamp: u128) -> Result<Staged, RestoreError> {
+/// Step 3 for one repository: its `.jj/repo` copied beside the target (with
+/// `jj`), and its artifacts beside theirs. Returns the staged copies.
+fn stage_repo(
+    src: &Path,
+    target: &Target<'_>,
+    stamp: u128,
+    jj: bool,
+) -> Result<Staged, RestoreError> {
+    let staged = jj.then(|| stage_jj(src, target, stamp)).transpose()?;
+    let backed_up = repo_dir(src, target.id).join(crate::artifacts::ARTIFACTS_DIR);
+    let artifacts = if backed_up.is_dir() {
+        let parent = target.artifacts.parent().unwrap_or(Path::new("/"));
+        fs::create_dir_all(parent).map_err(io_at(parent))?;
+        let copy = parent.join(format!(
+            "{}.restore-{stamp}",
+            crate::artifacts::ARTIFACTS_DIR
+        ));
+        if let Err(error) = copy_tree(&backed_up, &copy, &[]) {
+            if let Some(staged) = &staged {
+                let _ = crate::backend::fs_util::remove_all(staged);
+            }
+            return Err(RestoreError::Io {
+                path: copy,
+                source: error,
+            });
+        }
+        Some(copy)
+    } else {
+        None
+    };
+    Ok(Staged {
+        jj: staged,
+        artifacts,
+    })
+}
+
+/// `.jj/repo`'s copy staged beside the target.
+fn stage_jj(src: &Path, target: &Target<'_>, stamp: u128) -> Result<PathBuf, RestoreError> {
     let parent = target.jj.parent().unwrap_or(Path::new("/"));
     fs::create_dir_all(parent).map_err(io_at(parent))?;
     let staged = parent.join(format!("repo.restore-{stamp}"));
@@ -876,7 +1071,7 @@ fn stage_repo(src: &Path, target: &Target<'_>, stamp: u128) -> Result<Staged, Re
         };
         let into = staged.join(path);
         let live = target.jj.join(path);
-        if let Err(source) = fs::remove_file(&into).and_then(|()| copy_tree(&live, &into, &[])) {
+        if let Err(source) = fs::remove_file(&into).and_then(|()| copy_as_is(&live, &into)) {
             let _ = crate::backend::fs_util::remove_all(&staged);
             return Err(RestoreError::Io { path: live, source });
         }
@@ -896,51 +1091,60 @@ fn stage_repo(src: &Path, target: &Target<'_>, stamp: u128) -> Result<Staged, Re
             });
         }
     }
-    let backed_up = repo_dir(src, target.id).join(crate::artifacts::ARTIFACTS_DIR);
-    let artifacts = if backed_up.is_dir() {
-        let parent = target.artifacts.parent().unwrap_or(Path::new("/"));
-        fs::create_dir_all(parent).map_err(io_at(parent))?;
-        let copy = parent.join(format!(
-            "{}.restore-{stamp}",
-            crate::artifacts::ARTIFACTS_DIR
-        ));
-        if let Err(error) = copy_tree(&backed_up, &copy, &[]) {
-            let _ = crate::backend::fs_util::remove_all(&staged);
-            return Err(RestoreError::Io {
-                path: copy,
-                source: error,
-            });
+    Ok(staged)
+}
+
+/// Copies the file, link or directory `from` to `to`, which does not exist,
+/// with all that is in it: lock and temporary files too, and each
+/// directory's mode. Sockets, FIFOs and devices are left out.
+fn copy_as_is(from: &Path, to: &Path) -> io::Result<()> {
+    let mut directories = Vec::new();
+    for entry in walkdir::WalkDir::new(from).follow_root_links(false) {
+        let entry = entry?;
+        let at = match entry.path().strip_prefix(from) {
+            Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+            _ => to.to_owned(),
+        };
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            fs::create_dir(&at)?;
+            directories.push((at, entry.metadata()?));
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &at)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &at)?;
+            restore_mtime(&at, &entry.metadata()?)?;
         }
-        Some(copy)
-    } else {
-        None
-    };
-    Ok(Staged {
-        jj: staged,
-        artifacts,
-    })
+    }
+    // Last, and the deepest first: one that cannot be written takes no more.
+    for (at, metadata) in directories.into_iter().rev() {
+        fs::set_permissions(at, metadata.permissions())?;
+    }
+    Ok(())
 }
 
 /// Step 4 for one repository: each staged copy renamed into place, a live
-/// `.jj/repo` or artifacts directory renamed aside (and returned) first;
+/// `.jj/repo` or artifacts directory renamed aside (onto `replaced`) first;
 /// then a colocated repository's `.git`.
 fn swap_repo(
     src: &Path,
     target: &Target<'_>,
     staged: &Staged,
     stamp: u128,
-) -> Result<Vec<PathBuf>, RestoreError> {
-    let mut kept = Vec::new();
+    replaced: &mut Vec<PathBuf>,
+) -> Result<(), RestoreError> {
     let mut swap = |from: &Path, to: &Path| -> Result<(), RestoreError> {
         // A link to nothing is in the way too.
         if fs::symlink_metadata(to).is_ok() {
             let aside = sibling(to, &format!("replaced-{stamp}"));
             fs::rename(to, &aside).map_err(io_at(to))?;
-            kept.push(aside);
+            replaced.push(aside);
         }
         fs::rename(from, to).map_err(io_at(to))
     };
-    swap(&staged.jj, &target.jj)?;
+    if let Some(jj) = &staged.jj {
+        swap(jj, &target.jj)?;
+    }
     if let Some(artifacts) = &staged.artifacts {
         swap(artifacts, &target.artifacts)?;
     }
@@ -949,7 +1153,7 @@ fn swap_repo(
         restore_git(&repo_dir(src, target.id), &git, &target.kept, true).map_err(io_at(&git))?;
     }
     tracing::debug!(repo = %target.id, path = %target.jj.display(), "repository restored");
-    Ok(kept)
+    Ok(())
 }
 
 /// A colocated repository's `.git` from `held`, its backup directory:

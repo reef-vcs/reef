@@ -172,13 +172,13 @@ fn current(status: &Status) -> bool {
     status.api == "v1" && status.version == reef_client::VERSION
 }
 
-/// Refuses a daemon older than this reef before `reef backup` asks anything
-/// of it: the daemon does the copy, and 0.5.1's deletes files behind a
-/// symbolic link (#761). A daemon of another API fails the status call, so
-/// the usual restart replaces it.
-pub(crate) async fn refuse_older(global: &Global, ctx: &Ctx) -> Result<(), CliError> {
+/// Refuses a daemon that deletes files behind a symbolic link before `reef
+/// backup` asks anything of it, since the daemon does the copy (#761). A
+/// daemon of another API fails the status call, so the usual restart replaces
+/// it.
+pub(crate) async fn refuse_older(ctx: &Ctx) -> Result<(), CliError> {
     let daemon = ctx.call(ctx.client.daemon_status(true)).await?.version;
-    if !older(&daemon, reef_client::VERSION) {
+    if !has_the_deletion(&daemon, reef_client::VERSION) {
         return Ok(());
     }
     Err(CliError::Precheck {
@@ -188,21 +188,33 @@ pub(crate) async fn refuse_older(global: &Global, ctx: &Ctx) -> Result<(), CliEr
             "the running daemon is reef {daemon}, older than this reef {}: not backing up with it",
             reef_client::VERSION
         ),
-        advice: reef_error::Advice::run(
-            "Run `reef daemon stop`, then the backup again.",
-            global.daemon_stop(),
+        // No command to run: stopping it lets the next daemon migrate the database, so
+        // the way back has to come first.
+        advice: reef_error::Advice::hint(
+            "Before you stop this daemon, read the Upgrading section of the changelog: the next one migrates the database.",
         ),
     })
+}
+
+/// The last release whose daemon has the deletion (#761).
+const LAST_WITH_THE_DELETION: [u64; 3] = [0, 5, 1];
+
+/// Whether a daemon of release `theirs` is too old for this reef, of release
+/// `ours`, to back up with. Its own release is not: the version does not tell
+/// a build of it with the fix from the release.
+fn has_the_deletion(theirs: &str, ours: &str) -> bool {
+    older(theirs, ours) && release(theirs).is_none_or(|it| it <= LAST_WITH_THE_DELETION)
+}
+
+fn release(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split(['-', '+']).next()?.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
 }
 
 /// Whether release `theirs` comes before `ours`. A version that cannot be
 /// read counts as before.
 fn older(theirs: &str, ours: &str) -> bool {
-    fn release(version: &str) -> Option<[u64; 3]> {
-        let mut parts = version.split(['-', '+']).next()?.split('.');
-        let mut next = || parts.next()?.parse().ok();
-        Some([next()?, next()?, next()?])
-    }
     release(theirs)
         .zip(release(ours))
         .is_none_or(|(theirs, ours)| theirs < ours)
@@ -541,7 +553,7 @@ impl Exited<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::older;
+    use super::{has_the_deletion, older};
 
     #[test]
     fn a_daemon_is_older_by_its_release_numbers() {
@@ -550,5 +562,17 @@ mod tests {
         assert!(older("unknown", "0.5.1"));
         assert!(!older("0.5.1", "0.5.1"));
         assert!(!older("0.6.0", "0.5.9"));
+    }
+
+    #[test]
+    fn only_a_daemon_of_the_releases_with_the_deletion_is_refused() {
+        for theirs in ["0.1.0", "0.5.1", "0.5.1-rc.1", "unknown"] {
+            assert!(has_the_deletion(theirs, "0.6.0"), "{theirs}");
+        }
+        // Older than this reef, with the fix.
+        for theirs in ["0.5.2", "0.6.0", "0.9.0"] {
+            assert!(!has_the_deletion(theirs, "0.10.0"), "{theirs}");
+        }
+        assert!(!has_the_deletion("0.5.1", "0.5.1"));
     }
 }

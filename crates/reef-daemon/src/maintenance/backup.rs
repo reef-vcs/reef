@@ -24,7 +24,8 @@
 //!
 //! The git directory is the one `store/git_target` names when the backup reads it. One
 //! elsewhere is not copied, nor are the object directories a repository borrows from:
-//! the manifest's `left_out` names them.
+//! the manifest's `left_out` names them. A repository whose `git_target` names a
+//! `gitdir:` file is `missing`.
 //!
 //! `repo/` is a `.jj/repo` jj can open as it is: its `index/` holds only its
 //! `type` file and empty directories, which jj rebuilds into on first load,
@@ -808,11 +809,20 @@ impl GitDir {
         let named = jj.join("store").join(OsStr::from_bytes(&target));
         let real = fs::canonicalize(&named)
             .map_err(|error| unreadable(&lexical(&named).join("objects"), error))?;
+        if real.is_file() {
+            return Err(Failure::Repository(format!(
+                "{}: not a directory. A git worktree or submodule, whose `.git` is a `gitdir:` file, is not backed up",
+                lexical(&named).display()
+            )));
+        }
         let is = |dir: &Path| fs::canonicalize(dir).is_ok_and(|dir| dir == real);
-        let (place, path) = if is(&root.join(".git")) {
+        // `store/git` named is copied as `store/git`, even where a `.git` links to it: a
+        // restore into an empty place makes what `git_target` names.
+        let internal = jj.join("store/git");
+        let (place, path) = if lexical(&named) != internal && is(&root.join(".git")) {
             (GitPlace::Colocated, root.join(".git"))
-        } else if is(&jj.join("store/git")) {
-            (GitPlace::Internal, jj.join("store/git"))
+        } else if is(&internal) {
+            (GitPlace::Internal, internal)
         } else {
             (GitPlace::Outside, real)
         };
@@ -1076,8 +1086,9 @@ async fn copy_repo(
 
 /// Checks that `dir`, the copy of the repository whose `.jj/repo` is `jj`, holds what a
 /// restore of it opens: an operation head, each head's operation and view, every `type`
-/// file, and for a git store what [`check_git_copy`] does. Reads only. A failure names the
-/// repository's own file. Returns the git data the restore reads where it is.
+/// file, for a git store what [`check_git_copy`] does, and no link [`check_links`]
+/// refuses. Reads only. A failure names the repository's own file. Returns the git data the
+/// restore reads where it is.
 fn check_copy(
     dir: &Path,
     jj: &Path,
@@ -1116,14 +1127,16 @@ fn check_copy(
             .map_err(|error| reading_copy(&copy.join(&operation), &jj.join(&operation), error))?;
         written(&format!("{store}/views/{view}"))?;
     }
-    match git {
-        Some(git) => check_git_copy(dir, jj, git),
-        None => Ok(Vec::new()),
-    }
+    let left_out = match git {
+        Some(git) => check_git_copy(dir, jj, git)?,
+        None => Vec::new(),
+    };
+    check_links(dir, jj, git)?;
+    Ok(left_out)
 }
 
 /// The git side of [`check_copy`]: the copy's `git_target` is the one `git` was found by,
-/// and its `objects` is there with what that links to. Returns what is not copied: a git
+/// and its `objects` is there. Returns what is not copied: a git
 /// directory elsewhere, and the object directories borrowed from.
 fn check_git_copy(dir: &Path, jj: &Path, git: &GitDir) -> Result<Vec<PathBuf>, Failure> {
     let target_copy = dir.join("repo/store/git_target");
@@ -1154,33 +1167,42 @@ fn check_git_copy(dir: &Path, jj: &Path, git: &GitDir) -> Result<Vec<PathBuf>, F
         Ok(_) => return Err(not_a_directory()),
         Err(error) => return Err(reading_copy(&objects, &live, error)),
     }
-    check_links(&copy, &git.path)?;
     borrowed(&objects, &live, &git.path)
 }
 
-/// Fails unless what each symlink in the `objects` of `copy` names is in `copy` too: the
-/// backup holds a link out of it as a link, not as what it names. `live` is the git
-/// directory copied.
-fn check_links(copy: &Path, live: &Path) -> Result<(), Failure> {
-    let within = fs::canonicalize(copy).map_err(|error| Failure::Backup(io_at(copy)(error)))?;
-    let walk = walkdir::WalkDir::new(copy.join("objects"))
-        .follow_root_links(false)
-        .sort_by_file_name();
-    for entry in walk {
-        let entry = entry.map_err(|error| Failure::Backup(io_at(copy)(error.into())))?;
+/// Fails if `dir`, the copy of the repository whose `.jj/repo` is `jj`, has a link a
+/// restore would refuse: one out of the copy where the repository's data belongs. The
+/// backup holds it as a link, not as what it names.
+fn check_links(dir: &Path, jj: &Path, git: Option<&GitDir>) -> Result<(), Failure> {
+    use super::restore::{holds_data, in_git, is_symbolic_ref};
+    let within = fs::canonicalize(dir).map_err(|error| Failure::Backup(io_at(dir)(error)))?;
+    for entry in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+        let entry = entry.map_err(|error| Failure::Backup(io_at(dir)(error.into())))?;
         if !entry.path_is_symlink() {
             continue;
         }
-        let named = live.join(entry.path().strip_prefix(copy).unwrap_or(entry.path()));
-        match fs::canonicalize(entry.path()) {
-            Ok(to) if to.starts_with(&within) => {}
+        let link = entry.path();
+        let to = fs::read_link(link).map_err(|error| Failure::Backup(io_at(link)(error)))?;
+        let relative = link.strip_prefix(dir).unwrap_or(link);
+        // As the restore reads it: a symbolic ref, or a link that is not data.
+        if in_git(relative).is_some_and(|(_, path)| is_symbolic_ref(path, &to) || !holds_data(path))
+        {
+            continue;
+        }
+        match fs::canonicalize(link) {
+            Ok(at) if at.starts_with(&within) => {}
             Err(error) if !is_of_content(&error) => {
-                return Err(Failure::Backup(io_at(entry.path())(error)));
+                return Err(Failure::Backup(io_at(link)(error)));
             }
             _ => {
+                let live = match (relative.strip_prefix("repo"), relative.strip_prefix("git")) {
+                    (Ok(rest), _) => jj.join(rest),
+                    (_, Ok(rest)) => git.map_or_else(|| rest.to_owned(), |git| git.path.join(rest)),
+                    _ => relative.to_owned(),
+                };
                 return Err(Failure::Repository(format!(
                     "{}: a link to data the backup does not have",
-                    named.display()
+                    live.display()
                 )));
             }
         }
@@ -1669,7 +1691,7 @@ fn real_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Whether `inner` is the directory `outer` or is inside it, by the
 /// directory's identity, so another spelling of its path does not hide it.
-fn is_within(inner: &Path, outer: &Path) -> io::Result<bool> {
+pub(crate) fn is_within(inner: &Path, outer: &Path) -> io::Result<bool> {
     let outer = match fs::metadata(outer) {
         Ok(outer) => outer,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -1811,7 +1833,9 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         };
         let tmp = tempfile::tempdir().unwrap();
-        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        // A copy names what it read by its real path.
+        let real = fs::canonicalize(tmp.path()).unwrap();
+        let (src, dst) = (real.join("src"), real.join("dst"));
         fs::create_dir(&src).unwrap();
         fs::write(src.join("file"), "content").unwrap();
         let copy = || tree_copy(None, &src, &dst, &[], &[], Existing::Replace, true);
@@ -1826,7 +1850,7 @@ mod tests {
         if fs::File::create(dst.join("probe")).is_err() {
             assert!(matches!(copy(), Err(CopyError::Dest(_))));
             assert!(matches!(
-                copy_from(tmp.path(), &src, &dst, &[], Existing::Replace),
+                copy_from(&real, &src, &dst, &[], Existing::Replace),
                 Err(Failure::Backup(_))
             ));
         }

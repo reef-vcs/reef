@@ -1373,6 +1373,7 @@ async fn backup_and_restore_name_what_they_leave_out() {
     let said = stderr(&output);
     assert!(said.contains("warning: repository "), "{said}");
     assert!(said.contains(&named), "{said}");
+    assert!(said.contains("keep a copy of it"), "{said}");
 
     let into = daemon.tmp.path().join("restored");
     let output = run(
