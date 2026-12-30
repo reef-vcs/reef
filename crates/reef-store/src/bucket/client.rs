@@ -27,7 +27,7 @@ const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_milli
 /// found empty, before it gives up.
 const PUT_OWN_ROUNDS: usize = 3;
 /// Requests in flight at once, per replica (ADR 0129 decision 13), besides
-/// the fence's.
+/// the fence's two.
 const IN_FLIGHT: usize = 64;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -97,8 +97,9 @@ pub enum Slot {
     /// One of the replica's 64.
     #[default]
     Shared,
-    /// The ownership record's own, so that the fence never queues behind them:
-    /// one heartbeat at a time asks, and every replica's ownership waits on it.
+    /// One of the ownership record's two, so that the fence never queues behind
+    /// them, nor a renewal behind a beat's PUT: every replica's lease waits on
+    /// its GET.
     Fence,
 }
 
@@ -135,6 +136,9 @@ pub enum ProbeError {
     /// refused when it did.
     #[error("the bucket does not honour If-None-Match and If-Match on PutObject")]
     NoConditionalWrites,
+    /// A GET answered with an object that a PUT had replaced.
+    #[error("the bucket, or a cache before it, answers a GET with a replaced object")]
+    StaleRead,
     /// A listing left out a key written before it.
     #[error("the bucket's listing does not show a key that was just written")]
     StaleListing,
@@ -146,7 +150,9 @@ pub enum ProbeError {
 impl Classify for ProbeError {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::NoConditionalWrites | Self::StaleListing => ErrorKind::Unsupported,
+            Self::NoConditionalWrites | Self::StaleRead | Self::StaleListing => {
+                ErrorKind::Unsupported
+            }
             Self::Bucket(error) => error.kind(),
         }
     }
@@ -154,7 +160,7 @@ impl Classify for ProbeError {
 
 /// A [`Bucket`] with a 10 s timeout per attempt, two retries of a transient
 /// failure (and of a 409 to a conditional write), at most 64 requests in
-/// flight and one of the fence's, and metrics.
+/// flight and two of the fence's, and metrics.
 pub struct Client {
     bucket: Arc<dyn Bucket>,
     in_flight: Semaphore,
@@ -168,7 +174,7 @@ impl Client {
         Self {
             bucket,
             in_flight: Semaphore::new(IN_FLIGHT),
-            fence: Semaphore::new(1),
+            fence: Semaphore::new(2),
             metrics,
         }
     }
@@ -404,9 +410,11 @@ impl Client {
     }
 
     /// Checks that the bucket applies `If-None-Match: *` and `If-Match`,
-    /// without which two writers could both win a key. Writes one key under
-    /// `{prefix}meta/probe/`, named at random so replicas starting together
-    /// do not meet, and removes it.
+    /// without which two writers could both win a key, and that a GET after a
+    /// PUT returns what it wrote, without which a replaced ownership record
+    /// would still give a lease. Writes one key under `{prefix}meta/probe/`,
+    /// named at random so replicas starting together do not meet, and removes
+    /// it.
     pub async fn probe_conditional_writes(&self, prefix: &str) -> Result<(), ProbeError> {
         let key = probe_key(prefix)?;
         let probed = self.probe_conditions(&key).await;
@@ -431,6 +439,8 @@ impl Client {
         let Owned::Landed { etag } = created else {
             return Err(ProbeError::NoConditionalWrites);
         };
+        // Read before it is replaced, so that a cache holds it.
+        self.get(key, None).await?;
         for condition in [
             Condition::IfNoneMatch,
             Condition::IfMatch("\"00000000000000000000000000000000\"".to_owned()),
@@ -449,9 +459,12 @@ impl Client {
             })
             .await
             .map_err(unsupported)?;
-        match replaced {
-            Owned::Landed { .. } => Ok(()),
-            Owned::Lost { .. } => Err(ProbeError::NoConditionalWrites),
+        if matches!(replaced, Owned::Lost { .. }) {
+            return Err(ProbeError::NoConditionalWrites);
+        }
+        match self.get(key, None).await? {
+            Some((body, _)) if body == b"second"[..] => Ok(()),
+            _ => Err(ProbeError::StaleRead),
         }
     }
 

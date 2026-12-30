@@ -154,7 +154,9 @@ impl StartError {
             | Self::RetiredKeysLeft { .. }
             | Self::OtherInstance { .. }
             | Self::OtherStore(_)
-            | Self::Probe(ProbeError::NoConditionalWrites | ProbeError::StaleListing)
+            | Self::Probe(
+                ProbeError::NoConditionalWrites | ProbeError::StaleRead | ProbeError::StaleListing,
+            )
             | Self::Db(DbError::Setup(_))
             | Self::Bucket(BucketError::Setup(_)) => 2,
             _ => 1,

@@ -11,14 +11,17 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hyper::body::Bytes;
 use prometheus_client::registry::Registry;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::fs::FsBucket;
 use reef_store::bucket::{
-    Bucket, BucketMetrics, Client, Condition, Key, List, ListPage, Owned, Put, S3Bucket,
+    Bucket, BucketError, BucketMetrics, Client, Condition, Key, List, ListPage, Owned, ProbeError,
+    Put, S3Bucket,
 };
 use ring::rand::SecureRandom as _;
 use support::TestServices;
@@ -293,4 +296,59 @@ async fn the_probes_accept_the_service() {
         .await
         .unwrap();
     assert_eq!(names(&left), Vec::<&str>::new());
+}
+
+/// A bucket behind a cache that keeps the first answer to each key's GET, and
+/// is told of no write.
+struct Cached {
+    bucket: FsBucket,
+    answers: Mutex<HashMap<String, (Bytes, String)>>,
+}
+
+#[async_trait::async_trait]
+impl Bucket for Cached {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        self.bucket.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        let answers = || self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = answers().get(key.as_str()) {
+            return Ok(Some(answer.clone()));
+        }
+        let answer = self.bucket.get(key, range).await?;
+        if let Some(answer) = &answer {
+            answers().insert(key.as_str().to_owned(), answer.clone());
+        }
+        Ok(answer)
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.bucket.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.bucket.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.bucket.list(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_cache_that_serves_a_replaced_object_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cached = client(Arc::new(Cached {
+        bucket: FsBucket::new(dir.path()),
+        answers: Mutex::default(),
+    }));
+
+    let error = cached.probe_conditional_writes("p/").await.unwrap_err();
+
+    assert!(matches!(error, ProbeError::StaleRead), "{error:?}");
 }
