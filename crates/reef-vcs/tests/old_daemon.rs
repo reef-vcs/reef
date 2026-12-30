@@ -7,6 +7,9 @@
 //! `reef_api::v0` the way 0.1.0 answered it, writing the pid file, and
 //! exiting on SIGTERM. Every other v0 or v1 call gets tonic's bare
 //! `UNIMPLEMENTED`, as a real 0.1.0 daemon answers a v1 client.
+//!
+//! With `FAKE_V1_VERSION` set it serves `reef.api.v1.DaemonService` instead,
+//! as a daemon of that release would, for what `reef backup` refuses (#761).
 
 #![allow(
     clippy::unwrap_used,
@@ -27,6 +30,11 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use reef_api::v0::daemon_server::{Daemon, DaemonServer};
 use reef_api::v0::{StatusRequest, StatusResponse};
+use reef_api::v1::daemon_service_server::{DaemonService, DaemonServiceServer};
+use reef_api::v1::{
+    CreateWebSessionRequest, CreateWebSessionResponse, GetDaemonStatusRequest,
+    GetDaemonStatusResponse,
+};
 use reef_daemon::testing::short_tmp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -37,6 +45,7 @@ mod common;
 const SOCKET_ENV: &str = "FAKE_V0_SOCKET";
 const STATE_ENV: &str = "FAKE_V0_STATE";
 const ACTIVE_ENV: &str = "FAKE_V0_ACTIVE";
+const V1_ENV: &str = "FAKE_V1_VERSION";
 /// What the fake reports, as 0.1.0 did.
 const FAKE_VERSION: &str = "0.1.0";
 
@@ -67,7 +76,31 @@ impl Daemon for Fake {
     }
 }
 
-/// The fake 0.1 daemon; does nothing unless a test started it.
+/// The fake v1 `DaemonService`, of the release it names.
+struct FakeV1(String);
+
+#[tonic::async_trait]
+impl DaemonService for FakeV1 {
+    async fn get_daemon_status(
+        &self,
+        _request: Request<GetDaemonStatusRequest>,
+    ) -> Result<Response<GetDaemonStatusResponse>, Status> {
+        Ok(Response::new(GetDaemonStatusResponse {
+            version: self.0.clone(),
+            pid: std::process::id(),
+            ..Default::default()
+        }))
+    }
+
+    async fn create_web_session(
+        &self,
+        _request: Request<CreateWebSessionRequest>,
+    ) -> Result<Response<CreateWebSessionResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+}
+
+/// The fake daemon; does nothing unless a test started it.
 #[test]
 #[ignore = "the fake 0.1 daemon of the old_* tests, which start it"]
 fn fake_v0_daemon() {
@@ -85,13 +118,15 @@ fn fake_v0_daemon() {
         std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        let fake = Fake {
+        let v1 = std::env::var(V1_ENV).ok().map(FakeV1);
+        let v0 = v1.is_none().then(|| Fake {
             socket: socket.clone(),
             state: state.clone(),
             active,
-        };
+        });
         tonic::transport::Server::builder()
-            .add_service(DaemonServer::new(fake))
+            .add_optional_service(v0.map(DaemonServer::new))
+            .add_optional_service(v1.map(DaemonServiceServer::new))
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::UnixListenerStream::new(listener),
                 async move {
@@ -116,11 +151,15 @@ struct FakeDaemon {
 
 impl FakeDaemon {
     fn spawn(state: &Path, socket: &Path, active: u32) -> FakeDaemon {
+        Self::start(state, socket, (ACTIVE_ENV, &active.to_string()))
+    }
+
+    fn start(state: &Path, socket: &Path, (name, value): (&str, &str)) -> FakeDaemon {
         let child: Child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "fake_v0_daemon", "--ignored", "--nocapture"])
             .env(SOCKET_ENV, socket)
             .env(STATE_ENV, state)
-            .env(ACTIVE_ENV, active.to_string())
+            .env(name, value)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -403,4 +442,22 @@ fn mcp_against_an_old_daemon() {
         assert!(mcp.close().await.0.success());
     });
     assert!(fake.exits(), "the old daemon is still running");
+}
+
+/// #761: the daemon does a backup's copy, so `reef backup` refuses one older
+/// than itself, before it asks anything of it.
+#[test]
+fn backup_refuses_an_older_daemon() {
+    let setup = Setup::new();
+    let _fake = FakeDaemon::start(&setup.state(), &setup.socket(), (V1_ENV, "0.5.0"));
+    let dest = setup.tmp.path().join("backup");
+    let error = unsupported(&setup.reef(&["backup", dest.to_str().unwrap()]));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("reef 0.5.0, older than"), "{error}");
+    assert_eq!(
+        error["hint"],
+        "Run `reef daemon stop`, then the backup again."
+    );
+    assert_eq!(error["next"], json!(["reef", "daemon", "stop"]), "{error}");
+    assert!(!dest.exists());
 }

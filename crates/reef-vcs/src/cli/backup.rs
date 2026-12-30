@@ -12,7 +12,7 @@ use reef_client::backup::Manifest;
 
 use super::render::size;
 use super::repo::missing;
-use super::{CliError, Ctx, RepoArg, absolute};
+use super::{CliError, Global, Out, RepoArg, absolute, connect, daemon};
 
 /// The backup's deadline when `--timeout` is not given: it copies every git
 /// object, which takes minutes on a large repository.
@@ -44,7 +44,9 @@ fn step_name(step: BackupStep) -> &'static str {
     }
 }
 
-pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<ExitCode, CliError> {
+pub(crate) async fn run(global: &Global, out: &Out, args: Args) -> Result<ExitCode, CliError> {
+    let ctx = &connect(global, out).await?;
+    daemon::refuse_older(global, ctx).await?;
     let begun = Instant::now();
     let dest = absolute(&args.dir)?;
     let deadline = ctx.timeout_flag.unwrap_or(BACKUP_TIMEOUT);
