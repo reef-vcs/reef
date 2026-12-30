@@ -33,7 +33,14 @@ pub struct StoredAttestation {
     pub sequence: u64,
     /// The change ids it is linked to.
     pub change_ids: Vec<String>,
-    /// The attestation. Its signatures are the reader's to verify.
+    /// The attestation. Nothing in it is checked here: its signatures, its
+    /// witnesses and its certificate are the reader's to verify. A
+    /// certificate with no `issuer_public_key` is a Sigstore bundle, which
+    /// the reader must pass to
+    /// [`check_sigstore_bundle`](reef_evidence::sigstore::check_sigstore_bundle);
+    /// a daemon's goes to
+    /// [`check_certificate`](reef_evidence::session::check_certificate) with
+    /// its issuer. Either way the key it binds must be `public_key`.
     pub attestation: v1::Attestation,
 }
 
@@ -208,7 +215,9 @@ impl Repository {
         Ok(())
     }
 
-    /// The attestations `query` matches, in sequence order.
+    /// The attestations `query` matches, in sequence order. Their
+    /// certificates come back unchecked: see
+    /// [`StoredAttestation::attestation`].
     ///
     /// The listing is read whole: one of more than 1,000,000 attestations or
     /// 256 MiB fails and returns nothing. A caller with a long history keeps
