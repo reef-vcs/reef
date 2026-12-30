@@ -23,6 +23,7 @@ use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::clock::SystemClock;
 use support::TestServices;
+use support::postgres::{OLD, Servers, session};
 use support::store::{TestStore, caller, cause, create_request, until};
 use tokio::time::timeout;
 
@@ -411,4 +412,119 @@ async fn a_position_the_database_no_longer_holds_is_not_shown() {
         assert_eq!(blocked(&store, repo).await, None);
         assert_eq!(store.object(&key(&id, 3)).await, None, "{name}");
     }
+}
+
+/// A commit whose session ends while it waits for the standby shows on that
+/// server, and nobody was told of it. Nothing is keyed from it: the commit
+/// that follows the read waits for the standby too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unacknowledged_position_is_never_keyed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    // Its database goes with its server, which by then acknowledges nothing.
+    store.leave_database();
+    store.init().await;
+    let owner = store.owner().await;
+    let admin = session(&server.superuser(OLD, store.name())).await;
+    // From here on every commit waits for a standby that is not there.
+    for statement in [
+        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(statement).await.unwrap();
+    }
+    until("the setting is read", async || {
+        let set = admin
+            .query_one("SHOW synchronous_standby_names", &[])
+            .await
+            .unwrap();
+        set.get::<_, &str>(0) == "absent"
+    })
+    .await;
+    let waiting = async || {
+        admin
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event = 'SyncRep'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .map(|row| row.get::<_, i32>(0))
+    };
+    let (created, ()) = tokio::join!(create(&owner, "lost"), async {
+        until("the commit waits", async || waiting().await.is_some()).await;
+        let pid = waiting().await.unwrap();
+        admin
+            .execute("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+            .await
+            .unwrap();
+    });
+    created.unwrap_err();
+    let (_, hex) = id_of(&store, "lost").await;
+
+    let answered = timeout(Duration::from_secs(20), get(&owner, "lost")).await;
+
+    let keyed = store.object(&key(&hex, 1)).await.is_some();
+    assert!(!keyed, "a position no standby has is keyed");
+    let status = answered.expect("the wait is bounded").unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+}
+
+/// The record a window's rows are judged by is taken before its first
+/// statement, so a beat that is heard while the rows are read refuses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_read_before_a_beat_is_keyed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (holder, faults) = owner(&store).await;
+    fail_ledger_put(&faults);
+    create(&holder, "a").await.unwrap_err();
+    let other = store.replica().await;
+    assert!(other.hooks().poll().await);
+    // The next read of `store_meta` waits after its snapshot is taken.
+    let sql = store.sql().await;
+    sql.batch_execute(
+        "CREATE SEQUENCE reads;
+         GRANT USAGE ON SEQUENCE reads TO PUBLIC;
+         CREATE FUNCTION slow_first_read() RETURNS boolean LANGUAGE plpgsql AS
+             $$ BEGIN
+                    IF nextval('reads') = 1 THEN
+                        PERFORM set_config('lock_timeout', '0', true);
+                        PERFORM pg_advisory_xact_lock(1, 3);
+                    END IF;
+                    RETURN true;
+                END $$;
+         ALTER TABLE store_meta ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY slow_first_read ON store_meta USING (slow_first_read())
+             WITH CHECK (true);
+         SELECT pg_advisory_lock(1, 3);",
+    )
+    .await
+    .unwrap();
+
+    let (shown, ()) = tokio::join!(get(&other, "a"), async {
+        store.until_blocked(1).await;
+        assert_eq!(holder.hooks().beat().await, "advanced");
+        assert!(other.hooks().poll().await);
+        sql.batch_execute("SELECT pg_advisory_unlock(1, 3)")
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(shown.unwrap().head_sequence, 1);
+    let (_, hex) = id_of(&store, "a").await;
+    assert!(store.object(&key(&hex, 1)).await.is_some());
 }

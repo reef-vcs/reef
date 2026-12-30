@@ -14,11 +14,12 @@ use std::time::SystemTime;
 use futures::{StreamExt as _, stream};
 use hyper::body::Bytes;
 use reef_store_core::names::RepoId;
+use tokio::time::timeout;
 
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
 use crate::db::ledger::{self, Kind, Mark};
-use crate::db::{DbError, Pool};
-use crate::owner::{Held, Owner};
+use crate::db::{DbError, Pool, commit, meta};
+use crate::owner::{Held, Owner, STEP_LIMIT};
 
 /// Positions read from the database at a time.
 const WINDOW: u64 = 1000;
@@ -240,6 +241,46 @@ impl Ensure<'_> {
         Ok(Mark::default())
     }
 
+    /// The database's chain at each position in `(after, through]`. Where
+    /// they may be keyed, they are read from a row that covers the record, and
+    /// the read is committed before any key is written from it.
+    async fn window(&self, after: u64, through: u64) -> Result<Vec<(u64, [u8; 32])>, LedgerError> {
+        let mut client = self.ledger.pool.get().await?;
+        let Some(held) = &self.held else {
+            let chains = ledger::chains(&*client, self.repo, self.kind, after, through).await;
+            client.answered();
+            return Ok(chains?);
+        };
+        let read = async {
+            let tx = client.transaction().await?;
+            ledger::lock_head(&tx, self.repo).await?;
+            let row = meta::read(&tx).await?.map(|meta| meta.row);
+            if !row.is_some_and(|row| self.ledger.owner.covers(held, &row)) {
+                return Ok(None);
+            }
+            let chains = ledger::chains(&tx, self.repo, self.kind, after, through).await?;
+            commit(tx).await?;
+            Ok::<_, DbError>(Some(chains))
+        };
+        // The commit has no timeout of the server's.
+        let Ok(read) = timeout(STEP_LIMIT, read).await else {
+            self.ledger.pool.drop_idle();
+            return Err(DbError::Unreachable("no answer in time".to_owned()).into());
+        };
+        match read {
+            Ok(Some(chains)) => {
+                client.answered();
+                Ok(chains)
+            }
+            // Its connection is closed, as every idle one has been.
+            Ok(None) => Err(LedgerError::NotOwner),
+            Err(error) => {
+                client.answered();
+                Err(error.into())
+            }
+        }
+    }
+
     /// Creates or verifies the key of every position after `from` up to
     /// `position`, as far as the database holds them without a gap. Returns
     /// the last of the unbroken run that is keyed, and what stopped it.
@@ -248,15 +289,9 @@ impl Ensure<'_> {
         let mut after = from.sequence;
         while after < position {
             let through = position.min(after.saturating_add(WINDOW));
-            let window = async {
-                let client = self.ledger.pool.get().await?;
-                let chains = ledger::chains(&*client, self.repo, self.kind, after, through).await;
-                client.answered();
-                chains
-            };
-            let mut window = match window.await {
+            let mut window = match self.window(after, through).await {
                 Ok(window) => window,
-                Err(error) => return (keyed, Err(error.into())),
+                Err(error) => return (keyed, Err(error)),
             };
             let held = window
                 .iter()

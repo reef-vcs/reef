@@ -117,6 +117,19 @@ pub(crate) async fn state(
     }))
 }
 
+/// Locks the repository's ledger row against deletion until the transaction
+/// ends. The lock is written to the log, so the commit waits for a synchronous
+/// standby even where the transaction only read.
+pub(crate) async fn lock_head(client: &impl GenericClient, repo: RepoId) -> Result<(), DbError> {
+    client
+        .execute(
+            "SELECT FROM ledger_heads WHERE repo_id = $1 FOR KEY SHARE",
+            &[&repo.as_i64()],
+        )
+        .await?;
+    Ok(())
+}
+
 /// The positions in `(after, through]` the database holds, with the chain at
 /// each, in ascending order.
 pub(crate) async fn chains(

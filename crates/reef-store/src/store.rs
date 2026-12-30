@@ -401,6 +401,7 @@ impl Store {
     ) -> Result<v1::CreateRepositoryResponse, Status> {
         validate_create(&request)?;
         let replica = &*self.replica;
+        let mut retried = false;
         loop {
             match replica.try_create(caller, &request).await? {
                 Attempt::Existing(found) => {
@@ -420,6 +421,10 @@ impl Store {
                     });
                 }
                 Attempt::Again => {}
+                // Its connection and the idle ones are closed, so the next is
+                // to the server the address names now.
+                Attempt::OldServer if !retried => retried = true,
+                Attempt::OldServer => return Err(not_owner()),
             }
         }
     }
@@ -431,6 +436,8 @@ enum Attempt {
     Created(Repository, Box<v1::StoreOperation>),
     /// The name or the id was taken meanwhile.
     Again,
+    /// The connection's server lacks the record's commit.
+    OldServer,
 }
 
 impl Replica {
@@ -479,7 +486,9 @@ impl Replica {
     ) -> Result<Attempt, Status> {
         let mut client = self.client().await?;
         let attempt = self.create_on(&mut client, caller, request).await;
-        client.answered();
+        if !matches!(attempt, Ok(Attempt::OldServer)) {
+            client.answered();
+        }
         attempt
     }
 
@@ -500,7 +509,7 @@ impl Replica {
             .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
         if !self.owner.covers(&held, &meta.row) {
-            return Err(not_owner());
+            return Ok(Attempt::OldServer);
         }
         let existing = repos::find(&tx, RepositoryRef::Name(&request.name))
             .await

@@ -310,6 +310,44 @@ async fn a_write_to_a_database_that_fell_behind_is_refused() {
     refused(&owner, "a").await;
 }
 
+/// A connection to an old server is closed, not returned to the pool, and the
+/// call is tried once more on a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_does_not_cover_is_retried_on_a_new_connection() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let owner = store.owner().await;
+    // From here on the first session to read `store_meta` is, for as long as
+    // it lasts, on a server one beat behind.
+    store
+        .sql()
+        .await
+        .batch_execute(&format!(
+            "ALTER TABLE store_meta RENAME TO store_meta_now;
+             CREATE SEQUENCE reads;
+             CREATE SEQUENCE old_server;
+             CREATE FUNCTION behind() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER AS
+                 $$ BEGIN
+                        IF nextval('reads') = 1 THEN
+                            PERFORM setval('old_server', pg_backend_pid());
+                        END IF;
+                        RETURN (SELECT (last_value = pg_backend_pid())::int FROM old_server);
+                    END $$;
+             CREATE VIEW store_meta AS
+                 SELECT id, store_id, owner_id, owner_generation - behind() AS owner_generation,
+                        owner_write_id, epoch
+                 FROM store_meta_now;
+             GRANT SELECT ON store_meta TO {};",
+            store.name()
+        ))
+        .await
+        .unwrap();
+
+    create(&owner, "a").await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_the_database_never_becomes_owner() {
     let Some(services) = TestServices::from_env() else {
