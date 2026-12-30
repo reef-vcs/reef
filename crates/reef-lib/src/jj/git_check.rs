@@ -3,15 +3,18 @@
 
 use gix::bstr::{BStr, ByteSlice as _};
 use jj_lib::backend::{Commit, Signature};
-use jj_lib::git_backend::extract_change_id_from_commit;
 
 /// What jj writes to git for an empty name or email.
 const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
 
-/// Whether the git commit body `origin` says what `commit` says: the same author, committer,
-/// message and change id, `parents` as its parents (none for a child of the root commit)
-/// and `tree` as its tree. `parents` and `tree` are git's ids for `commit`'s own parents and
-/// tree. A conflicted commit is no pair, and the caller does not ask about one.
+/// Whether the git commit body `origin` says what `commit` says: the same author, committer
+/// and message, `parents` as its parents (none for a child of the root commit) and `tree` as
+/// its tree. `parents` and `tree` are git's ids for `commit`'s own parents and tree. A
+/// conflicted commit is no pair, and the caller does not ask about one.
+///
+/// The change id is not read from `origin`: jj's id for a git commit is the recorded one,
+/// which wins over its `change-id` header, and otherwise ADR 0130's. The converter keeps the
+/// id jj reads, and the read-back compares it.
 pub(crate) fn commit_matches_origin(
     origin: &[u8],
     hash: gix::hash::Kind,
@@ -30,7 +33,6 @@ pub(crate) fn commit_matches_origin(
             .is_ok_and(|by| matches(by, &commit.committer))
         // jj's own reading of both, lossy where git's bytes are not UTF-8.
         && String::from_utf8_lossy(origin.message) == commit.description
-        && extract_change_id_from_commit(&origin).is_none_or(|id| id == commit.change_id)
 }
 
 fn matches(git: gix::actor::SignatureRef<'_>, jj: &Signature) -> bool {

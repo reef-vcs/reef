@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{AsyncReadExt as _, StreamExt as _};
 use jj_lib::backend::{CommitId, TreeValue};
+use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OperationId, RefTarget};
 use jj_lib::ref_name::{RefName, WorkspaceNameBuf};
 use jj_lib::repo::RepoLoader;
+use jj_lib::stacked_table::TableStore;
 use reef_lib::jj::migrate::{
     MigrateError, MigrateOptions, Migrated, STAGING_DIR, Step, estimate, migrate,
 };
@@ -748,6 +750,102 @@ async fn unusual_sources() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Writes a git commit on `refs/heads/{name}` with `headers` after its committer line.
+fn commit_with_headers(dir: &Path, root: &Path, name: &str, headers: &str) -> String {
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+    let parent = git(root, &["rev-parse", "HEAD"]);
+    let signature = "Reef Test <reef-test@example.com> 1700000000 +0100";
+    let body = format!(
+        "tree {tree}\nparent {parent}\nauthor {signature}\ncommitter {signature}\n{headers}\n{name}\n"
+    );
+    write(dir, name, body);
+    let file = dir.join(name);
+    let id = git(
+        root,
+        &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
+    );
+    git(root, &["update-ref", &format!("refs/heads/{name}"), &id]);
+    id
+}
+
+/// Records `change_id` for the git commit `id` in jj's extras table, as jj does when it
+/// writes or first reads a commit.
+fn record_change_id(root: &Path, id: &str, change_id: [u8; 16]) {
+    let table = TableStore::load(root.join(".jj/repo/store/extra"), 20);
+    let mut entries = table.get_head().unwrap().start_mutation();
+    // jj's extras message: field 4 is the change id, field 10 says trees are in the commit.
+    let mut value = vec![0x22, 16];
+    value.extend(change_id);
+    value.extend([0x50, 1]);
+    entries.add_entry(oid(id), value);
+    table.save_table(entries).unwrap();
+}
+
+async fn change_id(loader: &RepoLoader, commit: &[u8]) -> Vec<u8> {
+    let commit = CommitId::from_bytes(commit);
+    let commit = loader.store().get_commit_async(&commit).await.unwrap();
+    commit.change_id().to_bytes()
+}
+
+// ADR 0130: the change id is the `change-id` header's when that is valid, and otherwise one
+// made from the commit id. An id jj has recorded wins, and it is the one people see.
+#[tokio::test]
+async fn change_ids_survive_and_their_commits_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    git_history(&root, &[]);
+    let header = format!("change-id {}\n", "k".repeat(32));
+    // jj writes the letters z to k for the digits 0 to f: sixteen bytes of 0xff are all k.
+    let other = format!("change-id {}\n", "lm".repeat(16));
+    let commits = [
+        ("none", String::new(), None),
+        ("invalid", "change-id not-a-change-id\n".to_owned(), None),
+        ("valid", header, None),
+        ("recorded-over-a-header", other, Some([7; 16])),
+        ("recorded-with-none", String::new(), Some([9; 16])),
+    ];
+    let ids: Vec<String> = commits
+        .iter()
+        .map(|(name, headers, _)| commit_with_headers(dir.path(), &root, name, headers))
+        .collect();
+    let repo = Repo::init_in_git_repo(&root, &settings(), None)
+        .await
+        .unwrap();
+    drop(repo);
+    write(&root, ".jj/.gitignore", "/*\n");
+    for ((_, _, recorded), id) in commits.iter().zip(&ids) {
+        if let Some(change_id) = recorded {
+            record_change_id(&root, id, *change_id);
+        }
+    }
+    reimport(&root).await;
+
+    let migrated = run(&root).await.unwrap();
+
+    assert_eq!(migrated.unresolved_commits, []);
+    let cache = staged_cache(&root);
+    let source = loader(&root.join(".jj/repo"));
+    let staged = loader(&staging(&root));
+    for ((name, _, recorded), id) in commits.iter().zip(&ids) {
+        let reef = cache
+            .git_map()
+            .to_reef(MapKind::Commit, &oid(id))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name}: the commit is not paired"));
+        let wanted = change_id(&source, &oid(id)).await;
+        assert_eq!(change_id(&staged, reef.as_bytes()).await, wanted, "{name}");
+        match (*name, recorded) {
+            (_, Some(recorded)) => assert_eq!(wanted, recorded, "{name}"),
+            ("valid", None) => assert_eq!(wanted, [0xff; 16], "{name}"),
+            (_, None) => assert_eq!(
+                wanted,
+                synthetic_change_id_from_git_commit_id(&CommitId::new(oid(id))).to_bytes(),
+                "{name}"
+            ),
+        }
+    }
+}
+
 // A commit git signed over SSH keeps a signature that verifies against what it signed.
 #[tokio::test]
 async fn a_signed_commit_still_verifies() {
@@ -1002,6 +1100,12 @@ async fn a_damaged_and_a_removed_object_are_converted_again() {
             .unwrap()
     };
     let (damaged, removed) = (reef("dir/damaged"), reef("dir/removed"));
+    let dir_tree = oid(&git(root, &["rev-parse", "HEAD:dir"]));
+    let tree = staged_cache(root)
+        .git_map()
+        .to_reef(MapKind::Tree, &dir_tree)
+        .unwrap()
+        .unwrap();
     let store = staging(root).join("store/reef");
     {
         let index = rusqlite::Connection::open(store.join("index.sqlite3")).unwrap();
@@ -1026,10 +1130,20 @@ async fn a_damaged_and_a_removed_object_are_converted_again() {
         let mut bytes = std::fs::read(&pack).unwrap();
         bytes[usize::try_from(end - 1).unwrap()] ^= 0xff;
         std::fs::write(&pack, bytes).unwrap();
+        for id in [removed, tree] {
+            let rows = index
+                .execute(
+                    "DELETE FROM objects WHERE id = ?1",
+                    [id.as_bytes().as_slice()],
+                )
+                .unwrap();
+            assert_eq!(rows, 1);
+        }
+        // The record still says the tree's pair was checked. Only `git_map` grants it.
         let rows = index
             .execute(
-                "DELETE FROM objects WHERE id = ?1",
-                [removed.as_bytes().as_slice()],
+                "DELETE FROM git_map WHERE reef_id = ?1",
+                [tree.as_bytes().as_slice()],
             )
             .unwrap();
         assert_eq!(rows, 1);
@@ -1040,12 +1154,19 @@ async fn a_damaged_and_a_removed_object_are_converted_again() {
     let cache = ObjectCache::init(copy.path()).unwrap();
     assert_eq!(cache.get(&damaged).unwrap(), None);
     assert_eq!(cache.get(&removed).unwrap(), None);
+    assert_eq!(cache.get(&tree).unwrap(), None);
 
     run(root).await.unwrap();
 
     let cache = staged_cache(root);
     assert!(cache.get(&damaged).unwrap().is_some());
     assert!(cache.get(&removed).unwrap().is_some());
+    assert!(cache.get(&tree).unwrap().is_some());
+    assert_eq!(
+        cache.git_map().to_reef(MapKind::Tree, &dir_tree).unwrap(),
+        Some(tree),
+        "the pair is not granted again"
+    );
 }
 
 // `git_map` keeps the first pairing, whose object need not be here: a run that reaches
