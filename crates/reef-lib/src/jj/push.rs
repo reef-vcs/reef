@@ -891,18 +891,18 @@ pub fn push_landed_description(plan: &PushPlan) -> String {
 
 /// The branch a plan publishes to, for [`branch_update`] and
 /// [`check_local`].
-struct BranchRef<'a> {
-    remote: &'a str,
-    branch: &'a str,
-    commit: &'a CommitId,
-    change: &'a ChangeIdHex,
-    force: bool,
+pub(super) struct BranchRef<'a> {
+    pub(super) remote: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) commit: &'a CommitId,
+    pub(super) change: &'a ChangeIdHex,
+    pub(super) force: bool,
 }
 
 /// The lease (the remote bookmark's target) and how the branch moves:
 /// [`PushUpdate::Rewritten`] only when the branch's commit's change is one
 /// of `changes` (the range's and the published commit's).
-async fn branch_update(
+pub(super) async fn branch_update(
     repo: &ReadonlyRepo,
     describer: &Describer<'_>,
     at: &BranchRef<'_>,
@@ -973,7 +973,7 @@ async fn check_local(
 
 /// `::commit ~ ::(every target of `remote`'s bookmarks | root())`, newest
 /// first, refusing more than `max` commits.
-async fn range(
+pub(super) async fn range(
     repo: &ReadonlyRepo,
     remote: &str,
     commit: &CommitId,

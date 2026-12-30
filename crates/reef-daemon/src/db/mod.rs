@@ -56,12 +56,15 @@ mod reclaims;
 mod remote_tokens;
 mod repositories;
 mod reverts;
+mod store_remotes;
 mod stores;
 mod touches;
 pub(crate) mod undo;
 pub(crate) mod webhooks;
 pub(crate) mod workspace_disk;
 mod workspaces;
+
+pub use store_remotes::{StoreRemoteRow, StoreStop};
 
 pub use artifacts::{
     ARTIFACT_DIGEST_LEN, ARTIFACT_EVIDENCE_IDS, ArtifactRow, ArtifactState, PlannedArtifact,

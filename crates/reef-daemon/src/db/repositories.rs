@@ -229,6 +229,7 @@ impl Db {
             // Phase 4 tables that reference repositories (migration 0056).
             tx.execute("DELETE FROM attestation_witnesses WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM store_remotes WHERE repo_id = ?1", [id])?;
+            super::store_remotes::delete_store_meta_of(tx, id)?;
             tx.execute("DELETE FROM destination_pushes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_trials WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_members WHERE repo_id = ?1", [id])?;

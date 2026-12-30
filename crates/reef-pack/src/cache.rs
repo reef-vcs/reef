@@ -1067,17 +1067,13 @@ impl ObjectCache {
     }
 
     /// Marks the listed objects as held by the store and their whole closure.
+    ///
+    /// It flushes first and marks only saved rows. A mark that waited in this instance's
+    /// buffer would be written after a [`ObjectCache::clear_on_store`] through another
+    /// instance on the same directory.
     pub fn mark_on_store(&self, ids: &[ObjectId]) -> Result<(), CacheError> {
         let mut writer = lock_writer(&self.writer);
-        {
-            let mut pending = write_pending(&self.pending);
-            for id in ids {
-                if let Some(entry) = pending.get_mut(id) {
-                    entry.on_store = true;
-                }
-                set_prepared_on_store(&mut writer, id, true);
-            }
-        }
+        self.flush_locked(&mut writer)?;
         self.index.immediate(|conn| {
             for id in ids {
                 conn.execute(

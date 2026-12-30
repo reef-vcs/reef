@@ -307,3 +307,10 @@ A Reef-backend repository made before this amendment has `default` and `simple_w
 
 `FileEntry.git_mode` is set only in answers to `ListFilesRequest.include_directories`, which also adds directories to a recursive listing: without them a listing cannot name an empty directory or a directory's mode, so it cannot recompute a tree id anyway. A request without the flag is answered byte for byte as before, no directory's Reef tree is read a second time for it, and the modes count against no page it asked for. Symlinks and submodules carry a mode as files and directories do. A conflicted tree has no id to recompute, so its listing carries no mode.
 
+## Amendment, 2026-12-30 (R4.03 PR 10c-1): only an accepted ref marks `on_store`
+
+Decision 13 also marked every object `CheckObjects` or `PutObjects` reports `COMPLETE`. That is withdrawn. Until a ref reaches such an object, the store holds it only until its `retained_until`, so a mark from that answer can outlive the object. A push resumed after the store collected would skip it, and a partial GC or R4.04's eviction could remove the only copy.
+
+A push marks only what the commit of an accepted `UpdateRefs` reaches, never for a bookmark under `reef/push/`, and only while the saved epoch is still that answer's and the remote is not stopped.
+
+Decision 12's `store_remotes` has no column for the URL and pin a remote was made for. The daemon keeps them in `meta` when it makes the row, and a push sends nothing anywhere else, since `remote.toml` is in the repository and two stores can hand out one repository id.

@@ -541,6 +541,8 @@ fn finish_db(
     let retired = db.retire_authorities(Timestamp::now())?;
     tracing::debug!(authority_count = retired, "retired the restored authority");
     db.set_meta(META_REMATERIALIZE_PENDING, "1")?;
+    // The original may still push: the copy must not stage under its ids.
+    db.clear_staging_ids()?;
     Ok((workspaces_kept, leases_extended))
 }
 

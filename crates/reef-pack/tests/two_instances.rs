@@ -275,3 +275,23 @@ fn child_pack_creation_steps() {
     println!("REEF:DONE");
     std::io::stdout().flush().unwrap();
 }
+
+/// R4.03 PR 10c: one instance marks an object it has not flushed yet, another clears every mark,
+/// and the first flushes. A mark held in a buffer would come back and claim the store holds what
+/// it may not.
+#[test]
+fn a_mark_never_outlives_a_clear_through_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let marking = ObjectCache::init(dir.path()).unwrap();
+    let (id, encoding) = blob(b"only copy");
+    marking.insert_local(&encoding, false).unwrap();
+    marking.mark_on_store(&[id]).unwrap();
+
+    let clearing = ObjectCache::open(dir.path()).unwrap();
+    clearing.clear_on_store().unwrap();
+    marking.flush().unwrap();
+
+    for cache in [&marking, &clearing] {
+        assert!(!cache.stat(&id).unwrap().unwrap().on_store);
+    }
+}

@@ -1137,7 +1137,9 @@ async fn an_object_gone_after_its_check_can_leave_a_quota_full_until_collection(
         .await
         .expect("room again");
 
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    // An earlier run's create was refused, which this one cannot know.
+    assert_eq!(host.saved().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1344,7 +1346,9 @@ async fn assert_late_create_is_adopted(local: &Local, tip: ObjectId, at: ObjectI
 
     running.await.expect("joined").expect("pushed");
 
-    assert_pushed(&fixture, local, &host, tip).await;
+    assert_landed(&fixture, local, tip).await;
+    // Saved before this run and not on the store when it looked.
+    assert_eq!(host.saved(), [id]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1398,6 +1402,42 @@ async fn a_create_that_lands_after_the_push_is_still_named() {
         .await
         .expect("cleaned");
     assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reused_id_stays_named_for_the_create_it_was_saved_for() {
+    let (local, first, tip) = forty_commits();
+    let fixture = fixture_with(quota(100, 10)).await;
+    let request = to("main", None, tip);
+    let host = Host::new(&local);
+    // A killed run saved the id and sent its create, which is still on its way.
+    let id = PushId(3);
+    host.save_staging_id(id).expect("saved");
+
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("pushed");
+    assert!(
+        staging_names(&fixture.repository)
+            .await
+            .contains(&id.bookmark()),
+        "staged under the id"
+    );
+    apply(
+        &fixture.repository,
+        &[bookmark(&id.bookmark(), None, Some(first))],
+    )
+    .await;
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("cleaned");
+
+    assert_eq!(
+        bookmarks(&fixture.repository).await,
+        [("main".to_owned(), tip)],
+        "no bookmark is left that nothing names"
+    );
+    assert_eq!(host.saved(), [], "a bookmark seen at the start is proven");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1673,7 +1713,10 @@ async fn a_staging_bookmark_moved_under_the_push_is_named_as_such() {
     push(&fixture, &local, &host, &request)
         .await
         .expect("run again");
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    // The second run staged under the id it inherited.
+    let saved: Vec<String> = host.saved().into_iter().map(PushId::bookmark).collect();
+    assert_eq!(saved, std::slice::from_ref(name));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1701,6 +1744,40 @@ async fn a_last_call_refused_twice_for_staging_bookmarks_names_them() {
     let error = running.await.expect("joined").expect_err("refused twice");
 
     assert!(matches!(error, PushError::StagingMoved { .. }), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_refusal_reports_the_moved_ref_rather_than_the_staging_bookmarks() {
+    let (local, tip) = with_merges();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(&local);
+    let last = *positions(&calls, "UpdateRefs").last().expect("moved");
+    let (held, release) = fixture.memory.hold_call(last);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the last call");
+    let lines = staged(&collector).await;
+    assert!(lines.len() >= 2, "{lines:?}");
+    apply(&collector, &[bookmark(&lines[0].0, Some(lines[0].1), None)]).await;
+    // ListRefs and GetRepository come between the two tries.
+    let (held_again, release_again) = fixture.memory.hold_call(3);
+    drop(release);
+    held_again.await.expect("the second try");
+    let theirs = [
+        bookmark(&lines[1].0, Some(lines[1].1), None),
+        bookmark("main", None, Some(lines[1].1)),
+    ];
+    apply(&collector, &theirs).await;
+    drop(release_again);
+
+    let error = running.await.expect("joined").expect_err("refused twice");
+
+    assert!(
+        matches!(error, PushError::Store(SyncError::RefMoved { .. })),
+        "{error}"
+    );
 }
 
 /// `count` staging bookmarks of earlier runs, more than one call deletes.
@@ -1787,7 +1864,8 @@ async fn a_saved_id_that_names_nothing_is_staged_under_next() {
             .await
             .contains(&PushId(3).bookmark())
     );
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    assert_eq!(host.saved(), [PushId(3)]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -5,7 +5,7 @@
 //! A local miss asks the `ObjectSource` when one is configured, and otherwise is
 //! `ObjectNotFound`.
 
-mod convert;
+pub(super) mod convert;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;

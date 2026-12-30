@@ -38,6 +38,7 @@ pub mod projection;
 pub mod push;
 pub mod rebase;
 pub mod reef_backend;
+pub mod remote_view;
 pub mod repo;
 pub mod restore;
 pub mod revert;

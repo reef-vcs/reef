@@ -58,6 +58,7 @@ pub mod spec;
 pub mod store;
 pub mod subscribe;
 pub mod symbols;
+pub mod sync;
 pub mod test_changes;
 #[cfg(feature = "testing")]
 pub mod testing;
