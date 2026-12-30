@@ -57,7 +57,7 @@
 //!    `meta.last_backup_at = now`, which R1.17's GC reads.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -696,7 +696,8 @@ fn copy_git(from: &Path, into: &Path) -> Result<(u64, u64), BackupError> {
 /// File mtimes are preserved (`utimensat` by path, which works on git's
 /// read-only objects). A `src` that is a symlink is copied as what it leads
 /// to; symlinks below it are copied as symlinks. A file that exists at `dst`
-/// is replaced.
+/// is replaced; a directory there, or a symlink that would then lead to
+/// itself, is an error.
 ///
 /// Nothing is removed, created, or written outside `dst` with its own
 /// symlinks resolved, and `src` and `dst` may not be the same directory or
@@ -721,23 +722,17 @@ pub fn copy_tree_with(
     skip: &[&str],
     existing: Existing,
 ) -> io::Result<(u64, u64)> {
-    walk_copy(src, dst, skip, existing, true)
+    walk_copy(src, dst, skip, &[], existing, true)
 }
 
-/// Fails where [`copy_tree_with`] would refuse to write, changing nothing.
-pub(crate) fn check_copy(
+/// [`copy_tree_with`], also leaving out the paths below `src` in `kept`.
+/// Without `write` it changes nothing, and fails where writing would be
+/// refused.
+pub(crate) fn walk_copy(
     src: &Path,
     dst: &Path,
     skip: &[&str],
-    existing: Existing,
-) -> io::Result<(u64, u64)> {
-    walk_copy(src, dst, skip, existing, false)
-}
-
-fn walk_copy(
-    src: &Path,
-    dst: &Path,
-    skip: &[&str],
+    kept: &[&Path],
     existing: Existing,
     write: bool,
 ) -> io::Result<(u64, u64)> {
@@ -769,7 +764,12 @@ fn walk_copy(
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             let top_level_skip = entry.depth() == 1 && skip.iter().any(|skip| name == *skip);
-            entry.depth() == 0 || !(top_level_skip || is_lock(&name) || is_temporary(&name))
+            let is_kept = entry
+                .path()
+                .strip_prefix(&src)
+                .is_ok_and(|relative| kept.contains(&relative));
+            entry.depth() == 0
+                || !(top_level_skip || is_kept || is_lock(&name) || is_temporary(&name))
         });
     for entry in walk {
         // A file renamed or removed since the directory was listed (a
@@ -799,9 +799,13 @@ fn walk_copy(
             }
             continue;
         }
-        let exists = fs::symlink_metadata(&to).is_ok();
+        let found = fs::symlink_metadata(&to).ok();
+        let exists = found.is_some();
         if exists && existing == Existing::Keep {
             continue;
+        }
+        if let Some(found) = found {
+            check_replaceable(&entry, &to, &found)?;
         }
         if entry.depth() > 0 {
             check_inside(&dst, &to)?;
@@ -871,6 +875,28 @@ fn is_within(inner: &Path, outer: &Path) -> io::Result<bool> {
         .ancestors()
         .filter_map(|ancestor| fs::metadata(ancestor).ok())
         .any(|found| (found.dev(), found.ino()) == (outer.dev(), outer.ino())))
+}
+
+/// Fails unless the file or link `entry` can replace `found` at `to`: not a
+/// directory, and not what a link would then lead to, which would leave
+/// only the link.
+fn check_replaceable(entry: &walkdir::DirEntry, to: &Path, found: &Metadata) -> io::Result<()> {
+    if found.is_dir() {
+        return Err(refused(format!(
+            "{} is a directory, and the copy has a file or a link there",
+            to.display()
+        )));
+    }
+    if entry.file_type().is_symlink() {
+        let target = to.parent().unwrap_or(to).join(fs::read_link(entry.path())?);
+        if fs::metadata(target).is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino())) {
+            return Err(refused(format!(
+                "{} is what the link replacing it leads to",
+                to.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Fails unless the directory `to` goes in is really inside `root`, so
@@ -1031,6 +1057,24 @@ mod tests {
         copy_tree(&src.join("sub/kept"), &link, &[]).unwrap();
         assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "outside");
         assert_eq!(fs::read_to_string(&link).unwrap(), "from src");
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file_by_a_link_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(dst.join("config"), "the only copy").unwrap();
+        for target in [dst.join("config"), PathBuf::from("config")] {
+            std::os::unix::fs::symlink(target, src.join("config")).unwrap();
+            copy_tree(&src, &dst, &[]).unwrap_err();
+            assert_eq!(
+                fs::read_to_string(dst.join("config")).unwrap(),
+                "the only copy"
+            );
+            fs::remove_file(src.join("config")).unwrap();
+        }
     }
 
     #[test]

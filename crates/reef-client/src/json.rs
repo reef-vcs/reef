@@ -4884,6 +4884,11 @@ pub struct Restored {
     pub default_workspace_recreated: bool,
     /// What was replaced, kept under `.replaced-<nanos>` names.
     pub replaced: Vec<String>,
+    /// Where the backup has a link: the live files and directories kept in
+    /// its place, and the links restored although the backup does not hold
+    /// what they lead to.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// One repository `reef restore` restored.

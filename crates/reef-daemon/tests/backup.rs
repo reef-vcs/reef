@@ -1148,18 +1148,21 @@ async fn colocated() -> (TestDaemon, PathBuf) {
     logs();
     let daemon = TestDaemon::start_with(brief_config).await;
     daemon.handle.state().manager.scheduler().pause_watcher();
-    let root = daemon.tmp.path().join("colocated");
-    std::fs::create_dir(&root).unwrap();
+    let root = colocated_at(&daemon.tmp.path().join("colocated")).await;
+    (daemon, root)
+}
+
+async fn colocated_at(root: &Path) -> PathBuf {
+    std::fs::create_dir(root).unwrap();
     std::fs::write(root.join("a.txt"), "a\n").unwrap();
-    let at = root.clone();
+    let at = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut repo = pollster::block_on(Repo::init_colocated_git(&at, &test_settings())).unwrap();
         pollster::block_on(repo.snapshot("snapshot")).unwrap();
     })
     .await
     .unwrap();
-    let root = std::fs::canonicalize(&root).unwrap();
-    (daemon, root)
+    std::fs::canonicalize(root).unwrap()
 }
 
 /// Registers `root` and snapshots a second file in a workspace; returns the
@@ -1292,8 +1295,10 @@ async fn a_linked_directory_inside_objects_is_kept_and_refused_at_restore() {
 async fn a_backup_holding_a_link_is_refused_and_changes_nothing() {
     let (daemon, root) = colocated().await;
     let (repo, _) = register_with_work(&daemon, &root).await;
+    let other_root = colocated_at(&daemon.tmp.path().join("other")).await;
+    let (other, _) = register_with_work(&daemon, &other_root).await;
     let dest = daemon.tmp.path().join("backup");
-    backup(&daemon, &dest, &repo).await;
+    backup(&daemon, &dest, "").await;
     let unrelated = daemon.tmp.path().join("unrelated");
     std::fs::create_dir(&unrelated).unwrap();
     std::fs::write(unrelated.join("exclude"), "keep me\n").unwrap();
@@ -1306,13 +1311,19 @@ async fn a_backup_holding_a_link_is_refused_and_changes_nothing() {
         ("git/objects", root.join(".git/objects")),
         ("repo/op_store", root.join(".jj/repo/op_store")),
         ("repo/store/extra", root.join(".jj/repo/store/extra")),
-        ("git/info", unrelated.clone()),
+        ("repo/store/type", root.join(".jj/repo/store/type")),
+        ("git/HEAD", root.join(".git/HEAD")),
+        ("git/refs", unrelated.clone()),
+        ("git/refs/heads", unrelated.clone()),
+        ("git/objects/pack", root.join(".git/objects/pack")),
+        ("git/shallow", unrelated.join("exclude")),
         ("git", PathBuf::from("../../../colocated/.git")),
-        ("git/info", stopped.tmp.path().join("gone")),
+        ("git/objects", stopped.tmp.path().join("gone")),
     ] {
         let link = held.join(inner);
         let aside = stopped.tmp.path().join("aside");
-        std::fs::rename(&link, &aside).unwrap();
+        // The backup has no `shallow`: the repository is not a shallow clone.
+        let had = std::fs::rename(&link, &aside).is_ok();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let before = tree(&[&root, &state_dir, &unrelated]);
         for force in [false, true] {
@@ -1327,8 +1338,292 @@ async fn a_backup_holding_a_link_is_refused_and_changes_nothing() {
             assert_unchanged(&before, &tree(&[&root, &state_dir, &unrelated]));
         }
         std::fs::remove_file(&link).unwrap();
-        std::fs::rename(&aside, &link).unwrap();
+        if had {
+            std::fs::rename(&aside, &link).unwrap();
+        }
     }
+
+    std::fs::rename(held.join("git/refs"), stopped.tmp.path().join("aside")).unwrap();
+    std::os::unix::fs::symlink(&unrelated, held.join("git/refs")).unwrap();
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    opts.repo = Some(other.parse().unwrap());
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.repos.len(), 1);
+}
+
+/// What `tmp/outside` holds and the links to it from `.git`: a linked config
+/// and exclude file, a tool's directory, and a submodule's hook and objects.
+fn link_what_is_not_data(daemon: &TestDaemon, root: &Path) -> (PathBuf, Vec<(PathBuf, PathBuf)>) {
+    let outside = std::fs::canonicalize(daemon.tmp.path())
+        .unwrap()
+        .join("outside");
+    std::fs::create_dir_all(outside.join("tool")).unwrap();
+    std::fs::create_dir_all(outside.join("module-objects")).unwrap();
+    std::fs::create_dir_all(root.join(".git/modules/x/hooks")).unwrap();
+    std::fs::rename(root.join(".git/config"), outside.join("config")).unwrap();
+    std::fs::rename(root.join(".git/info/exclude"), outside.join("exclude")).unwrap();
+    std::fs::write(outside.join("pre-commit"), "#!/bin/sh\n").unwrap();
+    std::fs::write(outside.join("tool/state"), "tool state\n").unwrap();
+    std::fs::write(outside.join("module-objects/object"), "object\n").unwrap();
+    let links = [
+        (".git/config", "config"),
+        (".git/info/exclude", "exclude"),
+        (".git/modules/x/hooks/pre-commit", "pre-commit"),
+        (".git/modules/x/objects", "module-objects"),
+        (".git/tool", "tool"),
+    ]
+    .map(|(inner, target)| (PathBuf::from(inner), outside.join(target)));
+    for (inner, target) in &links {
+        std::os::unix::fs::symlink(target, root.join(inner)).unwrap();
+    }
+    (outside, links.to_vec())
+}
+
+/// A link that does not stand where the repository's data belongs is restored
+/// as a link and named, over the live repository and into an empty place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_is_not_repository_data_restores_and_is_named() {
+    let (daemon, root) = colocated().await;
+    let (outside, links) = link_what_is_not_data(&daemon, &root);
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let behind = tree(&[&outside]);
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+    assert_unchanged(&behind, &tree(&[&outside]));
+
+    let stopped = daemon.stop_keeping().await;
+    let new_root = stopped.tmp.path().join("new-root");
+    std::fs::create_dir(&new_root).unwrap();
+    let mut over_live = options(&stopped.config, &stopped.config.paths.state_dir);
+    over_live.force = true;
+    let mut into_empty = options(&stopped.config, &stopped.tmp.path().join("new-state"));
+    into_empty.root = Some(new_root.clone());
+    for (at, opts) in [(&root, over_live), (&new_root, into_empty)] {
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert_unchanged(&behind, &tree(&[&outside]));
+        assert_eq!(report.warnings.len(), links.len(), "{:#?}", report.warnings);
+        for ((inner, target), warning) in links.iter().zip(&report.warnings) {
+            assert_eq!(&std::fs::read_link(at.join(inner)).unwrap(), target);
+            let held = Path::new("git").join(inner.strip_prefix(".git").unwrap());
+            assert!(warning.contains(held.to_str().unwrap()), "{warning}");
+            assert!(warning.contains("does not hold what is there"), "{warning}");
+        }
+        git(at, &["fsck", "--full", "--strict"]);
+    }
+}
+
+/// Where a link that is not repository data stands in the backup and a real
+/// file or directory is live, the live one is kept and named: a config link
+/// that leads nowhere never replaces a real `.git/config`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_file_or_directory_wins_over_a_link_that_is_not_data() {
+    let (daemon, root) = colocated().await;
+    let outside = std::fs::canonicalize(daemon.tmp.path())
+        .unwrap()
+        .join("outside");
+    std::fs::create_dir_all(outside.join("info")).unwrap();
+    std::fs::create_dir_all(outside.join("hooks")).unwrap();
+    std::fs::create_dir_all(root.join(".git/modules/x")).unwrap();
+    std::fs::rename(root.join(".git/config"), outside.join("config")).unwrap();
+    std::fs::rename(root.join(".git/info/exclude"), outside.join("info/exclude")).unwrap();
+    std::fs::remove_dir_all(root.join(".git/info")).unwrap();
+    let links = [
+        (".git/config", "config"),
+        (".git/info", "info"),
+        (".git/modules/x/hooks", "hooks"),
+    ];
+    for (inner, target) in links {
+        std::os::unix::fs::symlink(outside.join(target), root.join(inner)).unwrap();
+    }
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+
+    let stopped = daemon.stop_keeping().await;
+    let mut config = std::fs::read_to_string(outside.join("config")).unwrap();
+    config.push_str("# live\n");
+    for (inner, _) in links {
+        std::fs::remove_file(root.join(inner)).unwrap();
+    }
+    std::fs::write(root.join(".git/config"), &config).unwrap();
+    for dir in [".git/info", ".git/modules/x/hooks"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("exclude"), "live\n").unwrap();
+    }
+    std::fs::remove_file(outside.join("config")).unwrap();
+    let kept = [".git/config", ".git/info", ".git/modules/x/hooks"].map(|inner| root.join(inner));
+    let before = tree(&[&kept[1], &kept[2], &outside]);
+
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.warnings.len(), kept.len(), "{:#?}", report.warnings);
+    for (live, warning) in kept.iter().zip(&report.warnings) {
+        assert!(!live.is_symlink(), "{}", live.display());
+        assert!(
+            warning.starts_with(&format!("{} is kept as it is", live.display())),
+            "{warning}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), config);
+    assert_unchanged(&before, &tree(&[&kept[1], &kept[2], &outside]));
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// In a repository that is not colocated, `.jj/repo/store/git` follows the
+/// rules of a `.git`: its linked `config` restores, and never over a real one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_config_in_the_internal_git_store_is_not_data() {
+    let (daemon, _) = colocated().await;
+    let root = daemon.tmp.path().join("internal");
+    std::fs::create_dir(&root).unwrap();
+    let at = root.clone();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(Repo::init_internal_git(&at, &test_settings())).unwrap();
+    })
+    .await
+    .unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let outside = std::fs::canonicalize(daemon.tmp.path())
+        .unwrap()
+        .join("outside-config");
+    let config = root.join(".jj/repo/store/git/config");
+    std::fs::rename(&config, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &config).unwrap();
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+
+    let stopped = daemon.stop_keeping().await;
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts.clone()).await.unwrap();
+    assert_eq!(std::fs::read_link(&config).unwrap(), outside);
+    assert_eq!(report.warnings.len(), 1, "{:#?}", report.warnings);
+    assert!(report.warnings[0].contains("does not hold what is there"));
+    assert!(has_commit(&root, &commit).await);
+
+    let mut live = std::fs::read_to_string(&outside).unwrap();
+    live.push_str("# live\n");
+    std::fs::remove_file(&config).unwrap();
+    std::fs::write(&config, &live).unwrap();
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert!(!config.is_symlink());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), live);
+    assert_eq!(report.warnings.len(), 1, "{:#?}", report.warnings);
+    assert!(report.warnings[0].contains("is kept as it is"));
+    assert!(has_commit(&root, &commit).await);
+}
+
+/// git's symbolic refs stored as links (`core.preferSymlinkRefs`) restore as
+/// they are, although their text leads nowhere as a path.
+#[tokio::test(flavor = "multi_thread")]
+async fn symbolic_refs_stored_as_links_restore() {
+    let (daemon, root) = colocated().await;
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    git(&root, &["config", "core.preferSymlinkRefs", "true"]);
+    git(&root, &["update-ref", "refs/heads/work", &commit]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &commit]);
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/work"]);
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(&root, &["pack-refs", "--all"]);
+    let links = [".git/HEAD", ".git/refs/remotes/origin/HEAD"]
+        .map(|inner| (inner, std::fs::read_link(root.join(inner)).unwrap()));
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+
+    let stopped = daemon.stop_keeping().await;
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/elsewhere"]);
+    let new_root = stopped.tmp.path().join("new-root");
+    std::fs::create_dir(&new_root).unwrap();
+    let mut over_live = options(&stopped.config, &stopped.config.paths.state_dir);
+    over_live.force = true;
+    let mut into_empty = options(&stopped.config, &stopped.tmp.path().join("new-state"));
+    into_empty.root = Some(new_root.clone());
+    for (at, opts) in [(&root, over_live), (&new_root, into_empty)] {
+        let report = run_restore(&dest, opts).await.unwrap();
+        assert_eq!(report.warnings, Vec::<String>::new());
+        for (inner, target) in &links {
+            assert_eq!(&std::fs::read_link(at.join(inner)).unwrap(), target);
+        }
+        git(at, &["fsck", "--full", "--strict"]);
+    }
+}
+
+/// A live `.jj/repo` that is a link to nothing is found before anything
+/// changes, and `--force` sets it aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_jj_repo_that_is_a_link_to_nothing_is_set_aside_only_by_force() {
+    let (daemon, root) = colocated().await;
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, &repo).await;
+
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let jj = root.join(".jj/repo");
+    std::fs::rename(&jj, stopped.tmp.path().join("moved-repo")).unwrap();
+    std::os::unix::fs::symlink(stopped.tmp.path().join("gone"), &jj).unwrap();
+    let before = tree(&[&root, &state_dir]);
+    let mut opts = options(&stopped.config, &state_dir);
+    let error = run_restore(&dest, opts.clone()).await.unwrap_err();
+    assert!(matches!(&error, RestoreError::LivePath { .. }), "{error:?}");
+    assert_unchanged(&before, &tree(&[&root, &state_dir]));
+
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert!(!jj.is_symlink() && jj.is_dir());
+    assert!(report.replaced.iter().any(|path| path.is_symlink()));
+    assert!(has_commit(&root, &commit).await);
+}
+
+/// Where the backup has a file or a link and the live `.git` a real directory
+/// that must be replaced, or the other way round, the restore is refused before
+/// anything changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_and_a_directory_in_one_place_are_refused_before_anything_changes() {
+    let (daemon, root) = colocated().await;
+    let (outside, _) = link_what_is_not_data(&daemon, &root);
+    let (repo, commit) = register_with_work(&daemon, &root).await;
+    std::fs::remove_file(root.join(".git/tool")).unwrap();
+    std::fs::create_dir(root.join(".git/tool")).unwrap();
+    std::fs::write(root.join(".git/tool/state"), "live\n").unwrap();
+    git(&root, &["update-ref", "refs/heads/foo", &commit]);
+    let holds_directory = daemon.tmp.path().join("holds-a-directory");
+    backup(&daemon, &holds_directory, &repo).await;
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+
+    let refused = async |named: &str| {
+        let before = tree(&[&root, &outside, &state_dir]);
+        let error = run_restore(&holds_directory, opts.clone())
+            .await
+            .unwrap_err();
+        let RestoreError::LivePath { source, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(source.to_string().contains(named), "{source}");
+        assert_unchanged(&before, &tree(&[&root, &outside, &state_dir]));
+    };
+    std::fs::remove_dir_all(root.join(".git/tool")).unwrap();
+    std::os::unix::fs::symlink(outside.join("module-objects"), root.join(".git/tool")).unwrap();
+    refused(".git/tool").await;
+
+    // A branch in the backup, a directory of branches live.
+    std::fs::remove_file(root.join(".git/tool")).unwrap();
+    git(&root, &["update-ref", "-d", "refs/heads/foo"]);
+    git(&root, &["update-ref", "refs/heads/foo/bar", &commit]);
+    refused(".git/refs/heads/foo").await;
 }
 
 /// A live `.git` that is a link is restored into, and stays a link. One the
@@ -1345,9 +1640,15 @@ async fn restoring_over_a_linked_git_writes_into_it_or_refuses() {
     let mut opts = options(&stopped.config, &state_dir);
     opts.force = true;
 
+    // Left where the database is staged, a link is not written through.
+    let victim = stopped.tmp.path().join("victim");
+    std::fs::write(&victim, "keep me\n").unwrap();
+    std::os::unix::fs::symlink(&victim, state_dir.join("reef.sqlite3.restore")).unwrap();
+
     let head = std::fs::read(moved.join("HEAD")).unwrap();
     std::fs::write(moved.join("HEAD"), "ref: refs/heads/elsewhere\n").unwrap();
     run_restore(&dest, opts.clone()).await.unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me\n");
     assert_eq!(std::fs::read(moved.join("HEAD")).unwrap(), head);
     assert_eq!(std::fs::read_link(root.join(".git")).unwrap(), moved);
     git(&root, &["fsck", "--full", "--strict"]);
@@ -1376,7 +1677,7 @@ async fn restoring_over_a_linked_git_writes_into_it_or_refuses() {
     std::os::unix::fs::symlink(&shared, moved.join("info")).unwrap();
     let before = tree(&[&root, &moved, &shared, &state_dir]);
     let error = run_restore(&dest, opts.clone()).await.unwrap_err();
-    assert!(matches!(&error, RestoreError::LiveGit { .. }), "{error:?}");
+    assert!(matches!(&error, RestoreError::LivePath { .. }), "{error:?}");
     assert_unchanged(&before, &tree(&[&root, &moved, &shared, &state_dir]));
 
     // A link to nothing, and to a file.
@@ -1387,7 +1688,7 @@ async fn restoring_over_a_linked_git_writes_into_it_or_refuses() {
         std::os::unix::fs::symlink(&target, root.join(".git")).unwrap();
         let before = tree(&[&root, &moved, &state_dir]);
         let error = run_restore(&dest, opts.clone()).await.unwrap_err();
-        assert!(matches!(&error, RestoreError::LiveGit { .. }), "{error:?}");
+        assert!(matches!(&error, RestoreError::LivePath { .. }), "{error:?}");
         assert_unchanged(&before, &tree(&[&root, &moved, &state_dir]));
     }
 }

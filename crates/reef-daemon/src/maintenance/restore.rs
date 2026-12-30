@@ -9,9 +9,12 @@
 //! 2. Check everything before writing anything: an existing database is
 //!    replaced only with `--force`, and so is a repository whose live op
 //!    heads are not all in the backup's `heads.json` (the live repository is
-//!    newer than the backup; restoring it goes back in time). A link in the
-//!    backup that leads out of it, and a live `.git` that a link keeps the
-//!    copy from writing into, are refused (#761).
+//!    newer than the backup; restoring it goes back in time). A live `.git`
+//!    the copy cannot write all of into is refused, and so is a link out of
+//!    the backup where the repository's data belongs (`holds_data`). Any
+//!    other link is not copied over a live file or directory, and one that
+//!    leads out of the backup is restored as a link; the report names both.
+//!    git's symbolic refs stored as links are restored as they are (#761).
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
@@ -54,7 +57,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
     Existing, HEADS_FILE, MANIFEST_VERSION, Manifest, ManifestError, RepoManifest, SQLITE_FILE,
-    check_copy, copy_tree, copy_tree_with, read_op_heads, repo_dir,
+    copy_tree, read_op_heads, repo_dir, walk_copy,
 };
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
 use crate::daemon::PrivateDirError;
@@ -138,6 +141,10 @@ pub struct RestoreReport {
     /// name: the old database and each repository's old `.jj/repo`. Nothing
     /// removes them; they are the way back from a `--force`.
     pub replaced: Vec<PathBuf>,
+    /// Where the backup has a link: the live files and directories kept in
+    /// its place, and the links restored although the backup does not hold
+    /// what they lead to.
+    pub warnings: Vec<String>,
 }
 
 /// Failure of a restore.
@@ -179,17 +186,17 @@ pub enum RestoreError {
     #[error("--root needs --repo: the backup has {0} repositories")]
     RootNeedsRepo(usize),
     /// The backup holds a link out of itself where it should hold data.
-    #[error("{} is a link to {}: the backup does not hold what is there", link.display(), to.display())]
+    #[error("{}", not_held(link, to))]
     BackupLink {
         /// The link, in the backup.
         link: PathBuf,
         /// What it says it leads to.
         to: PathBuf,
     },
-    /// A repository's live `.git` cannot be written into.
+    /// A repository's live `.git` or `.jj/repo` cannot be written into.
     #[error("cannot restore into {}", path.display())]
-    LiveGit {
-        /// The `.git`.
+    LivePath {
+        /// The `.git` or `.jj/repo`.
         path: PathBuf,
         /// What is in the way.
         #[source]
@@ -264,7 +271,7 @@ impl Classify for RestoreError {
             Self::NoSuchRepo(_) => ErrorKind::NotFound,
             Self::NotOwned { .. } => ErrorKind::PermissionDenied,
             Self::DbExists(_) => ErrorKind::AlreadyExists,
-            Self::SchemaTooNew { .. } | Self::NewerLive { .. } | Self::LiveGit { .. } => {
+            Self::SchemaTooNew { .. } | Self::NewerLive { .. } | Self::LivePath { .. } => {
                 ErrorKind::Conflict
             }
             Self::Lock(error) => error.kind(),
@@ -297,10 +304,10 @@ impl Advise for RestoreError {
                 "The backup did not finish; take a new one with `reef backup`.",
             )),
             Self::BackupLink { .. } => Some(Advice::hint(
-                "Nothing was changed. Replace the link in the backup with a copy of what it should hold, or replace the one in the repository and take a new backup. reef 0.5.1 and earlier wrote such links and could delete files behind them: recover those from a clone, a remote, or a system backup.",
+                "Nothing was changed. --repo restores the backup's other repositories, one at a time. For this one, replace the link in the backup with a copy of what it should hold, or replace the one in the repository and take a new backup. reef 0.5.1 and earlier wrote such links and could delete files behind them: recover those from a clone, a remote, or a system backup.",
             )),
-            Self::LiveGit { .. } => Some(Advice::hint(
-                "Nothing was changed. Put a real directory where the link is, or restore into a new directory with --root (and --repo).",
+            Self::LivePath { .. } => Some(Advice::hint(
+                "Nothing was changed. Move the path the error names out of the way, or restore that repository into a new directory with --root and --repo. --repo also restores the backup's other repositories.",
             )),
             Self::SchemaTooNew { .. } | Self::UnsupportedVersion { .. } => Some(Advice::hint(
                 "A newer reef took this backup; restore it with that version.",
@@ -325,6 +332,9 @@ struct Target<'a> {
     root: PathBuf,
     /// Where its artifacts go: `<into>/repos/<id>/artifacts` (R3.02).
     artifacts: PathBuf,
+    /// The links in its backup directory, by their paths in it, not copied
+    /// because something live is in their place.
+    kept: Vec<PathBuf>,
 }
 
 /// A repository's staged copies.
@@ -366,9 +376,10 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     let _lock = InstanceLock::acquire(&paths.lock)?;
 
     // 2.
-    let targets = targets(src, &manifest, opts)?;
-    for target in &targets {
-        check_links(src, target)?;
+    let mut targets = targets(src, &manifest, opts)?;
+    let mut warnings = Vec::new();
+    for target in &mut targets {
+        warnings.extend(check_links(src, target)?);
     }
     if paths.db.exists() && !opts.force {
         return Err(RestoreError::DbExists(paths.db.clone()));
@@ -433,6 +444,7 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         workspaces_kept: u64::try_from(workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(leases_extended).unwrap_or(u64::MAX),
         default_workspace_recreated,
+        warnings,
     })
 }
 
@@ -559,7 +571,14 @@ fn targets<'a>(
             Some(root) => (root.clone(), root.join(".jj/repo")),
             None => (entry.root.clone(), entry.jj_repo_path.clone()),
         };
-        if jj.exists() && !opts.force {
+        if fs::symlink_metadata(&jj).is_ok() && !opts.force {
+            if !jj.exists() {
+                let source = io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "it is a link to nothing, which --force sets aside",
+                );
+                return Err(RestoreError::LivePath { path: jj, source });
+            }
             let backed_up = backup_heads(&repo_dir(src, id))?;
             let live = read_op_heads(&jj).map_err(io_at(&jj))?;
             if live.iter().any(|head| !backed_up.contains(head)) {
@@ -576,17 +595,24 @@ fn targets<'a>(
                 .join("repos")
                 .join(id.to_string())
                 .join(crate::artifacts::ARTIFACTS_DIR),
+            kept: Vec::new(),
         });
     }
     Ok(targets)
 }
 
-/// Step 2's links (#761): every link in the repository's backup stays in it,
-/// and the copy can write all of its `.git` into the live one.
-fn check_links(src: &Path, target: &Target<'_>) -> Result<(), RestoreError> {
+/// Step 2's links (#761): refuses a link out of the backup where the
+/// repository's data belongs, and a live `.git` the copy cannot write all of
+/// into. Fills `target.kept`, and returns a warning for each of those and
+/// for each other link that leads out of the backup or to nothing.
+fn check_links(src: &Path, target: &mut Target<'_>) -> Result<Vec<String>, RestoreError> {
     let held = repo_dir(src, target.id);
     let real = fs::canonicalize(&held).map_err(io_at(&held))?;
-    for entry in walkdir::WalkDir::new(&held).min_depth(1) {
+    let mut warnings = Vec::new();
+    for entry in walkdir::WalkDir::new(&held)
+        .min_depth(1)
+        .sort_by_file_name()
+    {
         let entry = entry.map_err(|error| RestoreError::Io {
             path: held.clone(),
             source: error.into(),
@@ -595,17 +621,84 @@ fn check_links(src: &Path, target: &Target<'_>) -> Result<(), RestoreError> {
             continue;
         }
         let link = entry.into_path();
-        if !fs::canonicalize(&link).is_ok_and(|to| to.starts_with(&real)) {
-            let to = fs::read_link(&link).map_err(io_at(&link))?;
-            return Err(RestoreError::BackupLink { link, to });
+        let to = fs::read_link(&link).map_err(io_at(&link))?;
+        let relative = link.strip_prefix(&held).unwrap_or(&link);
+        let git = in_git(relative);
+        if git.is_some_and(|(_, path)| is_symbolic_ref(path, &to)) {
+            continue;
+        }
+        let leads_out = !fs::canonicalize(&link).is_ok_and(|to| to.starts_with(&real));
+        let Some((git_dir, path)) = git.filter(|(_, path)| !holds_data(path)) else {
+            if leads_out {
+                return Err(RestoreError::BackupLink { link, to });
+            }
+            continue;
+        };
+        let live = if git_dir == "git" {
+            target.root.join(".git").join(path)
+        } else {
+            target.jj.join("store/git").join(path)
+        };
+        if fs::symlink_metadata(&live).is_ok_and(|live| !live.is_symlink()) {
+            warnings.push(format!(
+                "{} is kept as it is, not replaced by the backup's link to {}",
+                live.display(),
+                to.display()
+            ));
+            target.kept.push(relative.to_owned());
+        } else if leads_out {
+            warnings.push(not_held(&link, &to));
         }
     }
     if target.entry.colocated {
         let git = target.root.join(".git");
-        restore_git(&held.join("git"), &git, check_copy)
-            .map_err(|source| RestoreError::LiveGit { path: git, source })?;
+        restore_git(&held, &git, &target.kept, false)
+            .map_err(|source| RestoreError::LivePath { path: git, source })?;
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// The git directory `path`, in a repository's backup directory, is in or
+/// is, and the path below it: a colocated repository's `.git`, or the
+/// `store/git` of one that is not.
+fn in_git(path: &Path) -> Option<(&'static str, &Path)> {
+    ["git", "repo/store/git"]
+        .into_iter()
+        .find_map(|dir| Some((dir, path.strip_prefix(dir).ok()?)))
+}
+
+/// Whether `path`, below a git directory, is where git keeps the
+/// repository's data: the directory itself, its object and ref stores, and
+/// what says where history ends. A submodule's, under `modules`, is not: no
+/// reef release wrote a link there itself, so one is the repository's own
+/// layout.
+fn holds_data(path: &Path) -> bool {
+    const DATA: &[&str] = &[
+        "objects",
+        "refs",
+        "reftable",
+        "packed-refs",
+        "HEAD",
+        "shallow",
+    ];
+    path.iter()
+        .next()
+        .is_none_or(|top| DATA.iter().any(|data| top == *data))
+}
+
+/// Whether the link at `path`, below a git directory, is a symbolic ref, as
+/// `core.preferSymlinkRefs` writes one: its text is a ref's name, which leads
+/// nowhere as a path once the ref is packed, or from below `refs`.
+fn is_symbolic_ref(path: &Path, to: &Path) -> bool {
+    to.starts_with("refs") && (path.ends_with("HEAD") || path.iter().any(|name| name == "refs"))
+}
+
+fn not_held(link: &Path, to: &Path) -> String {
+    format!(
+        "{} is a link to {}: the backup does not hold what is there",
+        link.display(),
+        to.display()
+    )
 }
 
 /// `heads.json` in a repository's backup directory.
@@ -643,6 +736,12 @@ fn backup_schema(db: &Path) -> Result<u32, RestoreError> {
 /// path.
 fn restore_db(from: &Path, to: &Path, stamp: u128) -> Result<Option<PathBuf>, RestoreError> {
     let tmp = to.with_extension("sqlite3.restore");
+    // Not written through, should a link be left there (#761).
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(RestoreError::Io { path: tmp, source }),
+    }
     fs::copy(from, &tmp).map_err(io_at(&tmp))?;
     let aside = sibling(to, &format!("replaced-{stamp}"));
     let kept = if to.exists() {
@@ -685,6 +784,19 @@ fn stage_repo(src: &Path, target: &Target<'_>, stamp: u128) -> Result<Staged, Re
     fs::create_dir_all(parent).map_err(io_at(parent))?;
     let staged = parent.join(format!("repo.restore-{stamp}"));
     copy_tree(&repo_dir(src, target.id).join("repo"), &staged, &[]).map_err(io_at(&staged))?;
+    // The staged `.jj/repo` replaces the live one whole, so what is kept of a
+    // `store/git` goes into it.
+    for path in &target.kept {
+        let Ok(path) = path.strip_prefix("repo") else {
+            continue;
+        };
+        let into = staged.join(path);
+        let live = target.jj.join(path);
+        if let Err(source) = fs::remove_file(&into).and_then(|()| copy_tree(&live, &into, &[])) {
+            let _ = crate::backend::fs_util::remove_all(&staged);
+            return Err(RestoreError::Io { path: live, source });
+        }
+    }
     // The copied store/type says which backend the repository uses; a
     // Reef-backend repository holds every object local only (on_store 0)
     // after a restore, so nothing is evicted and no local work is lost
@@ -736,7 +848,8 @@ fn swap_repo(
 ) -> Result<Vec<PathBuf>, RestoreError> {
     let mut kept = Vec::new();
     let mut swap = |from: &Path, to: &Path| -> Result<(), RestoreError> {
-        if to.exists() {
+        // A link to nothing is in the way too.
+        if fs::symlink_metadata(to).is_ok() {
             let aside = sibling(to, &format!("replaced-{stamp}"));
             fs::rename(to, &aside).map_err(io_at(to))?;
             kept.push(aside);
@@ -749,29 +862,33 @@ fn swap_repo(
     }
     if target.entry.colocated {
         let git = target.root.join(".git");
-        restore_git(&repo_dir(src, target.id).join("git"), &git, copy_tree_with)
-            .map_err(io_at(&git))?;
+        restore_git(&repo_dir(src, target.id), &git, &target.kept, true).map_err(io_at(&git))?;
     }
     tracing::debug!(repo = %target.id, path = %target.jj.display(), "repository restored");
     Ok(kept)
 }
 
-/// [`copy_tree_with`], or [`check_copy`].
-type CopyFn = fn(&Path, &Path, &[&str], Existing) -> io::Result<(u64, u64)>;
-
-/// A colocated repository's `.git` from the copy `from`: created whole if
-/// missing (without git's index, which jj's next colocated command writes);
-/// otherwise the copy's objects added (existing ones kept, none removed)
-/// and everything else of the copy (loose refs, `packed-refs`, `HEAD`,
-/// `config`) written over. Loose refs the copy lacks are left alone; a ref
-/// only in the live `packed-refs` is replaced with the copy's file. With
-/// [`check_copy`] as `copy`, nothing is written.
-fn restore_git(from: &Path, to: &Path, copy: CopyFn) -> io::Result<()> {
+/// A colocated repository's `.git` from `held`, its backup directory:
+/// created whole if missing (without git's index, which jj's next colocated
+/// command writes); otherwise the copy's objects added (existing ones kept,
+/// none removed) and everything else of the copy (loose refs, `packed-refs`,
+/// `HEAD`, `config`) written over, except the links in `kept`. Loose refs the
+/// copy lacks are left alone; a ref only in the live `packed-refs` is replaced
+/// with the copy's file. Without `write`, nothing is changed.
+fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Result<()> {
+    let from = held.join("git");
     if !from.is_dir() {
         return Ok(());
     }
+    let kept: Vec<&Path> = kept
+        .iter()
+        .filter_map(|path| path.strip_prefix("git").ok())
+        .collect();
+    let copy = |from: &Path, to: &Path, skip: &[&str], existing| {
+        walk_copy(from, to, skip, &kept, existing, write)
+    };
     if !to.exists() {
-        copy(from, to, &[], Existing::Replace)?;
+        copy(&from, to, &[], Existing::Replace)?;
         return Ok(());
     }
     copy(
@@ -780,7 +897,7 @@ fn restore_git(from: &Path, to: &Path, copy: CopyFn) -> io::Result<()> {
         &[],
         Existing::Keep,
     )?;
-    copy(from, to, &["objects"], Existing::Replace)?;
+    copy(&from, to, &["objects"], Existing::Replace)?;
     Ok(())
 }
 
