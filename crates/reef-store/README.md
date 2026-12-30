@@ -52,17 +52,23 @@ The role needs no superuser or replication privilege. It needs:
 A replica holds session state: a lock it keeps between transactions. A
 connection pooler in transaction mode is unsupported.
 
-A failover needs synchronous replication, so that the new primary holds every
-commit the old one acknowledged. Stop an old primary that still runs. A
-`database.url` that names both servers, or a name that resolves to both, can
-hold one replica on the old primary while another beats on the new one. The
-replica left behind is refused its writes, and each write it gives up there
-stays a server process until the old primary is stopped.
+**Before every promotion, stop the old primary, or cut it off from every
+client and standby.** A failover needs synchronous replication too, so that the
+new primary holds every commit the old one acknowledged.
 
-**Asynchronous replication with the old primary left up is not safe.** Both can
-act as the owner for some seconds, and the ledger can then hold a position the
-new primary never had. Stop the old primary first, before you promote the
-standby.
+There is one exception: a single synchronous standby that is itself promoted.
+The old primary then has nothing to acknowledge its commits, and may be stopped
+after the promotion. With a second standby still attached to it, with
+`synchronous_standby_names` emptied, or with asynchronous replication, it goes
+on acknowledging: replicas can stay on it, and every write they make there is
+lost when it is stopped. Under asynchronous replication two databases can also
+act as the owner, and the ledger can then hold a position the new primary never
+had.
+
+In the exceptional case, a `database.url` that names both servers, or a name
+that resolves to both, can hold one replica on the old primary while another
+beats on the new one. The replica left behind is refused its writes, and each
+write it gives up there stays a server process until the old primary is stopped.
 
 **Never cancel a store's waiting `COMMIT`.** With synchronous replication a
 commit waits until the standby has it. `pg_cancel_backend` ends that wait and
@@ -70,10 +76,11 @@ Postgres reports success, so the store would act on a write the standby may not
 hold. To free such a session, end it with `pg_terminate_backend`, which leaves
 the commit unanswered.
 
-Emptying `synchronous_standby_names` and reloading, the usual way out of a lost
-standby, reports success to every waiting commit at once. Replication is
-asynchronous from then on, so let the old standby catch up before you promote
-it.
+Emptying `synchronous_standby_names` and reloading is a way out of a lost
+standby, never a step after a promotion: an old primary whose list is emptied
+acknowledges everything again. It reports success to every waiting commit at
+once, and replication is asynchronous from then on, so let the old standby catch
+up before you promote it.
 
 ADR 0129's amendment, "What the fence assumes about the database", says what
 the store checks itself.
