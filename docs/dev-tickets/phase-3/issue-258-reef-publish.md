@@ -141,7 +141,9 @@ The push runs `[gc] git_executable` in the daemon's process, with the user's git
 | `GCM_INTERACTIVE` | `never` | Git Credential Manager never opens a window |
 | `SSH_ASKPASS_REQUIRE` | `never` | ssh never runs an askpass program |
 | `GIT_HTTP_LOW_SPEED_LIMIT`, `GIT_HTTP_LOW_SPEED_TIME` | `1000`, `60` | an HTTPS push slower than 1 KB/s for a minute fails |
-| `GIT_TRACE`, `GIT_TRACE_CURL`, `GIT_TRACE_PACKET`, `GIT_CURL_VERBOSE` | `0` | no credential reaches stderr, which Reef reads and logs |
+| `GIT_TRACE`, `GIT_TRACE_CURL`, `GIT_TRACE_PACKET`, `GIT_TRACE2`, `GIT_TRACE2_EVENT`, `GIT_TRACE2_PERF` | `0` | no trace in stderr, which Reef reports and stores; empty would let a `trace2` target in git's configuration apply |
+| `GIT_TRACE_REDACT` | `1` | an inherited `0` would show `Authorization` in any trace |
+| `GIT_CURL_VERBOSE` | never set; the daemon removes it from its own environment at start | git turns curl's trace on when it exists, whatever its value, and hides no custom header there |
 | `GIT_SSH_COMMAND` | the effective ssh command plus `-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4` | ssh never prompts and a dead connection ends; set only when `GIT_SSH` is unset and the effective command (`GIT_SSH_COMMAND` in the daemon's environment, else the repository's `core.sshCommand`, else `ssh`) has a program whose file name is `ssh`, so a `plink` or wrapper is left alone |
 
 **Failures**, classified from git's stderr (English, since jj sets `LC_MESSAGES=C`), case-insensitively, first match wins:

@@ -1434,6 +1434,9 @@ pub fn redact(stderr: &str) -> String {
 /// Manager or ssh, HTTPS low-speed limits, no tracing, and for OpenSSH
 /// batch mode and keep-alives. `env` reads the daemon's environment;
 /// `ssh_command` is the repository's `core.sshCommand`.
+///
+/// `GIT_CURL_VERBOSE` turns curl's trace on by existing, so no value here
+/// overrides an inherited one: the daemon removes it when it starts.
 pub fn push_environment(
     env: &dyn Fn(&str) -> Option<OsString>,
     ssh_command: Option<&str>,
@@ -1447,7 +1450,11 @@ pub fn push_environment(
         ("GIT_TRACE", "0"),
         ("GIT_TRACE_CURL", "0"),
         ("GIT_TRACE_PACKET", "0"),
-        ("GIT_CURL_VERBOSE", "0"),
+        // An empty value would let git's `trace2.*Target` settings apply.
+        ("GIT_TRACE2", "0"),
+        ("GIT_TRACE2_EVENT", "0"),
+        ("GIT_TRACE2_PERF", "0"),
+        ("GIT_TRACE_REDACT", "1"),
     ]
     .into_iter()
     .map(|(key, value)| (OsString::from(key), OsString::from(value)))
@@ -1874,6 +1881,7 @@ mod tests {
         let none = |_: &str| None;
         let vars = push_environment(&none, None);
         assert_eq!(vars[&OsString::from("GIT_TERMINAL_PROMPT")], "0");
+        assert_eq!(vars[&OsString::from("GIT_TRACE_REDACT")], "1");
         assert!(
             vars[&OsString::from("GIT_SSH_COMMAND")]
                 .to_string_lossy()

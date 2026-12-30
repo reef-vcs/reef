@@ -13,11 +13,14 @@
 )]
 #![allow(clippy::print_stderr, reason = "a skip note when git is missing")]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use common::{RefusingRemote, SECRET_HEADER_VALUE, database_holds};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
@@ -647,6 +650,36 @@ async fn refused_by_remote() {
     let refused = fx.wait_for(PushState::Refused).await;
     assert_eq!(refused.reason, "REMOTE_REJECTED");
     assert!(refused.next_attempt_at.is_none());
+}
+
+// A landing push keeps git's stderr in its row: git's message, and no
+// credential header from a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_push_stores_no_secret_header() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let remote = RefusingRemote::start();
+    remote.replace_origin(&fx.store);
+    let change = fx.change(&fx.base, "a.txt").await;
+    fx.land(&change.commit_id).await.unwrap();
+    let push = fx.wait_for(PushState::Retrying).await;
+    assert!(remote.received_secret(), "git sent no header to leak");
+    assert!(
+        !push.git_stderr.contains(SECRET_HEADER_VALUE),
+        "{}",
+        push.git_stderr
+    );
+    assert!(
+        push.git_stderr.starts_with("fatal: unable to access "),
+        "{}",
+        push.git_stderr
+    );
+    assert_eq!(push.git_stderr.lines().count(), 1, "{}", push.git_stderr);
+    let state_dir = &fx.daemon.config.paths.state_dir;
+    assert!(database_holds(state_dir, "fatal: unable to access "));
+    assert!(!database_holds(state_dir, SECRET_HEADER_VALUE));
 }
 
 // 12. A push whose record was lost (the remote already at the head, Reef's

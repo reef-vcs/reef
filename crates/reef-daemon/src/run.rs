@@ -46,8 +46,9 @@ pub struct DaemonArgs {
 /// and `<state>/logs/daemon.log`), starts the daemon on a new multi-threaded
 /// runtime, and runs until SIGINT or SIGTERM, then shuts down.
 ///
-/// Call it before the process starts any thread: it may set
-/// `WATCHMAN_SOCK` (R1.14), which is only sound while the process has one.
+/// Call it before the process starts any thread: it removes
+/// `GIT_CURL_VERBOSE` and may set `WATCHMAN_SOCK` (R1.14), which is only
+/// sound while the process has one.
 pub fn run_main(args: DaemonArgs) -> anyhow::Result<()> {
     let env_log = LogOptions::from_env().context("initialize logging")?;
     let mut config = Config::load(&PathOverrides {
@@ -63,6 +64,13 @@ pub fn run_main(args: DaemonArgs) -> anyhow::Result<()> {
     // the state directory with the default mode, or create it in a state
     // directory that is then refused (RX.01, S-01).
     let tightened = private_state_dir(&config.paths.state_dir).context("start the daemon")?;
+    // git turns curl's trace on when this exists, whatever its value, and
+    // jj can only add to a git process's environment (`push_environment`).
+    #[allow(unsafe_code, reason = "no other thread exists yet")]
+    // SAFETY: nothing above starts a thread; logging and the runtime below do.
+    unsafe {
+        std::env::remove_var("GIT_CURL_VERBOSE");
+    }
     // Before logging and the runtime start their threads.
     #[cfg(feature = "watchman")]
     #[allow(unsafe_code, reason = "no other thread exists yet")]

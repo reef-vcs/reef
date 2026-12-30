@@ -1,0 +1,6 @@
+section: Security
+
+- A failed git push or fetch over HTTP(S) could put a credential into Reef's errors and database. In 0.5.0 and 0.5.1 the daemon set `GIT_CURL_VERBOSE=0` for every push and fetch, which turns git's curl trace **on**: git tests only that the variable exists. git hides the `Authorization` header and cookies in that trace, but not other headers, and curl names the user it authenticates as.
+- You are affected if a remote's credential is in a custom header (`http.extraHeader` or `http.<url>.extraHeader`, such as `PRIVATE-TOKEN: …`), or is a token used as the user name. The trace was in `git_stderr` of the failed command and, for a landing push, in the daemon's database, which `reef landing pushes` shows to local users and to any remote token, `read` scope included.
+- If you are affected, upgrade and restart the daemon, then replace (rotate) the credential. A landing push's stored text is cleared by its next successful push (`reef landing push`). Delete any `reef backup` copies, saved command output, agent transcripts or CI logs that hold it.
+- The daemon no longer sets `GIT_CURL_VERBOSE`, removes an inherited one when it starts, and turns `trace2` off for its pushes and fetches, so a `trace2` target in your git configuration no longer records them.
