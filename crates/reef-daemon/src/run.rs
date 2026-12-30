@@ -2,6 +2,7 @@
 //! daemon run` execs the binary to do it, R2.05), and its subcommands are
 //! [`crate::offline`]'s. Callable in-process for tests (ADR 0012).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -42,12 +43,33 @@ pub struct DaemonArgs {
     pub command: Option<Offline>,
 }
 
+/// Removes every `GIT_TRACE*` variable, and `GIT_CURL_VERBOSE`, which turns
+/// curl's trace on by existing, whatever its value.
+///
+/// # Safety
+///
+/// As [`std::env::remove_var`]: no other thread may exist.
+#[allow(unsafe_code, reason = "removing environment variables")]
+unsafe fn remove_git_trace_variables() {
+    let traces: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.as_encoded_bytes().starts_with(b"GIT_TRACE") || name == "GIT_CURL_VERBOSE"
+        })
+        .collect();
+    for name in traces {
+        // SAFETY: the caller's.
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
 /// Resolves the configuration ([`Config::load`]), installs logging (stderr
 /// and `<state>/logs/daemon.log`), starts the daemon on a new multi-threaded
 /// runtime, and runs until SIGINT or SIGTERM, then shuts down.
 ///
-/// Call it before the process starts any thread: it may set
-/// `WATCHMAN_SOCK` (R1.14), which is only sound while the process has one.
+/// Call it before the process starts any thread: it removes git's trace
+/// variables and may set `WATCHMAN_SOCK` (R1.14), which is only sound while
+/// the process has one.
 pub fn run_main(args: DaemonArgs) -> anyhow::Result<()> {
     let env_log = LogOptions::from_env().context("initialize logging")?;
     let mut config = Config::load(&PathOverrides {
@@ -63,6 +85,14 @@ pub fn run_main(args: DaemonArgs) -> anyhow::Result<()> {
     // the state directory with the default mode, or create it in a state
     // directory that is then refused (RX.01, S-01).
     let tightened = private_state_dir(&config.paths.state_dir).context("start the daemon")?;
+    // git traces to the stderr Reef reports and stores, and jj can only add
+    // to a git process's environment (`push_environment`), so an inherited
+    // trace variable has to leave the daemon's own.
+    #[allow(unsafe_code, reason = "no other thread exists yet")]
+    // SAFETY: nothing above starts a thread; logging and the runtime below do.
+    unsafe {
+        remove_git_trace_variables();
+    }
     // Before logging and the runtime start their threads.
     #[cfg(feature = "watchman")]
     #[allow(unsafe_code, reason = "no other thread exists yet")]
