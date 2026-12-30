@@ -31,8 +31,19 @@ jj-lib pushes through `push_refs`, which spawns the configured git, leases each 
 - `GitService` is API revision 29: `PublishChange`, `DescribeChangeRequest.signoff` and `reset_author`, `OPERATION_KIND_PUBLISH`. `reef publish`, `reef describe --signoff --reset-author`, and MCP's `publish_change` (raising `tools/list`'s bound to 22,400 bytes).
 - [docs/publishing.md](../publishing.md) documents the command, every refusal, the lease, credentials and the host table; the threat model gains S-166 to S-176.
 - Each publish loads the repository again over new stores: a few milliseconds to tens on a large repository, which the push dominates.
-- A hung git cannot be killed (jj-lib owns its process); it holds one blocking thread and its branch's lock until it exits.
+- A hung git cannot be killed (jj-lib owns its process); it holds one blocking thread and its branch's lock until it exits. No longer so: see the amendment of 2026-12-30.
 - Follow-ups: a policy or checks gate, stacked pull requests, remote-listener tokens that may publish, forwarding the client's SSH agent.
+
+## Amendment, 2026-12-30 (R4.14): git under a guard, and what happened to a push
+
+This replaces the request timeout and the lock of decision 2, the last sentence of decision 9, and the consequence "A hung git cannot be killed".
+
+- **The daemon runs a fetch's and a push's git under a guard**, a mode of the `reef` binary that jj uses as its git executable. It puts git in a session of its own and ends the whole group at `[publish]` or `[fetch] timeout`, past `[git] memory_limit` (4 GiB by default, a judgment), when the daemon stops and when it dies. It reports why it ended git in a file, so the reason is never read from git's words. A branch is free when git ends. When the guard itself is killed, the daemon ends what it left before it reads the branch again; guard and daemon killed at the same moment leave git to end by itself.
+- **Nothing prompts, on any path.** git has no terminal, so a credential helper or ssh command that opens `/dev/tty` fails at once, a daemon run in the foreground included, where it used to get through. A helper that stores the credential, or an SSH agent, works as before. One rule, with no path where a child escapes the guard.
+- **A push ends done, not done or unknown.** The daemon reads the branch from the remote before the push. A push with a report for the branch is settled by it; any other end reads the branch again: the pushed commit is done, the value read before is not done, anything else or no answer is unknown (`PUSH_OUTCOME_UNKNOWN`). The read never replaces the lease. Nothing is pushed again by itself. A fetch is tried once more after a dropped connection.
+- **A push is written down before git runs** (`push_attempts`) until one of its branch is recorded. A later push or fetch that finds the commit on the remote records it, so a lost answer followed by an amend does not leave the change divergent.
+- A server that answers the second read from a stale replica can make "not done" wrong. The lease then refuses the next push, a forced or new branch included, so nothing is lost.
+- R4.14's own git engine, for a machine without git, is a later change of the same ticket; this one keeps git.
 
 ## Alternatives considered
 

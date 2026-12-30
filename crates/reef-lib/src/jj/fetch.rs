@@ -41,6 +41,7 @@ use jj_lib::transaction::TransactionCommitError;
 
 use super::factories::BackendKind;
 use super::oplog::OpMeta;
+use super::outcome::GitRunner;
 use super::push::{self, GitFailure, PushError};
 use super::repo::{CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset;
@@ -287,21 +288,19 @@ fn without_auto_maintenance(
 }
 
 /// Fetches `plan` on a transaction started from `repo` and dropped: git's
-/// objects and jj's fetched refs change, the view does not. Runs the git
-/// the repository's settings name with #258's environment over the
-/// process environment `env` reads. Blocks on git; call it off the
-/// repository thread.
+/// objects and jj's fetched refs change, the view does not. Runs git through
+/// `runner` with #258's environment over the process environment `env`
+/// reads. Blocks on git; call it off the repository thread.
 pub fn fetch(
     repo: &Arc<ReadonlyRepo>,
     plan: &FetchPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
+    runner: &GitRunner,
 ) -> Result<FetchedRefs, FetchError> {
     if backend_kind_of(repo.store()) == BackendKind::Reef {
         return Err(FetchError::Plan(PushError::NoGitBackend));
     }
-    let mut options =
-        jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
-    options.environment = push::push_environment(env, push::core_ssh_command(repo).as_deref());
+    let mut options = runner.options(repo, env)?;
     without_auto_maintenance(env, &mut options.environment);
     let executable = options.executable_path.display().to_string();
     let import_options = GitImportOptions {

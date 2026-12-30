@@ -6,10 +6,13 @@
 //! (repository, remote), never the repository thread or the create lock
 //! (S-182). The fetch and its record run in a task that owns that lock, so
 //! a request that times out or is cancelled never leaves a fetch
-//! unrecorded or its remote locked while git runs.
+//! unrecorded. Git runs under a guard (`crate::git`) that ends it at
+//! `[fetch] timeout` (R4.14); a dropped connection is tried once more. A
+//! fetch that finds an unrecorded push's commit records the push first, so
+//! the commit is not imported as someone else's.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,12 +20,16 @@ use futures::FutureExt as _;
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::fetch::{self, FetchError, FetchPlan, FetchedRefs, RecordedFetch};
+use reef_lib::jj::outcome::RemoteBranch;
 use reef_lib::jj::push::{self, GitFailure, PushError};
 use reef_lib::jj::{OpKind, OpMeta};
 use tokio::sync::OwnedMutexGuard;
+use tokio::time::Instant;
 
+use crate::config::ByteSize;
 use crate::daemon::AppState;
 use crate::error::{Advice, Advise};
+use crate::git::Stopped;
 use crate::model::{RepoId, WorkspaceRecord};
 use crate::repo::{RepoHandle, RepoThreadError};
 use crate::workspace::ManagerError;
@@ -38,7 +45,7 @@ pub enum FetchFailure {
     #[error("fetching is disabled by the daemon's [fetch] enabled")]
     Disabled {
         /// The daemon's config file.
-        config: std::path::PathBuf,
+        config: PathBuf,
     },
     /// The caller came through the remote listener.
     #[error("fetching is refused through the remote listener")]
@@ -49,6 +56,12 @@ pub enum FetchFailure {
     /// Another fetch from the remote is still running.
     #[error("another fetch from {0} is still running")]
     InProgress(String),
+    /// Git held more memory than `[git] memory_limit` and was ended.
+    #[error("git held more than {} and was ended", ByteSize(*.0))]
+    MemoryLimit(u64),
+    /// The guard git runs under did not run.
+    #[error("cannot run git under its guard, {}", .0.display())]
+    GuardUnavailable(PathBuf),
     /// The repository thread failed.
     #[error(transparent)]
     Thread(#[from] RepoThreadError),
@@ -73,7 +86,10 @@ impl Classify for FetchFailure {
             FetchFailure::Disabled { .. } | FetchFailure::RemoteDenied => {
                 ErrorKind::PermissionDenied
             }
-            FetchFailure::Timeout(_) | FetchFailure::InProgress(_) => ErrorKind::Unavailable,
+            FetchFailure::Timeout(_)
+            | FetchFailure::InProgress(_)
+            | FetchFailure::MemoryLimit(_)
+            | FetchFailure::GuardUnavailable(_) => ErrorKind::Unavailable,
             FetchFailure::Thread(error) => error.kind(),
             FetchFailure::Manager(error) => error.kind(),
             FetchFailure::Panicked => ErrorKind::Internal,
@@ -93,6 +109,14 @@ impl FetchFailure {
             FetchFailure::InProgress(remote) => (
                 reason::FETCH_IN_PROGRESS,
                 vec![("git_remote", remote.clone())],
+            ),
+            FetchFailure::MemoryLimit(limit) => (
+                reason::GIT_MEMORY_LIMIT,
+                vec![("memory_limit", ByteSize(*limit).to_string())],
+            ),
+            FetchFailure::GuardUnavailable(program) => (
+                reason::GIT_GUARD_UNAVAILABLE,
+                vec![("program", program.display().to_string())],
             ),
             FetchFailure::Fetch(error) => return fetch_reason(error),
             _ => return None,
@@ -130,7 +154,7 @@ fn fetch_reason(error: &FetchError) -> Option<(&'static str, Vec<(&'static str, 
             match failure {
                 GitFailure::Auth => reason::GIT_AUTH_FAILED,
                 GitFailure::Unreachable => reason::GIT_UNREACHABLE,
-                GitFailure::Other => reason::GIT_FETCH_FAILED,
+                GitFailure::Dropped | GitFailure::Other => reason::GIT_FETCH_FAILED,
             },
             vec![("git_stderr", stderr.clone())],
         ),
@@ -154,9 +178,15 @@ impl Advise for FetchFailure {
                 "Fetch from the daemon's machine: a remote token never reaches the user's git credentials.",
             )),
             FetchFailure::Timeout(after) => Some(Advice::hint(format!(
-                "Git is still fetching after {}; it is recorded if it succeeds. Fetch again later, or raise [fetch] timeout.",
+                "Git did not finish within {}. Fetch again, or raise [fetch] timeout.",
                 crate::config::format_duration(*after)
             ))),
+            FetchFailure::MemoryLimit(_) => Some(Advice::hint(
+                "Git, and what it started and wrote, passed [git] memory_limit. A large or damaged repository, or a remote that never stops sending, does this; raise the limit in the daemon's config file if this fetch needs more.",
+            )),
+            FetchFailure::GuardUnavailable(_) => Some(Advice::hint(
+                "Git runs under `reef`, which the daemon did not find or cannot run; after an upgrade or a moved install, restart the daemon (`reef daemon stop`).",
+            )),
             FetchFailure::InProgress(_) => Some(Advice::hint(
                 "An earlier fetch from this remote is still running; fetch again when it ends.",
             )),
@@ -214,31 +244,21 @@ fn fetch_advice(error: &FetchError) -> Option<Advice> {
     }
 }
 
-struct RemoteLock {
-    mutex: Arc<tokio::sync::Mutex<()>>,
-    stuck: AtomicBool,
-}
-
 type LockKey = (RepoId, String);
 
 /// The fetch locks of the process: per (repository, remote).
-fn locks() -> &'static Mutex<HashMap<LockKey, Arc<RemoteLock>>> {
-    static LOCKS: std::sync::OnceLock<Mutex<HashMap<LockKey, Arc<RemoteLock>>>> =
+fn locks() -> &'static Mutex<HashMap<LockKey, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<LockKey, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::OnceLock::new();
     LOCKS.get_or_init(Mutex::default)
 }
 
-fn lock_for(key: LockKey) -> Arc<RemoteLock> {
+fn lock_for(key: LockKey) -> Arc<tokio::sync::Mutex<()>> {
     let mut locks = locks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| Arc::strong_count(lock) > 1 || Arc::strong_count(&lock.mutex) > 1);
-    Arc::clone(locks.entry(key).or_insert_with(|| {
-        Arc::new(RemoteLock {
-            mutex: Arc::default(),
-            stuck: AtomicBool::new(false),
-        })
-    }))
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Arc::clone(locks.entry(key).or_default())
 }
 
 /// What [`fetch()`] needs.
@@ -275,93 +295,87 @@ pub async fn fetch(
             config: state.config.paths.config_file.clone(),
         });
     }
-    let timeout = input
-        .timeout
-        .map_or(state.config.file.fetch.timeout, |wait| {
-            wait.min(state.config.file.fetch.timeout)
-        });
-    let deadline = tokio::time::Instant::now() + timeout;
+    let longest = state.config.file.fetch.timeout;
+    let timeout = input.timeout.map_or(longest, |wait| wait.min(longest));
+    let started = Instant::now();
+    let wait = started + timeout;
     let (plan, readonly) = plan_job(state, &input).await?;
     let lock = lock_for((input.repo, plan.remote.clone()));
-    let guard = acquire(&lock, &plan.remote, deadline).await?;
-    fetch_and_record(
-        state,
-        &input,
-        plan,
-        readonly,
-        (lock, guard),
-        (deadline, timeout),
-    )
-    .await
-}
-
-async fn acquire(
-    lock: &Arc<RemoteLock>,
-    remote: &str,
-    deadline: tokio::time::Instant,
-) -> Result<OwnedMutexGuard<()>, FetchFailure> {
-    loop {
-        if lock.stuck.load(Ordering::Acquire) {
-            return Err(FetchFailure::InProgress(remote.to_owned()));
-        }
-        if let Ok(guard) = Arc::clone(&lock.mutex).try_lock_owned() {
-            return Ok(guard);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(FetchFailure::InProgress(remote.to_owned()));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let Ok(guard) = tokio::time::timeout_at(wait, lock.lock_owned()).await else {
+        return Err(FetchFailure::InProgress(plan.remote));
+    };
+    // A batch's shorter wait ends the request, not git, which has the whole
+    // of [fetch] timeout.
+    let work = fetch_and_record(state, &input, plan, readonly, guard, started + longest);
+    match tokio::time::timeout_at(wait, work).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(FetchFailure::Panicked),
+        Err(_) => Err(FetchFailure::Timeout(timeout)),
     }
 }
 
-async fn fetch_and_record(
+/// Fetches and records in a task that holds the remote's lock until it
+/// ends.
+fn fetch_and_record(
     state: &Arc<AppState>,
     input: &FetchInput,
     plan: FetchPlan,
     readonly: Arc<reef_lib::jj::ReadonlyRepo>,
-    held: (Arc<RemoteLock>, OwnedMutexGuard<()>),
-    (deadline, timeout): (tokio::time::Instant, Duration),
-) -> Result<RecordedFetch, FetchFailure> {
-    let (lock, guard) = held;
-    let mut work = {
-        let state = Arc::clone(state);
-        let input = input.clone();
-        let lock = Arc::clone(&lock);
-        let plan = plan.clone();
-        tokio::spawn(async move {
-            let _guard = guard;
-            let fetching = tokio::task::spawn_blocking(move || {
-                fetch::fetch(&readonly, &plan, &crate::publish::env)
+    guard: OwnedMutexGuard<()>,
+    deadline: Instant,
+) -> tokio::task::JoinHandle<Result<RecordedFetch, FetchFailure>> {
+    let state = Arc::clone(state);
+    let input = input.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let fetching = {
+            let state = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || fetch_guarded(&state, &readonly, &plan, deadline))
+        };
+        let fetched = fetching.await.map_err(|_| FetchFailure::Panicked)??;
+        record(&state, &input, &fetched).await
+    })
+}
+
+/// The fetch under its guard, once more after a dropped connection. Blocks
+/// on git.
+fn fetch_guarded(
+    state: &AppState,
+    readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
+    plan: &FetchPlan,
+    deadline: Instant,
+) -> Result<FetchedRefs, FetchFailure> {
+    let mut tried = false;
+    loop {
+        let step = state.git.step(&state.config, deadline);
+        let error = match fetch::fetch(readonly, plan, &crate::publish::env, &step.runner) {
+            Ok(fetched) => return Ok(fetched),
+            Err(error) => error,
+        };
+        if matches!(
+            error,
+            FetchError::Git { .. } | FetchError::GitNotFound(_) | FetchError::GitTooOld(_)
+        ) && let Some(stopped) = step.stopped()
+        {
+            return Err(match stopped {
+                Stopped::Deadline => FetchFailure::Timeout(state.config.file.fetch.timeout),
+                Stopped::Memory(limit) => FetchFailure::MemoryLimit(limit),
+                Stopped::NoGuard(program) => FetchFailure::GuardUnavailable(program),
+                Stopped::NoGit(git) => FetchError::GitNotFound(git).into(),
             });
-            let result = match fetching.await {
-                Ok(Ok(fetched)) => record(&state, &input, &fetched).await,
-                Ok(Err(error)) => Err(FetchFailure::from(error)),
-                Err(_) => Err(FetchFailure::Panicked),
-            };
-            if lock.stuck.swap(false, Ordering::AcqRel) {
-                match &result {
-                    Ok(_) => tracing::info!(
-                        "a fetch that outlived its request finished and was recorded"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(error = %ErrorChain(error), "a fetch that outlived its request did not finish");
-                    }
-                }
-            }
-            result
-        })
-    };
-    match tokio::time::timeout_at(deadline, &mut work).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(FetchFailure::Panicked),
-        Err(_) => {
-            lock.stuck.store(true, Ordering::Release);
-            if work.is_finished() {
-                lock.stuck.store(false, Ordering::Release);
-            }
-            tracing::warn!(git_remote = %plan.remote, "a fetch outlived [fetch] timeout; it is recorded if git succeeds");
-            Err(FetchFailure::Timeout(timeout))
         }
+        let dropped = matches!(
+            error,
+            FetchError::Git {
+                failure: GitFailure::Dropped,
+                ..
+            }
+        );
+        if tried || !dropped || Instant::now() >= deadline {
+            return Err(error.into());
+        }
+        tried = true;
+        tracing::info!(git_remote = %plan.remote, "the connection dropped; fetching once more");
     }
 }
 
@@ -429,6 +443,28 @@ async fn record(
     }
     follow.sort();
     follow.dedup();
+    // First, so the commit of an unrecorded push is known as pushed and not
+    // imported as a new head, which would make its change divergent.
+    let target = crate::publish::PushTarget {
+        repo: input.repo,
+        handle: input.handle.clone(),
+        meta: OpMeta {
+            kind: OpKind::Publish,
+            description: String::new(),
+            ..meta.clone()
+        },
+        timeout: state.config.file.publish.timeout,
+    };
+    for one in &fetched.refs {
+        let held = RemoteBranch(vec![one.commit.clone()]);
+        let deadline = Instant::now() + state.config.file.publish.timeout;
+        let branch = (fetched.remote.as_str(), one.branch.as_str());
+        if let Err(error) =
+            crate::publish::record_fetched(state, &target, branch, &held, deadline).await
+        {
+            tracing::warn!(error = %ErrorChain(&error), branch = %one.branch, "cannot record an earlier push");
+        }
+    }
     let create_lock = state.manager.repo_lock(input.repo);
     let _shared = create_lock.read().await;
     let fetched = fetched.clone();

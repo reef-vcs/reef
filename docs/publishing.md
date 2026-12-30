@@ -28,7 +28,7 @@ Then restart the daemon (`reef daemon stop`; the next `reef` command starts it).
 1. **Snapshots** the workspace's working copy when the revision uses it (`@` by default), unless `--no-snapshot`.
 2. **Describes** the change when `-m` or `--signoff` is given, in its own describe operation. A publish refused after this step keeps the description (and the sign-off): fix what it says and publish again.
 3. **Plans**: imports git refs (so a `git fetch` you ran counts), resolves the change, picks the remote and branch, works out what the remote lacks, runs the checks below, and decides how the branch moves. `--dry-run` stops here and reports the plan; it snapshots and describes nothing.
-4. **Pushes** the change's commit, and every ancestor the remote's branches lack, with the daemon's git (`[gc] git_executable`).
+4. **Pushes** the change's commit, and every ancestor the remote's branches lack, with the daemon's git (`[gc] git_executable`). It reads the branch from the remote first, so that it can say [what happened](#what-happened-to-a-push) when the push gives no answer. A remote that cannot be read gets no push.
 5. **Records** the publish in one operation of kind `publish`: a local bookmark and a tracked remote bookmark of the branch at the pushed commit, as `jj git push --change` leaves them. `reef op log --kind publish` lists them, and `jj bookmark list` shows the bookmarks.
 
 Publishing again updates the same branch: an amended change replaces its earlier commit there, and a change with nothing new is `up-to-date` and writes no operation. Publishing writes no lifecycle state: it is review on the host, and a change can be drafted, proposed or published in any order. If the host merges it as a fast-forward or a merge commit and the merge is fetched, the change is recorded as landed when it reaches `trunk()`, as any commit is ([proposals](proposals.md)); a squash merge makes a new commit, which Reef does not connect to the change.
@@ -83,9 +83,46 @@ Reef always pushes with a lease: the push succeeds only if the branch on the rem
 
 A remote that refuses the push (a protected branch, a declined hook, no permission to the branch) is `REMOTE_REJECTED`, with the remote's reason in `remote_reason`.
 
+## What happened to a push
+
+A push ends in one of three ways, and a publish, a landing push and a fetch use the same rule:
+
+| Outcome | When | What Reef does |
+| --- | --- | --- |
+| done | git reported the branch updated, or gave no report and the branch is now at the pushed commit | records the publish |
+| not done | the remote refused it, the lease did not hold, nothing was sent, or git gave no report and the branch is as it was before the push | reports why (`REMOTE_REJECTED`, `BRANCH_MOVED`, `GIT_PUSH_FAILED`, `PUBLISH_TIMEOUT`, …) |
+| unknown | git gave no report and the branch is neither, or cannot be read | `PUSH_OUTCOME_UNKNOWN`, with `commit_id`, and `remote_commit_id` when the branch could be read |
+
+"No report" covers a dropped connection, a timeout, the memory limit and a daemon that stopped. Reef pushes nothing again by itself. Publish again after "not done". After "unknown", run the `reef fetch` that `next` names, or publish again: both read the branch.
+
+Reef writes a push down before git runs, until a push of that branch is recorded (the newest 20 per branch). A later publish, landing push or fetch that finds that commit on the remote records the push then, as one of its own operations of kind `publish`. So an amend after a lost answer publishes over your own earlier commit, and the change does not end as `CHANGE_DIVERGENT`.
+
+Two limits:
+
+- **A replica that answers with the old value** makes "not done" wrong: the read after the push goes to a server that has not seen the update yet. Nothing is lost. The next push still carries the lease, a forced push and a new branch included, so a remote that has moved refuses it (`BRANCH_MOVED`); once the replica catches up, the earlier push is found and recorded.
+- **A push URL you can write to and not read** gets no push, because the read before it fails.
+
+A repository with a `pushurl` of its own has it read, and with several, every one: done means all of them hold the commit.
+
+## How long git may run, and how much memory
+
+The daemon starts git under a guard, a mode of the `reef` binary beside it (else the one on `PATH`). The guard gives git a session of its own and ends everything in it, helpers and ssh included, when:
+
+- the deadline passes: `[publish] timeout` or `[fetch] timeout`. The read after a push that gave no report has 30 seconds more.
+- git and what it started hold more than `[git] memory_limit`, counting what they write to the daemon. The default, `4GiB`, is a judgment: an ordinary push of a 295 MB repository used 545 MB. Raise it if a large repository needs more. It does not limit what git writes to disk, which only the deadline ends.
+- the daemon stops, or dies.
+
+A guard that is itself killed ends nothing, so the daemon does: it ends the git that guard left before it reads the branch again. If the guard and the daemon are killed at the same moment, as a `SIGKILL` of every `reef` process does, git runs on until it ends by itself; fetch the branch to see what it did.
+
+A helper that leaves its own daemon behind on purpose stays, as without Reef: `git credential-cache`'s, or ssh's `ControlPersist` master.
+
+The guard is the `reef` that is on disk when git starts, so an upgrade needs no restart. If `reef` is gone, or is older than the guard, publish and fetch answer `GIT_GUARD_UNAVAILABLE` and send nothing: restart the daemon (`reef daemon stop`).
+
 ## Credentials and failures
 
 The push runs in the daemon's process, with your git configuration (credential helpers, `core.sshCommand`, `url.*.insteadOf`, `pushurl`) and the daemon's environment (`SSH_AUTH_SOCK`, `HOME`, `PATH`). Reef holds no git or host credential and reads none. Nothing prompts: every push sets `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never` and `SSH_ASKPASS_REQUIRE=never`, adds `-o BatchMode=yes` and keep-alives to an OpenSSH command (not to `plink` or a wrapper, and not when `GIT_SSH` is set), limits a stalled HTTPS push (`GIT_HTTP_LOW_SPEED_LIMIT=1000`, `GIT_HTTP_LOW_SPEED_TIME=60`), and turns git's tracing off (below). A fetch sets the same.
+
+**A helper that asks on the terminal cannot.** git runs in a session with no terminal, so a credential helper or an ssh command that opens `/dev/tty` itself fails at once, also when the daemon runs in the foreground of a terminal, and the push reports it as git does, usually `GIT_AUTH_FAILED`. Use a helper that stores the credential (`git config credential.helper osxkeychain` on a Mac, Git Credential Manager, or `credential-store`), after one `git push` or `git fetch` from your terminal that saves it, or load your key into an SSH agent.
 
 **git's trace output stays off.** A trace goes to the stderr Reef reports and stores, and git hides the `Authorization` header and the cookies it sends there, but not other headers, such as `PRIVATE-TOKEN` from `http.extraHeader` or a server's `Set-Cookie`. Every push and fetch sets `GIT_TRACE`, `GIT_TRACE_CURL`, `GIT_TRACE_PACKET`, `GIT_TRACE2`, `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF` to `0`, and `GIT_TRACE_REDACT` to `1`. A `trace2` target in your git configuration therefore does not record these git processes. git has more trace variables than these, and `GIT_CURL_VERBOSE` turns curl's trace on by existing, whatever its value, so the daemon removes `GIT_CURL_VERBOSE` and every `GIT_TRACE*` from its own environment when it starts. This covers git's own tracing: what a `[gc] git_executable` wrapper, a credential helper or an ssh command prints to stderr is still reported, with only the user information of URLs replaced.
 
@@ -96,7 +133,10 @@ The push runs in the daemon's process, with your git configuration (credential h
 | `GIT_NOT_FOUND` | unavailable | the daemon could not run git; set `[gc] git_executable` |
 | `GIT_TOO_OLD` | precondition | git is older than jj needs (2.42) |
 | `GIT_PUSH_FAILED` | unavailable | anything else |
-| `PUBLISH_TIMEOUT` | unavailable | the push outlived `[publish] timeout`; it is still recorded if git succeeds |
+| `PUBLISH_TIMEOUT` | unavailable | git was ended after `[publish] timeout` and the branch is as it was; the branch is free at once |
+| `PUSH_OUTCOME_UNKNOWN` | unavailable | [no answer either way](#what-happened-to-a-push) |
+| `GIT_MEMORY_LIMIT` | unavailable | git passed `[git] memory_limit` and was ended; the branch is as it was |
+| `GIT_GUARD_UNAVAILABLE` | unavailable | the daemon could not run the `reef` its git runs under |
 | `PUBLISH_IN_PROGRESS` | unavailable | a publish of the same branch is still pushing |
 
 Each carries git's stderr in `git_stderr`, the last 2,048 bytes, with the user information of any URL replaced by `***` and control characters removed.
@@ -148,7 +188,7 @@ An operator can limit it:
 | `enabled` | `true` | `false` refuses every publish (`PUBLISH_DISABLED`) |
 | `remotes` | `[]` | the remotes a publish may push to; empty allows every configured one (`GIT_REMOTE_NOT_ALLOWED`) |
 | `branch_prefix` | `"reef/"` | the default branch's prefix; empty for none |
-| `timeout` | `"5m"` | how long a request waits for the push, from 10 s to 1 h |
+| `timeout` | `"5m"` | how long git may run for a push, from 10 s to 1 h |
 | `github_hosts`, `gitlab_hosts` | `[]` | self-hosted hosts treated as GitHub or GitLab for the command |
 | `landings` | `true` | `false` stops pushing landed history only (R3.17): pushing destinations still land, and read `disabled`; `enabled`, `remotes` and `timeout` apply to those pushes too |
 
@@ -159,4 +199,4 @@ A harness sandbox that denies an agent the network but lets it reach Reef's sock
 - A policy or checks gate before a publish.
 - Stacked pull requests: each change of a stack on its own branch, based on its parent's.
 - Publishing through the remote listener, and forwarding a remote client's SSH agent.
-- A native gitoxide push (R4.14), which replaces the subprocess under this push and the landing service's (R3.17).
+- Publishing where no git program is installed (R4.14).

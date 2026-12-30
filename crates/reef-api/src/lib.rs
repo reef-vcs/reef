@@ -1353,11 +1353,21 @@ pub mod error {
     pub const GIT_NOT_FOUND: &str = "GIT_NOT_FOUND";
     /// The push failed for another reason (#258). Metadata: `git_stderr`.
     pub const GIT_PUSH_FAILED: &str = "GIT_PUSH_FAILED";
-    /// The push did not finish within `[publish] timeout` (#258); a
-    /// successful push is still recorded when git exits.
+    /// The push did not finish within `[publish] timeout` (#258): git was
+    /// ended and the remote branch is as it was.
     pub const PUBLISH_TIMEOUT: &str = "PUBLISH_TIMEOUT";
     /// Another publish of the same branch is still pushing (#258).
     pub const PUBLISH_IN_PROGRESS: &str = "PUBLISH_IN_PROGRESS";
+    /// A push gave no report and the remote does not say whether it updated
+    /// the branch (R4.14). Metadata: `git_remote`, `branch`, `commit_id`,
+    /// and `remote_commit_id` when the branch could be read, `git_stderr`.
+    pub const PUSH_OUTCOME_UNKNOWN: &str = "PUSH_OUTCOME_UNKNOWN";
+    /// Git held more than `[git] memory_limit` and was ended (R4.14).
+    /// Metadata: `memory_limit`.
+    pub const GIT_MEMORY_LIMIT: &str = "GIT_MEMORY_LIMIT";
+    /// The daemon cannot run the `reef` its git runs under (R4.14).
+    /// Metadata: `program`.
+    pub const GIT_GUARD_UNAVAILABLE: &str = "GIT_GUARD_UNAVAILABLE";
     /// `PushLanded` on a destination whose policy has no `[landing] push`
     /// (R3.17). Metadata: `destination`.
     pub const DESTINATION_NOT_PUSHED: &str = "DESTINATION_NOT_PUSHED";
@@ -1373,7 +1383,8 @@ pub mod error {
     pub const CHANGE_QUEUED: &str = "CHANGE_QUEUED";
     /// The fetch failed for another reason (#259). Metadata: `git_stderr`.
     pub const GIT_FETCH_FAILED: &str = "GIT_FETCH_FAILED";
-    /// The fetch did not finish within `[fetch] timeout` (#259).
+    /// The fetch did not finish within `[fetch] timeout` (#259), or within a
+    /// landing batch's shorter wait.
     pub const FETCH_TIMEOUT: &str = "FETCH_TIMEOUT";
     /// Another fetch from the same remote is still running (#259).
     pub const FETCH_IN_PROGRESS: &str = "FETCH_IN_PROGRESS";

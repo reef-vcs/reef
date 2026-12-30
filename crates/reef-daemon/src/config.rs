@@ -180,6 +180,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("fetch", &["enabled", "timeout"]),
+    ("git", &["memory_limit"]),
     (
         "publish",
         &[
@@ -338,6 +339,8 @@ pub struct FileConfig {
     pub publish: PublishSection,
     /// `[fetch]` (#259).
     pub fetch: FetchSection,
+    /// `[git]` (R4.14).
+    pub git: GitSection,
     /// `[ui]`.
     pub ui: UiSection,
     /// `[remote]`.
@@ -1188,6 +1191,25 @@ impl FetchSection {
     }
 }
 
+/// `[git]`: the git a fetch or push runs (R4.14, ADR 0070). Its time limits
+/// are `[publish] timeout` and `[fetch] timeout`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GitSection {
+    /// The most memory git and what it starts may hold, together with what
+    /// they write to the daemon, before all of it is ended. Default 4 GiB, a
+    /// judgment; at least 64 MiB.
+    pub memory_limit: ByteSize,
+}
+
+impl Default for GitSection {
+    fn default() -> Self {
+        Self {
+            memory_limit: ByteSize(4 << 30),
+        }
+    }
+}
+
 /// `[build] jobs`: how many jobs the machine runs at once for every
 /// workspace's builds together (#271, ADR 0074).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1698,6 +1720,10 @@ pub struct Config {
     /// The GC timer's delays (#95). Not a configuration-file key and not in
     /// `config show`: set here by tests only.
     pub gc_timer: crate::maintenance::timer::Limits,
+    /// The program git runs under, instead of the `reef` beside the daemon.
+    /// Not a configuration-file key and not in `config show`: set here by
+    /// tests only.
+    pub git_guard: Option<PathBuf>,
     /// The web listener's limits (R2.18). Not a configuration-file key and
     /// not in `config show`: set here by tests only.
     pub web: crate::web::Limits,
@@ -2017,6 +2043,7 @@ impl Config {
             subscribe: crate::subscribe::Limits::default(),
             presence: crate::presence::Limits::default(),
             gc_timer: crate::maintenance::timer::Limits::default(),
+            git_guard: None,
             web: crate::web::Limits::default(),
             remote_limits: crate::remote::Limits::default(),
             build_interval: Duration::from_secs(5),
@@ -2419,6 +2446,10 @@ impl Config {
                 ],
             ),
             (
+                "git",
+                vec![("memory_limit", s(&f.git.memory_limit.to_string()))],
+            ),
+            (
                 "publish",
                 vec![
                     ("enabled", f.publish.enabled.to_string()),
@@ -2798,6 +2829,11 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), ConfigError> {
     }
     validate_webhooks(&file.webhooks, path)?;
     let rules = lease_rules(lease).into_iter().chain([
+        (
+            file.git.memory_limit.0 >= 64 << 20,
+            "git.memory_limit",
+            "must be at least 64MiB".to_owned(),
+        ),
         (
             watcher.debounce < watcher.fallback_interval,
             "watcher.debounce",

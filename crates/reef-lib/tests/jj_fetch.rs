@@ -25,6 +25,7 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
 use jj_lib::str_util::{StringExpression, StringPattern};
 use reef_lib::jj::fetch::{self, FetchError};
+use reef_lib::jj::outcome::{self, GitRunner, PushOutcome};
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{OpKind, OpMeta, Repo};
 use tempfile::TempDir;
@@ -191,7 +192,7 @@ async fn fetch_and_record() {
     let plan = fetch::plan_fetch(&head, "", &[]).unwrap();
     assert_eq!(plan.remote, "origin");
     assert_eq!(plan.branches, ["main"]);
-    let fetched = fetch::fetch(&head, &plan, &|_| None).unwrap();
+    let fetched = fetch::fetch(&head, &plan, &|_| None, &GitRunner::default()).unwrap();
     assert_eq!(fetched.refs[0].commit.as_ref().unwrap().as_str(), upstream);
     assert_eq!(
         remote_main(&fixture.head()).as_deref(),
@@ -204,12 +205,13 @@ async fn fetch_and_record() {
         remote_main(&fixture.head()).as_deref(),
         Some(upstream.as_str())
     );
-    let again = fetch::fetch(&fixture.head(), &plan, &|_| None).unwrap();
+    let again = fetch::fetch(&fixture.head(), &plan, &|_| None, &GitRunner::default()).unwrap();
     let recorded = fixture.repo.record_fetch(&again, &meta()).await.unwrap();
     assert!(recorded.op_id.is_none(), "nothing changed");
 
     let missing = fetch::plan_fetch(&fixture.head(), "", &["nope".to_owned()]).unwrap();
-    let fetched = fetch::fetch(&fixture.head(), &missing, &|_| None).unwrap();
+    let fetched =
+        fetch::fetch(&fixture.head(), &missing, &|_| None, &GitRunner::default()).unwrap();
     assert!(fetched.refs[0].commit.is_none());
     let recorded = fixture.repo.record_fetch(&fetched, &meta()).await.unwrap();
     assert!(recorded.branches[0].missing);
@@ -252,7 +254,7 @@ async fn a_fetch_starts_no_git_gc() {
     let plan = fetch::plan_fetch(&fixture.head(), "", &[]).unwrap();
     for file in ["one.txt", "two.txt"] {
         fixture.advance(file);
-        fetch::fetch(&fixture.head(), &plan, &|_| None).unwrap();
+        fetch::fetch(&fixture.head(), &plan, &|_| None, &GitRunner::default()).unwrap();
     }
     assert_eq!(pack_count(&fixture.root), 2, "one pack from each fetch");
 }
@@ -269,7 +271,7 @@ async fn record_matches_jj() {
     let upstream = fixture.advance("up.txt");
     let before = fixture.head();
     let plan = fetch::plan_fetch(&before, "", &[]).unwrap();
-    let fetched = fetch::fetch(&before, &plan, &|_| None).unwrap();
+    let fetched = fetch::fetch(&before, &plan, &|_| None, &GitRunner::default()).unwrap();
     fixture.repo.record_fetch(&fetched, &meta()).await.unwrap();
     let ours = fixture.head();
 
@@ -327,7 +329,7 @@ async fn checked_out() {
     let upstream = fixture.advance("up.txt");
     let head = fixture.head();
     let plan = fetch::plan_fetch(&head, "", &[]).unwrap();
-    let fetched = fetch::fetch(&head, &plan, &|_| None).unwrap();
+    let fetched = fetch::fetch(&head, &plan, &|_| None, &GitRunner::default()).unwrap();
     let recorded = fixture.repo.record_fetch(&fetched, &meta()).await.unwrap();
     assert!(!recorded.branches[0].local_moved);
     assert_eq!(
@@ -432,12 +434,23 @@ fn remote_state(repo: &ReadonlyRepo) -> jj_lib::op_store::RemoteRefState {
 async fn fetch_following(fixture: &mut Fixture) -> fetch::RecordedFetch {
     let head = fixture.head();
     let plan = fetch::plan_fetch(&head, "origin", &["main".to_owned()]).unwrap();
-    let fetched = fetch::fetch(&head, &plan, &|_| None).unwrap();
+    let fetched = fetch::fetch(&head, &plan, &|_| None, &GitRunner::default()).unwrap();
     fixture
         .repo
         .record_fetch_following(&fetched, &["main".to_owned()], &meta())
         .await
         .unwrap()
+}
+
+/// Reads the branch, which must be where the plan leases, and pushes.
+fn push_to_done(fixture: &Fixture, plan: &reef_lib::jj::push::PushPlan) {
+    let runner = GitRunner::default();
+    let head = fixture.head();
+    let before = outcome::read_branch(&head, "origin", &plan.branch, &|_| None, &runner).unwrap();
+    assert!(before.is(plan.previous.as_ref().unwrap()), "{before}");
+    let pushed =
+        reef_lib::jj::push::push(&head, plan, &|_| None, &runner, || runner.clone(), &before);
+    assert!(matches!(pushed, PushOutcome::Done(_)), "{pushed:?}");
 }
 
 // R3.17 tests 1 and 2: a landing destination's head is planned against its
@@ -490,7 +503,7 @@ async fn landed_push_plans_and_records() {
         push::plan_landed_push(&fixture.head(), "main", "origin", &[], 0).await,
         Err(PushError::RangeTooLarge { .. })
     ));
-    push::push(&fixture.head(), &push_plan, &|_| None).unwrap();
+    push_to_done(&fixture, &push_plan);
     let meta = OpMeta::new(OpKind::Publish, push::push_landed_description(&push_plan));
     assert_eq!(
         meta.description,
@@ -621,7 +634,7 @@ async fn reef_backend_answers_no_git_backend() {
         branches: vec!["main".to_owned()],
     };
     assert!(matches!(
-        fetch::fetch(&head, &plan, &|_| None),
+        fetch::fetch(&head, &plan, &|_| None, &GitRunner::default()),
         Err(FetchError::Plan(PushError::NoGitBackend))
     ));
     assert!(matches!(

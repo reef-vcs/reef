@@ -8,7 +8,8 @@
 //! 2. [`push`], anywhere: jj-lib's `push_refs` on a transaction started
 //!    from the plan's repository and then dropped, so the remote and git's
 //!    fetched ref (`refs/jj/remote-bookmarks/…`, which only `push_refs`
-//!    writes) change and nothing else does.
+//!    writes) change and nothing else does. A push that ends without a
+//!    report reads the branch again ([`super::outcome`]).
 //! 3. [`Repo::record_push`], on the repository thread: the tracked remote
 //!    bookmark and the local bookmark, in one operation of kind
 //!    [`OpKind::Publish`](super::oplog::OpKind::Publish).
@@ -40,7 +41,7 @@ use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::git::{
     GitPushError, GitPushOptions, GitPushRefTargets, GitSidebandLineTerminator,
-    GitSubprocessCallback, GitSubprocessOptions,
+    GitSubprocessCallback,
 };
 use jj_lib::index::IndexError;
 use jj_lib::merge::{Diff, Merge};
@@ -53,6 +54,7 @@ use jj_lib::transaction::TransactionCommitError;
 use super::factories::BackendKind;
 use super::log::Describer;
 use super::oplog::OpMeta;
+use super::outcome::{self, GitRunner, PushOutcome, RemoteBranch, Seen, UnknownPush};
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset::{Destinations, RevisionError, RevsetScope};
 use super::rewrite::{self, RewriteError};
@@ -262,6 +264,8 @@ pub enum GitFailure {
     Auth,
     /// The network or the host.
     Unreachable,
+    /// The connection ended part way.
+    Dropped,
     /// Anything else.
     Other,
 }
@@ -380,6 +384,12 @@ pub enum PushError {
         /// Its stderr, redacted and capped.
         stderr: String,
     },
+    /// The push gave no report, and the remote does not settle it.
+    #[error(
+        "cannot tell whether {}/{} was updated: {}",
+        .0.remote, .0.branch, .0.seen
+    )]
+    OutcomeUnknown(Box<UnknownPush>),
     /// Git could not be run.
     #[error("cannot run git at {0}")]
     GitNotFound(String),
@@ -429,7 +439,9 @@ impl Classify for PushError {
                 failure: GitFailure::Auth,
                 ..
             } => ErrorKind::PermissionDenied,
-            PushError::Git { .. } | PushError::GitNotFound(_) => ErrorKind::Unavailable,
+            PushError::Git { .. } | PushError::GitNotFound(_) | PushError::OutcomeUnknown(_) => {
+                ErrorKind::Unavailable
+            }
             PushError::Backend(error) => classify_by_source(error),
             PushError::Index(error) => classify_by_source(error),
             PushError::Commit(error) => classify_by_source(error),
@@ -1178,21 +1190,27 @@ pub struct Pushed {
 }
 
 /// Pushes `plan` on a transaction started from `repo` and dropped: the
-/// remote and git's fetched ref change, the view does not. Runs the git
-/// the repository's settings name (`git.executable-path`) with
-/// [`push_environment`] over the process environment `env` reads. Blocks
-/// on git; call it off the repository thread.
+/// remote and git's fetched ref change, the view does not. Runs git through
+/// `runner` with [`push_environment`] over the process environment `env`
+/// reads. A push that gives no report for the branch reads it again through
+/// `confirm` and compares it with `before`, what [`outcome::read_branch`]
+/// found before the push. Blocks on git; call it off the repository thread.
 pub fn push(
     repo: &Arc<ReadonlyRepo>,
     plan: &PushPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<Pushed, PushError> {
+    runner: &GitRunner,
+    confirm: impl FnOnce() -> GitRunner,
+    before: &RemoteBranch,
+) -> PushOutcome {
+    let not_done = |cause: PushError| PushOutcome::NotDone(Box::new(cause));
     if backend_kind_of(repo.store()) == BackendKind::Reef {
-        return Err(PushError::NoGitBackend);
+        return not_done(PushError::NoGitBackend);
     }
-    let mut options: GitSubprocessOptions =
-        jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
-    options.environment = push_environment(env, core_ssh_command(repo).as_deref());
+    let options = match runner.options(repo, env) {
+        Ok(options) => options,
+        Err(error) => return not_done(error),
+    };
     let mut tx = repo.start_transaction();
     let targets = GitPushRefTargets {
         bookmarks: vec![(
@@ -1215,40 +1233,75 @@ pub fn push(
         &GitPushOptions::default(),
     );
     drop(tx);
-    let stats = match stats {
-        Ok(stats) => stats,
+    // Why the push gave no report for the branch.
+    let cause = match stats {
+        Ok(stats) => {
+            if let Some((_, reason)) = stats.remote_rejected.first() {
+                return not_done(PushError::RemoteRejected {
+                    reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
+                });
+            }
+            match stats.rejected.first() {
+                // git's own refusal, before it sends anything: the lease.
+                Some((_, Some(reason))) if reason == "stale info" => {
+                    return not_done(PushError::Moved {
+                        remote: plan.remote.clone(),
+                        branch: plan.branch.clone(),
+                    });
+                }
+                Some((_, reason)) => no_report(reason.as_deref().unwrap_or("rejected")),
+                // With several push URLs jj reads the report of the first.
+                None if stats.pushed.is_empty() || before.0.len() > 1 => {
+                    no_report("git reported no result for the branch")
+                }
+                None => {
+                    return PushOutcome::Done(Pushed {
+                        remote_messages: callback.lines,
+                    });
+                }
+            }
+        }
         Err(GitPushError::NoSuchRemote(name)) => {
-            return Err(PushError::RemoteNotFound {
+            return not_done(PushError::RemoteNotFound {
                 remote: name.as_str().to_owned(),
                 remotes: Vec::new(),
             });
         }
         Err(GitPushError::RemoteName(_)) => {
-            return Err(PushError::InvalidRemote(plan.remote.clone()));
+            return not_done(PushError::InvalidRemote(plan.remote.clone()));
         }
-        Err(GitPushError::UnexpectedBackend(_)) => return Err(PushError::NoGitBackend),
+        Err(GitPushError::UnexpectedBackend(_)) => return not_done(PushError::NoGitBackend),
         Err(GitPushError::Subprocess(error)) => {
-            return Err(subprocess_error(
-                &error.to_string(),
-                &callback.local,
-                &executable,
-            ));
+            match subprocess_error(&error.to_string(), &callback.local, &executable) {
+                never_ran @ (PushError::GitNotFound(_) | PushError::GitTooOld(_)) => {
+                    return not_done(never_ran);
+                }
+                cause => cause,
+            }
         }
     };
-    if !stats.rejected.is_empty() {
-        return Err(PushError::Moved {
-            remote: plan.remote.clone(),
-            branch: plan.branch.clone(),
-        });
+    let seen = match outcome::read_branch(repo, &plan.remote, &plan.branch, env, &confirm()) {
+        Ok(branch) => Seen::Branch(branch),
+        Err(error) => Seen::Unreadable(Box::new(error)),
+    };
+    match PushOutcome::judge(&plan.commit, before, seen) {
+        PushOutcome::Done(()) => PushOutcome::Done(Pushed {
+            remote_messages: callback.lines,
+        }),
+        PushOutcome::NotDone(()) => not_done(cause),
+        PushOutcome::Unknown { seen, cause: () } => PushOutcome::Unknown {
+            seen,
+            cause: Box::new(cause),
+        },
     }
-    if let Some((_, reason)) = stats.remote_rejected.first() {
-        return Err(PushError::RemoteRejected {
-            reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
-        });
+}
+
+/// The failure of a push that named no result: git's `why`.
+fn no_report(why: &str) -> PushError {
+    PushError::Git {
+        failure: GitFailure::Other,
+        stderr: sanitize_line(why, 500),
     }
-    Ok(Pushed {
-        remote_messages: callback.lines,
-    })
 }
 
 /// jj-lib's subprocess error, which it does not export, by its message:
@@ -1383,11 +1436,21 @@ pub fn classify_stderr(stderr: &str) -> GitFailure {
         "no route to host",
         "failed to connect",
     ];
+    const DROPPED: [&str; 6] = [
+        "remote end hung up",
+        "unexpected disconnect",
+        "early eof",
+        "connection reset",
+        "empty reply from server",
+        "transfer closed with",
+    ];
     let lower = stderr.to_lowercase();
     if AUTH.iter().any(|pattern| lower.contains(pattern)) {
         GitFailure::Auth
     } else if UNREACHABLE.iter().any(|pattern| lower.contains(pattern)) {
         GitFailure::Unreachable
+    } else if DROPPED.iter().any(|pattern| lower.contains(pattern)) {
+        GitFailure::Dropped
     } else {
         GitFailure::Other
     }
