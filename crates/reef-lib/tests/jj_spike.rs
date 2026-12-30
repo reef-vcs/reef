@@ -1269,6 +1269,25 @@ async fn a_reef_repository_with_jj_store_directories_still_opens() {
     assert!(repo.snapshot("test").await.unwrap().changed);
 }
 
+// Only a `reef` that is not there says there is no Reef map. Taking any other failure for
+// that would load jj's store, and with it an empty map.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_reef_workspace_map_link_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    let store = dir.path().join(".jj/repo/workspace_store");
+    std::fs::remove_dir_all(store.join("reef")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("gone"), store.join("reef")).unwrap();
+    std::fs::write(store.join("type"), "simple_workspace_store").unwrap();
+
+    let err = Repo::open(dir.path(), &settings()).await.err();
+    assert!(
+        format!("{err:?}").contains("workspace_store/reef"),
+        "{err:?}"
+    );
+}
+
 // Emptying the index by hand is how a damaged one is recovered, and a copy that drops empty
 // directories leaves it the same way. jj creates the directories inside it, not it.
 #[tokio::test]

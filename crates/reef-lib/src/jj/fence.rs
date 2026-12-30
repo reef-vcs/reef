@@ -20,6 +20,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use jj_lib::backend::{BackendInitError, BackendLoadError};
 use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::file_util::IoResultExt as _;
 use jj_lib::index::{MutableIndex, ReadonlyIndex};
 use jj_lib::index_store::{IndexStore, IndexStoreResult};
 use jj_lib::object_id::{HexPrefix, PrefixResolution};
@@ -249,7 +250,7 @@ impl ReefIndexStore {
         // making one would stop the second rename.
         match std::fs::create_dir(&dir) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                Err(BackendLoadError::new(error))
+                Err(error).context(&dir).map_err(BackendLoadError::new)
             }
             _ => Ok(Self(DefaultIndexStore::load(&dir))),
         }
@@ -294,9 +295,16 @@ impl ReefWorkspaceStore {
         workspace_store_path.join("reef")
     }
 
-    /// Whether the `workspace_store` at `workspace_store_path` holds a Reef map.
-    pub(crate) fn is_in(workspace_store_path: &Path) -> bool {
-        Self::dir(workspace_store_path).is_dir()
+    /// Whether the `workspace_store` at `workspace_store_path` holds a Reef map. Only "not
+    /// found" says it does not: taking another failure for that would load an empty map.
+    pub(crate) fn is_in(workspace_store_path: &Path) -> Result<bool, BackendLoadError> {
+        let dir = Self::dir(workspace_store_path);
+        // Not following a link, so one that leads nowhere fails to load.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context(&dir).map_err(BackendLoadError::new),
+        }
     }
 
     pub(crate) fn init(workspace_store_path: &Path) -> Result<Self, BackendInitError> {
@@ -348,7 +356,12 @@ mod tests {
     #[test]
     fn loading_the_index_store_creates_no_parent_directory() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(ReefIndexStore::load(&dir.path().join("repo/index")).is_err());
+        let index = dir.path().join("repo/index");
+        let error = ReefIndexStore::load(&index).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot access {}", index.join("reef").display())
+        );
         assert!(!dir.path().join("repo").exists());
     }
 }

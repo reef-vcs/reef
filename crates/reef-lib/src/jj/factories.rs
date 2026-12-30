@@ -109,7 +109,7 @@ pub fn store_factories(sources: Arc<dyn SourceResolver>) -> StoreFactories {
     factories.add_workspace_store(
         SimpleWorkspaceStore::NAME,
         Box::new(|_settings, store_path| {
-            Ok(if ReefWorkspaceStore::is_in(store_path) {
+            Ok(if ReefWorkspaceStore::is_in(store_path)? {
                 Box::new(ReefWorkspaceStore::load(store_path)?)
             } else {
                 Box::new(SimpleWorkspaceStore::load(store_path)?)
