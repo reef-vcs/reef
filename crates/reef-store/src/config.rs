@@ -108,7 +108,7 @@ pub struct DatabaseConfig {
     pub plaintext_ok: bool,
     /// Root certificates to trust for the server, in place of the system's.
     pub ca_file: Option<PathBuf>,
-    /// The most pooled connections a replica holds.
+    /// The most pooled connections a replica holds, at least 2.
     pub max_connections: usize,
 }
 
@@ -319,8 +319,14 @@ impl DatabaseConfig {
         if url.get_hosts().is_empty() && url.get_hostaddrs().is_empty() {
             return Err(invalid("database.url", "names no host"));
         }
-        if self.max_connections == 0 {
-            return Err(invalid("database.max_connections", "is at least 1"));
+        // Writes that wait for a standby that is gone hold half the pool, and
+        // half of one connection is the only one there is.
+        if self.max_connections < 2 {
+            return Err(invalid(
+                "database.max_connections",
+                "is at least 2: commits that wait for a synchronous standby may hold half the \
+                 pool, and reads need a connection that they cannot take",
+            ));
         }
         // `hostaddr`, when given, is where the connection goes.
         let local = if url.get_hostaddrs().is_empty() {
@@ -483,6 +489,20 @@ mod tests {
             .flat_map(|(section, keys)| keys.iter().map(move |key| format!("{section}.{key}")))
             .collect();
         assert_eq!(in_table, in_struct);
+    }
+
+    #[test]
+    fn a_pool_that_writes_could_take_whole_is_refused() {
+        let mut config = valid();
+        for connections in [0, 1] {
+            config.database.max_connections = connections;
+            let refused = config.validate().unwrap_err().to_string();
+            assert!(refused.contains("database.max_connections"), "{refused}");
+            assert!(refused.contains("at least 2"), "{refused}");
+            assert!(refused.contains("reads"), "{refused}");
+        }
+        config.database.max_connections = 2;
+        config.validate().unwrap();
     }
 
     #[test]

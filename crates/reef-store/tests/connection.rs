@@ -480,35 +480,41 @@ async fn a_request_waits_2_s_for_a_pooled_connection() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    let mut store = TestStore::new(&services).await;
-    store.config.database.max_connections = 1;
-    store.init().await;
-    let owner = store.owner().await;
-    let sql = hold_commits(&store).await;
-    let writer = caller();
-    let held = owner.create_repository(&writer, create_request("held"));
-    let second = async {
-        until("the create holds the only connection", async || {
-            waiting_commit(&sql, &store).await.is_some()
-        })
-        .await;
+    let mut store = store_reached_two_ways(&services).await;
+    store.config.database.max_connections = 2;
+    let peer = store.proxy(None).await;
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        BY_HAND,
+    )
+    .await
+    .unwrap();
+    // Both connections are made before the server's answers are lost.
+    let (one, other) = tokio::join!(replica.store_info(), replica.store_info());
+    one.and(other).unwrap();
+    peer.deafen();
+    let read = || async {
         let started = Instant::now();
-        let answer = owner
+        let answer = replica
             .get_repository(v1::GetRepositoryRequest {
                 repository: "absent".to_owned(),
             })
             .await;
-        (started.elapsed(), answer)
+        let answer = answer.expect_err("the server is not heard");
+        assert_eq!(answer.code(), tonic::Code::Unavailable, "{answer:?}");
+        started.elapsed()
     };
 
-    let (waited, answer) = tokio::select! {
-        created = held => panic!("the commit was not held: {created:?}"),
-        second = second => second,
-    };
+    let (one, two, three) = tokio::join!(read(), read(), read());
 
-    let answer = answer.expect_err("there is no connection to answer with");
-    assert_eq!(answer.code(), tonic::Code::Unavailable, "{answer:?}");
-    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+    // Two hold the connections until they are given up, and the third waits
+    // for one of them.
+    let mut waited = [one, two, three];
+    waited.sort();
+    assert!(waited[0] < Duration::from_secs(5), "waited {waited:?}");
+    assert!(waited[1] >= Duration::from_secs(5), "waited {waited:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
