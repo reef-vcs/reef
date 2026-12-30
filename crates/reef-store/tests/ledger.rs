@@ -489,6 +489,69 @@ async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
     assert_eq!(blocked(&store, repo_id).await, None);
 }
 
+/// Each window starts at the last position keyed, so what is keyed is one
+/// history even when the database is put back under a running ensure: the log
+/// tables alone, or with them the store's row and the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_continues_the_one_before() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    let sql = store.sql().await;
+    for (name, with_the_record) in [("tables", false), ("record", true)] {
+        create(&replica, name).await.unwrap();
+        let (repo_id, hex) = id_of(&store, name).await;
+        add_operations(&sql, repo_id, 2, 1200, "long").await;
+        let row = sql
+            .query_one(
+                "SELECT owner_generation, owner_write_id FROM store_meta",
+                &[],
+            )
+            .await
+            .unwrap();
+        let (generation, write_id): (i64, Vec<u8>) = (row.get(0), row.get(1));
+        let record = store.record().await;
+        assert_eq!(replica.hooks().beat().await, "advanced");
+        assert!(replica.hooks().poll().await);
+        faults.fail(KeyMatch::Ledger, FailPoint::Stall(Duration::from_secs(3)));
+
+        let (answered, ()) = tokio::join!(get(&replica, name), async {
+            until("the first window is being keyed", async || {
+                store.object(&key(&hex, 10)).await.is_some()
+            })
+            .await;
+            // Another history from 901 up, across the window's end.
+            sql.execute(
+                "DELETE FROM operations WHERE repo_id = $1 AND sequence > 900",
+                &[&repo_id],
+            )
+            .await
+            .unwrap();
+            add_operations(&sql, repo_id, 901, 1200, "other").await;
+            if with_the_record {
+                sql.execute(
+                    "UPDATE store_meta SET owner_generation = $1, owner_write_id = $2",
+                    &[&generation, &write_id],
+                )
+                .await
+                .unwrap();
+                put_record(&store, &record).await;
+                assert!(replica.hooks().poll().await);
+            }
+        });
+
+        let status = answered.expect_err(name);
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert!(store.object(&key(&hex, 1002)).await.is_none(), "{name}");
+        // And the next caller finds the two histories apart.
+        let status = get(&replica, name).await.expect_err(name);
+        assert_eq!(cause(&status), "repository_blocked", "{name}");
+        assert_eq!(blocked(&store, repo_id).await, Some(1001), "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fast_path_rechecks_the_chain() {
     let Some(services) = TestServices::from_env() else {

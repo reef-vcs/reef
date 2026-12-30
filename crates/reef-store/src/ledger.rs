@@ -340,11 +340,22 @@ impl Ensure<'_> {
         let mut after = from.sequence;
         while after < position {
             let through = position.min(after.saturating_add(WINDOW));
-            let span = Span::Window(after, through);
+            // From the last position keyed on: its chain commits to all below
+            // it, so another one there now is another history.
+            let span = Span::Window(after.saturating_sub(1), through);
             let mut window = match self.positions(span).await {
                 Ok(window) => window,
                 Err(error) => return (keyed, Err(error)),
             };
+            if after > 0 {
+                let first = window
+                    .first()
+                    .map(|(sequence, chain)| (*sequence, Some(*chain)));
+                if first != Some((after, keyed.chain)) {
+                    return (keyed, Err(LedgerError::Moved));
+                }
+                window.remove(0);
+            }
             let held = window
                 .iter()
                 .zip(after + 1..)

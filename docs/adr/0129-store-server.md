@@ -1164,6 +1164,7 @@ A primary with `default_transaction_read_only` on, which some services set when 
 
 - When the chain at the mark does not match, `ensure(p)` first walks down from `min(mark, p)` with GETs. A key with another chain is a conflict. A key with the same chain is the new lower bound. A missing key means keep going. It then keys upward from there.
 - The walk's rows are judged as a window's are: a replica with a lease reads them from a row that covers the record, and commits the read before it compares a row with its key. Judging only the block's own transaction is not enough, since the chains can come from one server and the block can land on another.
+- Each window starts at the last position keyed, and the chain read there must be the one keyed. A chain commits to all below it, so another one means the history moved under the call. The call answers `UNAVAILABLE`, and the next one finds where.
 - The mark moves by compare-and-set, and may go down.
 - `ensure(p)` answers `UNAVAILABLE` unless it keyed every position through `p`. The database may have lost rows between the read of the head and the read of its chains, and a gap ends the keyed run.
 - A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
