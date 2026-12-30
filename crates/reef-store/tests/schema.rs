@@ -32,7 +32,7 @@ const PARENTS: &str = "
     INSERT INTO partial_uploads VALUES
         (1, 't', decode(repeat('11', 32), 'hex'), 2000000, 0, now());
     INSERT INTO attestations VALUES
-        (1, repeat('1', 64), 1, now(), '', '', '', '', '', '', '')";
+        (1, repeat('1', 64), 1, now(), '', '', '', '', '', '', '', NULL)";
 
 /// A row every constraint of its table takes.
 const BASE: &[(&str, Columns)] = &[
@@ -464,6 +464,18 @@ const CASES: &[Case] = &[
         "partial_parts",
         &[("part_offset", "1048576")],
         &[("part_offset", "1")],
+    ),
+    (
+        "attestations_certificate_added",
+        "attestations",
+        &[("certificate", "'c'"), ("certificate_added_at", "now()")],
+        &[("certificate", "'c'")],
+    ),
+    (
+        "attestations_certificate_added",
+        "attestations",
+        &[],
+        &[("certificate_added_at", "now()")],
     ),
     (
         "attestations_attestation_id_check",

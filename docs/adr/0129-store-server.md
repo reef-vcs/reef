@@ -1194,6 +1194,7 @@ A primary with `default_transaction_read_only` on, which some services set when 
 - `store_meta` gains `owner_pending_owner_id`, so that a takeover that stops after its PUT can recognize its own `owner_id` (PR 4).
 - A `CHECK` holds the pending generation and `write_id` both set or both null.
 - A `CHECK` holds the four `blocked_*` columns all set or all null.
+- `attestations` gains `certificate_added_at timestamptz`, when the store first held the row's certificate, NULL exactly when it holds none. A later put may add a certificate, and one that arrives after its authority's key was stolen can be backdated; only the arrival time tells it from one that came before.
 - `attestations.chain` is replaced by `attestation_log (repo_id, sequence, chain)`. An attestation that gains a witness moves to a new sequence, and the chain at the old one must stay for the ledger to compare. This removes decision 8's special case for attestation sequences with no row.
 
 **Decision 11.** `reef_store::keys::Signer` is added with its first caller (R4.11, R4.12), not in this part.

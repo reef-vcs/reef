@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use reef_api::store::auth::Caller;
 use reef_api::store::v1;
 use tonic::Status;
 
@@ -78,7 +79,7 @@ pub fn decide_create(
 pub fn create_operation(
     repository_id: &str,
     recorded_at: prost_types::Timestamp,
-    token_id: &str,
+    caller: &Caller,
 ) -> (v1::StoreOperation, [u8; 32]) {
     let mut operation = v1::StoreOperation {
         id: String::new(),
@@ -87,8 +88,8 @@ pub fn create_operation(
         kind: v1::StoreOperationKind::Repository.into(),
         recorded_at: Some(recorded_at),
         description: String::new(),
-        identity_id: String::new(),
-        token_id: token_id.to_owned(),
+        identity_id: caller.identity_id.clone().unwrap_or_default(),
+        token_id: caller.token_id.clone(),
         agent: String::new(),
         ref_changes: Vec::new(),
         attributes: BTreeMap::new(),
@@ -100,6 +101,8 @@ pub fn create_operation(
 
 #[cfg(test)]
 mod tests {
+    use reef_api::store::auth::Scope;
+
     use super::*;
 
     fn request(object_format: u32) -> v1::CreateRepositoryRequest {
@@ -108,6 +111,30 @@ mod tests {
             object_format,
             default_bookmark: String::new(),
         }
+    }
+
+    #[test]
+    fn a_new_repositorys_operation_names_its_creator() {
+        let create = |identity: Option<&str>| {
+            let caller = Caller {
+                token_id: "tok".to_owned(),
+                identity_id: identity.map(str::to_owned),
+                scope: Scope::Write,
+            };
+            create_operation(
+                "0123456789abcdef",
+                prost_types::Timestamp::default(),
+                &caller,
+            )
+            .0
+        };
+        // The id is the chain over the bytes, which without an identity are as
+        // they were before the operation could carry one.
+        assert_eq!(
+            create(None).id,
+            "43a3237e30db6e53d918702f587a22a15e9344aeb19b0266dceb695bd908f7d5"
+        );
+        assert_eq!(create(Some("id-a")).identity_id, "id-a");
     }
 
     #[test]

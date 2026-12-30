@@ -93,7 +93,7 @@ impl RepositoryService for Store {
         let now = now_ms(data.clock_offset);
         let id = format!("{:016x}", data.next_repo);
         data.next_repo += 1;
-        let (operation, chain) = create_operation(&id, ts(now), &caller.token_id);
+        let (operation, chain) = create_operation(&id, ts(now), &caller);
         let repo = Repo {
             id: id.clone(),
             name: request.name,

@@ -523,7 +523,7 @@ impl Replica {
         let now_ms = self.clock.now_ms();
         let now = system_time(now_ms);
         let recorded_at = prost_types::Timestamp::from(now);
-        let (operation, chain) = create_operation(&id.to_string(), recorded_at, &caller.token_id);
+        let (operation, chain) = create_operation(&id.to_string(), recorded_at, caller);
         let new = repos::New {
             id,
             name: &request.name,

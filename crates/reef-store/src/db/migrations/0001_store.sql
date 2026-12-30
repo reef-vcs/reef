@@ -192,8 +192,12 @@ CREATE TABLE attestations (
     subject_key       text NOT NULL,
     subject_hex       text NOT NULL,
     predicate_type    text NOT NULL,
+    -- When the store first held the certificate, which a later put may add. One that arrives after
+    -- its authority's key was stolen can be backdated; only this tells it from an earlier one.
+    certificate_added_at timestamptz,
     PRIMARY KEY (repo_id, attestation_id),
-    UNIQUE (repo_id, sequence)
+    UNIQUE (repo_id, sequence),
+    CONSTRAINT attestations_certificate_added CHECK ((certificate_added_at IS NULL) = (length(certificate) = 0))
 );
 CREATE TABLE attestation_log (                        -- the attestation chain at every sequence ever used
     repo_id  bigint NOT NULL REFERENCES repositories,  -- kept when a row moves to a new sequence
