@@ -14,10 +14,12 @@
 //! <dest>/repos/<id>/heads.json    the operation heads, last
 //! ```
 //!
-//! A repository that cannot be read is left out: its directory is removed,
-//! the manifest names it in `missing`, and [`run`] fails with
+//! A repository that cannot be read, or whose copy lacks what a restore
+//! opens, is left out: its directory is removed, the manifest names it in
+//! `missing` (and takes version 2), and [`run`] fails with
 //! [`BackupError::Partial`] after the rest is written. A failure of the
 //! destination, the disk, or the database copy stops the whole backup.
+//! Sockets, FIFOs and devices are not copied.
 //!
 //! `repo/` is a `.jj/repo` jj can open as it is: its `index/` holds only its
 //! `type` file and empty directories, which jj rebuilds into on first load,
@@ -60,21 +62,22 @@
 //! 5. The heads read at step 3 into `repo/` and `heads.json`. After every
 //!    repository, every file and directory of the backup is synced, then
 //!    the manifest again with `complete: true` and synced too (`seal`),
-//!    and `meta.last_backup_at = now`, which R1.17's GC reads. A partial backup
+//!    if `dest` is still the directory the backup began in, and
+//!    `meta.last_backup_at = now`, which R1.17's GC reads. A partial backup
 //!    sets it too, since it only widens what GC keeps.
 
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reef_api::v1::{BackupResponse, BackupStep};
 use reef_lib::error::{Classify, ErrorChain, ErrorKind, classify_by_source};
-use reef_lib::jj::{BackendKind, JJ_LIB_VERSION, OperationIdHex, op_heads_dir};
+use reef_lib::jj::{BackendKind, JJ_LIB_VERSION, OperationIdHex, op_heads_dir, op_store_dir};
 use reef_lib::telemetry::elapsed_ms;
 use tokio::sync::mpsc;
 
@@ -86,8 +89,8 @@ use crate::model::{RepoId, RepositoryRecord, Timestamp};
 use crate::repo::RepoThreadError;
 
 pub use reef_client::backup::{
-    MANIFEST_FILE, MANIFEST_VERSION, Manifest, ManifestError, MissingRepo, RepoManifest,
-    SqliteManifest,
+    MANIFEST_FILE, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest, ManifestError,
+    MissingRepo, RepoManifest, SqliteManifest,
 };
 
 /// The database copy's file name.
@@ -181,29 +184,29 @@ pub enum BackupError {
     #[error("a backup task failed")]
     Task(#[from] tokio::task::JoinError),
     /// The backup finished without some repositories.
-    #[error("{}", partial_message(.dest, .missing))]
+    #[error(
+        "partial backup, repositories not copied: {}; {} names each one and why",
+        .missing.len(),
+        .dest.join(MANIFEST_FILE).display()
+    )]
     Partial {
         /// The backup's directory, complete but for `missing`.
         dest: PathBuf,
         /// What it could not copy.
         missing: Vec<MissingRepo>,
     },
-}
-
-fn partial_message(dest: &Path, missing: &[MissingRepo]) -> String {
-    let mut message = format!("{} is a partial backup; not copied:", dest.display());
-    for repo in missing {
-        // Writing to a `String` cannot fail.
-        let _ = write!(
-            message,
-            " repository {} at {}: {};",
-            repo.id,
-            repo.root.display(),
-            repo.error
-        );
-    }
-    message.pop();
-    message
+    /// The destination was moved, unmounted or replaced under the backup.
+    #[error("{} is no longer the directory this backup began in, with its database", .0.display())]
+    DestinationLost(PathBuf),
+    /// A Reef-backend repository's object cache was in use.
+    #[error("repository {repo}'s object cache is busy; run the backup again")]
+    CacheBusy {
+        /// The repository.
+        repo: RepoId,
+        /// The underlying error.
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
 }
 
 impl Classify for BackupError {
@@ -214,7 +217,8 @@ impl Classify for BackupError {
             Self::DestNotOwned { .. } => ErrorKind::PermissionDenied,
             Self::Busy(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
-            Self::Sqlite(_) | Self::Partial { .. } => ErrorKind::Io,
+            Self::Sqlite(_) | Self::Partial { .. } | Self::DestinationLost(_) => ErrorKind::Io,
+            Self::CacheBusy { .. } => ErrorKind::Unavailable,
             Self::Db(error) => error.kind(),
             Self::RepoThread(error) => error.kind(),
             Self::Encode(_) | Self::Task(_) => ErrorKind::Internal,
@@ -232,6 +236,10 @@ impl Advise for BackupError {
                 "Name a new directory, or an empty one the daemon's user owns; a backup is private to that user.",
             )),
             Self::Db(error) => error.advice(),
+            Self::DestinationLost(_) => Some(Advice::hint(
+                "It was moved, unmounted or replaced while the backup ran; back up again.",
+            )),
+            Self::CacheBusy { .. } => Some(Advice::hint("Back up again, into a new directory.")),
             Self::Partial { .. } => Some(Advice::hint(
                 "Keep your last full backup. Repair each repository named, or drop it with `reef repo forget`, then back up again.",
             )),
@@ -245,27 +253,106 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + use<> {
     move |source| BackupError::Io { path, source }
 }
 
-/// Marks the manifest complete and writes it once everything in `dest` is on
-/// disk, returning once the manifest is too, so a power loss after a backup
-/// reported success takes none of it.
-async fn seal(mut manifest: Manifest, dest: &Path) -> Result<Manifest, BackupError> {
-    let dest = dest.to_owned();
-    tokio::task::spawn_blocking(move || {
-        sync_tree(&dest)?;
-        manifest.complete = true;
-        write_manifest(&manifest, &dest)?;
-        fsync(&dest.join(MANIFEST_FILE))?;
-        fsync(&dest)?;
-        flush_drive(&dest)?;
-        Ok(manifest)
-    })
-    .await?
+/// The directory a backup writes, held open from the start so that no other
+/// can take its inode.
+struct Destination {
+    path: PathBuf,
+    began: fs::File,
 }
 
-/// Syncs every file and directory under `dest`, and `dest`'s name in its
-/// parent. Each gets a plain `fsync` and one [`flush_drive`] covers them all:
-/// on macOS flushing the drive for each file takes milliseconds apiece.
-fn sync_tree(dest: &Path) -> Result<(), BackupError> {
+impl Destination {
+    fn open(path: &Path) -> Result<Self, BackupError> {
+        Ok(Self {
+            path: path.to_owned(),
+            began: fs::File::open(path).map_err(io_at(path))?,
+        })
+    }
+
+    /// Fails unless the path still names the directory the backup began in,
+    /// and the database is in it.
+    fn check(&self) -> Result<(), BackupError> {
+        let same = match (self.began.metadata(), fs::metadata(&self.path)) {
+            (Ok(began), Ok(now)) => (began.dev(), began.ino()) == (now.dev(), now.ino()),
+            _ => false,
+        };
+        if same && self.path.join(SQLITE_FILE).is_file() {
+            Ok(())
+        } else {
+            Err(BackupError::DestinationLost(self.path.clone()))
+        }
+    }
+}
+
+/// What a backup asks of the drive, apart so that a test can record the
+/// order.
+trait Disk {
+    /// `fsync(2)` on the file or directory at `path`. On macOS this hands it
+    /// to the drive without flushing the drive's cache, which
+    /// [`fs::File::sync_all`] also does there; on Linux it flushes too.
+    fn fsync(&self, path: &Path) -> Result<(), BackupError>;
+
+    /// Flushes the drive's cache through the directory at `path`. A
+    /// filesystem that cannot, a network share for one, has only the
+    /// `fsync`s already done.
+    fn flush(&self, path: &Path) -> Result<(), BackupError>;
+}
+
+struct Drive;
+
+impl Disk for Drive {
+    fn fsync(&self, path: &Path) -> Result<(), BackupError> {
+        let file = fs::File::open(path).map_err(io_at(path))?;
+        #[allow(
+            unsafe_code,
+            reason = "fsync(2) on a descriptor borrowed from an open file"
+        )]
+        // SAFETY: the descriptor is open for the whole call.
+        let result = unsafe { libc::fsync(file.as_raw_fd()) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io_at(path)(io::Error::last_os_error()))
+        }
+    }
+
+    fn flush(&self, path: &Path) -> Result<(), BackupError> {
+        match fs::File::open(path).and_then(|file| file.sync_all()) {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+                ) =>
+            {
+                tracing::warn!(path = %path.display(), %error, "the drive cannot be flushed");
+                Ok(())
+            }
+            result => result.map_err(io_at(path)),
+        }
+    }
+}
+
+/// Marks the manifest complete and writes it once everything in `dest` is on
+/// disk, returning once the manifest is too.
+fn seal(
+    disk: &impl Disk,
+    mut manifest: Manifest,
+    dest: &Destination,
+) -> Result<Manifest, BackupError> {
+    dest.check()?;
+    sync_tree(disk, &dest.path)?;
+    dest.check()?;
+    manifest.complete = true;
+    write_manifest(&manifest, &dest.path)?;
+    disk.fsync(&dest.path.join(MANIFEST_FILE))?;
+    disk.fsync(&dest.path)?;
+    disk.flush(&dest.path)?;
+    Ok(manifest)
+}
+
+/// Syncs every file and directory under `dest`. Each gets a plain
+/// [`Disk::fsync`] and one [`Disk::flush`] covers them all: on macOS flushing
+/// the drive for each file takes milliseconds apiece.
+fn sync_tree(disk: &impl Disk, dest: &Path) -> Result<(), BackupError> {
     let dest = fs::canonicalize(dest).map_err(io_at(dest))?;
     for entry in walkdir::WalkDir::new(&dest) {
         let entry = entry.map_err(|error| BackupError::Io {
@@ -274,48 +361,34 @@ fn sync_tree(dest: &Path) -> Result<(), BackupError> {
         })?;
         // A symlink is only its name, which its directory's sync covers.
         if !entry.file_type().is_symlink() {
-            fsync(entry.path())?;
+            disk.fsync(entry.path())?;
         }
     }
-    if let Some(parent) = dest.parent() {
-        fsync(parent)?;
-    }
-    flush_drive(&dest)
+    disk.flush(&dest)
 }
 
-/// `fsync(2)` on the file or directory at `path`. On macOS this hands it to
-/// the drive without flushing the drive's cache, which
-/// [`fs::File::sync_all`] also does there.
-fn fsync(path: &Path) -> Result<(), BackupError> {
-    let file = fs::File::open(path).map_err(io_at(path))?;
-    #[allow(
-        unsafe_code,
-        reason = "fsync(2) on a descriptor borrowed from an open file"
-    )]
-    // SAFETY: the descriptor is open for the whole call.
-    let result = unsafe { libc::fsync(file.as_raw_fd()) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io_at(path)(io::Error::last_os_error()))
-    }
-}
-
-/// Flushes the drive's cache through the directory at `path`. A filesystem
-/// that cannot, a network share for one, has only the `fsync`s already done.
-fn flush_drive(path: &Path) -> Result<(), BackupError> {
-    match fs::File::open(path).and_then(|file| file.sync_all()) {
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
-            ) =>
-        {
-            tracing::warn!(path = %path.display(), %error, "the drive cannot be flushed");
-            Ok(())
+/// Syncs the names of `dest` and the parents made with it, up to `existing`,
+/// the nearest one there was. A parent that may be entered and written to but
+/// not read cannot be opened for this; the backup goes on.
+fn sync_new_parents(
+    disk: &impl Disk,
+    dest: &Path,
+    existing: Option<&Path>,
+) -> Result<(), BackupError> {
+    for parent in dest.ancestors().skip(1) {
+        match disk.fsync(parent) {
+            Err(BackupError::Io { source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                tracing::warn!(path = %parent.display(), error = %source, "cannot sync");
+            }
+            result => result?,
         }
-        result => result.map_err(io_at(path)),
+        if Some(parent) == existing {
+            break;
+        }
     }
+    Ok(())
 }
 
 /// Why one repository's copy stopped. A [`BackupError`] is the backup's own
@@ -330,6 +403,42 @@ enum Failure {
 impl<E: Into<BackupError>> From<E> for Failure {
     fn from(error: E) -> Self {
         Self::Backup(error.into())
+    }
+}
+
+/// What a repository thread that cannot serve the backup means: one that
+/// panicked is that repository's failure; one closing, the daemon's, which
+/// may be stopping.
+fn thread_failure(error: RepoThreadError) -> Failure {
+    match error {
+        RepoThreadError::Closed { .. } => Failure::from(error),
+        RepoThreadError::Panicked { .. } => Failure::Repository(error.to_string()),
+    }
+}
+
+/// Why the copy of repository `repo`'s Reef cache, from `store` to `dest`,
+/// failed; `busy` says another operation held the cache.
+fn cache_failure(
+    repo: RepoId,
+    store: &Path,
+    dest: &Path,
+    busy: bool,
+    error: impl Error + Send + Sync + 'static,
+) -> Failure {
+    if busy {
+        Failure::Backup(BackupError::CacheBusy {
+            repo,
+            source: Box::new(error),
+        })
+    } else if io_or_sqlite(&error) {
+        // An I/O or SQLite error does not say which side failed, so only the
+        // cache's own findings are the repository's.
+        Failure::Backup(BackupError::Io {
+            path: dest.to_owned(),
+            source: io::Error::other(error),
+        })
+    } else {
+        unreadable(store, error)
     }
 }
 
@@ -389,6 +498,7 @@ pub async fn run(
 ) -> Result<Manifest, BackupError> {
     let begun = Instant::now();
     prepare_dest(state, dest)?;
+    let destination = Destination::open(dest)?;
     let report = |step: BackupStep, repo: Option<RepoId>, files: u64, bytes: u64| {
         let message = BackupResponse {
             repo_id: repo.map(|id| id.as_hex()).unwrap_or_default(),
@@ -443,32 +553,26 @@ pub async fn run(
                 manifest.repos.push(entry);
                 heads.push((record.id, repo_heads));
             }
-            Err(Failure::Backup(error)) => return Err(error),
+            // A destination that went away explains whatever failed on it.
+            Err(Failure::Backup(error)) => return Err(destination.check().err().unwrap_or(error)),
             Err(Failure::Repository(error)) => {
-                tracing::error!(repo = %record.id, %error, "repository not backed up");
-                let dir = repo_dir(dest, record.id);
-                match crate::backend::fs_util::remove_all(&dir) {
-                    Err(source) if source.kind() != io::ErrorKind::NotFound => {
-                        return Err(BackupError::Io { path: dir, source });
-                    }
-                    _ => {}
-                }
-                manifest.missing.push(MissingRepo {
-                    id: record.id.as_hex(),
-                    root: record.root.clone(),
-                    error,
-                });
+                let left_out = leave_out(&destination, record, error)?;
+                manifest.missing.push(left_out);
             }
         }
     }
 
     // 5.
     for (id, repo_heads) in heads {
-        let dir = repo_dir(dest, id);
-        tokio::task::spawn_blocking(move || repo_heads.write(&dir)).await??;
+        let (root, dir) = (dest.to_owned(), repo_dir(dest, id));
+        tokio::task::spawn_blocking(move || repo_heads.write(&root, &dir)).await??;
         report(BackupStep::Heads, Some(id), 0, 0);
     }
-    let manifest = seal(manifest, dest).await?;
+    if !manifest.missing.is_empty() {
+        manifest.version = MANIFEST_VERSION_PARTIAL;
+    }
+    let manifest =
+        tokio::task::spawn_blocking(move || seal(&Drive, manifest, &destination)).await??;
     let finished = Timestamp::now();
     state
         .db
@@ -490,6 +594,29 @@ pub async fn run(
         });
     }
     Ok(manifest)
+}
+
+/// Removes what was copied of a repository that failed, and returns its
+/// entry in `missing`.
+fn leave_out(
+    destination: &Destination,
+    record: &RepositoryRecord,
+    error: String,
+) -> Result<MissingRepo, BackupError> {
+    // A repository is not blamed for a destination that went away.
+    destination.check()?;
+    tracing::error!(repo = %record.id, %error, "repository not backed up");
+    let dir = repo_dir(&destination.path, record.id);
+    match crate::backend::fs_util::remove_all(&dir) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => {
+            Err(BackupError::Io { path: dir, source })
+        }
+        _ => Ok(MissingRepo {
+            id: record.id.as_hex(),
+            root: record.root.clone(),
+            error,
+        }),
+    }
 }
 
 /// `<dest>/repos/<id>`.
@@ -549,13 +676,7 @@ pub fn prepare_dest(state: &AppState, dest: &Path) -> Result<(), BackupError> {
                 .map_err(io_at(dest))?;
             // Each new directory's name is in its parent. `seal` flushes the
             // drive.
-            for parent in dest.ancestors().skip(1) {
-                fsync(parent)?;
-                if Some(parent) == existing {
-                    break;
-                }
-            }
-            Ok(())
+            sync_new_parents(&Drive, dest, existing)
         }
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
             Err(BackupError::DestNotEmpty(dest.to_owned()))
@@ -611,10 +732,10 @@ struct RepoHeads {
 impl RepoHeads {
     /// Writes `repo/<heads dir>/<id>` (and `repo/store/extra/heads/`)
     /// files, then `heads.json`.
-    fn write(&self, dir: &Path) -> Result<(), BackupError> {
+    fn write(&self, dest: &Path, dir: &Path) -> Result<(), BackupError> {
         let repo = dir.join("repo");
         let write_names = |at: &Path, names: &[String]| -> Result<(), BackupError> {
-            fs::create_dir_all(at).map_err(io_at(at))?;
+            make_dirs(Some(dest), at).map_err(io_at(at))?;
             for name in names {
                 let path = at.join(name);
                 fs::write(&path, b"").map_err(io_at(&path))?;
@@ -643,6 +764,7 @@ async fn backup_repo(
     report: &impl Fn(BackupStep, Option<RepoId>, u64, u64),
 ) -> Result<(RepoManifest, RepoHeads), Failure> {
     let id = record.id;
+    let root = dest.to_owned();
     let dir = repo_dir(dest, id);
     let jj = record.jj_repo_path.clone();
     let to = dir.join("repo");
@@ -651,11 +773,12 @@ async fn backup_repo(
     let (artifact_files, artifact_bytes) = {
         let from = state.artifacts.dir(id).join("sha256");
         let into = dir.join(crate::artifacts::ARTIFACTS_DIR).join("sha256");
+        let root = root.clone();
         tokio::task::spawn_blocking(move || {
             if !from.is_dir() {
                 return Ok((0, 0));
             }
-            copy_from(&from, &into, &[], Existing::Keep)
+            copy_from(&root, &from, &into, &[], Existing::Keep)
         })
         .await??
     };
@@ -669,17 +792,13 @@ async fn backup_repo(
     // The immutable operation files first, without the pause, so the
     // pause copies only those written since.
     let (mut files, mut bytes) = {
-        let (jj, to) = (jj.clone(), to.clone());
-        tokio::task::spawn_blocking(move || copy_immutable(&jj, &to, Existing::Replace)).await??
+        let (root, jj, to) = (root.clone(), jj.clone(), to.clone());
+        tokio::task::spawn_blocking(move || copy_immutable(&root, &jj, &to, Existing::Replace))
+            .await??
     };
     // A Reef-backend repository's cache is flushed under the pause that
     // reads the op heads (ADR 0128 decision 11), so the index copied below
     // covers every object the operations reach.
-    let thread_failure = |error: RepoThreadError| match error {
-        // The daemon is closing the repository, perhaps to stop.
-        RepoThreadError::Closed { .. } => Failure::from(error),
-        RepoThreadError::Panicked { .. } => Failure::Repository(error.to_string()),
-    };
     let reef_cache = if let Some(handle) = state.repos.get(id) {
         handle
             .call(|head| head.repo.reef_cache())
@@ -697,15 +816,20 @@ async fn backup_repo(
     };
     let paused = Instant::now();
     let copied = {
-        let (jj, to) = (jj.clone(), to.clone());
+        let (root, jj, to) = (root.clone(), jj.clone(), to.clone());
         let cache = reef_cache.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(cache) = cache {
-                cache
-                    .flush()
-                    .map_err(|error| unreadable(&jj.join("store/reef"), error))?;
+                cache.flush().map_err(|error| {
+                    let store = jj.join("store/reef");
+                    if error.is_busy() {
+                        cache_failure(id, &store, &to, true, error)
+                    } else {
+                        unreadable(&store, error)
+                    }
+                })?;
             }
-            copy_operations(&jj, &to)
+            copy_operations(&root, &jj, &to)
         })
         .await?
     };
@@ -739,7 +863,7 @@ async fn backup_repo(
         )));
     };
     if backend == BackendKind::Reef {
-        let (from, dest_reef) = (jj.clone(), to.join("store/reef"));
+        let (root, from, dest_reef) = (root.clone(), jj.clone(), to.join("store/reef"));
         let copied = tokio::task::spawn_blocking(move || {
             // The live cache's index connection was flushed above and is now
             // dropped. Open a second cache instance and connection for the
@@ -749,17 +873,9 @@ async fn backup_repo(
             let store_dir = from.join("store");
             let backend = reef_lib::jj::ReefBackend::load(&store_dir, None)
                 .map_err(|error| unreadable(&store_dir, error))?;
+            make_dirs(Some(&root), &dest_reef).map_err(io_at(&dest_reef))?;
             let copied = backend.cache().backup_to(&dest_reef).map_err(|error| {
-                // An I/O or SQLite error does not say which side failed, so
-                // only the cache's own findings are the repository's.
-                if io_or_sqlite(&error) {
-                    Failure::Backup(BackupError::Io {
-                        path: dest_reef.clone(),
-                        source: io::Error::other(error),
-                    })
-                } else {
-                    unreadable(&store_dir, error)
-                }
+                cache_failure(id, &store_dir, &dest_reef, error.is_busy(), error)
             })?;
             let index = fs::metadata(dest_reef.join("index.sqlite3")).map_err(io_at(&dest_reef))?;
             Ok::<_, Failure>((copied.packs + 1, copied.bytes + index.len()))
@@ -769,30 +885,26 @@ async fn backup_repo(
         bytes += copied.1;
         report(BackupStep::Objects, Some(id), copied.0, copied.1);
     } else {
+        // A tree that is not there copies as nothing, which `check_copy` finds.
         let git = if record.colocated {
-            let from = record.root.join(".git");
-            // A missing tree copies as nothing, which would list a repository
-            // without its objects.
-            fs::metadata(&from).map_err(|error| unreadable(&from, error))?;
-            Some((from, dir.join("git")))
+            Some((record.root.join(".git"), dir.join("git")))
         } else {
             let internal = jj.join("store/git");
-            // `git_target` names this directory when the objects are the
-            // repository's own; elsewhere they are not part of the backup.
-            if fs::read_to_string(jj.join("store/git_target"))
-                .is_ok_and(|target| target.trim() == "git")
-            {
-                fs::metadata(&internal).map_err(|error| unreadable(&internal, error))?;
-            }
             internal.is_dir().then(|| (internal, to.join("store/git")))
         };
         if let Some((from, into)) = git {
+            let root = root.clone();
             let (git_files, git_bytes) =
-                tokio::task::spawn_blocking(move || copy_git(&from, &into)).await??;
+                tokio::task::spawn_blocking(move || copy_git(&root, &from, &into)).await??;
             files += git_files;
             bytes += git_bytes;
             report(BackupStep::Objects, Some(id), git_files, git_bytes);
         }
+    }
+    {
+        let (dir, record, op_heads) = (dir.clone(), record.clone(), heads.op_heads.clone());
+        tokio::task::spawn_blocking(move || check_copy(&dir, &record, backend, &op_heads))
+            .await??;
     }
     let entry = RepoManifest {
         id: id.as_hex(),
@@ -809,11 +921,94 @@ async fn backup_repo(
     Ok((entry, heads))
 }
 
+/// Checks that `dir`, the copy of one repository, holds what a restore of it
+/// opens: an operation head, each head's operation and view, and for a git
+/// store `git_target` and the git directory's `objects`. Reads only. A
+/// failure names the repository's own file.
+fn check_copy(
+    dir: &Path,
+    record: &RepositoryRecord,
+    backend: BackendKind,
+    op_heads: &[String],
+) -> Result<(), Failure> {
+    let copy = dir.join("repo");
+    let jj = &record.jj_repo_path;
+    let heads: Vec<OperationIdHex> = op_heads
+        .iter()
+        .filter_map(|head| head.parse().ok())
+        .collect();
+    if heads.is_empty() {
+        return Err(Failure::Repository(format!(
+            "{}: no operation head",
+            jj.join("op_heads").display()
+        )));
+    }
+    let store =
+        op_store_dir(&copy).map_err(|error| unreadable(&jj.join("op_store/type"), error))?;
+    let written = |file: &str| {
+        let path = copy.join(file);
+        match fs::metadata(&path) {
+            Ok(found) if found.is_file() && found.len() > 0 => Ok(()),
+            Ok(_) => Err(Failure::Repository(format!(
+                "{}: empty, or not a file",
+                jj.join(file).display()
+            ))),
+            Err(error) => Err(not_in_copy(&path, &jj.join(file), error)),
+        }
+    };
+    for head in &heads {
+        let operation = format!("{store}/operations/{}", head.as_str());
+        written(&operation)?;
+        let view = pollster::block_on(reef_lib::stored::view_of(&copy.join(store), head))
+            .map_err(|error| unreadable(&jj.join(&operation), error))?;
+        written(&format!("{store}/views/{view}"))?;
+    }
+    if backend == BackendKind::Reef {
+        return Ok(());
+    }
+    let target_file = copy.join("store/git_target");
+    let target = fs::read_to_string(&target_file)
+        .map_err(|error| not_in_copy(&target_file, &jj.join("store/git_target"), error))?;
+    let (objects, live) = if record.colocated {
+        (dir.join("git/objects"), record.root.join(".git/objects"))
+    } else if target.trim() == "git" {
+        (copy.join("store/git/objects"), jj.join("store/git/objects"))
+    } else {
+        // A git repository elsewhere is not copied; a restore opens it there.
+        let live = jj.join("store").join(target.trim()).join("objects");
+        (live.clone(), live)
+    };
+    match fs::metadata(&objects) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(Failure::Repository(format!(
+            "{}: not a directory",
+            live.display()
+        ))),
+        Err(error) => Err(not_in_copy(&objects, &live, error)),
+    }
+}
+
+/// The failure to find `copy`, the copy of the repository's `live`: the
+/// repository's if it is not there, the backup's if it cannot be read.
+fn not_in_copy(copy: &Path, live: &Path, error: io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            Failure::Repository(format!("{}: missing from the copy", live.display()))
+        }
+        _ => Failure::Backup(io_at(copy)(error)),
+    }
+}
+
 /// The immutable files of `.jj/repo` at `jj` into `to`: operations, views,
 /// and the git backend's extra-metadata tables (not their `heads/`). With
 /// [`Existing::Keep`], only files not copied yet. Returns files and bytes.
 /// Every repository has `op_store/`; a Reef one has no `store/extra/`.
-fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64), Failure> {
+fn copy_immutable(
+    dest: &Path,
+    jj: &Path,
+    to: &Path,
+    existing: Existing,
+) -> Result<(u64, u64), Failure> {
     let mut files = 0;
     let mut bytes = 0;
     for (from, skip) in [("op_store", &[][..]), ("store/extra", &["heads"][..])] {
@@ -824,7 +1019,7 @@ fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64)
             }
             return Err(unreadable(&src, error));
         }
-        let (f, b) = copy_from(&src, &to.join(from), skip, existing)?;
+        let (f, b) = copy_from(dest, &src, &to.join(from), skip, existing)?;
         files += f;
         bytes += b;
     }
@@ -835,7 +1030,7 @@ fn copy_immutable(jj: &Path, to: &Path, existing: Existing) -> Result<(u64, u64)
 /// read first, then the files they reach: the immutable ones written since
 /// [`copy_immutable`] ran, and the small mutable ones. Returns the heads,
 /// files, and bytes.
-fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failure> {
+fn copy_operations(dest: &Path, jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failure> {
     let names = |dir: &Path| -> Result<Vec<String>, Failure> {
         let mut names = BTreeSet::new();
         for entry in fs::read_dir(dir).map_err(|error| unreadable(dir, error))? {
@@ -869,9 +1064,9 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failur
         if !src.exists() {
             return Ok((0, 0));
         }
-        copy_from(&src, &to.join(from), skip, Existing::Replace)
+        copy_from(dest, &src, &to.join(from), skip, Existing::Replace)
     };
-    add(copy_immutable(jj, to, Existing::Keep)?);
+    add(copy_immutable(dest, jj, to, Existing::Keep)?);
     add(copy("workspace_store", &[])?);
     add(copy("submodule_store", &[])?);
     for file in [
@@ -887,7 +1082,7 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failur
     }
     for dir in INDEX_DIRS {
         let path = to.join("index").join(dir);
-        fs::create_dir_all(&path).map_err(io_at(&path))?;
+        make_dirs(Some(dest), &path).map_err(io_at(&path))?;
     }
     Ok((
         RepoHeads {
@@ -903,13 +1098,19 @@ fn copy_operations(jj: &Path, to: &Path) -> Result<(RepoHeads, u64, u64), Failur
 /// Step 4: a git repository at `from` into `into`, everything but the
 /// objects first (refs before the objects they name), then the objects.
 /// Leaves out [`GIT_SKIP`] at the top level and `*.lock` everywhere.
-fn copy_git(from: &Path, into: &Path) -> Result<(u64, u64), Failure> {
+fn copy_git(dest: &Path, from: &Path, into: &Path) -> Result<(u64, u64), Failure> {
     let mut skip = GIT_SKIP.to_vec();
     skip.push("objects");
-    let (files, bytes) = copy_from(from, into, &skip, Existing::Replace)?;
+    let (files, bytes) = copy_from(dest, from, into, &skip, Existing::Replace)?;
     let objects = from.join("objects");
     let (object_files, object_bytes) = if objects.is_dir() {
-        copy_from(&objects, &into.join("objects"), &[], Existing::Replace)?
+        copy_from(
+            dest,
+            &objects,
+            &into.join("objects"),
+            &[],
+            Existing::Replace,
+        )?
     } else {
         (0, 0)
     };
@@ -921,8 +1122,8 @@ fn copy_git(from: &Path, into: &Path) -> Result<(u64, u64), Failure> {
 /// `skip` are left out at the top level only; `*.lock` and `.tmp*` files
 /// everywhere.
 /// File mtimes are preserved (`utimensat` by path, which works on git's
-/// read-only objects), and symlinks are copied as symlinks. A file that
-/// exists at `dst` is replaced.
+/// read-only objects), and symlinks are copied as symlinks. Sockets, FIFOs
+/// and devices are left out. A file that exists at `dst` is replaced.
 pub fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<(u64, u64)> {
     copy_tree_with(src, dst, skip, Existing::Replace)
 }
@@ -943,19 +1144,20 @@ pub fn copy_tree_with(
     skip: &[&str],
     existing: Existing,
 ) -> io::Result<(u64, u64)> {
-    walk_copy(src, dst, skip, existing).map_err(|error| match error {
+    walk_copy(None, src, dst, skip, existing).map_err(|error| match error {
         CopyError::Source(_, error) | CopyError::Dest(error) => error,
     })
 }
 
-/// [`copy_tree_with`] from a repository into the backup.
+/// [`copy_tree_with`] from a repository into the backup at `backup`.
 fn copy_from(
+    backup: &Path,
     src: &Path,
     dst: &Path,
     skip: &[&str],
     existing: Existing,
 ) -> Result<(u64, u64), Failure> {
-    walk_copy(src, dst, skip, existing).map_err(|error| match error {
+    walk_copy(Some(backup), src, dst, skip, existing).map_err(|error| match error {
         CopyError::Source(path, error) => unreadable(&path, error),
         CopyError::Dest(source) => Failure::Backup(BackupError::Io {
             path: dst.to_owned(),
@@ -970,6 +1172,39 @@ enum CopyError {
     Dest(io::Error),
 }
 
+/// Whether `error`, from copying `path`, says it was removed meanwhile. A
+/// destination that went away gives the same error, so the source is looked
+/// at again.
+fn source_vanished(path: &Path, error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        && matches!(
+            fs::symlink_metadata(path),
+            Err(again) if again.kind() == io::ErrorKind::NotFound
+        )
+}
+
+/// [`fs::create_dir_all`] that makes nothing at or above `below`: a backup's
+/// destination that went away is not made again on whatever is there now.
+fn make_dirs(below: Option<&Path>, dir: &Path) -> io::Result<()> {
+    let Some(root) = below else {
+        return fs::create_dir_all(dir);
+    };
+    if dir == root {
+        return fs::metadata(dir).map(drop);
+    }
+    match fs::create_dir(dir) {
+        Err(_) if dir.is_dir() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match dir.parent() {
+            Some(parent) if parent != root && parent.starts_with(root) => {
+                make_dirs(below, parent)?;
+                fs::create_dir(dir)
+            }
+            _ => Err(error),
+        },
+        result => result,
+    }
+}
+
 /// Whether `path`, a file of `metadata`, is what made copying it fail: it is
 /// not a regular file, or it cannot be read to its end.
 fn at_fault(path: &Path, metadata: &fs::Metadata) -> bool {
@@ -980,6 +1215,7 @@ fn at_fault(path: &Path, metadata: &fs::Metadata) -> bool {
 }
 
 fn walk_copy(
+    below: Option<&Path>,
     src: &Path,
     dst: &Path,
     skip: &[&str],
@@ -1017,11 +1253,16 @@ fn walk_copy(
         };
         let file_type = entry.file_type();
         if file_type.is_dir() {
-            fs::create_dir_all(&to).map_err(Dest)?;
+            make_dirs(below, &to).map_err(Dest)?;
+            continue;
+        }
+        // Sockets, FIFOs and devices hold no repository data (git's fsmonitor
+        // keeps a socket in `.git`), and reading one fails or never ends.
+        if !(file_type.is_file() || file_type.is_symlink()) {
             continue;
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(Dest)?;
+            make_dirs(below, parent).map_err(Dest)?;
         }
         let exists = fs::symlink_metadata(&to).is_ok();
         if exists && existing == Existing::Keep {
@@ -1047,7 +1288,7 @@ fn walk_copy(
         } else {
             match fs::copy(entry.path(), &to) {
                 Ok(copied) => bytes += copied,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if source_vanished(entry.path(), &error) => continue,
                 Err(error) if at_fault(entry.path(), &metadata) => return Err(source(error)),
                 Err(error) => return Err(Dest(error)),
             }
@@ -1143,47 +1384,258 @@ mod tests {
     #[test]
     fn a_failed_copy_is_blamed_on_its_side() {
         use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
         let tmp = tempfile::tempdir().unwrap();
         let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("nested/file"), "content").unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file"), "content").unwrap();
+        let copy = || walk_copy(None, &src, &dst, &[], Existing::Replace);
         fs::write(&dst, "a file where the copy's directory goes").unwrap();
-        assert!(matches!(
-            walk_copy(&src, &dst, &[], Existing::Replace),
-            Err(CopyError::Dest(_))
-        ));
-
+        assert!(matches!(copy(), Err(CopyError::Dest(_))));
         fs::remove_file(&dst).unwrap();
-        let socket = src.join("nested/socket");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert!(matches!(
-            walk_copy(&src, &dst, &[], Existing::Replace),
-            Err(CopyError::Source(path, _)) if path == socket
-        ));
-        fs::remove_file(&socket).unwrap();
 
-        let unreadable = src.join("nested/file");
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads it anyway.
-        if fs::File::open(&unreadable).is_err() {
+        // The file's own copy fails, on the destination's side and then on the source's.
+        // Root passes both permission checks.
+        fs::create_dir(&dst).unwrap();
+        mode(&dst, 0o500);
+        if fs::File::create(dst.join("probe")).is_err() {
+            assert!(matches!(copy(), Err(CopyError::Dest(_))));
             assert!(matches!(
-                walk_copy(&src, &dst, &[], Existing::Replace),
-                Err(CopyError::Source(path, _)) if path == unreadable
+                copy_from(tmp.path(), &src, &dst, &[], Existing::Replace),
+                Err(Failure::Backup(_))
+            ));
+        }
+        mode(&dst, 0o700);
+        mode(&src.join("file"), 0o000);
+        if fs::File::open(src.join("file")).is_err() {
+            assert!(matches!(
+                copy(),
+                Err(CopyError::Source(path, _)) if path == src.join("file")
             ));
         }
     }
 
     #[test]
+    fn sockets_and_fifos_are_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file"), "content").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(src.join("socket")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(src.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        assert_eq!(copy_tree(&src, &dst, &[]).unwrap(), (1, 7));
+        assert!(!dst.join("socket").exists());
+        assert!(!dst.join("fifo").exists());
+    }
+
+    /// What `fs::copy` calls a missing file may be the destination's.
+    #[test]
+    fn only_a_source_that_is_gone_vanished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let not_found = io::Error::from(io::ErrorKind::NotFound);
+        assert!(source_vanished(&file, &not_found));
+        fs::write(&file, "content").unwrap();
+        assert!(!source_vanished(&file, &not_found));
+    }
+
+    #[test]
+    fn a_destination_that_went_away_is_not_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("backup");
+        let deep = dest.join("repos/id/repo");
+        for gone in [&deep, &dest] {
+            let error = make_dirs(Some(&dest), gone).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            assert!(!dest.exists());
+        }
+        fs::create_dir(&dest).unwrap();
+        make_dirs(Some(&dest), &deep).unwrap();
+        make_dirs(Some(&dest), &deep).unwrap();
+        assert!(deep.is_dir());
+    }
+
+    #[test]
+    fn a_moved_or_replaced_destination_is_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("backup");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join(SQLITE_FILE), "db").unwrap();
+        let destination = Destination::open(&dest).unwrap();
+        destination.check().unwrap();
+        let lost = || matches!(destination.check(), Err(BackupError::DestinationLost(_)));
+
+        fs::remove_file(dest.join(SQLITE_FILE)).unwrap();
+        assert!(lost(), "no database");
+        fs::rename(&dest, tmp.path().join("moved")).unwrap();
+        assert!(lost(), "moved");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join(SQLITE_FILE), "db").unwrap();
+        assert!(lost(), "another directory at its path");
+    }
+
+    /// A drive that records what it is asked, and whether the manifest on
+    /// disk said `complete` by then.
+    #[derive(Default)]
+    struct Recorder {
+        manifest: PathBuf,
+        calls: std::cell::RefCell<Vec<(&'static str, PathBuf, bool)>>,
+        fail: Option<(PathBuf, io::ErrorKind)>,
+    }
+
+    impl Recorder {
+        fn record(&self, what: &'static str, path: &Path) -> Result<(), BackupError> {
+            let complete = fs::read_to_string(&self.manifest)
+                .is_ok_and(|text| text.contains("\"complete\": true"));
+            self.calls
+                .borrow_mut()
+                .push((what, path.to_owned(), complete));
+            match &self.fail {
+                Some((at, kind)) if at == path => Err(io_at(path)(io::Error::from(*kind))),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Disk for Recorder {
+        fn fsync(&self, path: &Path) -> Result<(), BackupError> {
+            self.record("fsync", path)
+        }
+
+        fn flush(&self, path: &Path) -> Result<(), BackupError> {
+            self.record("flush", path)
+        }
+    }
+
+    #[test]
+    fn complete_is_written_after_the_syncs_and_then_synced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = fs::canonicalize(tmp.path()).unwrap().join("backup");
+        fs::create_dir_all(dest.join("repos")).unwrap();
+        fs::write(dest.join("repos/file"), "content").unwrap();
+        fs::write(dest.join(SQLITE_FILE), "db").unwrap();
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            created_at: String::new(),
+            daemon_instance_id: String::new(),
+            reef_version: String::new(),
+            jj_lib_version: String::new(),
+            state_dir: PathBuf::new(),
+            repos: Vec::new(),
+            missing: Vec::new(),
+            sqlite: SqliteManifest { pages: 1, bytes: 2 },
+            complete: false,
+        };
+        write_manifest(&manifest, &dest).unwrap();
+        let disk = Recorder {
+            manifest: dest.join(MANIFEST_FILE),
+            ..Recorder::default()
+        };
+
+        seal(&disk, manifest, &Destination::open(&dest).unwrap()).unwrap();
+
+        let calls = disk.calls.into_inner();
+        let flushed = calls.iter().position(|call| call.0 == "flush").unwrap();
+        let (before, after) = calls.split_at(flushed + 1);
+        let synced: BTreeSet<&Path> = before[..flushed]
+            .iter()
+            .map(|call| call.1.as_path())
+            .collect();
+        let everything: Vec<PathBuf> = walkdir::WalkDir::new(&dest)
+            .into_iter()
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        assert_eq!(synced, everything.iter().map(PathBuf::as_path).collect());
+        assert!(before.iter().all(|call| !call.2), "{before:?}");
+        assert_eq!(
+            after,
+            [
+                ("fsync", dest.join(MANIFEST_FILE), true),
+                ("fsync", dest.clone(), true),
+                ("flush", dest.clone(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn new_parents_are_synced_and_an_unreadable_one_is_passed_over() {
+        let dest = Path::new("/a/b/c/d");
+        let existing = Some(Path::new("/a/b"));
+        let synced = |fail| {
+            let disk = Recorder {
+                fail,
+                ..Recorder::default()
+            };
+            let result = sync_new_parents(&disk, dest, existing);
+            let paths: Vec<PathBuf> = disk.calls.into_inner().into_iter().map(|c| c.1).collect();
+            (result.is_ok(), paths)
+        };
+        let both = vec![PathBuf::from("/a/b/c"), PathBuf::from("/a/b")];
+        assert_eq!(synced(None), (true, both.clone()));
+        let denied = Some(("/a/b/c".into(), io::ErrorKind::PermissionDenied));
+        assert_eq!(synced(denied), (true, both));
+        let broken = Some(("/a/b/c".into(), io::ErrorKind::Other));
+        assert_eq!(synced(broken), (false, vec![PathBuf::from("/a/b/c")]));
+    }
+
+    #[test]
+    fn a_closing_thread_stops_the_backup_and_a_panicked_one_does_not() {
+        let id = RepoId::generate();
+        assert!(matches!(
+            thread_failure(RepoThreadError::Closed { id }),
+            Failure::Backup(_)
+        ));
+        assert!(matches!(
+            thread_failure(RepoThreadError::Panicked { id }),
+            Failure::Repository(_)
+        ));
+    }
+
+    #[test]
+    fn a_busy_or_unwritable_cache_copy_stops_the_backup() {
+        use reef_pack::CacheError;
+        let id = RepoId::generate();
+        let failed = |error: CacheError| {
+            let at = Path::new("/cache");
+            cache_failure(id, at, at, error.is_busy(), error)
+        };
+        let Failure::Backup(busy) = failed(CacheError::Busy("retired".to_owned())) else {
+            panic!("a busy cache is not a damaged repository");
+        };
+        assert!(busy.to_string().contains("run the backup again"), "{busy}");
+        assert!(matches!(
+            failed(CacheError::Io(io::Error::from(io::ErrorKind::Other))),
+            Failure::Backup(BackupError::Io { .. })
+        ));
+        assert!(matches!(
+            failed(CacheError::Corrupt("short pack".to_owned())),
+            Failure::Repository(_)
+        ));
+    }
+
+    #[test]
     fn a_repository_without_its_operation_store_is_not_copied() {
         let tmp = tempfile::tempdir().unwrap();
-        let failed = copy_immutable(tmp.path(), &tmp.path().join("copy"), Existing::Replace);
+        let failed = copy_immutable(
+            tmp.path(),
+            tmp.path(),
+            &tmp.path().join("copy"),
+            Existing::Replace,
+        );
         assert!(matches!(
             failed,
             Err(Failure::Repository(why)) if why.contains("op_store")
         ));
     }
 
-    /// Only the walk is tested: what a sync does shows after a power loss.
+    /// The walk over what a backup can hold.
     #[test]
     fn syncing_takes_read_only_files_and_dangling_links() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1194,12 +1646,12 @@ mod tests {
         fs::write(&object, "object").unwrap();
         fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
         std::os::unix::fs::symlink("nowhere", dest.join("objects/link")).unwrap();
-        sync_tree(&dest).unwrap();
+        sync_tree(&Drive, &dest).unwrap();
 
         fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
         // Root opens it anyway.
         if fs::File::open(&object).is_err() {
-            let error = sync_tree(&dest).unwrap_err();
+            let error = sync_tree(&Drive, &dest).unwrap_err();
             assert!(
                 matches!(&error, BackupError::Io { path, .. } if path.ends_with("ab/cd")),
                 "{error:?}"

@@ -40,13 +40,19 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
    ```
 
    The manifest records:
-   - `version` (1), `created_at`, `daemon_instance_id`, `reef_version`, `jj_lib_version`, and `state_dir`;
+   - `version` (1, or 2 when `missing` is not empty), `created_at`, `daemon_instance_id`, `reef_version`, `jj_lib_version`, and `state_dir`;
    - per repository: id, root, `.jj/repo` path, colocated, op heads, files, bytes, and how long its thread was paused;
    - the database's pages and bytes;
    - `complete`;
    - `missing`: the repositories the backup could not copy, each with its id, root and why.
 
-   *(amended for #746)* A repository that cannot be read does not end the backup. Its directory is removed, `missing` names it, the rest is written with `complete: true`, and the RPC ends with an error (reason `BACKUP_PARTIAL`) rather than its done step, so a client that knows nothing of `missing` still sees a failure. Only a failure to read one repository counts: a full disk, an exhausted process, a destination that cannot be written, a failed database copy, or a daemon that is stopping ends the backup as before, without `complete`. For a Reef-backend repository an I/O or SQLite error while its cache is copied also ends the backup, since it does not say which side failed. The version stays 1: a manifest without `missing` restores as before, and an older reef restores a partial backup, leaving out what is not listed without saying so.
+   *(amended for #746)* A repository that cannot be read does not end the backup. Its directory is removed, `missing` names it, the rest is written with `complete: true`, and the RPC ends with an error (reason `BACKUP_PARTIAL`, naming the count and the manifest) rather than its done step, so a client that knows nothing of `missing` still sees a failure.
+
+   A repository is listed in `repos` only if its copy holds what a restore opens: at least one operation head, each head's operation and view (not empty), and for a git store a readable `store/git_target` and the git directory's `objects`. A git repository elsewhere (neither `store/git` nor the colocated `.git`) is not part of the backup, so only its `objects` directory is looked for, where it is. This reads no commit or tree, so it does not show that every object is there.
+
+   Only a failure to read one repository counts against it: a full disk, an exhausted process, a destination that cannot be written, a failed database copy, a busy Reef cache, or a daemon that is stopping ends the backup, without `complete`. So does a destination that was moved, unmounted or replaced: nothing is created at or above it again, and the backup is marked complete only if its path still names the directory the backup began in, with the database in it. For a Reef-backend repository an I/O or SQLite error while its cache is copied also ends the backup, since it does not say which side failed. Sockets, FIFOs and devices are not copied: they hold no repository data (git's fsmonitor keeps a socket in `.git`).
+
+   **The version is 2 when `missing` is not empty, and 1 otherwise.** A reef from before `missing` would restore a partial backup as a full one, leaving repositories out without a word, and someone could then delete the older full backup. It refuses version 2 instead (`… is backup format 2; this reef reads format 1`). Restoring a partial backup therefore takes a reef that knows it; full backups stay readable by every version.
 
    `repos/<id>/repo/` opens in jj as it is: `index/` holds its `type` file and empty directories, and `op_heads/heads/` holds the heads in `heads.json`. *(addition: the brief said "without `index/`", but jj will not load a repository without `index/type`.)*
 
@@ -55,7 +61,7 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
    2. A passive WAL checkpoint, then the online backup from a second, read-only connection: `backup.sqlite_pages_per_step` pages a step, 10 ms apart. Heartbeats keep writing.
    3. Per repository, the immutable operation and view files and the extra-metadata tables are copied first, without the pause. Then, with its thread paused, the op heads are read, and then the extra-metadata heads. After both reads, the pause copies the immutable files written since the first pass, the workspace and submodule stores, and every `type` file. Reading heads before the files they reach makes the copy consistent even against a writer outside the pause. *(addition: the brief's list missed `store/extra/`, without which no change id resolves; the first pass took the pause on the medium fixture from 106 ms to 6 ms.)*
    4. Without the pause, the git repository is copied: refs, `packed-refs`, `HEAD`, and `config` first, objects after. Every copied ref therefore names an object the copy has. Mtimes are preserved, so `git gc --prune` sees the same ages after a restore. Objects written meanwhile are harmless extras, because jj writes objects before the operations that name them.
-   5. Each repository's heads go into `repo/` and `heads.json`. Once every repository is done, the manifest is rewritten with `complete: true` and `meta.last_backup_at` is set. *(amended for #743)* Before that rewrite every file and directory in the backup is synced, with the backup's parent and any parent it created, and the manifest is synced after it, so a backup that reported success survives a power loss. Each is one `fsync`, followed by one flush of the drive's cache (`F_FULLFSYNC` on macOS); a flush per file there costs milliseconds each. A destination whose filesystem cannot flush the drive gets the `fsync`s only, and the daemon warns.
+   5. Each repository's heads go into `repo/` and `heads.json`. Once every repository is done, the manifest is rewritten with `complete: true` and `meta.last_backup_at` is set. *(amended for #743)* Before that rewrite every file and directory in the backup is synced, and the manifest is synced after it. When the backup creates its directory, the parents that name the new directories are synced too; one that may not be read cannot be opened for that, and the daemon warns and goes on. Each sync is one `fsync`. On Linux that flushes the drive's cache, once for each file. On macOS it does not, so one `F_FULLFSYNC` follows them all, since one for each file costs milliseconds each; a destination whose filesystem cannot do that gets the `fsync`s only, and the daemon warns.
 
    The database is copied before the jj state. Every workspace row therefore names commits and operations that the copied heads reach.
 
@@ -63,7 +69,7 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
 
 4. **Restore is offline.** `reef restore <dir> [--into] [--repo] [--root] [--force]` runs in-process and takes the state directory's `daemon.lock` (`Unavailable` while a daemon runs). It checks everything before it writes anything, and refuses:
    - a manifest without `complete`;
-   - a format or schema newer than the binary;
+   - a format (above 2) or schema newer than the binary;
    - an existing database, unless `--force`;
    - a repository whose live op heads are not all in `heads.json`, unless `--force`.
 

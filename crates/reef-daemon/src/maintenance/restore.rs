@@ -55,8 +55,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
-    Existing, HEADS_FILE, MANIFEST_VERSION, Manifest, ManifestError, MissingRepo, RepoManifest,
-    SQLITE_FILE, copy_tree, copy_tree_with, read_op_heads, repo_dir,
+    Existing, HEADS_FILE, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest, ManifestError,
+    MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, copy_tree_with, read_op_heads, repo_dir,
 };
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
 use crate::daemon::PrivateDirError;
@@ -156,7 +156,10 @@ pub enum RestoreError {
     #[error("{} is an interrupted backup: its manifest is not marked complete", .0.display())]
     Incomplete(PathBuf),
     /// The manifest is a newer format than this binary reads.
-    #[error("{} is backup format {found}; this reef reads format {MANIFEST_VERSION}", path.display())]
+    #[error(
+        "{} is backup format {found}; this reef reads formats {MANIFEST_VERSION} and {MANIFEST_VERSION_PARTIAL}",
+        path.display()
+    )]
     UnsupportedVersion {
         /// The manifest.
         path: PathBuf,
@@ -205,6 +208,8 @@ pub enum RestoreError {
         repo: RepoId,
         /// The file or directory that is missing or damaged.
         path: PathBuf,
+        /// Whether the repository shares its working copy with git.
+        colocated: bool,
         /// The underlying error.
         #[source]
         source: io::Error,
@@ -295,8 +300,15 @@ impl Advise for RestoreError {
             Self::NewerLive { .. } => Some(Advice::hint(
                 "The repository has work the backup lacks; --force discards it and goes back to the backup.",
             )),
-            Self::LiveUnreadable { .. } => Some(Advice::hint(
+            Self::LiveUnreadable {
+                colocated: false, ..
+            } => Some(Advice::hint(
                 "--force replaces the repository with the backup's copy and keeps the damaged one under a .replaced- name.",
+            )),
+            Self::LiveUnreadable {
+                colocated: true, ..
+            } => Some(Advice::hint(
+                "--force replaces .jj/repo with the backup's copy and keeps the damaged one under a .replaced- name. The branches in .git go back to the backup's too, and no copy of the old ones is kept: copy .git first to keep them.",
             )),
             Self::NotBackedUp(_) => Some(Advice::hint(
                 "An older backup that has it can restore it, along with that backup's database.",
@@ -343,7 +355,7 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     // 1.
     let manifest = Manifest::read(src)?;
     let manifest_path = src.join(super::backup::MANIFEST_FILE);
-    if manifest.version > MANIFEST_VERSION {
+    if manifest.version > MANIFEST_VERSION_PARTIAL {
         return Err(RestoreError::UnsupportedVersion {
             path: manifest_path,
             found: manifest.version,
@@ -571,7 +583,7 @@ fn targets<'a>(
         };
         if jj.exists() && !opts.force {
             let backed_up = backup_heads(&repo_dir(src, id))?;
-            let live = live_heads(id, &jj)?;
+            let live = live_heads(id, &jj, entry.colocated)?;
             if live.iter().any(|head| !backed_up.contains(head)) {
                 return Err(RestoreError::NewerLive { repo: id, path: jj });
             }
@@ -592,9 +604,19 @@ fn targets<'a>(
 }
 
 /// The op heads of the live `.jj/repo` at `jj`.
-fn live_heads(repo: RepoId, jj: &Path) -> Result<Vec<OperationIdHex>, RestoreError> {
-    let unreadable =
-        |path: PathBuf| move |source| RestoreError::LiveUnreadable { repo, path, source };
+fn live_heads(
+    repo: RepoId,
+    jj: &Path,
+    colocated: bool,
+) -> Result<Vec<OperationIdHex>, RestoreError> {
+    let unreadable = |path: PathBuf| {
+        move |source| RestoreError::LiveUnreadable {
+            repo,
+            path,
+            colocated,
+            source,
+        }
+    };
     let dir = op_heads_dir(jj).map_err(unreadable(jj.join("op_heads/type")))?;
     read_op_heads(jj).map_err(unreadable(jj.join(dir)))
 }

@@ -10,15 +10,18 @@ use reef_error::{Classify, ErrorKind, classify_by_source};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The manifest's `version`.
+/// The manifest's `version` when `missing` is empty.
 pub const MANIFEST_VERSION: u32 = 1;
+/// Its `version` otherwise, so that a `reef` that does not know `missing` refuses to restore a
+/// partial backup instead of leaving repositories out without saying so.
+pub const MANIFEST_VERSION_PARTIAL: u32 = 2;
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
 /// `manifest.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Manifest {
-    /// [`MANIFEST_VERSION`].
+    /// [`MANIFEST_VERSION`] or [`MANIFEST_VERSION_PARTIAL`].
     pub version: u32,
     /// When the backup began, RFC 3339.
     pub created_at: String,

@@ -24,8 +24,11 @@ use assert_cmd::assert::OutputAssertExt as _;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use reef_api::v1::IfNotJj;
 use reef_daemon::model::{Timestamp, WorkspaceState};
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, init_synthetic_repo, short_tmp};
+use reef_daemon::testing::{
+    SyntheticRepo, TestDaemon, init_synthetic_repo, short_tmp, test_settings,
+};
 use reef_testing::synth::Preset;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -1381,11 +1384,74 @@ async fn a_partial_backup_prints_its_manifest_and_fails() {
     assert_eq!(report["missing"][0]["id"], repo.id.as_str(), "{report}");
     assert!(stderr(&restore).contains("was not restored"), "{report}");
 
+    // `--repo` finds a repository the backup lists as missing, by a prefix of its id.
+    let other_state = daemon.tmp.path().join("other");
+    let named = run(
+        reef(&daemon),
+        &[
+            "restore",
+            dest.to_str().unwrap(),
+            "--repo",
+            &repo.id[..8],
+            "--into",
+            other_state.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let said = failed(&named, 3, "not_found");
+    assert!(said.contains("has no copy of repository"), "{said}");
+
     // The hint's way out: without the damaged repository the backup is whole.
     json(&run(reef(&daemon), &["repo", "forget", repo.id.as_str()]).await);
     let next = daemon.tmp.path().join("next");
     let manifest = json(&run(reef(&daemon), &["backup", next.to_str().unwrap()]).await);
     assert_eq!(manifest["missing"], serde_json::json!([]), "{manifest}");
+}
+
+/// #746: however many repositories a backup leaves out, the command still exits 8, prints the
+/// manifest, and names each one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_backup_names_fifty_repositories() {
+    let (daemon, first) = with_repo().await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let mut repos = vec![(first.id.clone(), first.root.clone())];
+    for index in 1..50 {
+        let root = daemon.tmp.path().join(format!("repo-{index}"));
+        std::fs::create_dir(&root).unwrap();
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || {
+            pollster::block_on(reef_lib::jj::Repo::init_colocated_git(
+                &at,
+                &test_settings(),
+            ))
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        let registered = daemon
+            .client
+            .register_repository(&root, IfNotJj::Fail)
+            .await
+            .unwrap();
+        repos.push((registered.repository.unwrap().id, root));
+    }
+    for (_, root) in &repos {
+        std::fs::remove_dir_all(root.join(".jj/repo/op_heads")).unwrap();
+    }
+
+    let dest = daemon.tmp.path().join("backup");
+    let output = run(reef(&daemon), &["backup", dest.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let manifest: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(manifest["complete"], true, "{manifest}");
+    assert_eq!(manifest["missing"].as_array().unwrap().len(), 50);
+    let said = stderr(&output);
+    for (id, _) in &repos {
+        assert!(
+            said.contains(&format!("error: repository {id} at ")),
+            "{id} is not named: {said}"
+        );
+    }
 }
 
 /// `ws gc --dry-run` (R1.17, moved here from R1.22 with the subcommand):
@@ -1437,7 +1503,7 @@ async fn commit_at_root(root: &Path, files: &[(&str, &str)]) {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         pollster::block_on(async {
-            let settings = reef_daemon::testing::test_settings();
+            let settings = test_settings();
             let mut repo = reef_lib::jj::Repo::open(&root, &settings).await.unwrap();
             repo.snapshot("edit reef.toml").await.unwrap();
         });

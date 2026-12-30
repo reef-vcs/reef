@@ -20,7 +20,15 @@ pub struct BackupStats {
 
 pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats, CacheError> {
     cache.flush()?;
-    std::fs::create_dir_all(dest.join("packs"))?;
+    // One level at a time: a `dest` whose parent went away is not made again.
+    for dir in [dest.to_owned(), dest.join("packs")] {
+        match std::fs::create_dir(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+    }
     let format = cache.dir.join("format");
     if format.exists() {
         let copy = dest.join("format");

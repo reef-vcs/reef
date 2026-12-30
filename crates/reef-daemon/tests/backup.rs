@@ -756,15 +756,38 @@ async fn colocated_repo_round_trips() {
     write(&ws, "b.txt", "b\n");
     let (commit, _) = snapshot(&daemon, &repo, &ws).await;
 
+    // Where git's fsmonitor keeps its socket (#746).
+    let socket = root.join(".git/fsmonitor--daemon.ipc");
+    let _monitor = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let dest = daemon.tmp.path().join("backup");
     let (_, manifest) = backup(&daemon, &dest, &repo).await;
     assert!(manifest.repos[0].colocated);
+    assert!(
+        !dest
+            .join("repos")
+            .join(&repo)
+            .join("git/fsmonitor--daemon.ipc")
+            .exists()
+    );
     let git = dest.join("repos").join(&repo).join("git");
     assert!(git.join("objects").is_dir(), ".git/objects was copied");
     assert!(git.join("HEAD").is_file());
     assert!(!git.join("index").exists(), "git's index is left out");
     let stopped = daemon.stop_keeping().await;
     let state_dir = stopped.config.paths.state_dir.clone();
+
+    // `--force` writes over a colocated repository's `.git`, so the hint says so (#746).
+    let heads_type = root.join(".jj/repo/op_heads/type");
+    let kept = std::fs::read(&heads_type).unwrap();
+    Damage::HeadsType.apply(&root);
+    let into = daemon_root(&state_dir);
+    let error = run_restore(&dest, options(&stopped.config, &into))
+        .await
+        .unwrap_err();
+    let hint = error.advice().expect("advice").hint;
+    assert!(hint.contains("copy .git first"), "{hint}");
+    std::fs::write(&heads_type, kept).unwrap();
+
     remove(&root.join(".jj/repo"));
     remove(&root.join(".git"));
     remove(&state_dir.join("repos"));
@@ -824,8 +847,189 @@ async fn a_repository_without_its_git_objects_is_missing() {
         .iter()
         .map(|repo| repo.error.as_str())
         .collect();
-    assert!(why[0].contains("store/git"), "{why:?}");
-    assert!(why[1].contains("colocated/.git"), "{why:?}");
+    assert!(why[0].contains(".jj/repo/store/git/objects"), "{why:?}");
+    assert!(why[1].contains("colocated/.git/objects"), "{why:?}");
+}
+
+/// The files directly in `dir`.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+/// #746: a repository is listed as backed up only if its copy holds what a restore opens. Each
+/// case damages one, beside a good one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_whose_copy_would_not_restore_is_missing() {
+    type Case = (&'static str, fn(&Path), &'static str);
+    let cases: [Case; 6] = [
+        (
+            "no head",
+            |root| {
+                for head in files_in(&root.join(".jj/repo/op_heads/heads")) {
+                    std::fs::remove_file(head).unwrap();
+                }
+            },
+            ".jj/repo/op_heads: no operation head",
+        ),
+        (
+            "an empty head operation",
+            |root| {
+                for head in live_heads(root) {
+                    let operation = root.join(".jj/repo/op_store/operations").join(head);
+                    std::fs::remove_file(&operation).unwrap();
+                    std::fs::write(&operation, "").unwrap();
+                }
+            },
+            ".jj/repo/op_store/operations/",
+        ),
+        (
+            "no operations",
+            |root| remove(&root.join(".jj/repo/op_store/operations")),
+            ".jj/repo/op_store/operations/",
+        ),
+        (
+            "no views",
+            |root| remove(&root.join(".jj/repo/op_store/views")),
+            ".jj/repo/op_store/views/",
+        ),
+        (
+            "no git_target",
+            |root| std::fs::remove_file(root.join(".jj/repo/store/git_target")).unwrap(),
+            ".jj/repo/store/git_target",
+        ),
+        (
+            "no colocated objects",
+            |root| remove(&root.join(".git/objects")),
+            ".git/objects",
+        ),
+    ];
+    GIT_ONLY.announce();
+    let (daemon, good) = fixture_on(GIT_ONLY).await;
+    let mut damaged = Vec::new();
+    for (name, damage, named) in cases {
+        let root = daemon.tmp.path().join(name.replace(' ', "-"));
+        let at = root.clone();
+        let colocated = name == "no colocated objects";
+        tokio::task::spawn_blocking(move || {
+            if colocated {
+                std::fs::create_dir(&at).unwrap();
+                pollster::block_on(Repo::init_colocated_git(&at, &test_settings())).unwrap();
+            } else {
+                init_synthetic_repo_on(&at, Preset::Small, GIT_ONLY);
+            }
+        })
+        .await
+        .unwrap();
+        let registered = daemon
+            .client
+            .register_repository(&root, IfNotJj::Fail)
+            .await
+            .unwrap();
+        let id = registered.repository.unwrap().id;
+        damaged.push((
+            name,
+            damage,
+            named,
+            id,
+            std::fs::canonicalize(&root).unwrap(),
+        ));
+    }
+    for (_, damage, _, _, root) in &damaged {
+        damage(root);
+    }
+
+    let dest = daemon.tmp.path().join("backup");
+    let error = backup_error(&daemon, &dest).await;
+    assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
+    let manifest = Manifest::read(&dest).unwrap();
+    let listed: Vec<&str> = manifest.repos.iter().map(|repo| repo.id.as_str()).collect();
+    assert_eq!(listed, [good.id.as_str()], "{:?}", manifest.missing);
+    for (name, _, named, id, root) in &damaged {
+        let why = manifest.missing.iter().find(|repo| &repo.id == id);
+        let Some(why) = why.map(|repo| repo.error.as_str()) else {
+            panic!("{name} is not missing: {:?}", manifest.missing);
+        };
+        let named = format!("{}/{named}", root.display());
+        assert!(why.contains(&named), "{name}: {why}");
+        assert!(!dest.join("repos").join(id).exists(), "{name}");
+    }
+}
+
+/// #746: a destination moved away during the copy, with or without another directory left at
+/// its path, fails the whole backup, and nothing is made there again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_moved_during_the_copy_is_not_sealed() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        for replaced in [false, true] {
+            let (daemon, repos) = three_repos(backend).await;
+            let dest = daemon.tmp.path().join("backup");
+            let second = daemon
+                .handle
+                .state()
+                .repos
+                .get(repos[1].id.parse::<RepoId>().unwrap())
+                .unwrap();
+            let held = second.pause(Duration::from_secs(60)).await.unwrap();
+            let mut stream = daemon.client.backup(&dest, "").await.unwrap();
+            loop {
+                let step = stream.message().await.unwrap().expect("progress");
+                if step.step() == BackupStep::Artifacts && step.repo_id == repos[1].id {
+                    break;
+                }
+            }
+            let moved = daemon.tmp.path().join("moved");
+            std::fs::rename(&dest, &moved).unwrap();
+            if replaced {
+                std::fs::create_dir(&dest).unwrap();
+            }
+            drop(held);
+            let error = loop {
+                match stream.message().await {
+                    Ok(Some(step)) => assert_ne!(step.step(), BackupStep::Done),
+                    Ok(None) => panic!("the backup ended without a result"),
+                    Err(status) => break ClientError::from(status),
+                }
+            };
+            assert_eq!(error.reason(), "", "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("no longer the directory"), "{message}");
+            assert_eq!(manifest_json(&moved)["complete"], false);
+            if replaced {
+                assert!(!dest.join(MANIFEST_FILE).exists());
+            } else {
+                assert!(!dest.exists(), "made again: {error}");
+            }
+        }
+    }
+}
+
+/// #743: a parent of the destination that may be entered and written to but not read cannot be
+/// opened to sync it, and the backup goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_under_an_unreadable_parent_is_backed_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    GIT_ONLY.announce();
+    let (daemon, _repo) = fixture_on(GIT_ONLY).await;
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // One there already, and one the backup makes.
+    for (parent_mode, existing) in [(0o311, true), (0o333, false)] {
+        let parent = daemon.tmp.path().join(format!("parent-{parent_mode:o}"));
+        let dest = parent.join("backup");
+        std::fs::create_dir(&parent).unwrap();
+        if existing {
+            std::fs::create_dir(&dest).unwrap();
+        }
+        mode(&parent, parent_mode);
+        let (_, manifest) = backup(&daemon, &dest, "").await;
+        mode(&parent, 0o700);
+        assert!(manifest.complete);
+    }
 }
 
 // 9
@@ -1194,8 +1398,8 @@ async fn a_damaged_repository_does_not_stop_the_others() {
             let error = backup_error(&daemon, &dest).await;
             assert_eq!(error.reason(), "BACKUP_PARTIAL", "{damage:?}: {error:?}");
             let message = error.to_string();
-            assert!(message.contains(&repos[1].id), "{message}");
-            assert!(message.contains("op_heads"), "{message}");
+            assert!(message.contains("not copied: 1;"), "{message}");
+            assert!(message.contains(MANIFEST_FILE), "{message}");
             assert_eq!(
                 error.metadata()["manifest_path"],
                 dest.join(MANIFEST_FILE).display().to_string()
@@ -1203,6 +1407,8 @@ async fn a_damaged_repository_does_not_stop_the_others() {
 
             let manifest = manifest_json(&dest);
             assert_eq!(manifest["complete"], true);
+            // What keeps a reef without `missing` from restoring it as a full one.
+            assert_eq!(manifest["version"], 2);
             let ids = |key: &str| -> Vec<String> {
                 manifest[key]
                     .as_array()
@@ -1273,9 +1479,10 @@ async fn a_repository_of_unknown_store_type_is_missing() {
 
         let error = backup_error(&daemon, &dest).await;
         assert_eq!(error.reason(), "BACKUP_PARTIAL", "{error:?}");
-        assert!(error.to_string().contains("store/type"), "{error}");
         let manifest = Manifest::read(&dest).unwrap();
         assert!(manifest.repos.is_empty(), "{manifest:?}");
+        let why = &manifest.missing[0].error;
+        assert!(why.contains("store/type"), "{why}");
     }
 }
 
@@ -1336,6 +1543,7 @@ async fn a_backup_without_a_missing_list_restores() {
         let dest = daemon.tmp.path().join("new/parents/backup");
         backup(&daemon, &dest, "").await;
         let mut manifest = manifest_json(&dest);
+        assert_eq!(manifest["version"], 1, "a full backup");
         manifest.as_object_mut().unwrap().remove("missing");
         std::fs::write(dest.join(MANIFEST_FILE), manifest.to_string()).unwrap();
         let into = daemon.tmp.path().join("restored");
@@ -1343,8 +1551,14 @@ async fn a_backup_without_a_missing_list_restores() {
         std::fs::create_dir(&root).unwrap();
         let mut opts = options(&daemon.config, &into);
         opts.root = Some(root);
-        let report = run_restore(&dest, opts).await.unwrap();
+        let report = run_restore(&dest, opts.clone()).await.unwrap();
         assert_eq!(report.repos.len(), 1, "{report:?}");
+
+        manifest["version"] = 3.into();
+        std::fs::write(dest.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        let refused = run_restore(&dest, opts).await.unwrap_err();
+        let message = refused.to_string();
+        assert!(message.contains("reads formats 1 and 2"), "{message}");
     }
 }
 
