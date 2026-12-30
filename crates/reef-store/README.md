@@ -46,20 +46,27 @@ The role needs no superuser or replication privilege. It needs:
   migration needs to change them: a replica applies migrations as it starts.
   A login role that switches to that role with
   `ALTER ROLE … SET role` works;
-- `EXECUTE` on `pg_postmaster_start_time()` and `pg_control_system()`, which
-  every role has unless they are revoked. Where `pg_control_system()` is, set
-  `ownership.system_identifier`.
+- `EXECUTE` on `pg_control_system()`, which every role has unless it is
+  revoked. Where it is, set `ownership.system_identifier`.
 
-With `SELECT` on `pg_stat_activity` and `pg_terminate_backend`, which a plain
-role that owns its tables also has, a replica ends a lock session it lost.
-Without them, through `SET role` or with `track_activities` off, it says so
-once and waits about 20 s for the server to end it.
+A failover needs synchronous replication, so that the new primary holds every
+commit the old one acknowledged. Stop an old primary that still runs.
 
-The store takes every answer to come from one history of commits. A failover
-needs synchronous replication, or the old primary stopped before the standby
-is promoted; stop an old primary that still runs in either case. ADR 0129's
-amendment, "What the fence assumes about the database", says what the store
-checks itself.
+**Asynchronous replication with the old primary left up is not safe.** Both can
+act as the owner for some seconds, and the ledger can then hold a position the
+new primary never had. Stop the old primary first, before you promote the
+standby.
+
+ADR 0129's amendment, "What the fence assumes about the database", says what
+the store checks itself.
+
+## Ownership
+
+A replica may write only while the bucket's ownership record, `meta/owner`,
+names its database. It reads the record every 5 s, and each answer is good for
+30 s from when it was asked for. The bucket, and anything in front of it, must
+answer a GET with the latest object: `init` and each start refuse one that
+answers with a replaced object.
 
 ## Tests
 
@@ -71,4 +78,18 @@ and `up --native` starts them as local processes. Both write
 ```sh
 set -a && . target/store-services.env && set +a
 cargo nextest run -p reef-store
+```
+
+One ledger test needs commits that wait for a standby, so it starts a Postgres
+of its own: `PG_BIN`, or else `pg_config`, has to lead to `initdb`.
+
+`tests/lease_pair.rs` runs the ownership rules against a real primary and
+synchronous standby that it makes and removes itself, promotes the standby, and
+keeps the old primary running. It takes some minutes, so it is ignored by
+default. With the S3 server up, and `PG_BIN` naming the directory of `initdb`
+and `pg_ctl`:
+
+```sh
+set -a && . target/store-services.env && set +a
+PG_BIN=$(pg_config --bindir) cargo nextest run -p reef-store --test lease_pair --run-ignored only
 ```

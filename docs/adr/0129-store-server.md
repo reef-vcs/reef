@@ -458,6 +458,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
    - **Five S3 operations**: PutObject (with `If-None-Match: *` and `If-Match` for the ledger and the fence), GetObject with `Range`, HeadObject, DeleteObject, and ListObjectsV2 with `prefix`, `delimiter`, `start-after` and `max-keys`.
      - The store needs conditional PUTs, `If-None-Match: *` and `If-Match`, and every 412 is followed by a GET that recognizes the store's own write (decision 8). `serve` probes both at start, and refuses a bucket without them.
      - It also needs a ListObjectsV2 consistent with the PUTs before it (read-after-write), for `sweep-unknown` and `bucket audit`. S3 has offered this since December 2020, and MinIO does too; `init` checks it.
+     - A GET sent after a PUT was answered returns it or a later one, which the lease of decision 8 rests on. `serve` and `init` refuse a bucket, or a cache before it, that answers with the object replaced.
      - The bucket itself is created by the operator; the store issues no CreateBucket.
 
 6. **Completeness is a flag set bottom-up; anchoring marks, bottom-up and in batches, what a ref reaches.** The edge rules are 0127 decision 7's, in the core. `Expect` says what each edge requires:
@@ -622,7 +623,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - `heartbeat_ms`, informational only.
 
      `store_meta` holds `store_id`, `owner_id`, `owner_generation`, and the pending pair `owner_pending_generation` and `owner_pending_write_id`.
-     - **The heartbeat.** One replica at a time, the holder of the session lock `(0x52454546, 3)` on a dedicated connection, advances the generation once at start and then every 10 s:
+     - **The heartbeat.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* One replica at a time, the holder of the session lock `(0x52454546, 3)` on a dedicated connection, advances the generation once at start and then every 10 s:
        1. Read the record and its ETag. The record must name this database: its `store_id` and `owner_id` equal the database's, its identity equals this database's identity, and its generation is the database's `owner_generation`, or that plus one with the pending `write_id` (this database's own write whose step 4 was lost). Otherwise this database is not the owner, and the replica stops advancing.
        2. Commit `owner_pending_generation = g + 1` and a fresh `owner_pending_write_id`.
        3. PUT the record with `generation = g + 1` and that `write_id`, under `If-Match`. On 412, GET: the replica's own `write_id` means the PUT landed, so go to step 4. Anything else means another database took over, so this one is not the owner, and the pending pair is cleared.
@@ -633,7 +634,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
        - a volume snapshot, base backup or clone started at another address has another `instance`.
 
        So a copy's heartbeat fails step 1 whether or not production is running. A failover to a standby behind the same configured address keeps all three, so the owner simply goes on advancing.
-     - **Owner-valid.** A replica is owner-valid while it has seen `store_meta.owner_generation` advance within the last 30 s. That is measured on a clock that counts system suspend, `reef_store::clock::boot_now()`:
+     - **Owner-valid.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* A replica is owner-valid while it has seen `store_meta.owner_generation` advance within the last 30 s. That is measured on a clock that counts system suspend, `reef_store::clock::boot_now()`:
        - on Linux, `libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts)`;
        - on macOS, `libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts)`, Apple's suspend-counting monotonic clock, the same as `mach_continuous_time`, which libc 0.2.191 does not bind.
 
@@ -641,12 +642,12 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - **What needs owner-valid.** Every call that writes refuses otherwise, with `UNAVAILABLE`, metadata `cause` `not_owner`: `CreateRepository`, `CheckObjects` (it extends), `PutObjects`, `UpdateRefs` and `PutAttestations`. Every write's locked statement also reads `owner_generation`, and refuses unless it equals the replica's last seen value. So no write lands in a database other than the owner's.
      - **Bucket writes and deletes.** The collector, the bytes pass, the orphan sweep, the ledger and trash tidy, `sweep-unknown`, and every marker write require owner-valid, with at least 10 s of validity left, before each batch. A batch is at most 100 bucket requests, and abandons itself after 5 s on the same clock. So no delete is issued more than about 5 s after a validity check.
      - **What a non-owner serves.** Reads of positions whose ledger keys exist with the same chain. A non-owner never creates a ledger key, so G2 holds for the ledger too. A non-owner whose read would show an unkeyed position answers `UNAVAILABLE`, `cause` `not_owner`. A restored or copied database is a prefix of production's history, so it serves what production already showed, and refuses the rest.
-     - **No overlap between owners.** A takeover waits 60 s without seeing the generation advance (below). An old owner stops acting 30 s after its last advance, both measured on the suspend-counting clock. The only overlap is a split brain that keeps one identity: two databases both reached at the configured address, with the same generation. Then both heartbeats race for one ETag, one wins, and the other loses owner-valid within 30 s. G1 holds even in that window, because both create ledger keys conditionally, so whichever shows a position second is blocked.
+     - **No overlap between owners.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* A takeover waits 60 s without seeing the generation advance (below). An old owner stops acting 30 s after its last advance, both measured on the suspend-counting clock. The only overlap is a split brain that keeps one identity: two databases both reached at the configured address, with the same generation. Then both heartbeats race for one ETag, one wins, and the other loses owner-valid within 30 s. G1 holds even in that window, because both create ledger keys conditionally, so whichever shows a position second is blocked.
    - **`restore-finish --takeover <owner_id> [--force] [--same-history] [--epoch-at-least N]`.** It holds lock 3 for its whole run.
      1. **Takes ownership, unless this database is already the owner.**
         - Without `--takeover` it refuses, and prints the record's `owner_id`, generation and identity. `--takeover` must name that `owner_id`, so an operator cannot take over by accident or from a stale note.
         - It watches the record for 60 s, and refuses if the generation advances, printing the live owner.
-        - `--force` skips the wait, because the operator asserts that the old owner is gone.
+        - `--force` skips the wait, because the operator asserts that the old owner is gone. *(Replaced: see the amendment of 2026-12-29 for PR 2b.)*
         - It then PUTs the record, with a new random `owner_id`, `generation + 1`, this database's identity and a `write_id`, under `If-Match` (with the 412-then-GET rule). It records the record's fields as pending in the database.
      2. **Raises the epoch, unless `--same-history`.**
         1. Read `e`, the store's floor, and `m`, the marker `{prefix}meta/epoch` (`{epoch, write_id}`), with its ETag.
@@ -1038,7 +1039,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 - **One implementation of the protocol's rules.** A fix to an order of checks, a token format or a walk changes `MemoryStore` and the server together. The suite runs against both, and the differential test compares them call by call.
 - **What a store needs**:
   - Postgres 16 or later;
-  - an S3-compatible bucket with five operations and read-after-write listing;
+  - an S3-compatible bucket with five operations and read-after-write listing, where a GET sent after a PUT was answered returns it or a later one;
   - one shared 32-byte KEK file.
 
   Losing every KEK loses the private signing key and the TLS key, and with it every client's pin, but no repository data. Running `key rotate` after a new `init` makes new keys, and the public keys stay.
@@ -1109,47 +1110,39 @@ Decision 1's `MemoryStoreBuilder::unreferenced_object_quota(n)` refuses `PutObje
 
 ## Amendment, 2026-12-29 (R4.02 PR 2b): the fence, the write check, the ledger and the schema
 
-A check of decisions 3, 4 and 8 against a model and a real database, made before this part was built, found that four rules below do not hold as written. Each rule here replaces the text above, which is unchanged. `crates/reef-store` holds each to a test.
+Checks of decisions 3, 4 and 8 against a model, a database and a primary with its standby, made while this part was built, found that rules above do not hold as written. Each rule here replaces that text, which is left as it was but for pointers here and one sentence about the bucket. `crates/reef-store` holds each rule of this part to a test.
 
-**The heartbeat (decision 8).** A replica that loses its lock session after it sends the record's PUT leaves a PUT that may land late. A second holder that makes a new `write_id` then reads its predecessor's landed PUT as another database's takeover, and no replica ever advances again.
+**The lease (decision 8).** Every replica GETs `meta/owner` every 5 s. An answer that names its database (`store_id`, `owner_id` and identity) makes it owner-valid for 30 s from when the GET was sent, on its suspend-counting clock. Nothing read from Postgres makes a replica owner-valid or says for how long. A takeover's database writes nothing, to the bucket or to its own tables but for the takeover's fields, until 60 s after its PUT is known to be in place. Every lease of the old owner comes from a GET sent before that PUT landed, so it has ended by then, with 30 s for requests in flight.
 
-- A replica that finds a pending pair for `g + 1` reuses its `write_id`.
-- Step 4 is conditional on the generation and that `write_id`.
-- A PUT is sent only after step 2's commit returned success, or a later read showed the pair.
-- A 412 whose body holds another `write_id` leaves the pending pair in place. A replica's read of generation `g` with no pair is therefore older than every PUT of `g + 1`, which the next rule needs.
-- A replica that fails step 1 releases the lock. It then reads the record on each poll, without the lock, and competes again once the record names its database. That read gives no validity.
-- The next beat starts 10 s after the last one that advanced *started*, since validity runs from the read before a beat's PUT.
-- The record's PUT is one attempt of 5 s. A beat that fails is retried after 6 s with the same pending write: longer than a poll, so that another replica can take the lock meanwhile. A beat that finds a lost step 4 finishes it and beats again at once. So does one whose advance leaves the holder not owner-valid, as the first after an outage can, but not twice in a row.
-- The record's GET and PUT wait in a slot of their own, beside decision 13's 64 bucket requests, so a replica's other requests cannot hold up its heartbeat.
-- The lock session sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `statement_timeout`, `lock_timeout` and TCP keepalives, so that a stalled holder gives up the lock. These serve liveness only. No safety rule depends on them, and no timeout ends a commit that is waiting for a synchronous standby.
+**Acting on what Postgres says (decision 8).** A row covers a record if it has the record's `store_id` and `owner_id`, and a higher generation or the same generation and `write_id`. A transaction whose row does not cover the record held when its first statement was sent is refused, and its connection and all idle ones are closed. Before anything read from Postgres is acted on in the bucket, a commit made after the read on the same server is acknowledged. A read-only transaction's commit waits for no standby, so the reader takes `FOR KEY SHARE` on the repository's `ledger_heads` row. No timeout cancels that commit, since Postgres answers a cancelled wait with success.
 
-**Owner-valid (decision 8).** An advance that a replica sees late is not a new one. Its host may have slept, or the commit of step 4 may have waited on a synchronous standby and become visible long after the PUT landed. A replica that dates the advance to when it sees it can be owner-valid after a takeover.
+**The heartbeat (decision 8).** The holder of lock 3 reads the record and the row, commits the next generation and a fresh `write_id` to the row, and PUTs them with `If-Match` once the commit is acknowledged. A row one ahead of the record is a PUT that has not landed: the same pair is committed and sent again. There is no fourth step. The heartbeat gives no validity. It finds a database that was rewound or left behind, and shows a takeover that the owner lives. When the record has not changed for 30 s, a replica closes its idle connections, and its lock session if it does not hold the lock.
 
-- Each replica keeps `clear_at`: the `boot_now()` taken just before it sent the most recent query that returned its current generation and no pending pair. One statement reads the generation, the pair and the server's `pg_postmaster_start_time()`.
-- An observation from a server with another start time than the last one's first forgets `clear_at`. So an advance is dated only by a read that the server showing it answered, and the first advance seen from a promoted standby gives no validity. It takes none away either: what an earlier advance gave stands, so a restarted server costs no ownership beyond its outage. Step 4 returns its server's start time, and a write's admission reads it.
-- When an observation shows a higher generation, the replica is owner-valid until `clear_at + 30 s`, with `clear_at` as it was before that observation. With no `clear_at`, the advance gives no validity.
-- After that, an observation that shows no pending pair sets `clear_at` to its own start. One that shows a pair leaves it.
-- The lock holder follows the same rule. It does not date an advance from its own PUT, because the PUT that landed may be an earlier attempt.
-- A write's locked statement is an observation too, dated before it is sent.
+**The takeover (decision 8, PR 4).** `restore-finish --takeover` watches the record for 60 s and starts again on any change of its `ETag`. It commits `takeover_owner_id`, PUTs the record under it, and waits 60 s from the answer that shows the PUT in place. Only then does it raise the epoch and commit `owner_id`, `owner_generation` and `owner_write_id`. `--force` skips the watch and never the wait. Run again after a stop, it knows its record by `takeover_owner_id` and waits the whole 60 s again.
 
-Step 2 is visible before any PUT of its `write_id` is sent, on the server that committed it. So a read with no pending pair from that server precedes the PUT, validity ends at most 30 s after the PUT landed, and a takeover waits 60 s after the last landing. The rule uses one host's suspend-counting clock and no database clock. With beats every 10 s and polls every 5 s, every replica keeps at least 10 s of validity. A newly started replica that does not hold the lock is owner-valid after it has seen one whole advance, not within one poll.
+**What remains.** Two databases that share one identity, such as an old primary left up under asynchronous replication, can both be owner-valid until one lands a beat and the other hears of it, about 15 s. A process stopped between its check and its request, or a virtual machine whose clock misses a pause, can send late. A cache before the bucket that answers with an old record breaks the lease; the startup probe finds one that is there at start.
 
-**What the fence assumes about the database.** The rules above are about one history of commits. What keeps to it:
+Asynchronous replication with the old primary left up is not solved. An acknowledgement there says nothing of the standby, so the ledger can key a position that the new primary never had. Stop the old primary first.
 
-- *A failover must guarantee* that the new primary holds every commit the old one acknowledged, so replication is synchronous, and that the old primary acknowledges none after the promotion. Where replication is asynchronous, the old primary is stopped, or cut off from every replica, before the standby is promoted. A failover that loses the pending pair's commit leaves the store locked out, as decision 8's recovery describes.
-- *The store checks* that every connection of the service, `migrate` and `init` accepts writes (`target_session_attrs=read-write`). That refuses a hot standby, which shows a commit only once it has replayed it, which `synchronous_commit` does not wait for. It does not refuse an old primary that still runs, which accepts writes too. So it also checks which server answered each read, by the start time above. And a replica that is not owner-valid, once it is 30 s old, connects again at its next poll: it drops its idle pooled connections, and its lock session if it does not hold the lock, on which the old primary's backends may hold the lock for good. A replica that stays owner-valid keeps its lock session where it is. So after a failover, when the holder then stops, another replica may take the lock only once its own validity has run out, about 30 s later, and not within a poll.
-- *The store does not check* whether another server still acknowledges commits, or whether a promoted standby holds them all. It cannot tell apart two servers with one start time, as a copy of a running virtual machine's memory would be.
-- *An operator stops an old primary*, before the promotion where replication is asynchronous and soon after it where it is synchronous. With synchronous replication an old primary left running acknowledges nothing, and the rules above keep a replica that still reads it from writing.
+**Other writers of the bucket (decisions 8 and 10, built in PR 4 and PR 6).** Each follows the rule above for acting on what Postgres says.
+
+- `repo-reset`, between its steps 1 and 2, commits under `FOR KEY SHARE` and checks the lease. So does `restore-finish` on its own database.
+- Each batch of the collector commits the transaction that chose its keys, then checks that the lease has at least 10 s left, then deletes. Nothing waits to see the generation advance.
+- The testing hook `restore` keeps `store_meta`'s owner columns.
+
+**What the fence assumes about the database.**
+
+- *A failover must guarantee* that the new primary holds every commit the old one acknowledged, so replication is synchronous, and that the old primary acknowledges none after the promotion. Where replication is asynchronous, the old primary is stopped, or cut off from every replica, before the standby is promoted. A failover that loses a heartbeat's commit whose PUT landed leaves the database behind the record, and the store locked out, as decision 8's recovery describes.
+- *The store checks* that every connection of the service, `migrate` and `init` accepts writes (`target_session_attrs=read-write`). That refuses a hot standby. It does not refuse an old primary that still runs, which accepts writes too. Its rows stop covering the record once the new primary's beats are heard.
+- *The store does not check* whether another server still acknowledges commits, or whether a promoted standby holds them all.
+- *An operator stops an old primary*, before the promotion where replication is asynchronous and soon after it where it is synchronous. With synchronous replication an old primary left running acknowledges nothing, so nothing read there is acted on in the bucket.
 
 A primary with `default_transaction_read_only` on, which some services set when a disk fills, is refused as a standby is: it serves nothing, reads included.
 
 **The database role (decision 3).**
 
 - It needs `CONNECT` on its database, and `USAGE` and `CREATE` on the schema its tables go in, and it owns those tables: every start runs the migrations. A login role that switches to it with `ALTER ROLE … SET role` works.
-- It needs `EXECUTE` on `pg_postmaster_start_time()` and on `pg_control_system()` (or `ownership.system_identifier`), which every role has unless they are revoked.
-- Ending a lost lock session is a help and never a condition. It needs `SELECT` on `pg_stat_activity`, showing the session's `backend_start` and `state`, which takes the privileges of the role that logged in and `track_activities`; and `pg_terminate_backend` on that backend. Where one is missing the replica says so once at `warn`, and the lock comes free through `idle_session_timeout`, which can lapse a lone replica for a few seconds.
-
-**The write check (decision 8).** A write's locked statement refuses a generation lower than the last one the replica saw. A higher one is an observation, and the write then requires owner-valid. Requiring equality refuses a healthy write whenever a beat falls between two polls.
+- It needs `EXECUTE` on `pg_control_system()` (or `ownership.system_identifier`), which every role has unless it is revoked.
 
 **The ledger (decision 8).** After a hand rollback that keeps `ledger_heads`, the slow path's range `(mark, p]` is empty when `p` is at or below the mark, so the position would be shown with no check.
 
@@ -1159,21 +1152,19 @@ A primary with `default_transaction_read_only` on, which some services set when 
 - A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
 - `ledger_heads` records no epoch. Whatever raises a repository's epoch (PR 4) resets that repository's marks in the same transaction, or the fast path would show a position that has no key under the new epoch.
 
-**The takeover (decision 8, built in PR 4).** `restore-finish --takeover` restarts its 60 s watch on any change of the record, which it detects by the ETag, not only on an advance of the generation. Its PUT uses `If-Match` with the ETag it watched.
-
-**What remains.** Decision 8's split brain that keeps one identity is narrower, not closed. A replica that first meets such a copy while a pair is pending gains no validity from the shared beat. A replica that read the original before the copy was made and is then moved to it can, so both databases can have an owner-valid replica for up to 30 s. They never both land a later PUT. The owner-only deletions of PR 6 must be safe inside that window.
-
-**`init` (decision 8).** `init` commits `store_meta` with the first pair pending, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing. Where the record names this database under another `ownership.instance`, `init` and a replica both say so and print the record's identity, instead of "already initialized" from one and "run `reef-store init`" from the other.
+**`init` (decision 8).** `init` commits `store_meta` at generation 1 with its `write_id`, then creates the record, then the epoch marker, then the first signing key. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing. Where the record names this database under another `ownership.instance`, `init` and a replica both say so and print the record's identity, instead of "already initialized" from one and "run `reef-store init`" from the other.
 
 **Sessions and TLS (decision 3).** The migration runner and the sessions that `init` and `key` hold locks on have no statement or lock timeout: a replica waits for the one ahead of it however long that takes. `database.tls = "require"` verifies the server's certificate chain and host name.
 
 **Time limits (decisions 3, 8 and 13).** A statement's timeout is the server's, so it ends nothing when the server stops answering. The replica keeps limits of its own.
 
-- A whole turn of the heartbeat has 20 s and a whole poll 10 s, so no await inside either can outlive them. A turn that runs out closes its session, and the model lets a beat stop at any point. A poll that runs out closes its connection and every idle one.
+- A whole turn of the heartbeat has 20 s, so no await inside it can outlive that. A turn that runs out closes its session, and the model lets a beat stop at any point.
 - Each step on the lock's session has 7 s, past the server's `statement_timeout`. A step still unanswered then, a commit among them, is given up with the session.
-- These fit the 30 s of validity for the holder. The next beat starts 10 s after the last one started, a peer that stops answering fails it within 10 s, and the one after it starts 6 s later, at 26 s. That assumes one fault at a time, a prompt beat before it, and a beat after it that advances within 4 s: two failed beats in a row lapse a lone replica. A replica without the lock dates an advance up to a poll earlier and sees it up to a poll later, so with two replicas one fault, or a slow PUT with it, can lapse that one for a few seconds while the holder stays valid. That costs retries, not the store.
-- A replica whose heartbeat or poll loop has ended, as after a panic, can no longer keep its ownership. `Store::stopped` returns an error then, on which `serve` (PR 2c) exits.
-- A server that got a session's last statement, behind a peer that passes no answer back, would hold the lock for another `idle_session_timeout`. So a holder that connects again first ends the backend of its own that took the lock, if that backend is idle. A busy one, such as a commit that waits on a standby, is left to finish, and looked at again each turn until the lock is taken. To the model this is a lost lock session.
+- The record's GET and PUT are one attempt of 5 s each, in two slots of their own beside decision 13's 64 bucket requests, so a replica's other requests cannot hold up its lease or its heartbeat. A renewal then reads the row, which has 5 s. One that runs out closes its connection and every idle one, and the next still renews the lease in time.
+- The ledger's transaction around a read of chains has 7 s, its commit included. On expiry its connection and every idle one are closed, and the call answers `UNAVAILABLE`.
+- The next beat starts 10 s after the last one that advanced started, so that a slow PUT does not push it back. A beat that fails is retried after 6 s: longer than a poll, so that another replica can take the lock meanwhile.
+- The lock session sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `statement_timeout`, `lock_timeout` and TCP keepalives, so that a stalled holder gives up the lock. These serve liveness only. No safety rule depends on them, and no timeout ends a commit that is waiting for a synchronous standby.
+- A replica whose heartbeat or poll loop has ended, as after a panic, can no longer renew its lease. `Store::stopped` returns an error then, on which `serve` (PR 2c) exits.
 - Making a connection, with its TCP handshake, TLS and startup exchange, has 10 s. What is sent on it afterwards, such as a migration's wait, is not bounded by this.
 - Every connection sets TCP keepalives and `tcp_user_timeout`, and a request waits 2 s for a pooled one.
 - A connection whose caller stopped waiting for an answer is closed, not returned to the pool.
@@ -1191,8 +1182,7 @@ A primary with `default_transaction_read_only` on, which some services set when 
 **The schema (decision 4).**
 
 - `objects` gains an index on `(repo_id, segment_id)`, for its foreign key to `segments` and the collector's `NOT EXISTS`. Without it each segment row deleted reads the whole table.
-- `store_meta` gains `owner_pending_owner_id`, so that a takeover that stops after its PUT can recognize its own `owner_id` (PR 4).
-- A `CHECK` holds the pending generation and `write_id` both set or both null.
+- `store_meta` holds `owner_write_id` beside `owner_generation`, in place of the pending pair, and gains `takeover_owner_id`, so that a takeover that stops after its PUT can recognize its own record (PR 4).
 - A `CHECK` holds the four `blocked_*` columns all set or all null.
 - `attestations` gains `certificate_added_at timestamptz`, when the store first held the row's certificate, NULL exactly when it holds none. A later put may add a certificate, and one that arrives after its authority's key was stolen can be backdated; only the arrival time tells it from one that came before.
 - `attestations.chain` is replaced by `attestation_log (repo_id, sequence, chain)`. An attestation that gains a witness moves to a new sequence, and the chain at the old one must stay for the ledger to compare. This removes decision 8's special case for attestation sequences with no row.
