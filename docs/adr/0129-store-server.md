@@ -148,7 +148,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
    - **No transaction that holds the fence or the log lock waits on the bucket.** Every bucket request runs before the transaction that names its result, or after that transaction commits. This rule bounds how long one repository's writers wait for each other.
    - **Snapshots.** A statement after a lock sees every commit made before it, because READ COMMITTED takes a snapshot per statement. So the holder of the log lock reads the refs its predecessor wrote.
    - **Timeouts.** Each pooled connection sets `statement_timeout = 10s`, `lock_timeout = 2s`, `idle_in_transaction_session_timeout = 30s` and `synchronous_commit = on`. A lock timeout answers `UNAVAILABLE` with `retry_after_ms` 100, which clients retry (0127 decision 12). The collector and the heartbeat set their own timeouts.
-   - **A commit is never cancelled.** Every write transaction runs `SET LOCAL statement_timeout = 0` before its `COMMIT`. A commit waiting on a synchronous standby is therefore never cancelled after it has committed locally, which would otherwise let the store answer, and show, a write the standby does not hold. A synchronous standby that stops answering therefore stalls writes; that is the deployment's replication choice, and R4.18's reference deployment documents it.
+   - **A commit is never cancelled.** A commit waiting on a synchronous standby has happened locally, so a cancelled wait would let the store answer, and show, a write the standby does not hold. Postgres does not arm `statement_timeout` while a `COMMIT` waits (seen on Postgres 19, in both protocols). A cancel request or `pg_cancel_backend` ends the wait, and Postgres then answers with success and a warning; so does emptying `synchronous_standby_names` and reloading, for every waiting commit and with no warning. The store sends no cancel request, and nothing else may (the amendment of 2026-12-29 for PR 2b, "What the fence assumes about the database"). Every write transaction still runs `SET LOCAL statement_timeout = 0` before its `COMMIT`, because Postgres's documentation promises no such order: it says the timeout runs until the server completes a command. A synchronous standby that stops answering therefore stalls writes; that is the deployment's replication choice, and R4.18's reference deployment documents it.
    - **Time.** Every timestamp the store writes is the server's `Clock` passed as a parameter, never `now()`, so a test clock drives retention, `recorded_at` and `added_at`. The migration inserts no row; `init` writes `store_meta`.
    - **Advisory-lock keys.** The single-key advisory space holds only repository ids. The two-key form `(0x52454546, n)` holds the store-wide locks:
      - 1 is the migration lock, held for the transaction;
@@ -458,6 +458,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
    - **Five S3 operations**: PutObject (with `If-None-Match: *` and `If-Match` for the ledger and the fence), GetObject with `Range`, HeadObject, DeleteObject, and ListObjectsV2 with `prefix`, `delimiter`, `start-after` and `max-keys`.
      - The store needs conditional PUTs, `If-None-Match: *` and `If-Match`, and every 412 is followed by a GET that recognizes the store's own write (decision 8). `serve` probes both at start, and refuses a bucket without them.
      - It also needs a ListObjectsV2 consistent with the PUTs before it (read-after-write), for `sweep-unknown` and `bucket audit`. S3 has offered this since December 2020, and MinIO does too; `init` checks it.
+     - A GET sent after a PUT was answered returns it or a later one, which the lease of decision 8 rests on. `serve` and `init` refuse a bucket, or a cache before it, that answers with the object replaced.
      - The bucket itself is created by the operator; the store issues no CreateBucket.
 
 6. **Completeness is a flag set bottom-up; anchoring marks, bottom-up and in batches, what a ref reaches.** The edge rules are 0127 decision 7's, in the core. `Expect` says what each edge requires:
@@ -487,7 +488,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
    - **Definitions used below.**
      - "Extend" means `retained_until = GREATEST(retained_until, now + max(24 h, retention window))`, through decision 10's resurrection check.
      - "The stripe" is the caller's `repo_usage` row, `stripe = blake3(token_id)[0] % 16`.
-     - "Owner-only" means decision 8's fence: a replica that is not owner-valid refuses the call with `UNAVAILABLE`, metadata `cause` `not_owner`, and the call's locked statement checks `owner_generation` again.
+     - "Owner-only" means decision 8's fence: a replica that is not owner-valid refuses the call with `UNAVAILABLE`, metadata `cause` `not_owner`, and the call's locked statement checks `owner_generation` again *(replaced: see the amendment of 2026-12-29 for PR 2b)*.
      - "Unblocked" means the call's first statement reads the repository's block, and a blocked repository refuses it with `UNAVAILABLE`, metadata `cause` `repository_blocked` (decision 8).
    - **`CreateRepository`** (owner-only).
      - Core validation runs first; `FORMAT_UNSUPPORTED` is refused before any write.
@@ -527,7 +528,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      4. **Decide and append**, in one transaction:
         - The fence, shared.
         - The log lock: `SELECT head_sequence, chain, (SELECT owner_generation FROM store_meta) FROM log_heads … FOR UPDATE`.
-          - If the generation differs from `g1` or from the one the replica last saw advance, the transaction rolls back, and the call answers `UNAVAILABLE`, `cause` `not_owner`, with `retry_after_ms` 1000. So no write commits to a database other than the owner's.
+          - If the generation differs from `g1` or from the one the replica last saw advance, the transaction rolls back, and the call answers `UNAVAILABLE`, `cause` `not_owner`, with `retry_after_ms` 1000. So no write commits to a database other than the owner's. *(The check against `g1` and the last advance seen is replaced: see the amendment of 2026-12-29 for PR 2b.)*
           - A head below `h1` is impossible in the owner's database; it rolls back the same way.
         - The repository's epoch (`repositories.epoch`), which the operation's ledger key and the answer carry.
         - The named refs, then `RefPlan::new`:
@@ -622,7 +623,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - `heartbeat_ms`, informational only.
 
      `store_meta` holds `store_id`, `owner_id`, `owner_generation`, and the pending pair `owner_pending_generation` and `owner_pending_write_id`.
-     - **The heartbeat.** One replica at a time, the holder of the session lock `(0x52454546, 3)` on a dedicated connection, advances the generation once at start and then every 10 s:
+     - **The heartbeat.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* One replica at a time, the holder of the session lock `(0x52454546, 3)` on a dedicated connection, advances the generation once at start and then every 10 s:
        1. Read the record and its ETag. The record must name this database: its `store_id` and `owner_id` equal the database's, its identity equals this database's identity, and its generation is the database's `owner_generation`, or that plus one with the pending `write_id` (this database's own write whose step 4 was lost). Otherwise this database is not the owner, and the replica stops advancing.
        2. Commit `owner_pending_generation = g + 1` and a fresh `owner_pending_write_id`.
        3. PUT the record with `generation = g + 1` and that `write_id`, under `If-Match`. On 412, GET: the replica's own `write_id` means the PUT landed, so go to step 4. Anything else means another database took over, so this one is not the owner, and the pending pair is cleared.
@@ -633,20 +634,20 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
        - a volume snapshot, base backup or clone started at another address has another `instance`.
 
        So a copy's heartbeat fails step 1 whether or not production is running. A failover to a standby behind the same configured address keeps all three, so the owner simply goes on advancing.
-     - **Owner-valid.** A replica is owner-valid while it has seen `store_meta.owner_generation` advance within the last 30 s. That is measured on a clock that counts system suspend, `reef_store::clock::boot_now()`:
+     - **Owner-valid.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* A replica is owner-valid while it has seen `store_meta.owner_generation` advance within the last 30 s. That is measured on a clock that counts system suspend, `reef_store::clock::boot_now()`:
        - on Linux, `libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts)`;
        - on macOS, `libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts)`, Apple's suspend-counting monotonic clock, the same as `mach_continuous_time`, which libc 0.2.191 does not bind.
 
        `std::time::Instant` is `CLOCK_MONOTONIC` on Linux and does not count suspend, so it is not used here. A replica that has just started is owner-valid once it sees an advance: at once when it holds lock 3, and within one poll (5 s) otherwise.
-     - **What needs owner-valid.** Every call that writes refuses otherwise, with `UNAVAILABLE`, metadata `cause` `not_owner`: `CreateRepository`, `CheckObjects` (it extends), `PutObjects`, `UpdateRefs` and `PutAttestations`. Every write's locked statement also reads `owner_generation`, and refuses unless it equals the replica's last seen value. So no write lands in a database other than the owner's.
+     - **What needs owner-valid.** Every call that writes refuses otherwise, with `UNAVAILABLE`, metadata `cause` `not_owner`: `CreateRepository`, `CheckObjects` (it extends), `PutObjects`, `UpdateRefs` and `PutAttestations`. Every write's locked statement also reads `owner_generation`, and refuses unless it equals the replica's last seen value. So no write lands in a database other than the owner's. *(Those two sentences are replaced: see the amendment of 2026-12-29 for PR 2b.)*
      - **Bucket writes and deletes.** The collector, the bytes pass, the orphan sweep, the ledger and trash tidy, `sweep-unknown`, and every marker write require owner-valid, with at least 10 s of validity left, before each batch. A batch is at most 100 bucket requests, and abandons itself after 5 s on the same clock. So no delete is issued more than about 5 s after a validity check.
      - **What a non-owner serves.** Reads of positions whose ledger keys exist with the same chain. A non-owner never creates a ledger key, so G2 holds for the ledger too. A non-owner whose read would show an unkeyed position answers `UNAVAILABLE`, `cause` `not_owner`. A restored or copied database is a prefix of production's history, so it serves what production already showed, and refuses the rest.
-     - **No overlap between owners.** A takeover waits 60 s without seeing the generation advance (below). An old owner stops acting 30 s after its last advance, both measured on the suspend-counting clock. The only overlap is a split brain that keeps one identity: two databases both reached at the configured address, with the same generation. Then both heartbeats race for one ETag, one wins, and the other loses owner-valid within 30 s. G1 holds even in that window, because both create ledger keys conditionally, so whichever shows a position second is blocked.
+     - **No overlap between owners.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* A takeover waits 60 s without seeing the generation advance (below). An old owner stops acting 30 s after its last advance, both measured on the suspend-counting clock. The only overlap is a split brain that keeps one identity: two databases both reached at the configured address, with the same generation. Then both heartbeats race for one ETag, one wins, and the other loses owner-valid within 30 s. G1 holds even in that window, because both create ledger keys conditionally, so whichever shows a position second is blocked.
    - **`restore-finish --takeover <owner_id> [--force] [--same-history] [--epoch-at-least N]`.** It holds lock 3 for its whole run.
      1. **Takes ownership, unless this database is already the owner.**
         - Without `--takeover` it refuses, and prints the record's `owner_id`, generation and identity. `--takeover` must name that `owner_id`, so an operator cannot take over by accident or from a stale note.
         - It watches the record for 60 s, and refuses if the generation advances, printing the live owner.
-        - `--force` skips the wait, because the operator asserts that the old owner is gone.
+        - `--force` skips the wait, because the operator asserts that the old owner is gone. *(Replaced: see the amendment of 2026-12-29 for PR 2b.)*
         - It then PUTs the record, with a new random `owner_id`, `generation + 1`, this database's identity and a `write_id`, under `If-Match` (with the 412-then-GET rule). It records the record's fields as pending in the database.
      2. **Raises the epoch, unless `--same-history`.**
         1. Read `e`, the store's floor, and `m`, the marker `{prefix}meta/epoch` (`{epoch, write_id}`), with its ETag.
@@ -704,7 +705,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - For a `log` notice on a topic the broker wants, the feed reads `SELECT (SELECT epoch FROM repositories WHERE repo_id = $1), body FROM operations WHERE repo_id = $1 AND sequence > $2 ORDER BY sequence LIMIT 1000` after the ring's head, so the rows and the epoch come from one snapshot. It `append`s them to a ring of that epoch (`crates/reef-broker/src/lib.rs:432`); an epoch other than the ring's restarts the topic. A topic newly followed is `start`ed at its current head, read with the epoch in one statement (`:363`).
      - One read per write per replica serves every subscriber of that repository on it.
      - Notices are sent only after the ledger (decision 8), so a notice never names an unkeyed position.
-     - Notifications are lost when the connection drops. So on reconnect, and every `subscriptions.poll_interval` (5 s), the feed reads every wanted topic's head with the epoch, and `owner_generation`, from which the replica learns whether it is owner-valid. It calls `Ledger::ensure` for a head above its ledger mark, catches up, and reloads the key cache.
+     - Notifications are lost when the connection drops. So on reconnect, and every `subscriptions.poll_interval` (5 s), the feed reads every wanted topic's head with the epoch, and `owner_generation`, from which the replica learns whether it is owner-valid *(it does not: see the amendment of 2026-12-29 for PR 2b)*. It calls `Ledger::ensure` for a head above its ledger mark, catches up, and reloads the key cache.
      - Postgres's notification queue serializes committing notifiers. At R4.19's 10,000 operations a minute that is about 170 a second.
      - design.md's warning is against a notification per stream (`:241`); this is one listener per process.
    - **A reader** follows its repository's topic and waits on `changes_of(topic)` (`lib.rs:295`), so writes to other repositories do not wake it. It reads with `Broker::read(topic, cursor, None, 1000)` (`:500`); a `Miss` or `Unknown` reads the log table with the same query.
@@ -1038,7 +1039,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 - **One implementation of the protocol's rules.** A fix to an order of checks, a token format or a walk changes `MemoryStore` and the server together. The suite runs against both, and the differential test compares them call by call.
 - **What a store needs**:
   - Postgres 16 or later;
-  - an S3-compatible bucket with five operations and read-after-write listing;
+  - an S3-compatible bucket with five operations and read-after-write listing, where a GET sent after a PUT was answered returns it or a later one;
   - one shared 32-byte KEK file.
 
   Losing every KEK loses the private signing key and the TLS key, and with it every client's pin, but no repository data. Running `key rotate` after a new `init` makes new keys, and the public keys stay.
@@ -1113,3 +1114,104 @@ Decision 10 has a push create or fast-forward one staging bookmark to the newest
 
 So a push keeps one `reef/push/<id>` bookmark for each line of history it has uploaded, each with its own random id. Every uploaded head that is not yet anchored fast-forwards the bookmark of a line it descends from, or starts one. The last `UpdateRefs` moves the real bookmark and deletes them all; a push with more lines than one call takes deletes the rest in further calls. `staging_pushes` and expiry are per bookmark, and do not change.
 
+## Amendment, 2026-12-29 (R4.02 PR 2b): the fence, the write check, the ledger and the schema
+
+Checks of decisions 3, 4 and 8 against a model, a database and a primary with its standby, made while this part was built, found that rules above do not hold as written. Each rule here replaces that text, which is left as it was but for pointers here, one sentence about the bucket and the reason a commit is never cancelled. `crates/reef-store` holds each rule of this part to a test.
+
+**The lease (decision 8).** Every replica GETs `meta/owner` every 5 s. An answer that names its database (`store_id`, `owner_id` and identity) makes it owner-valid for 30 s from when the GET was sent, on its suspend-counting clock. Nothing read from Postgres makes a replica owner-valid or says for how long. A takeover's database writes nothing, to the bucket or to its own tables but for the takeover's fields, until 60 s after its PUT is known to be in place. Every lease of the old owner comes from a GET sent before that PUT landed, so it has ended by then, with 30 s for requests in flight.
+
+**Acting on what Postgres says (decision 8).** A row is read in one statement with the oid and the system identifier of the database that answers. It covers a record if those are the record's, it has the record's `store_id` and `owner_id`, and a higher generation or the same generation and `write_id`. A replica compares them with those it read at its start, so one whose address comes to reach a copy, renamed into place or restored from a dump under the same name, writes nothing until it is restarted or reaches its own database again. A configured `ownership.system_identifier` cannot be checked so. A transaction whose row does not cover the record held when its first statement was sent is refused, and its connection and all idle ones are closed. Before anything read from Postgres is acted on in the bucket, a commit made after the read on the same server is acknowledged. A read-only transaction's commit waits for no standby, so the reader takes `FOR KEY SHARE` on the repository's `ledger_heads` row. Nothing may cancel that commit, since Postgres answers a cancelled wait with success.
+
+**The heartbeat (decision 8).** The holder of lock 3 reads the record and the row, commits the next generation and a fresh `write_id` to the row, and PUTs them with `If-Match` once the commit is acknowledged. A row one ahead of the record is a PUT that has not landed: the same pair is committed and sent again. A row further ahead means that the record read is older than what this database has sent: another holder's beats came between, and the `ETag` then refuses the PUT, or an operator restored an older copy. The beat commits the generation after the row's and PUTs that. There is no fourth step. The heartbeat gives no validity. It finds a database that was rewound or left behind, and shows a takeover that the owner lives. When the record has not changed for 30 s, a replica closes its idle connections, and its lock session if it does not hold the lock.
+
+**The takeover (decision 8, PR 4).** `restore-finish --takeover` watches the record for 60 s and starts again on any change of its `ETag`. It commits `takeover_owner_id`, PUTs the record under it, and waits 60 s from the answer that shows the PUT in place. Only then does it raise the epoch and commit `owner_id`, `owner_generation` and `owner_write_id`. `--force` skips the watch and never the wait. Run again after a stop, it knows its record by `takeover_owner_id` and waits the whole 60 s again.
+
+**What remains.** Two databases that share one identity, such as an old primary left up under asynchronous replication, are both owner-valid, since the record names them both. A beat that one lands shuts out the other once the other's replicas hear of it, within 5 s: their rows no longer cover the record, and a request under way takes the record again for each window of positions it reads. Nothing says which of the two lands it. Where the old primary does, it stays the owner for as long as it runs, and every write made there is lost with it. There is no bound on that, so stop it.
+
+A request can also be late. A process stopped between its check and its request sends late, as does a virtual machine whose clock misses a pause. The network can hold a request that was sent: a ledger PUT, with its 32-byte body, fits in a socket's send buffer, closing the connection does not recall it, and TCP goes on resending it until a partition heals or the system gives up. A late PUT of the record is refused by its `ETag`. A late ledger key under an epoch that is still current, as `restore-finish --same-history` keeps it, can put at a position the chain of a history that was left, and the repository is then blocked. A cache before the bucket that answers with an old record breaks the lease; the startup probe finds one that is there at start.
+
+**What the rule takes on trust.**
+
+- A GET never answers with an older object than one already replaced. `serve` and `init` probe for that at start.
+- A PUT that was given up lands within 30 s, or never. That is what a takeover leaves between the end of the last lease and its first write. The network can break it, as above.
+- The commit of a transaction that only took `FOR KEY SHARE` waits for the synchronous standby, as a write's does. Where the row is missing it does not, and there is nothing to key.
+- A row comes from the database that the oid and system identifier read with it name. With `ownership.system_identifier` configured, only the oid is read.
+
+**What the model does not cover.** Two sessions beating with a restored record: a search of it that kept only hashes of its states reached 2.2 billion states without a finding, and did not end. A second restore. Pooled connections that reach different servers, with the mark and more than one position: a walk that judged rows from one server and blocked on another, and an `ensure` that keyed two histories, were both found there, outside the model.
+
+An old primary left up that still acknowledges commits is not solved. Its acknowledgements say nothing of the new primary, so replicas can write there and lose those writes, and the ledger can key a position that the new primary never had. Stop it, or cut it off, before the promotion.
+
+**Other writers of the bucket (decisions 8 and 10, built in PR 4 and PR 6).** Each follows the rule above for acting on what Postgres says.
+
+- `repo-reset`, between its steps 1 and 2, commits under `FOR KEY SHARE` and checks the lease. So does `restore-finish` on its own database.
+- Each batch of the collector commits the transaction that chose its keys, then checks that the lease has at least 10 s left, then deletes. Nothing waits to see the generation advance.
+- The testing hook `restore` keeps `store_meta`'s owner columns.
+
+**What the fence assumes about the database.**
+
+- *A failover must guarantee* that the new primary holds every commit the old one acknowledged, and that the old primary acknowledges none after the promotion. So replication is synchronous, the standby promoted has every acknowledged commit, the one furthest ahead where a quorum is used, and the old primary is stopped, or cut off from every replica, standby and other reader of its log, before every promotion. The one exception is a single synchronous standby that is itself promoted, where nothing else that streams from the old primary matches its `synchronous_standby_names`, `pg_receivewal` and `pg_recvlogical` included: that leaves the old primary nothing to acknowledge its commits. A failover that loses a heartbeat's commit whose PUT landed leaves the database behind the record, and the store locked out, as decision 8's recovery describes.
+- *The store checks* that every connection of the service, `migrate` and `init` accepts writes (`target_session_attrs=read-write`). That refuses a hot standby. It does not refuse an old primary that still runs, which accepts writes too. Its rows stop covering the record once the new primary's beats are heard.
+- *The store does not check* whether another server still acknowledges commits, or whether a promoted standby holds them all.
+- *Nothing cancels a waiting `COMMIT`.* `statement_timeout` is not armed while one waits, and the store sends no cancel request. A cancel request or `pg_cancel_backend` from anyone else is answered with success and a warning, though no standby has the commit, and the store does not read the warning. Emptying `synchronous_standby_names` and reloading answers every waiting commit with success, and no warning. It is a way out of a lost standby and never a step after a promotion. Replication is asynchronous from then on, so the old standby has to catch up before it is promoted. An operator who has to free one waiting session ends the backend with `pg_terminate_backend`, which closes the connection and leaves the commit unanswered.
+- *An operator stops an old primary*, or cuts it off, before every promotion but the exceptional one, and after that one too. An old primary acknowledges again when a second standby, or another reader of its log that matches its list, is attached to it, when its `synchronous_standby_names` is emptied, or where replication is asynchronous. Nothing fails there, so no replica leaves it: each write made there after the promotion is lost. In the exceptional case an old primary left running acknowledges nothing, so nothing read there is acted on in the bucket.
+
+A primary with `default_transaction_read_only` on, which some services set when a disk fills, is refused as a standby is: it serves nothing, reads included.
+
+**The database role (decision 3).**
+
+- It needs `CONNECT` on its database, and `USAGE` and `CREATE` on the schema its tables go in, and it owns those tables: every start runs the migrations. A login role that switches to it with `ALTER ROLE … SET role` works.
+- It needs `EXECUTE` on `pg_control_system()` (or `ownership.system_identifier`), which every role has unless it is revoked.
+
+**The ledger (decision 8).** After a hand rollback that keeps `ledger_heads`, the slow path's range `(mark, p]` is empty when `p` is at or below the mark, so the position would be shown with no check.
+
+- When the chain at the mark does not match, `ensure(p)` first walks down from `min(mark, p)` with GETs. A key with another chain is a conflict. A key with the same chain is the new lower bound. A missing key means keep going. It then keys upward from there.
+- The walk's rows are judged as a window's are: a replica with a lease reads them from a row that covers the record, and commits the read before it compares a row with its key. Judging only the block's own transaction is not enough, since the chains can come from one server and the block can land on another.
+- Each window starts at the last position keyed, and the chain read there must be the one keyed. A chain commits to all below it, so another one means the history moved under the call. The call answers `UNAVAILABLE`, and the next one finds where.
+- The mark moves by compare-and-set, and may go down.
+- `ensure(p)` answers `UNAVAILABLE` unless it keyed every position through `p`. The database may have lost rows between the read of the head and the read of its chains, and a gap ends the keyed run.
+- A replica that is not owner-valid only GETs, and never raises the mark. Sequence 0 needs no key. The owner check runs before each PUT attempt.
+- A conflict blocks the repository only while the replica's lease runs; else the call answers `not_owner`. Without a lease no row has been judged and nothing committed after the read, so what the replica read may be an old primary's, and its `UPDATE` could reach the new one.
+- A read waits 7 s for the database at each step, and closes a connection that has not answered: a server that has stopped answering enforces no timeout of its own, and a commit has none. The block is waited for that long too, and then the call answers `UNAVAILABLE`. So is the mark, which only saves the next caller work: the position is shown whether or not it was set. A write that is not waited for keeps its connection, as above.
+- `ledger_heads` records no epoch. Whatever raises a repository's epoch (PR 4) resets that repository's marks in the same transaction, or the fast path would show a position that has no key under the new epoch.
+
+**`init` (decision 8).** `init` commits `store_meta` at generation 1 with its `write_id`, then creates the record, then the epoch marker, then the first signing key. Before the record it commits the row again, with `synchronous_commit` on whatever the role says: a row that a stopped `init` committed, and no standby acknowledged, is visible on the primary alone, and a record made from it would be refused for good by a standby promoted without the row. Run again after a failure, it finishes what is missing, only for the database the record names. It answers "already initialized" only when nothing is missing. Where the record names this database under another `ownership.instance`, `init` and a replica both say so and print the record's identity, instead of "already initialized" from one and "run `reef-store init`" from the other.
+
+**Sessions and TLS (decision 3).** The migration runner and the sessions that `init` and `key` hold locks on have no statement or lock timeout: a replica waits for the one ahead of it however long that takes. `database.tls = "require"` verifies the server's certificate chain and host name.
+
+**Time limits (decisions 3, 8 and 13).** A statement's timeout is the server's, so it ends nothing when the server stops answering. The replica keeps limits of its own.
+
+- A whole turn of the heartbeat has 20 s, so no await inside it can outlive that. A turn that runs out closes its session, and the model lets a beat stop at any point.
+- Each step on the lock's session has 7 s, past the server's `statement_timeout`. A step still unanswered then, a commit among them, is given up with the session.
+- The record's GET and PUT are one attempt of 5 s each, in two slots of their own beside decision 13's 64 bucket requests, so a replica's other requests cannot hold up its lease or its heartbeat. A renewal then reads the row, which has 5 s. One that runs out closes its connection and every idle one, and the next still renews the lease in time.
+- A call waits 7 s for the ledger's transaction around a read of chains, its commit included. Then every idle connection is closed and the call answers `UNAVAILABLE`; the transaction keeps its own connection, as the writes below do.
+- The next beat starts 10 s after the last one that advanced started, so that a slow PUT does not push it back. A beat that fails is retried after 6 s: longer than a poll, so that another replica can take the lock meanwhile.
+- The lock session sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `statement_timeout`, `lock_timeout` and TCP keepalives, so that a stalled holder gives up the lock. These serve liveness only. No safety rule depends on them, and no timeout ends a commit that is waiting for a synchronous standby.
+- A replica whose heartbeat or poll loop has ended, as after a panic, can no longer renew its lease. `Store::stopped` returns an error then, on which `serve` (PR 2c) exits.
+- Making a connection, with its TCP handshake, TLS and startup exchange, has 10 s. What is sent on it afterwards, such as a migration's wait, is not bounded by this.
+- Every connection sets TCP keepalives and `tcp_user_timeout`, and a request waits 2 s for a pooled one.
+- A connection whose caller stopped waiting for an answer is closed, not returned to the pool, unless it carries a write.
+- A statement that commits runs in a task of its own: a creation, the ledger's read of chains, its mark and its block. It keeps its connection until Postgres answers or the record shows that the database has moved on. Postgres goes on waiting for a standby after its client has left, so a connection closed when the caller left would leave its server process behind, and callers that retry would use up the server. Together these hold at most half the pool; one more waits 2 s for a share and is refused with `UNAVAILABLE`, `cause` `writes_waiting`. A pool of one connection has no half to leave to reads, so `database.max_connections` is at least 2.
+- The database has moved on when the record has advanced two generations past the one the replica knew when it sent the write. A standby acknowledges in log order, so a write still unanswered after two later beats were acknowledged is not on the server that beats. Its connection is closed, with no cancel request, and its caller's outcome is unknown. With the standby gone no beat is acknowledged, so the record stands still and nothing more is given up. After the exceptional failover that leaves the old primary up, the writes waiting there hold their share until then, and a create that finds no share is refused for up to about two beat intervals: in the pair run that asks from the promotion on, the two replicas' first creations on the new primary were made 25 and 35 s after it.
+- `commit` has no timeout. A caller that stops waiting, or loses the connection, while a synchronous standby has not answered does not know the outcome: it is unknown, not failed, and a retry has to find what was committed.
+
+**The key commands (decisions 11 and 14).**
+
+- `key rotate` opens the current key before it writes, refuses when it cannot, and seals the new key under the KEK that opened the old one. Without this, a host with another KEK, or one that lists a new KEK first before the replicas hold it, retires the key and no replica starts again. `--lost-kek` is for a KEK that is gone: it retires the key unopened and seals under the first listed KEK.
+- This replaces decision 11's "The first is current". The current KEK is the one the current signing key is sealed under. The first listed KEK seals a new store's key and is where `key rewrap` moves every key; no other command moves them.
+- `key rewrap` leaves a retired key that no listed KEK opens, names it, moves the rest, and exits 2. A current key it cannot open stops the whole run.
+- `init --create-kek` creates the file only after it has found no signing key and no other store. The key is written under another name and linked into place.
+- `key rotate` and `key rewrap` refuse a database newer than the build, as `migrate` and `init` do.
+- A command has no token, so its audit event names the command.
+
+**The schema (decision 4).**
+
+- `objects` gains an index on `(repo_id, segment_id)`, for its foreign key to `segments` and the collector's `NOT EXISTS`. Without it each segment row deleted reads the whole table.
+- `store_meta` holds `owner_write_id` beside `owner_generation`, in place of the pending pair, and gains `takeover_owner_id`, so that a takeover that stops after its PUT can recognize its own record (PR 4).
+- A `CHECK` holds the four `blocked_*` columns all set or all null.
+- `gc_state` has no `last_run_at` or `last_deleted`: nothing reads or writes them.
+- `attestations` gains `certificate_added_at timestamptz`, when the store first held the row's certificate, NULL exactly when it holds none. A later put may add a certificate, and one that arrives after its authority's key was stolen can be backdated; only the arrival time tells it from one that came before.
+- `attestations.chain` is replaced by `attestation_log (repo_id, sequence, chain)`. An attestation that gains a witness, a certificate or a change id moves to a new sequence, and the chain at the old one must stay for the ledger to compare. This removes decision 8's special case for attestation sequences with no row.
+
+**Decision 11.** `reef_store::keys::Signer` is added with its first caller (R4.11, R4.12), not in this part.
+
+**The S3 server and the test names (decisions 16 and 17, and "Open questions").** The `store` job runs versitygw, not MinIO, whose images can no longer be pulled. R4.18 chooses the S3 server of the reference deployment. `conditional_writes_against_the_service` is in `tests/bucket.rs`, not `tests/repository.rs`.

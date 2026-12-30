@@ -12,3 +12,5 @@ section: Fixed
 - Where `reef restore` keeps a live directory of a git store under `.jj/repo` in place of a link, the directory keeps its `*.lock` and `.tmp*` files and its mode, and a live link is kept too (#746).
 - `reef backup` leaves out sockets, FIFOs and devices, so a colocated repository with git's fsmonitor running is backed up (#746).
 - `reef restore` over a repository whose operation heads cannot be read names the damaged or missing file and suggests `--force`, saying for a colocated repository that the branches in `.git` go back too (#746).
+- `reef backup` refuses only a daemon of 0.5.1 or earlier, not every daemon older than itself, so a later upgrade does not stop a scheduled backup until the daemon is restarted (#761).
+- `reef restore` keeps a live link that differs from the backup's link, as it keeps a live file, and names it (#761).

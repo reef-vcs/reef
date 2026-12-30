@@ -52,7 +52,8 @@ fn is_zero(value: &u32) -> bool {
 /// `watcher`, `watch_state`, `local_snapshot_count`, `stores`; `ws inspect
 /// <id>` has them. `disk` only while the disk level is not `ok` (#272), as
 /// [`Disk`]. `overlaps` and `overlap_count` when there are any (#263), as
-/// [`Overlap`].
+/// [`Overlap`]. `workspaces_above_unread` when who is built on its change
+/// could not be read (#738).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(rename = "brief.Workspace")]
 pub struct Workspace<'a> {
@@ -74,6 +75,8 @@ pub struct Workspace<'a> {
     overlaps: Vec<Overlap<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     overlap_count: u32,
+    #[serde(skip_serializing_if = "is_false")]
+    workspaces_above_unread: bool,
 }
 
 /// Another open change on the same paths (#263). Always
@@ -160,6 +163,7 @@ impl<'a> From<&'a json::Workspace> for Workspace<'a> {
             disk: None,
             overlaps: ws.overlaps.iter().map(Overlap::from).collect(),
             overlap_count: ws.overlap_count,
+            workspaces_above_unread: ws.workspaces_above_unread,
         }
     }
 }
@@ -880,6 +884,7 @@ mod tests {
             base_move: None,
             workspaces_above: Vec::new(),
             workspaces_above_count: 0,
+            workspaces_above_unread: false,
             missing_stores: Vec::new(),
             step: None,
             lifecycle: None,

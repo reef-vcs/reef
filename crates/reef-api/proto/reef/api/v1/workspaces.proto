@@ -508,7 +508,8 @@ message Workspace {
   // workspace's change (#424), at most 10, newest created first: their
   // working-copy commits descend from this workspace's. Set by GetWorkspace
   // and GetStatus at head for an active workspace; empty elsewhere, at an
-  // operation, and when there are none.
+  // operation, when there are none, and when they could not be read
+  // (`workspaces_above_unread`).
   repeated WorkspaceAbove workspaces_above = 36;
   // Such workspaces, in all.
   uint32 workspaces_above_count = 37;
@@ -518,6 +519,12 @@ message Workspace {
   // GetWorkspace for an active workspace; empty elsewhere and at an
   // operation.
   repeated MissingStore missing_stores = 38;
+  // Who is built on this workspace's change could not be read (#738; API
+  // revision 83): `workspaces_above` is empty and its count 0, which then
+  // does not mean none. The daemon's log says why; the rest of the message
+  // stands. Set by GetWorkspace and GetStatus. False otherwise, and from a
+  // daemon before that revision.
+  bool workspaces_above_unread = 39;
 }
 
 // Another write moved a workspace's change onto a new parent (#424): the

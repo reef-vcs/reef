@@ -16,7 +16,17 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
-    ("database", &["url", "tls", "plaintext_ok"]),
+    (
+        "database",
+        &[
+            "url",
+            "password_file",
+            "tls",
+            "plaintext_ok",
+            "ca_file",
+            "max_connections",
+        ],
+    ),
     (
         "bucket",
         &[
@@ -32,6 +42,8 @@ pub const KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("ops", &["address", "tls"]),
+    ("signing", &["kek_files"]),
+    ("ownership", &["instance", "system_identifier"]),
 ];
 
 /// The whole file.
@@ -44,6 +56,10 @@ pub struct Config {
     pub bucket: BucketConfig,
     /// `[ops]`.
     pub ops: OpsConfig,
+    /// `[signing]`.
+    pub signing: SigningConfig,
+    /// `[ownership]`.
+    pub ownership: OwnershipConfig,
 }
 
 /// How the connection to Postgres is protected.
@@ -57,16 +73,56 @@ pub enum DatabaseTls {
     Disable,
 }
 
-/// `[database]`.
+/// `[signing]`: the keys that seal the store's signing key in Postgres.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SigningConfig {
+    /// Files of 32 random bytes. The first seals a new store's key, and is
+    /// the one `key rewrap` moves every key to.
+    pub kek_files: Vec<PathBuf>,
+}
+
+/// `[ownership]`: how this database is named in the ownership record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OwnershipConfig {
+    /// The database's name in the record, in place of `database.url`'s
+    /// `host:port/dbname`.
+    pub instance: Option<String>,
+    /// The cluster's system identifier, set only where the provider revokes
+    /// `pg_control_system()`.
+    pub system_identifier: Option<u64>,
+}
+
+/// `[database]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
     /// A Postgres URL or keyword string, with no password.
     pub url: String,
-    /// `require` or `disable`.
+    /// A file holding the password.
+    pub password_file: Option<PathBuf>,
+    /// `require` or `disable`. A Unix socket uses no TLS either way.
     pub tls: DatabaseTls,
     /// Accepts plaintext to a host that is not this machine.
     pub plaintext_ok: bool,
+    /// Root certificates to trust for the server, in place of the system's.
+    pub ca_file: Option<PathBuf>,
+    /// The most pooled connections a replica holds, at least 2.
+    pub max_connections: usize,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            password_file: None,
+            tls: DatabaseTls::Require,
+            plaintext_ok: false,
+            ca_file: None,
+            max_connections: 32,
+        }
+    }
 }
 
 /// `[bucket]`: an S3-compatible bucket the operator created.
@@ -263,6 +319,15 @@ impl DatabaseConfig {
         if url.get_hosts().is_empty() && url.get_hostaddrs().is_empty() {
             return Err(invalid("database.url", "names no host"));
         }
+        // Writes that wait for a standby that is gone hold half the pool, and
+        // half of one connection is the only one there is.
+        if self.max_connections < 2 {
+            return Err(invalid(
+                "database.max_connections",
+                "is at least 2: commits that wait for a synchronous standby may hold half the \
+                 pool, and reads need a connection that they cannot take",
+            ));
+        }
         // `hostaddr`, when given, is where the connection goes.
         let local = if url.get_hostaddrs().is_empty() {
             url.get_hosts().iter().all(|host| match host {
@@ -384,6 +449,8 @@ mod tests {
                 ..BucketConfig::default()
             },
             ops: OpsConfig::default(),
+            signing: SigningConfig::default(),
+            ownership: OwnershipConfig::default(),
         }
     }
 
@@ -399,6 +466,12 @@ mod tests {
     fn keys_match_the_struct() {
         let mut full = valid();
         full.bucket.ca_file = Some("/ca.pem".into());
+        full.database.ca_file = Some("/ca.pem".into());
+        full.database.password_file = Some("/run/secrets/pg".into());
+        full.ownership = OwnershipConfig {
+            instance: Some("production".to_owned()),
+            system_identifier: Some(7),
+        };
         let written = toml::Value::try_from(&full).unwrap();
         let in_struct: BTreeSet<String> = written
             .as_table()
@@ -416,6 +489,20 @@ mod tests {
             .flat_map(|(section, keys)| keys.iter().map(move |key| format!("{section}.{key}")))
             .collect();
         assert_eq!(in_table, in_struct);
+    }
+
+    #[test]
+    fn a_pool_that_writes_could_take_whole_is_refused() {
+        let mut config = valid();
+        for connections in [0, 1] {
+            config.database.max_connections = connections;
+            let refused = config.validate().unwrap_err().to_string();
+            assert!(refused.contains("database.max_connections"), "{refused}");
+            assert!(refused.contains("at least 2"), "{refused}");
+            assert!(refused.contains("reads"), "{refused}");
+        }
+        config.database.max_connections = 2;
+        config.validate().unwrap();
     }
 
     #[test]

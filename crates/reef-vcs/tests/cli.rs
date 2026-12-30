@@ -35,28 +35,32 @@ use tempfile::TempDir;
 
 mod common;
 
+/// The variables a test's `reef` must not inherit.
+const CLEARED_ENV: &[&str] = &[
+    "REEF_SOCKET",
+    "REEF_CONFIG",
+    "REEF_LOG",
+    "RUST_LOG",
+    "REEF_LOG_FORMAT",
+    "REEF_OUTPUT",
+    "REEF_WORKSPACE",
+    "REEF_AGENT",
+    "REEF_MODEL",
+    "REEF_TASK",
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "OPENCODE",
+];
+
 /// `reef` with a clean environment and the given state directory, and this
 /// build's `reef-daemon` beside it for the commands that run it.
 fn reef_in(state_dir: &Path) -> Command {
     common::daemon_bin();
     let mut command = Command::new(env!("CARGO_BIN_EXE_reef"));
-    for var in [
-        "REEF_SOCKET",
-        "REEF_CONFIG",
-        "REEF_LOG",
-        "RUST_LOG",
-        "REEF_LOG_FORMAT",
-        "REEF_OUTPUT",
-        "REEF_WORKSPACE",
-        "REEF_AGENT",
-        "REEF_MODEL",
-        "REEF_TASK",
-        "AI_AGENT",
-        "CLAUDECODE",
-        "CLAUDE_CODE_SESSION_ID",
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_TARGET_DIR",
-    ] {
+    for var in CLEARED_ENV {
         command.env_remove(var);
     }
     command.env("REEF_STATE_DIR", state_dir);
@@ -5330,6 +5334,90 @@ async fn here_prints_who_is_built_on_the_change() {
     let status = stdout(&run(reef_at(&daemon, &w1), &["-o", "text", "status"]).await);
     assert!(status.contains("Built on by: "), "{status}");
     assert!(status.contains(&w2_id), "{status}");
+}
+
+/// #738: in a repository whose operation heads are damaged, what a person
+/// needs still answers, and says that who is built on their change is not
+/// known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_repository_still_answers_and_says_who_is_above_is_unread() {
+    const UNREAD: &str = "Could not read who is built on this change.";
+    let (daemon, repo) = with_repo().await;
+    let (w1, _, w1_id, _) = moved_workspaces(&daemon, &repo).await;
+    // An operation head that names no operation.
+    let heads = repo.root.join(".jj/repo/op_heads/heads");
+    std::fs::write(heads.join("0".repeat(127) + "1"), "").unwrap();
+    let says_unread = |value: &Value| {
+        assert_eq!(value["workspaces_above_unread"], true, "{value}");
+        assert!(value.get("workspaces_above").is_none(), "{value}");
+    };
+
+    let here = json(&run(reef_at(&daemon, &w1), &["here"]).await);
+    says_unread(&here);
+    let hint = here["hint"].as_str().unwrap();
+    assert!(hint.contains(UNREAD), "{hint}");
+
+    let inspect = |format| ["-o", format, "ws", "inspect", "--no-snapshot", &w1_id];
+    says_unread(&json(&run(reef_at(&daemon, &w1), &inspect("json")).await));
+    let text = stdout(&run(reef_at(&daemon, &w1), &inspect("text")).await);
+    assert!(text.lines().any(|line| line == UNREAD), "{text}");
+
+    for args in [
+        &["-o", "json", "ws", "renew"][..],
+        &["-o", "json", "ws", "renew", &w1_id],
+        &["-o", "json", "ws", "env"],
+    ] {
+        json(&run(reef_at(&daemon, &w1), args).await);
+    }
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_reef"));
+    for var in CLEARED_ENV {
+        command.env_remove(var);
+    }
+    command
+        .env("REEF_STATE_DIR", daemon.state_dir())
+        .current_dir(&w1)
+        .args(["--no-autostart", "mcp"]);
+    let mut mcp = common::mcp::Mcp::start(command).await;
+    let got = mcp.ok("get_workspace", serde_json::json!({})).await;
+    says_unread(&got);
+    let listed = mcp.ok("list_workspaces", serde_json::json!({})).await;
+    assert_eq!(
+        listed["workspaces"].as_array().unwrap().len(),
+        2,
+        "{listed}"
+    );
+
+    // The plugin's pre-edit hook still declares the edit.
+    let event = serde_json::json!({
+        "session_id": "s-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": w1.join("x.txt")},
+    });
+    let mut hook = reef_at(&daemon, &w1);
+    hook.write_stdin(event.to_string());
+    let edit = [
+        "presence",
+        "hook",
+        "edit",
+        "--path-at",
+        "/tool_input/file_path",
+        "--session-at",
+        "/session_id",
+    ];
+    run(hook, &edit).await.assert().success();
+    let watch = [
+        "presence", "watch", "--for", "0", "--kind", "editing", "-o", "json",
+    ];
+    let watched = stdout(&run(reef_at(&daemon, &w1), &watch).await);
+    let declared = watched
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["presence"].clone())
+        .filter(|presence| presence["by_daemon"] == false)
+        .map(|presence| presence["paths"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(declared, [serde_json::json!(["x.txt"])], "{watched}");
 }
 
 /// Sets a local bookmark from outside the daemon, as `jj bookmark set`

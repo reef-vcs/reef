@@ -4,24 +4,31 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::print_stdout,
     reason = "test helpers outside #[test] fns: a panic is the failure report, and a skip is said on stdout"
 )]
 
 mod support;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use hyper::body::Bytes;
 use prometheus_client::registry::Registry;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::fs::FsBucket;
 use reef_store::bucket::{
-    Bucket, BucketMetrics, Client, Condition, Key, List, ListPage, Owned, Put, S3Bucket,
+    Attempts, Bucket, BucketError, BucketMetrics, Client, Condition, Key, List, ListPage, Owned,
+    ProbeError, Put, S3Bucket, Slot,
 };
 use ring::rand::SecureRandom as _;
 use support::TestServices;
 use tokio::sync::Barrier;
+use tokio::time::sleep;
 
 fn client(bucket: Arc<dyn Bucket>) -> Client {
     Client::new(bucket, BucketMetrics::register(&mut Registry::default()))
@@ -272,6 +279,60 @@ async fn conditional_writes_against_the_service() {
     client.delete(&key).await.unwrap();
 }
 
+/// A replica's lease can end while a PUT waits to be sent, whether for its
+/// retry or for one of the slots that are in flight.
+#[tokio::test]
+async fn a_put_is_allowed_only_at_the_moment_each_attempt_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(FaultBucket::new(Arc::new(FsBucket::new(dir.path()))));
+    let client = client(faults.clone());
+    let key = |name: &str| Key::new(name).unwrap();
+    let put = async |name: &str, slot: Slot, may_write: &(dyn Fn() -> bool + Send + Sync)| {
+        client
+            .put_own_with(
+                &key(name),
+                body(name),
+                Condition::IfNoneMatch,
+                |_| false,
+                Attempts {
+                    may_write,
+                    slot,
+                    ..Attempts::default()
+                },
+            )
+            .await
+    };
+
+    // The first attempt fails, and the lease has ended before the second.
+    faults.fail(KeyMatch::Any, FailPoint::Put);
+    let asked = AtomicUsize::new(0);
+    let once = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+    let retried = put("retried", Slot::Shared, &once).await;
+    assert!(matches!(retried, Err(BucketError::Withheld)), "{retried:?}");
+
+    // Both of the fence's slots are taken, and the lease ends while the third
+    // PUT waits for one.
+    for _ in 0..2 {
+        faults.fail(KeyMatch::Any, FailPoint::Stall(Duration::from_millis(500)));
+    }
+    let allowed = AtomicBool::new(true);
+    let may_write = || allowed.load(Ordering::SeqCst);
+    let always = || true;
+    let (first, second, queued, ()) = tokio::join!(
+        put("first", Slot::Fence, &always),
+        put("second", Slot::Fence, &always),
+        put("queued", Slot::Fence, &may_write),
+        async {
+            sleep(Duration::from_millis(100)).await;
+            allowed.store(false, Ordering::SeqCst);
+        }
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(matches!(queued, Err(BucketError::Withheld)), "{queued:?}");
+    assert_eq!(client.head(&key("queued")).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn the_probes_accept_the_service() {
     let Some(services) = TestServices::from_env() else {
@@ -292,4 +353,59 @@ async fn the_probes_accept_the_service() {
         .await
         .unwrap();
     assert_eq!(names(&left), Vec::<&str>::new());
+}
+
+/// A bucket behind a cache that keeps the first answer to each key's GET, and
+/// is told of no write.
+struct Cached {
+    bucket: FsBucket,
+    answers: Mutex<HashMap<String, (Bytes, String)>>,
+}
+
+#[async_trait::async_trait]
+impl Bucket for Cached {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        self.bucket.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        let answers = || self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = answers().get(key.as_str()) {
+            return Ok(Some(answer.clone()));
+        }
+        let answer = self.bucket.get(key, range).await?;
+        if let Some(answer) = &answer {
+            answers().insert(key.as_str().to_owned(), answer.clone());
+        }
+        Ok(answer)
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.bucket.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.bucket.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.bucket.list(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_cache_that_serves_a_replaced_object_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cached = client(Arc::new(Cached {
+        bucket: FsBucket::new(dir.path()),
+        answers: Mutex::default(),
+    }));
+
+    let error = cached.probe_conditional_writes("p/").await.unwrap_err();
+
+    assert!(matches!(error, ProbeError::StaleRead), "{error:?}");
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
     BaseMove, Created, GcReport, Inspected, Lease, Moved, MovedWorkspace, Overlap, Repository,
-    Status, Store, Workspace, WorkspaceAbove,
+    Status, Store, Workspace,
 };
 
 use serde::Serialize;
@@ -526,11 +526,21 @@ pub(crate) fn base_moved_text(moved: &BaseMove) -> String {
     )
 }
 
+/// What says that who is built on a workspace's change is not known (#738).
+const BUILT_ON_UNREAD: &str = "Could not read who is built on this change.";
+
 /// Who is built on a workspace's change (#424), as one sentence: the first
-/// listed, and how many more. `None` when none is.
-pub(crate) fn built_on_text(above: &[WorkspaceAbove], count: u32) -> Option<String> {
+/// listed, and how many more, or that it could not be read (#738). `None`
+/// when none is.
+pub(crate) fn built_on_text(workspace: &Workspace) -> Option<String> {
+    if workspace.workspaces_above_unread {
+        return Some(BUILT_ON_UNREAD.to_owned());
+    }
+    let above = &workspace.workspaces_above;
     let first = above.first()?;
-    let total = count.max(u32::try_from(above.len()).unwrap_or(u32::MAX));
+    let total = workspace
+        .workspaces_above_count
+        .max(u32::try_from(above.len()).unwrap_or(u32::MAX));
     let mut names = format!("{} ({})", first.id, first.owner);
     if total > 1 {
         let _ = write!(names, ", and {} more ({total} in all)", total - 1);
@@ -540,19 +550,23 @@ pub(crate) fn built_on_text(above: &[WorkspaceAbove], count: u32) -> Option<Stri
     ))
 }
 
-/// The workspaces built on one's change (#424), one `id (owner)` per line,
-/// then a count of the rest: `reef status` and `reef ws inspect` print them
-/// under `Built on by:`.
-pub(crate) fn built_on_lines(above: &[WorkspaceAbove], count: u32) -> Vec<String> {
-    let mut lines: Vec<String> = above
+/// The lines `reef status` and `reef ws inspect` print for the workspaces
+/// built on one's change (#424): a `Built on by:` line per `id (owner)`,
+/// then a count of the rest, or that they could not be read (#738).
+pub(crate) fn built_on_lines(workspace: &Workspace) -> Vec<String> {
+    if workspace.workspaces_above_unread {
+        return vec![BUILT_ON_UNREAD.to_owned()];
+    }
+    let mut lines: Vec<String> = workspace
+        .workspaces_above
         .iter()
-        .map(|workspace| format!("{} ({})", workspace.id, workspace.owner))
+        .map(|above| format!("Built on by: {} ({})", above.id, above.owner))
         .collect();
-    let more = usize::try_from(count)
+    let more = usize::try_from(workspace.workspaces_above_count)
         .unwrap_or(usize::MAX)
         .saturating_sub(lines.len());
     if more > 0 {
-        lines.push(format!("... and {more} more"));
+        lines.push(format!("Built on by: ... and {more} more"));
     }
     lines
 }
@@ -698,11 +712,8 @@ impl TextRender for Inspected {
         if let Some(moved) = &self.workspace.base_move {
             writeln!(w, "Base moved: {}", base_moved_text(moved))?;
         }
-        for line in built_on_lines(
-            &self.workspace.workspaces_above,
-            self.workspace.workspaces_above_count,
-        ) {
-            writeln!(w, "Built on by: {line}")?;
+        for line in built_on_lines(&self.workspace) {
+            writeln!(w, "{line}")?;
         }
         if !self.recent_snapshots.is_empty() {
             writeln!(w, "recent_snapshots:")?;
@@ -1028,6 +1039,17 @@ build = ["sh", "-c", "cp -R x \"$REEF_STORE_DIR\""]
         assert_eq!(store_install(spec, "dir"), None);
         assert_eq!(store_install(spec, "absent"), None);
         assert_eq!(store_install("not toml [", "web"), None);
+    }
+
+    #[test]
+    fn who_is_built_on_the_change_unread_is_one_line() {
+        let workspace = Workspace::from(&reef_api::v1::Workspace {
+            workspaces_above_unread: true,
+            ..Default::default()
+        });
+        let line = "Could not read who is built on this change.";
+        assert_eq!(built_on_lines(&workspace), [line]);
+        assert_eq!(built_on_text(&workspace).as_deref(), Some(line));
     }
 
     #[test]
