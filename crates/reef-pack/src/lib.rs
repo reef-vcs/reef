@@ -36,7 +36,7 @@ mod source;
 pub mod testing;
 
 pub use backup::BackupStats;
-pub use cache::{CacheError, ObjectCache, Stat};
+pub use cache::{CacheError, Marks, ObjectCache, Reached, Stat, Walk};
 pub use gc::GcStats;
 pub use gitmap::{GitMap, MapKind, Recorded};
 pub use migration::{Converted, MigrationRecord};

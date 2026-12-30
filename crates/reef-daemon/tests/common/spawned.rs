@@ -91,6 +91,30 @@ impl SpawnedDaemon {
         .await
     }
 
+    /// [`SpawnedDaemon::spawn`] in a process whose environment also has
+    /// `vars`, as a daemon started from a shell that exports them. A
+    /// [`SpawnedDaemon::respawn`] starts without them.
+    pub async fn spawn_with_env(
+        vars: &[(&str, &str)],
+        configure: impl FnOnce(&mut FileConfig),
+    ) -> SpawnedDaemon {
+        let tmp = short_tempdir();
+        let root = tmp.path().to_owned();
+        let mut config = quiet_defaults();
+        configure(&mut config);
+        Self::start_limited(
+            root,
+            config,
+            Dirs {
+                root: Some(tmp),
+                out: Some(short_tempdir()),
+            },
+            vars,
+            None,
+        )
+        .await
+    }
+
     /// [`SpawnedDaemon::spawn`] in a process whose `RLIMIT_NOFILE` is
     /// `soft` and `hard`, set between fork and exec so the test process
     /// keeps its own (R2.22).
@@ -110,6 +134,7 @@ impl SpawnedDaemon {
                 root: Some(tmp),
                 out: Some(short_tempdir()),
             },
+            &[],
             Some((soft, hard)),
         )
         .await
@@ -132,13 +157,14 @@ impl SpawnedDaemon {
     }
 
     async fn start(root: PathBuf, config: FileConfig, dirs: Dirs) -> SpawnedDaemon {
-        Self::start_limited(root, config, dirs, None).await
+        Self::start_limited(root, config, dirs, &[], None).await
     }
 
     async fn start_limited(
         root: PathBuf,
         config: FileConfig,
         dirs: Dirs,
+        vars: &[(&str, &str)],
         open_files: Option<(u64, u64)>,
     ) -> SpawnedDaemon {
         let stderr_path = dirs.out.as_ref().unwrap().path().join("daemon.stderr");
@@ -167,7 +193,10 @@ impl SpawnedDaemon {
             &state_dir,
             &[("REEF_CONFIG", config_file.to_str().unwrap())],
         );
-        command.stdout(Stdio::null()).stderr(stderr);
+        command
+            .envs(vars.iter().copied())
+            .stdout(Stdio::null())
+            .stderr(stderr);
         if let Some((soft, hard)) = open_files {
             use std::os::unix::process::CommandExt as _;
             #[allow(unsafe_code, reason = "pre_exec runs between fork and exec")]

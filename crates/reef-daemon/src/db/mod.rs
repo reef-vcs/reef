@@ -134,8 +134,9 @@ pub use webhooks::{AttemptOutcome, EndpointSummary, WebhookDeliveryRow};
 /// second pull request; `0048` and `0049` are the sibling tickets' slots),
 /// `0051_base_moves` (#424), `0052_web_touches` (#478), `0053_push`
 /// (R3.40's third pull request), `0054_webhook_deliveries` (R3.46),
-/// `0055_landing_destinations` (#479) and `0056_store_remotes` (R4.01
-/// PR 1, ADR 0128 decision 12).
+/// `0055_landing_destinations` (#479), `0056_store_remotes` (R4.01
+/// PR 1, ADR 0128 decision 12) and `0057_clear_push_stderr` (stored git
+/// stderr that could hold a credential).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -301,6 +302,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0056_store_remotes",
         include_str!("migrations/0056_store_remotes.sql"),
+    ),
+    (
+        "0057_clear_push_stderr",
+        include_str!("migrations/0057_clear_push_stderr.sql"),
     ),
 ];
 
@@ -1112,7 +1117,8 @@ mod tests {
                 "0053_push",
                 "0054_webhook_deliveries",
                 "0055_landing_destinations",
-                "0056_store_remotes"
+                "0056_store_remotes",
+                "0057_clear_push_stderr"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1187,7 +1193,8 @@ mod tests {
                 "0053_push",
                 "0054_webhook_deliveries",
                 "0055_landing_destinations",
-                "0056_store_remotes"
+                "0056_store_remotes",
+                "0057_clear_push_stderr"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
@@ -1815,8 +1822,8 @@ mod tests {
         drop(conn);
 
         let db = Db::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 46);
-        assert_eq!(db.schema_version().unwrap(), 46);
+        assert_eq!(SCHEMA_VERSION, 47);
+        assert_eq!(db.schema_version().unwrap(), 47);
         let columns = |table: &str| -> Vec<String> {
             db.with(|conn| {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;

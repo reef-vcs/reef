@@ -7,12 +7,21 @@
 //! limits, and a lost answer to an `UpdateRefs` is settled from the store's
 //! log.
 //!
+//! [`Repository::push`] sends a ref and what it reaches from a local cache.
 //! The object fetches are not here, and nothing here decides what to push.
+//!
+//! One case a push cannot mend by itself: an object the cache marks `on_store`
+//! is deleted from the store after the push asked about it, with an
+//! unanchored-object quota nearly full. Every run then fails with
+//! [`PushError::Quota`] until the repository's quota is raised, or until the
+//! store has collected the earlier uploads, which takes at least a day with no
+//! push asking about them.
 
 mod client;
 mod details;
 mod error;
 mod position;
+mod push;
 mod retry;
 
 pub use client::{
@@ -22,4 +31,5 @@ pub use client::{
 };
 pub use error::{BoxError, Refusal, SyncError};
 pub use position::{MemoryPositions, Position, PositionBook};
+pub use push::{Push, PushError, PushHost, PushId, Pushed};
 pub use reef_store_core::names::RefKey;

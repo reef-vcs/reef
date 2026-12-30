@@ -13,6 +13,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::TcpListener;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -122,6 +124,83 @@ impl Drop for DaemonChild {
             let _ = child.wait();
         }
     }
+}
+
+/// A header git is configured to send, whose value is a credential.
+pub const SECRET_HEADER_VALUE: &str = "reef-test-header-credential";
+
+/// An HTTP git remote on a free loopback port that answers every request
+/// with a 500, keeping the request's lines.
+#[derive(Debug)]
+pub struct RefusingRemote {
+    url: String,
+    received: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RefusingRemote {
+    pub fn start() -> RefusingRemote {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&received);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    kept.lock().unwrap().push(line);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        });
+        RefusingRemote { url, received }
+    }
+
+    /// Points `origin` of the git directory `store` here, with
+    /// [`SECRET_HEADER_VALUE`] in a header git sends with every request.
+    pub fn replace_origin(&self, store: &Path) {
+        let header = format!("PRIVATE-TOKEN: {SECRET_HEADER_VALUE}");
+        for (key, value) in [
+            ("remote.origin.url", self.url.as_str()),
+            ("http.extraHeader", header.as_str()),
+            ("http.proxy", ""),
+        ] {
+            let status = Command::new("git")
+                .arg("--git-dir")
+                .arg(store)
+                .args(["config", key, value])
+                .status()
+                .unwrap();
+            assert!(status.success(), "git config {key}");
+        }
+    }
+
+    /// Whether git sent the header here.
+    pub fn received_secret(&self) -> bool {
+        let received = self.received.lock().unwrap();
+        received
+            .iter()
+            .any(|line| line.contains(SECRET_HEADER_VALUE))
+    }
+}
+
+/// Whether `state_dir`'s database, write-ahead log included, holds `text`.
+pub fn database_holds(state_dir: &Path, text: &str) -> bool {
+    ["reef.sqlite3", "reef.sqlite3-wal"]
+        .iter()
+        .filter_map(|name| std::fs::read(state_dir.join(name)).ok())
+        .any(|bytes| {
+            bytes
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        })
 }
 
 /// Starts [`daemon_command`].
