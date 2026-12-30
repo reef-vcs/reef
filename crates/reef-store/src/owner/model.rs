@@ -8,7 +8,9 @@
 //!   no replica of an old owner holds one 30 s after a takeover's PUT;
 //! - nothing read from Postgres is keyed before a commit made after the read,
 //!   on the same server, was acknowledged;
-//! - with asynchronous replication that is not enough.
+//! - with asynchronous replication that is not enough;
+//! - an operator who restores an older copy of the record does not stop the
+//!   heartbeat, gives no second owner and loses no key.
 //!
 //! A commit reaches the primary's readers and the standby later, and is
 //! acknowledged only once the standby has it. A session that ends while it
@@ -281,6 +283,9 @@ struct World {
     record: Record,
     /// PUTs whose senders gave up: over which record, and what.
     orphans: BTreeSet<(Mark, Mark)>,
+    /// A copy of the record an operator has made and may put back, once.
+    copy: Option<Mark>,
+    restored: bool,
     beats: [Option<Beating>; 2],
     /// The lease, GET and request are of one replica, whose beats are the
     /// first of `beats`.
@@ -309,13 +314,22 @@ struct Config {
     dated_late: bool,
     /// Another database may take over.
     takeover: bool,
+    /// An operator may restore an older copy of the record.
+    restores: bool,
     /// Follows requests, without the clock: no lease runs out, which only
     /// allows them more.
     operations: bool,
+    /// Follows the replica's lease: its GETs, its restarts and the clock.
+    /// No beat depends on one.
+    leases: bool,
     /// How many sessions beat.
     beats: usize,
     /// Commits of the old primary that may be in flight.
     tail: usize,
+    /// PUTs given up that may still land: any beyond these never does. A row
+    /// further ahead than one makes a later generation at every beat, so
+    /// without a bound they have none.
+    orphans: usize,
 }
 
 const RULES: Config = Config {
@@ -324,9 +338,12 @@ const RULES: Config = Config {
     covers: true,
     dated_late: false,
     takeover: false,
+    restores: false,
     operations: true,
+    leases: true,
     beats: 1,
     tail: 3,
+    orphans: 2,
 };
 
 type Moves = Vec<(String, World)>;
@@ -345,6 +362,8 @@ impl World {
             new: None,
             record: Record::Ours(FIRST),
             orphans: BTreeSet::new(),
+            copy: None,
+            restored: false,
             beats: [None; 2],
             lease: None,
             get: None,
@@ -443,8 +462,10 @@ impl World {
         }
     }
 
-    fn give_up(&mut self, r: usize) {
-        if let Some(Beating::Puts { over, put }) = self.beats[r].take() {
+    fn give_up(&mut self, config: Config, r: usize) {
+        if let Some(Beating::Puts { over, put }) = self.beats[r].take()
+            && self.orphans.len() < config.orphans
+        {
             self.orphans.insert((over, put));
         }
         self.hang_up(Waiter::Beat(r));
@@ -479,6 +500,7 @@ impl World {
                 (over, put)
             })
             .collect();
+        self.copy.iter_mut().for_each(&mut mark);
         for beat in self.beats.iter_mut().flatten() {
             match beat {
                 Beating::Read(m) => mark(m),
@@ -518,10 +540,10 @@ impl World {
             self.old.tail.remove(0);
             self.old.replicated -= 1;
         }
-        // An orphan whose `ETag` is gone never lands.
-        let record = self.record;
+        // An orphan whose `ETag` is gone, and cannot come back, never lands.
+        let (record, copy) = (self.record, self.copy);
         self.orphans
-            .retain(|(over, _)| record == Record::Ours(*over));
+            .retain(|(over, _)| record == Record::Ours(*over) || copy == Some(*over));
         let mut found = BTreeSet::new();
         self.each_generation(&mut |g| {
             found.insert(*g);
@@ -546,7 +568,7 @@ fn beat_moves(config: Config, world: &World, r: usize, out: &mut Moves) {
             let mut next = world.clone();
             next.beats[r] = Some(Beating::Read(mark));
             // The beat's read of the record renews its replica's lease too.
-            if r == 0 {
+            if r == 0 && config.leases {
                 next.hear(world.record, 0);
             }
             push("starts a beat and reads the record".into(), next);
@@ -554,7 +576,7 @@ fn beat_moves(config: Config, world: &World, r: usize, out: &mut Moves) {
         return;
     };
     let mut next = world.clone();
-    next.give_up(r);
+    next.give_up(config, r);
     push("gives up its beat".into(), next);
     match beat {
         Beating::Read(over) => {
@@ -690,6 +712,28 @@ fn get_moves(config: Config, world: &World, out: &mut Moves) {
     }
 }
 
+const RESTORES_THE_RECORD: &str = "an operator restores the record";
+
+fn operator_moves(world: &World, out: &mut Moves) {
+    let Record::Ours(current) = world.record else {
+        return;
+    };
+    let mut next = world.clone();
+    match world.copy {
+        None if !world.restored => {
+            next.copy = Some(current);
+            out.push(("an operator copies the record".into(), next));
+        }
+        Some(older) if older != current => {
+            next.record = Record::Ours(older);
+            next.copy = None;
+            next.restored = true;
+            out.push((RESTORES_THE_RECORD.into(), next));
+        }
+        _ => {}
+    }
+}
+
 fn moves(config: Config, world: &World, out: &mut Moves) {
     for r in 0..config.beats {
         beat_moves(config, world, r, out);
@@ -697,13 +741,12 @@ fn moves(config: Config, world: &World, out: &mut Moves) {
     if config.operations {
         request_moves(config, world, out);
     }
-    get_moves(config, world, out);
-    let mut next = world.clone();
-    next.hang_up(Waiter::Request);
-    next.lease = None;
-    next.get = None;
-    next.request = None;
-    out.push(("A restarts".into(), next));
+    if config.leases {
+        lease_moves(config, world, out);
+    }
+    if config.restores {
+        operator_moves(world, out);
+    }
 
     for (over, put) in &world.orphans {
         let mut next = world.clone();
@@ -736,6 +779,16 @@ fn moves(config: Config, world: &World, out: &mut Moves) {
         next.new = Some(world.old.on_standby());
         out.push(("the standby is promoted".into(), next));
     }
+}
+
+fn lease_moves(config: Config, world: &World, out: &mut Moves) {
+    get_moves(config, world, out);
+    let mut next = world.clone();
+    next.hang_up(Waiter::Request);
+    next.lease = None;
+    next.get = None;
+    next.request = None;
+    out.push(("A restarts".into(), next));
     if !config.operations {
         clock_moves(config, world, out);
     }
@@ -769,7 +822,7 @@ struct Search {
     /// How each state was first reached.
     parents: Vec<(u32, String)>,
     edges: Vec<(u32, u32)>,
-    /// Whether a move from the state writes the record.
+    /// Whether a move from the state writes the record, an operator's aside.
     lands: Vec<bool>,
     found: Option<usize>,
 }
@@ -795,9 +848,10 @@ fn search(config: Config, bad: impl Fn(&World) -> bool) -> Search {
             break;
         }
         moves(config, &world, &mut out);
-        search
-            .lands
-            .push(out.iter().any(|(_, next)| next.record != world.record));
+        search.lands.push(
+            out.iter()
+                .any(|(what, next)| next.record != world.record && what != RESTORES_THE_RECORD),
+        );
         let from = u32::try_from(head).expect("few states");
         for (what, next) in out.drain(..) {
             let to = *ids.entry(next.canonical()).or_insert_with_key(|next| {
@@ -927,6 +981,52 @@ fn a_promoted_standby_has_every_position_the_ledger_holds_in_the_whole_model() {
         ..RULES
     };
     search(uncovered, keyed_what_was_lost).holds();
+}
+
+const RESTORES: Config = Config {
+    restores: true,
+    operations: false,
+    leases: false,
+    tail: 2,
+    ..RULES
+};
+
+/// An operator who restores an older record does not stop the heartbeat for
+/// good.
+#[test]
+fn a_restored_record_is_written_again() {
+    let search = search(RESTORES, |_| false);
+    assert!(search.states.iter().any(|w| w.restored));
+    search.no_lockout();
+}
+
+#[test]
+#[ignore = "two sessions beat: tens of millions of states, run in a release build"]
+fn a_restored_record_is_written_again_with_two_beating() {
+    search(
+        Config {
+            beats: 2,
+            ..RESTORES
+        },
+        |_| false,
+    )
+    .no_lockout();
+}
+
+/// A restored record names this database still, so it gives a lease and
+/// covers more rows. Neither bound depends on which copy it is.
+#[test]
+#[ignore = "millions of states, run in a release build"]
+fn a_restored_record_gives_no_second_owner_and_loses_no_key() {
+    leases_end_with_the_takeover(Config {
+        restores: true,
+        ..LEASES
+    });
+    the_survivor_has_every_key(Config {
+        restores: true,
+        tail: 2,
+        ..RULES
+    });
 }
 
 /// A control: a lease dated from the answer outlives the takeover's bound.

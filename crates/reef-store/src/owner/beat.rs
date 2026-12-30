@@ -6,7 +6,8 @@
 //! It commits the next generation and a fresh `write_id` to the row, and once
 //! that commit is acknowledged PUTs the same two over the record it read. A row
 //! one ahead of the record is a PUT that has not landed: the same pair is
-//! committed again, on this server, and sent again.
+//! committed again, on this server, and sent again. A row further ahead has
+//! the generation after its own committed and sent.
 
 use super::record::{DbIdentity, Id, OwnerRecord, Row};
 
@@ -127,7 +128,7 @@ impl Beat {
     }
 
     /// The record must name this database, and the row holds what the record
-    /// does or one generation more.
+    /// does or a later generation.
     fn judge(&self, found: Option<Found>, row: Row) -> (State, Ask) {
         let done = |outcome| (State::Done, Ask::Done(outcome));
         let Some(Found { record, etag }) = found else {
@@ -136,21 +137,23 @@ impl Beat {
         if !names(&record, &row, &self.identity) {
             return done(Outcome::NotOwner);
         }
-        let next = record.generation + 1;
-        let write_id = if row.generation == record.generation && row.write_id == record.write_id {
-            self.fresh
-        } else if row.generation == next {
-            // Its PUT may still be on its way: whichever lands, the record
-            // holds the write the database committed.
-            row.write_id
-        } else if row.generation > next {
-            // The record was read before another holder's beats.
-            return done(Outcome::Retry);
-        } else {
-            return done(Outcome::NotOwner);
-        };
+        let after_record = record.generation + 1;
+        let (generation, write_id) =
+            if row.generation == record.generation && row.write_id == record.write_id {
+                (after_record, self.fresh)
+            } else if row.generation == after_record {
+                // Its PUT may still be on its way: whichever lands, the record
+                // holds the write the database committed.
+                (after_record, row.write_id)
+            } else if row.generation > after_record {
+                // Read before another holder's beats, and then the PUT's
+                // `ETag` is gone, or restored by an operator from an older copy.
+                (row.generation + 1, self.fresh)
+            } else {
+                return done(Outcome::NotOwner);
+            };
         let record = OwnerRecord {
-            generation: next,
+            generation,
             write_id,
             heartbeat_ms: self.now_ms,
             ..record
@@ -247,16 +250,31 @@ mod tests {
         ));
     }
 
+    /// The record is older than what this database has sent: an operator
+    /// restored a copy. Were nothing sent, the record would never move again.
     #[test]
-    fn a_row_that_is_not_the_records_or_one_ahead_sends_nothing() {
-        for (row, outcome) in [
-            (row(4, id(1)), Outcome::NotOwner),
-            (row(5, id(2)), Outcome::NotOwner),
-            (row(7, id(2)), Outcome::Retry),
-        ] {
+    fn a_row_further_ahead_is_committed_past_and_sent() {
+        let (mut beat, ask) = judged(id(3), found(5, id(1)), row(7, id(2)));
+        let Ask::Commit { from, record } = ask else {
+            panic!("{ask:?}");
+        };
+        assert_eq!(from, row(7, id(2)));
+        assert_eq!((record.generation, record.write_id), (8, id(3)));
+        assert_eq!(
+            beat.step(Answer::Committed(true)),
+            Ask::Put {
+                record,
+                etag: "1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_row_behind_the_record_or_with_another_write_sends_nothing() {
+        for row in [row(4, id(1)), row(5, id(2))] {
             assert_eq!(
                 judged(id(3), found(5, id(1)), row).1,
-                Ask::Done(outcome),
+                Ask::Done(Outcome::NotOwner),
                 "{row:?}"
             );
         }

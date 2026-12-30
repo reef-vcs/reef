@@ -758,6 +758,28 @@ async fn a_replica_stopped_by_not_owner_competes_again_once_the_record_is_back()
     assert_eq!(store.generation().await, before + 1);
 }
 
+/// The row is then two beats ahead of the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_record_an_operator_restored_is_written_again() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.replica().await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    let copy = store.record().await;
+    for _ in 0..2 {
+        assert_eq!(replica.hooks().beat().await, "advanced");
+    }
+    write_record(&store, &copy).await;
+    let before = store.generation().await;
+
+    assert_eq!(replica.hooks().beat().await, "advanced");
+
+    assert_eq!(store.generation().await, before + 1);
+    assert_eq!(store.record().await["generation"], before + 1);
+}
+
 // The driver's half of the fence: the statements and the requests a beat
 // makes. The model has its own of both.
 
