@@ -612,9 +612,7 @@ async fn heartbeat_loop(owner: Arc<Owner>, knobs: Knobs) {
 async fn poll_loop(owner: Arc<Owner>, every: Duration) {
     loop {
         let started = Instant::now();
-        if let Err(error) = owner.renew().await {
-            tracing::warn!(error = %error, "the ownership lease was not renewed");
-        }
+        owner.renew_and_log().await;
         sleep_until(started + every).await;
     }
 }

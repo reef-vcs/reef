@@ -44,6 +44,9 @@ pub(crate) enum FenceError {
     Bucket(#[from] BucketError),
     #[error("no answer in time")]
     OutOfTime,
+    /// A renewal read the record and not the row beside it.
+    #[error("{0}")]
+    Row(DbError),
     #[error("the system's random source failed")]
     Random,
 }
@@ -260,9 +263,26 @@ impl Owner {
         // one: they were made over the same path.
         let Ok(checked) = timeout(self.limits.poll, check).await else {
             self.pool.drop_idle();
-            return Err(FenceError::OutOfTime);
+            return Err(FenceError::Row(DbError::Unreachable(
+                "no answer in time".to_owned(),
+            )));
         };
-        Ok(checked?)
+        checked.map_err(FenceError::Row)
+    }
+
+    /// [`Owner::renew`], logging what failed; whether both were read.
+    pub(crate) async fn renew_and_log(&self) -> bool {
+        match self.renew().await {
+            Ok(()) => return true,
+            Err(FenceError::Row(error)) => tracing::warn!(
+                error = %error,
+                "the ownership lease was renewed, but the database's row could not be read"
+            ),
+            Err(error) => {
+                tracing::warn!(error = %error, "the ownership lease was not renewed");
+            }
+        }
+        false
     }
 
     /// Takes lock 3 if it is free, and beats once if this replica holds it,

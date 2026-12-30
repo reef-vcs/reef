@@ -318,6 +318,35 @@ async fn a_record_that_gives_no_lease_is_logged_once_for_each_change() {
     }
 }
 
+/// A renewed lease with a row that could not be read is not reported as a lease
+/// that was not renewed.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_is_not_logged_as_a_lease_not_renewed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let warnings = Warnings::default();
+    let _collecting = warnings.collect();
+    let replica = store.replica().await;
+    store
+        .sql()
+        .await
+        .batch_execute("ALTER TABLE store_meta RENAME TO store_meta_elsewhere")
+        .await
+        .unwrap();
+
+    assert!(!replica.hooks().poll().await);
+
+    let log = warnings.take();
+    assert!(
+        log.contains("the database's row could not be read"),
+        "{log}"
+    );
+    assert!(!log.contains("was not renewed"), "{log}");
+    assert!(replica.hooks().is_owner_valid());
+}
+
 /// The takeover's PUT, as far as the old owner sees it. A replica that has not
 /// heard of it writes until its lease ends, which the takeover waits out.
 #[tokio::test(flavor = "multi_thread")]

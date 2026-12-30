@@ -77,11 +77,7 @@ impl Hooks<'_> {
     /// Renews the lease once, as the poll loop does; whether the record and
     /// the row were read.
     pub async fn poll(&self) -> bool {
-        let renewed = self.0.replica.owner.renew().await;
-        if let Err(error) = &renewed {
-            tracing::warn!(error = %error, "the ownership lease was not renewed");
-        }
-        renewed.is_ok()
+        self.0.replica.owner.renew_and_log().await
     }
 
     /// Whether this replica may write now.
