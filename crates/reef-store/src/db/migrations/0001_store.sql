@@ -80,7 +80,7 @@ CREATE TABLE attestation_heads (                      -- the attestation lock's 
     attestation_sequence bigint NOT NULL CHECK (attestation_sequence >= 0),
     chain                bytea NOT NULL CHECK (length(chain) = 32)   -- 32 zero bytes before the first
 );
-CREATE TABLE ledger_heads (                           -- the highest position of each kind this database has seen keyed (decision 8)
+CREATE TABLE ledger_heads (                           -- how far each kind was last keyed; a rollback moves it down (decision 8)
     repo_id              bigint PRIMARY KEY REFERENCES repositories,
     log_sequence         bigint NOT NULL DEFAULT 0,
     log_chain            bytea,                              -- the chain at log_sequence when it was keyed
@@ -180,7 +180,7 @@ ALTER TABLE partial_parts ALTER COLUMN data SET STORAGE EXTERNAL;
 CREATE TABLE attestations (
     repo_id           bigint NOT NULL REFERENCES repositories,
     attestation_id    text NOT NULL CHECK (attestation_id ~ '^[0-9a-f]{64}$'),
-    sequence          bigint NOT NULL,               -- new when a witness is gained
+    sequence          bigint NOT NULL,               -- new when a put adds a witness, a certificate or a change id
     added_at          timestamptz NOT NULL,
     envelope          bytea NOT NULL,                -- canonical bytes, never re-encoded
     public_key        bytea NOT NULL,

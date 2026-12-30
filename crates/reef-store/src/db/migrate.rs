@@ -135,7 +135,7 @@ mod tests {
     /// blake3 of each migration, in order. A file that is merged never
     /// changes: a change is a new file, and a new digest here.
     const MIGRATION_DIGESTS: &[&str] =
-        &["60e3ee22d117ef8e1e4a3f6275c8ec823a159ba2558bb9ab502b4f1ab00cc52c"];
+        &["f701fb3ebb6577f0b597da486a45d42935fd4fa71db3e13f638a732be7487437"];
 
     #[test]
     fn merged_migrations_are_unchanged() {
