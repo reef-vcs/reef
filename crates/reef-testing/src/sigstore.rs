@@ -97,6 +97,7 @@ impl Leaf {
 }
 
 /// How a log entry may be broken.
+#[expect(clippy::struct_excessive_bools, reason = "each changes one thing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The integrated time, unix seconds; `None` for now.
@@ -107,6 +108,9 @@ pub struct Entry {
     pub bad_checkpoint: bool,
     /// An inclusion proof whose root is not the leaf's.
     pub bad_proof: bool,
+    /// Logged as `intoto` 0.0.2, which binds the leaf's key and not the
+    /// leaf, instead of `dsse` 0.0.1.
+    pub intoto: bool,
 }
 
 /// Unix seconds now.
@@ -351,15 +355,33 @@ impl TestSigstore {
             .expect("a signature")
             .to_owned();
         let pem = pem("CERTIFICATE", leaf);
-        let body = json!({
-            "apiVersion": "0.0.1",
-            "kind": "dsse",
-            "spec": {
-                "envelopeHash": {"algorithm": "sha256", "value": hex(&sha256(envelope.as_bytes()))},
-                "payloadHash": {"algorithm": "sha256", "value": hex(&sha256(&payload))},
-                "signatures": [{"signature": signature, "verifier": B64.encode(pem)}]
-            }
-        });
+        let envelope_hash =
+            json!({"algorithm": "sha256", "value": hex(&sha256(envelope.as_bytes()))});
+        let payload_hash = json!({"algorithm": "sha256", "value": hex(&sha256(&payload))});
+        let body = if entry.intoto {
+            json!({
+                "apiVersion": "0.0.2",
+                "kind": "intoto",
+                "spec": {"content": {
+                    "envelope": {
+                        "payloadType": parsed["payloadType"],
+                        "signatures": [{"sig": B64.encode(signature), "publicKey": B64.encode(pem)}]
+                    },
+                    "hash": envelope_hash,
+                    "payloadHash": payload_hash
+                }}
+            })
+        } else {
+            json!({
+                "apiVersion": "0.0.1",
+                "kind": "dsse",
+                "spec": {
+                    "envelopeHash": envelope_hash,
+                    "payloadHash": payload_hash,
+                    "signatures": [{"signature": signature, "verifier": B64.encode(pem)}]
+                }
+            })
+        };
         let body = B64.encode(body.to_string());
         let index = self.next_index.fetch_add(1, Ordering::Relaxed);
         let integrated_time = entry.integrated_time.unwrap_or_else(now);
@@ -421,6 +443,10 @@ impl TestSigstore {
             .and_then(|map| map.iter().next())
             .expect("one entry");
         let envelope: Value = serde_json::from_str(envelope).expect("an envelope");
+        let body = B64
+            .decode(entry["body"].as_str().expect("a body"))
+            .expect("base64");
+        let body: Value = serde_json::from_slice(&body).expect("a body");
         let proof = &entry["verification"]["inclusionProof"];
         let hex_b64 = |text: &Value| B64.encode(decode_hex(text.as_str().expect("hex")));
         json!({
@@ -430,7 +456,7 @@ impl TestSigstore {
                 "tlogEntries": [{
                     "logIndex": entry["logIndex"].to_string(),
                     "logId": {"keyId": hex_b64(&entry["logID"])},
-                    "kindVersion": {"kind": "dsse", "version": "0.0.1"},
+                    "kindVersion": {"kind": body["kind"], "version": body["apiVersion"]},
                     "integratedTime": entry["integratedTime"].to_string(),
                     "inclusionPromise": {"signedEntryTimestamp": entry["verification"]["signedEntryTimestamp"]},
                     "inclusionProof": {

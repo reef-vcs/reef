@@ -159,6 +159,43 @@ pub(crate) fn change_ids(count: usize) -> Vec<String> {
 
 /// A session certificate binding `signer`'s key, issued by `authority`.
 pub(crate) fn certificate(signer: &SigningKey, authority: &SigningKey) -> Vec<u8> {
+    session_certificate(signer, authority, 1_700_000_000_000).to_bytes()
+}
+
+/// [`certificate`] issued again later, for a later window.
+pub(crate) fn reissued_certificate(signer: &SigningKey, authority: &SigningKey) -> Vec<u8> {
+    session_certificate(signer, authority, 1_700_000_100_000).to_bytes()
+}
+
+/// A [`certificate`] sent in at most 65,536 bytes, its base64 unpadded, whose
+/// canonical form is longer.
+pub(crate) fn stretched_certificate(signer: &SigningKey, authority: &SigningKey) -> Vec<u8> {
+    let payload = session_certificate(signer, authority, 1_700_000_000_000)
+        .payload_bytes()
+        .expect("base64 payload");
+    let payload = String::from_utf8(payload).expect("a JSON payload");
+    stretched(|padding| {
+        let padded = payload.replacen(
+            r#""predicate":{"#,
+            &format!(r#""predicate":{{"pad":"{}","#, "x".repeat(padding)),
+            1,
+        );
+        let signature = authority.sign_bytes(&pae(PAYLOAD_TYPE, padded.as_bytes()));
+        Envelope::new(
+            PAYLOAD_TYPE,
+            padded.as_bytes(),
+            authority.public_key().id().as_str(),
+            &signature,
+        )
+        .to_bytes()
+    })
+}
+
+fn session_certificate(
+    signer: &SigningKey,
+    authority: &SigningKey,
+    not_before_ms: i64,
+) -> Envelope {
     let binding = Binding {
         public_key: signer.public_key().clone(),
         identity: IdentityRef {
@@ -171,17 +208,32 @@ pub(crate) fn certificate(signer: &SigningKey, authority: &SigningKey) -> Vec<u8
         session: "ses_41c9e07ab2d35f18".to_owned(),
         presence: PresenceProof::None,
         custody: Custody::Client,
-        not_before_ms: 1_700_000_000_000,
-        not_after_ms: 1_700_000_600_000,
+        not_before_ms,
+        not_after_ms: not_before_ms + 600_000,
         issuer: Issuer {
             kind: IssuerKind::ReefDaemon,
             key_id: authority.public_key().id().clone(),
             host: "conformance".to_owned(),
         },
     };
-    certify(authority, &binding)
-        .expect("a valid binding")
-        .to_bytes()
+    certify(authority, &binding).expect("a valid binding")
+}
+
+/// The first of `canonical(padding)` over 65,536 bytes, its base64 padding
+/// removed, which brings it back within them.
+fn stretched(canonical: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let mut padding = (limits::MAX_ENVELOPE_BYTES - canonical(0).len()) * 3 / 4 - 8;
+    let mut envelope = canonical(padding);
+    while envelope.len() <= limits::MAX_ENVELOPE_BYTES {
+        padding += 1;
+        envelope = canonical(padding);
+    }
+    envelope.retain(|byte| *byte != b'=');
+    assert!(
+        envelope.len() <= limits::MAX_ENVELOPE_BYTES,
+        "unpadded, it is within the limit"
+    );
+    envelope
 }
 
 /// An evidence attestation sent in at most 65,536 bytes, its base64
@@ -202,19 +254,8 @@ pub(crate) fn stretched_attestation(signer: &SigningKey) -> v1::Attestation {
         };
         claim.sign(&tree, signer).expect("a valid claim").to_bytes()
     };
-    let mut padding = (limits::MAX_ENVELOPE_BYTES - canonical(0).len()) * 3 / 4 - 8;
-    let mut envelope = canonical(padding);
-    while envelope.len() <= limits::MAX_ENVELOPE_BYTES {
-        padding += 1;
-        envelope = canonical(padding);
-    }
-    envelope.retain(|byte| *byte != b'=');
-    assert!(
-        envelope.len() <= limits::MAX_ENVELOPE_BYTES,
-        "unpadded, it is within the limit"
-    );
     v1::Attestation {
-        envelope,
+        envelope: stretched(canonical),
         public_key: signer.public_key().spki().to_vec(),
         ..v1::Attestation::default()
     }

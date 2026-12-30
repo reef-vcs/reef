@@ -651,7 +651,7 @@ pub fn index_of(statement: &Statement) -> Result<Index, Invalid> {
 
 /// What [`strict_json`] found wrong.
 #[derive(Debug)]
-enum Problem {
+pub(crate) enum Problem {
     /// Not JSON, or trailing bytes after it.
     Syntax(String),
     /// A key repeated in one object, at `path`.
@@ -703,7 +703,7 @@ impl fmt::Display for Problem {
 /// nesting deeper than [`MAX_DEPTH`]. serde's derived types refuse a
 /// duplicated struct field but not a duplicated map key, and two parsers
 /// that keep different copies of one can disagree about what was signed.
-fn strict_json(bytes: &[u8]) -> Result<(), Problem> {
+pub(crate) fn strict_json(bytes: &[u8]) -> Result<(), Problem> {
     let mut walk = Walk {
         path: Vec::new(),
         problem: None,
