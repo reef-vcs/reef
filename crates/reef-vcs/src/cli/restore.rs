@@ -87,5 +87,8 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
             ));
         }
     }
+    for warning in &restored.warnings {
+        out.note(&format!("warning: {warning}"));
+    }
     Ok(())
 }

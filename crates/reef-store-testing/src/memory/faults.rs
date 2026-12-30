@@ -1,5 +1,6 @@
 //! Faults a test arms on the store's unary calls: an answer lost after the
-//! call ran, or the call refused before it ran.
+//! call ran, the call refused before it ran, an answer that never comes, or a
+//! call that waits for the test before it runs.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use reef_store_core::errors::unavailable_cause;
+use tokio::sync::oneshot;
 use tonic::body::Body;
 use tonic::codegen::{Service, http};
 
@@ -15,28 +17,39 @@ use tonic::codegen::{Service, http};
 /// for a test to act before the client's next request.
 const RETRY_AFTER_MS: u64 = 1000;
 
-#[derive(Clone, Copy)]
 pub(crate) enum Fault {
     LoseAnswer,
     Refuse,
+    /// Never answers, having run the call or not, and says when it got there.
+    Stall {
+        run: bool,
+        reached: oneshot::Sender<()>,
+    },
+    /// Says when the call got here, and runs it once released.
+    Hold {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
 }
 
 /// The unary calls seen, and the faults waiting for later ones.
 #[derive(Default)]
 pub(crate) struct Faults {
-    seen: usize,
+    /// Each call's method, in the order they arrived.
+    pub(crate) calls: Vec<String>,
     armed: BTreeMap<usize, Fault>,
 }
 
 impl Faults {
     /// Applies `fault` to the `nth` unary call from now; 1 is the next.
     pub(crate) fn arm(&mut self, nth: usize, fault: Fault) {
-        self.armed.insert(self.seen + nth, fault);
+        self.armed.insert(self.calls.len() + nth, fault);
     }
 
-    fn next_call(&mut self) -> Option<Fault> {
-        self.seen += 1;
-        self.armed.remove(&self.seen)
+    fn next_call(&mut self, path: &str) -> Option<Fault> {
+        let method = path.rsplit('/').next().unwrap_or(path);
+        self.calls.push(method.to_owned());
+        self.armed.remove(&self.calls.len())
     }
 }
 
@@ -87,7 +100,7 @@ where
                 self.faults
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .next_call()
+                    .next_call(request.uri().path())
             })
             .flatten();
         let clone = self.inner.clone();
@@ -99,6 +112,18 @@ where
                 Some(Fault::LoseAnswer) => {
                     inner.call(request).await?;
                     Ok(unavailable())
+                }
+                Some(Fault::Stall { run, reached }) => {
+                    if run {
+                        inner.call(request).await?;
+                    }
+                    let _ = reached.send(());
+                    std::future::pending().await
+                }
+                Some(Fault::Hold { reached, release }) => {
+                    let _ = reached.send(());
+                    let _ = release.await;
+                    inner.call(request).await
                 }
                 None => inner.call(request).await,
             }
