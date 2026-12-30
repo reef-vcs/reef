@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 82;
+pub const API_REVISION: u32 = 83;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -325,6 +325,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 9b: `ListFilesRequest.include_directories` and
     // `FileEntry.git_mode`.
     "1bfdd66cacd5d5a4ee057be51c77fc3195f1d1ca0ecbcdcd0b2bb4d8563d9b11",
+    // #738: `Workspace.workspaces_above_unread`.
+    "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

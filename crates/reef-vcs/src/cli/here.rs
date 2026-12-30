@@ -220,10 +220,7 @@ fn inside(
         hint.push(' ');
         hint.push_str(&super::render::base_moved_text(moved));
     }
-    if let Some(built_on) = super::render::built_on_text(
-        &workspace.workspaces_above,
-        workspace.workspaces_above_count,
-    ) {
+    if let Some(built_on) = super::render::built_on_text(&workspace) {
         hint.push(' ');
         hint.push_str(&built_on);
     }
@@ -1410,6 +1407,7 @@ fn change_line(ws: &Workspace) -> String {
 /// Which keys this view keeps may change in a minor release.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "brief.cli.Inside")]
+#[expect(clippy::struct_excessive_bools, reason = "the full type's flags")]
 pub(crate) struct BriefInside<'a> {
     /// Always true.
     in_workspace: bool,
@@ -1461,6 +1459,9 @@ pub(crate) struct BriefInside<'a> {
     /// Active workspaces built on its change (#424).
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     workspaces_above: &'a [reef_client::json::WorkspaceAbove],
+    /// Who is built on its change could not be read (#738).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    workspaces_above_unread: bool,
     /// What to do, in a sentence or two.
     hint: &'a str,
     /// The command that does it.
@@ -1502,6 +1503,7 @@ impl<'a> From<&'a Inside> for BriefInside<'a> {
             overlap_count: ws.overlap_count,
             base_move: ws.base_move.as_ref(),
             workspaces_above: &ws.workspaces_above,
+            workspaces_above_unread: ws.workspaces_above_unread,
             hint: &here.hint,
             next: &here.next,
         }
