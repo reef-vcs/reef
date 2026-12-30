@@ -62,16 +62,14 @@ async fn change_id(repo: &Repo, commit: &str) -> String {
     resolved.change_id.reverse_hex()
 }
 
+/// Writes the branch as a file: a ref update through gix writes a reflog,
+/// which needs a git identity the machine may not have.
 fn point(root: &Path, branch: &str, commit: &str) {
-    gix::open(root)
-        .expect("open the git repository")
-        .reference(
-            format!("refs/heads/{branch}"),
-            gix::ObjectId::from_hex(commit.as_bytes()).expect("a commit id"),
-            gix::refs::transaction::PreviousValue::Any,
-            "test",
-        )
-        .expect("write a branch");
+    std::fs::write(
+        root.join(".git/refs/heads").join(branch),
+        format!("{commit}\n"),
+    )
+    .expect("write a branch");
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -97,58 +95,116 @@ fn git_history_of(origin: &Path) -> tempfile::TempDir {
 /// One commit written byte for byte, and the ids it must get.
 struct Vector {
     branch: &'static str,
-    /// A header line between the committer and the message.
+    /// The header lines between the committer and the message.
     header: &'static str,
-    commit_id: &'static str,
-    change_id: &'static str,
+    /// The commit id and the change id.
+    sha1: [&'static str; 2],
+    sha256: [&'static str; 2],
 }
 
 // The ids were computed from ADR 0130's text by a script that shares no code
 // with jj. A failure here means the rule changed: see the ADR before editing
 // a value.
-const SHA1_VECTORS: [Vector; 3] = [
+const VECTORS: [Vector; 8] = [
     Vector {
         branch: "none",
         header: "",
-        commit_id: "7379d04bbd25aea9fbb15f83e4ae9013d1099666",
-        change_id: "tttqqzronrzqsuxsnykprmmkqusupvom",
+        sha1: [
+            "7379d04bbd25aea9fbb15f83e4ae9013d1099666",
+            "tttqqzronrzqsuxsnykprmmkqusupvom",
+        ],
+        sha256: [
+            "f570f518454d1cbcf6eeb66e4cc8ed14900f28d02c0b750a39ff139ba1116a66",
+            "ttutrrrumqnrkkqnuzplmzwvzoyvkzzq",
+        ],
     },
     Vector {
-        branch: "valid",
+        branch: "lower-case",
         header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw\n",
-        commit_id: "71fe8df7ca49600b377bd06ca649f1f28e16baaf",
-        change_id: "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        sha1: [
+            "158eebcfabaf7a18a6e2d2a97771b6ca646ef594",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
+        sha256: [
+            "f9ce31d381fd7e4972e57a95a70122a60175a2a7baf2e6c26bcee2ec7d61f7b8",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
     },
     Vector {
-        branch: "malformed",
-        header: "change-id not-a-change-id\n",
-        commit_id: "dd6365bfe559dc95986e54c3929ca525d5b8c577",
-        change_id: "llpwympopvpuwqvqnwxpstyqpqwoqpps",
+        branch: "upper-case",
+        header: "change-id MZVWUTVLKQWYRLKMNZQPSVTUXOPLKMNW\n",
+        sha1: [
+            "b519058a5159aab0da52ed76afdcae4f312f235e",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
+        sha256: [
+            "da157800724b40e92107f5dda5c8759d1875d12d91830c52b494826ead5da7cd",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
+    },
+    Vector {
+        branch: "thirty-letters",
+        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkm\n",
+        sha1: [
+            "461ecee07b1c3792886a0051f7788a40f7926db4",
+            "xmotvqlkzxuyyllkrpzzutyyvqlnwrml",
+        ],
+        sha256: [
+            "74c340c863367b7d7be68feee5b720960bb79bcf6010d24447c8f813bf490527",
+            "lvpzqxkmnrykywlxxxvozrztkwmqlmmz",
+        ],
+    },
+    Vector {
+        branch: "letter-outside",
+        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmna\n",
+        sha1: [
+            "8896c541dc7a9a3e64067a83519651faf5be8e67",
+            "ltsysmpkukrptqrpnyultzxtsnuqulwo",
+        ],
+        sha256: [
+            "171b21782b43a664bf488ba018a60f0a04183b0160902893965ef8521e800eb2",
+            "vmszzysrvpyksptqnqyvzqztrzmnyrxz",
+        ],
+    },
+    Vector {
+        branch: "two-valid",
+        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw\nchange-id zyxwvutsrqponmlkklmnopqrstuvwxyz\n",
+        sha1: [
+            "9891128a540729efe2fc19dd730ce5c2b0f633a0",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
+        sha256: [
+            "b9d025c1c9afaf8fce5eb0784e804c1883e114a22581a6300363597fa4d60f67",
+            "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
+        ],
+    },
+    Vector {
+        branch: "invalid-first",
+        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkm\nchange-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw\n",
+        sha1: [
+            "310b8fef810f3717c600306dc0672f2b5a782847",
+            "lxyvylupmvkvltzwotznzztwlrlnkzry",
+        ],
+        sha256: [
+            "ef6e54ba6b64440125a9b0738370112059d84bcb99f0509bda252c1e640eb821",
+            "rvymszxtsrwvpvuomqzpzkqqmwmxyoqp",
+        ],
+    },
+    Vector {
+        branch: "folded",
+        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw\n mnop\n",
+        sha1: [
+            "357b1b532051e543fca95a63e5f5f1e58dbe60d9",
+            "qoztsmoypsrkpkpsntupquwknxpsrpzv",
+        ],
+        sha256: [
+            "b8be4240117184467d9478fa0e12341860848260f06381e67d0e16712b5d2dc0",
+            "zwovopmvrltrszoltsryntzkztvyxyzt",
+        ],
     },
 ];
 
-const SHA256_VECTORS: [Vector; 3] = [
-    Vector {
-        branch: "none",
-        header: "",
-        commit_id: "f570f518454d1cbcf6eeb66e4cc8ed14900f28d02c0b750a39ff139ba1116a66",
-        change_id: "ttutrrrumqnrkkqnuzplmzwvzoyvkzzq",
-    },
-    Vector {
-        branch: "valid",
-        header: "change-id mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw\n",
-        commit_id: "0600e63b86c794546f7a0e7580f6328666d27e16b833f21dc6ac48de9d3d7470",
-        change_id: "mzvwutvlkqwyrlkmnzqpsvtuxoplkmnw",
-    },
-    Vector {
-        branch: "malformed",
-        header: "change-id not-a-change-id\n",
-        commit_id: "19e8efa5ae5db5e3644dabfc40486c157e8042b4806a6c4e0cbc5aa60aed5168",
-        change_id: "ytrposuztuupwmwzsxwtutzyxmvxzysl",
-    },
-];
-
-async fn check_vectors(object_hash: gix::hash::Kind, vectors: &[Vector]) {
+async fn check_vectors(object_hash: gix::hash::Kind) {
     let dir = tempfile::tempdir().unwrap();
     let git = gix::ThreadSafeRepository::init_opts(
         dir.path(),
@@ -164,7 +220,12 @@ async fn check_vectors(object_hash: gix::hash::Kind, vectors: &[Vector]) {
     let tree = git
         .write_object(gix::objs::Tree::empty())
         .expect("write the tree");
-    for vector in vectors {
+    let ids = |vector: &Vector| match object_hash {
+        gix::hash::Kind::Sha1 => vector.sha1,
+        _ => vector.sha256,
+    };
+    for vector in &VECTORS {
+        let [commit_id, _] = ids(vector);
         let body = format!(
             "tree {tree}\n\
              author Ada <ada@example.com> 1700000000 +0000\n\
@@ -175,15 +236,16 @@ async fn check_vectors(object_hash: gix::hash::Kind, vectors: &[Vector]) {
         let id =
             gix::objs::Write::write_buf(&git.objects, gix::object::Kind::Commit, body.as_bytes())
                 .expect("write a commit");
-        assert_eq!(id.to_string(), vector.commit_id, "{}", vector.branch);
-        point(dir.path(), vector.branch, vector.commit_id);
+        assert_eq!(id.to_string(), commit_id, "{}", vector.branch);
+        point(dir.path(), vector.branch, commit_id);
     }
 
     let repo = import(dir.path()).await;
-    for vector in vectors {
+    for vector in &VECTORS {
+        let [commit_id, expected] = ids(vector);
         assert_eq!(
-            change_id(&repo, vector.commit_id).await,
-            vector.change_id,
+            change_id(&repo, commit_id).await,
+            expected,
             "{}",
             vector.branch
         );
@@ -192,12 +254,12 @@ async fn check_vectors(object_hash: gix::hash::Kind, vectors: &[Vector]) {
 
 #[tokio::test]
 async fn sha1_commits_get_the_pinned_change_ids() {
-    check_vectors(gix::hash::Kind::Sha1, &SHA1_VECTORS).await;
+    check_vectors(gix::hash::Kind::Sha1).await;
 }
 
 #[tokio::test]
 async fn sha256_commits_get_the_pinned_change_ids() {
-    check_vectors(gix::hash::Kind::Sha256, &SHA256_VECTORS).await;
+    check_vectors(gix::hash::Kind::Sha256).await;
 }
 
 /// The history holds plain git commits and one Reef made, which carries the
