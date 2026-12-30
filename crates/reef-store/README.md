@@ -86,7 +86,8 @@ Emptying `synchronous_standby_names` and reloading is a way out of a lost
 standby, never a step after a promotion: an old primary whose list is emptied
 acknowledges everything again. It reports success to every waiting commit at
 once, and replication is asynchronous from then on, so let the old standby catch
-up before you promote it.
+up before you promote it. Restarting a replica does not help with a lost
+standby: the server processes it was waiting for stay, and it adds its own.
 
 ADR 0129's amendment, "What the fence assumes about the database", says what
 the store checks itself.
