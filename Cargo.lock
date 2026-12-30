@@ -3954,6 +3954,8 @@ name = "reef-objects"
 version = "0.5.1"
 dependencies = [
  "blake3",
+ "libc",
+ "nix",
  "rand",
  "rand_chacha",
  "reef-error",

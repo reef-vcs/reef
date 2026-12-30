@@ -737,7 +737,7 @@ run = ["sh", "-c", "sleep 30"]
 [[check]]
 name = "slower"
 kind = "lint"
-run = ["sh", "-c", "sleep 30"]
+run = ["sh", "-c", "sleep 600"]
 "#;
     let exec = executor(&daemon, client.clone(), config, false);
     // A check past its own timeout: error, stopped by timeout, and the job
@@ -746,24 +746,33 @@ run = ["sh", "-c", "sleep 30"]
     let report = exec.once(Duration::from_secs(5)).await.unwrap();
     assert_eq!(report.outcome, "done", "{report:?}");
     assert_eq!(report.error, 1);
-    // A check past the job's wall time: the job is BUDGET_EXHAUSTED.
-    let job = submit_with(
-        client,
-        &ws,
-        &["lint", "test"],
-        &[],
-        Some(Duration::from_secs(10)),
-    )
-    .await;
-    let started = std::time::Instant::now();
-    let report = exec.once(Duration::from_secs(5)).await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
+    // A check past the job's wall time: the job is BUDGET_EXHAUSTED. The wall
+    // time runs from the claim, so a slow enough machine uses it up before the
+    // first check starts, or for so long that the daemon, which expires a job
+    // 60 seconds after its wall time, takes it back (`lost`). Neither run
+    // shows what happens to a check, so the job gets twice as long.
+    let mut wall = Duration::from_secs(10);
+    let (job, report) = loop {
+        let job = submit_with(client, &ws, &["lint", "test"], &[], Some(wall)).await;
+        let report = exec.once(Duration::from_secs(5)).await.unwrap();
+        if report.outcome != "lost" {
+            assert_eq!(report.outcome, "budget_exhausted", "{report:?}");
+            if report.pairs[0].result.is_some() {
+                break (job, report);
+            }
+            assert_eq!(
+                report.message.as_deref(),
+                Some("wall time ran out after 0 of 2 pairs")
+            );
+        }
+        wall *= 2;
+        assert!(wall <= Duration::from_secs(320), "too slow: {report:?}");
+    };
+    assert_eq!(
+        report.pairs[0].result.as_deref(),
+        Some("error"),
+        "{report:?}"
     );
-    assert_eq!(report.outcome, "budget_exhausted", "{report:?}");
-    assert_eq!(report.pairs[0].result.as_deref(), Some("error"));
     assert_eq!(report.pairs[1].result, None, "the second pair never ran");
     let read = get(client, &job.job_id).await;
     assert_eq!(read.outcome(), JobOutcome::BudgetExhausted);
@@ -781,6 +790,9 @@ run = ["sh", "-c", "sleep 30"]
         .items;
     let annotations = annotations(client, &repo.id, &objects[0]).await;
     assert_eq!(annotations["checks"][0]["stopped"], "budget");
+    // Killed, not waited for.
+    let ran = annotations["checks"][0]["wall_ms"].as_u64().unwrap();
+    assert!(ran < 600_000, "{ran} ms");
     daemon.stop().await;
 }
 

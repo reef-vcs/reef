@@ -305,6 +305,13 @@ pub enum ClientError {
     /// A token that cannot be sent as a header.
     #[error("the remote token is not a valid header value")]
     InvalidToken,
+    /// A page of a listing ended no further than the one before it and
+    /// named another page: following it need never end.
+    #[error("the daemon's listing made no progress past {after:?}")]
+    NoProgress {
+        /// The last path listed before the page.
+        after: String,
+    },
     /// [`Client::with_agent`] was given a value the daemon would refuse.
     #[error("an agent must be visible ASCII of at most {max} bytes: {0:?}", max = reef_api::AGENT_MAX_BYTES)]
     InvalidAgent(String),
@@ -361,6 +368,7 @@ impl ClientError {
             Self::Connect { .. }
             | Self::Incompatible { .. }
             | Self::InvalidAgent(_)
+            | Self::NoProgress { .. }
             | Self::Random => None,
             Self::RemoteConnect { .. } => Some(Advice::hint(
                 "Nothing answered there: is the daemon running with its remote listener (`reef daemon status` on that machine says `remote: listening`), and is the port open to this machine?",
@@ -399,6 +407,7 @@ impl ClientError {
             | Self::RemoteTls { .. }
             | Self::RemoteMisdirected { .. }
             | Self::InvalidToken
+            | Self::NoProgress { .. }
             | Self::Random => "",
             Self::InvalidAgent(_) => reef_api::error::INVALID_AGENT,
             Self::Rpc { reason, .. } => reason,
@@ -416,10 +425,19 @@ impl Classify for ClientError {
             Self::InvalidToken | Self::InvalidAgent(_) | Self::TooLarge { .. } => {
                 ErrorKind::InvalidArgument
             }
-            Self::Random => ErrorKind::Internal,
+            Self::Random | Self::NoProgress { .. } => ErrorKind::Internal,
             Self::Rpc { kind, .. } => *kind,
             Self::Incompatible { .. } => ErrorKind::Unsupported,
         }
+    }
+}
+
+/// Whether `page`'s last entry comes after the last of `before` in a
+/// listing's path order, which is by component: `a/b` comes before `a-b`.
+fn ends_past(page: &[v1::FileEntry], before: &[v1::FileEntry]) -> bool {
+    match (page.last(), before.last()) {
+        (Some(new), Some(old)) => new.path.split('/').gt(old.path.split('/')),
+        (new, _) => new.is_some(),
     }
 }
 
@@ -1767,7 +1785,8 @@ impl Client {
 
     /// The whole listing `request` asks for: every page's entries, with the
     /// first page's other fields, all read at the first page's operation;
-    /// `request`'s page fields are ignored.
+    /// `request`'s page fields are ignored. A later page that names another
+    /// without ending past the one before it is [`ClientError::NoProgress`].
     pub async fn list_files(
         &self,
         request: ListFilesRequest,
@@ -1781,6 +1800,11 @@ impl Client {
         while !whole.next_page_token.is_empty() {
             request.page_token = std::mem::take(&mut whole.next_page_token);
             let next = self.list_files_page(request.clone()).await?;
+            if !next.next_page_token.is_empty() && !ends_past(&next.entries, &whole.entries) {
+                return Err(ClientError::NoProgress {
+                    after: whole.entries.pop().map(|e| e.path).unwrap_or_default(),
+                });
+            }
             whole.entries.extend(next.entries);
             whole.next_page_token = next.next_page_token;
         }
@@ -3555,6 +3579,23 @@ pub fn os_username() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_ends_past_the_last_only_in_component_order() {
+        let listed = |path: &str| {
+            [v1::FileEntry {
+                path: path.to_owned(),
+                ..v1::FileEntry::default()
+            }]
+        };
+        assert!(ends_past(&listed("a-b"), &listed("a/b")));
+        assert!(ends_past(&listed("a/b"), &listed("a")));
+        assert!(ends_past(&listed("a"), &[]));
+        assert!(!ends_past(&listed("a/b"), &listed("a-b")));
+        assert!(!ends_past(&listed("a"), &listed("a")));
+        assert!(!ends_past(&[], &listed("a")));
+        assert!(!ends_past(&[], &[]));
+    }
 
     /// The trait stays object-safe, so a heartbeater can hold
     /// `Arc<dyn WorkspacesApi>`.
