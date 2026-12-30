@@ -224,6 +224,9 @@ pub struct Comments {
     locks: Mutex<HashMap<RepoId, Arc<tokio::sync::Mutex<()>>>>,
     sender: mpsc::UnboundedSender<Noted>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<Noted>>>,
+    /// Where a test holds this daemon's comment writes.
+    #[cfg(any(test, feature = "testing"))]
+    pub test_hold: crate::testing::CommentHold,
 }
 
 impl Default for Comments {
@@ -233,6 +236,8 @@ impl Default for Comments {
             locks: Mutex::default(),
             sender,
             receiver: Mutex::new(Some(receiver)),
+            #[cfg(any(test, feature = "testing"))]
+            test_hold: crate::testing::CommentHold::default(),
         }
     }
 }
@@ -1261,7 +1266,7 @@ pub async fn create(
     let mut outcome = tokio::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
-            crate::testing::comment_step().await;
+            inner.comments.test_hold.step().await;
             create_inner(&inner, request).await
         }
         .instrument(span),
@@ -1783,7 +1788,7 @@ pub async fn update(
     tokio::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
-            crate::testing::comment_step().await;
+            state.comments.test_hold.step().await;
             update_inner(&state, request).await
         }
         .instrument(span),
@@ -1975,7 +1980,7 @@ pub async fn claim(
     tokio::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
-            crate::testing::comment_step().await;
+            state.comments.test_hold.step().await;
             claim_inner(&state, request).await
         }
         .instrument(span),

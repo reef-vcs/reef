@@ -290,3 +290,8 @@ Each table in decision 8 promises something different.
 - **`git_claims`: a hint about what to check.** It says nothing about whether the object is here: the tree claim read from a commit's `git_origin` may name a tree a lazy fetch has not brought. Nothing may conclude from a claim that an object was saved or converted, and a migration never resumes from one. So decision 14 step 1 no longer memoizes a tree in `git_claims`, and steps 1 to 5 no longer read it: what the migrator keeps about a tree whose git id its encoding cannot reproduce goes in a record of its own, which R4.03 PR 9 adds.
 
 Recovery and `reef fsck --rebuild-index` also sync a pack before they commit rows for what they read from it, since the writer that died may not have.
+
+## Amendment, 2026-12-29 (R4.03 PR 9b): `ListFiles` returns modes only when asked
+
+`FileEntry.git_mode` is set only in answers to `ListFilesRequest.include_directories`, which also adds directories to a recursive listing: without them a listing cannot name an empty directory or a directory's mode, so it cannot recompute a tree id anyway. A request without the flag is answered byte for byte as before, no directory's Reef tree is read a second time for it, and the modes count against no page it asked for. Symlinks and submodules carry a mode as files and directories do. A conflicted tree has no id to recompute, so its listing carries no mode.
+

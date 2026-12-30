@@ -29,10 +29,9 @@ use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, TlsFailure, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
 use reef_daemon::testing::{
-    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, comment_caller_gone, comment_reached,
-    hold_comments, hold_creates, hold_rewrites, hold_transitions, no_automatic_snapshots,
-    rewrite_caller_gone, rewrite_reached, snapshot_caller_gone, transition_caller_gone,
-    transition_reached, web_connector,
+    CreateHold, SyntheticRepo, TestDaemon, base_caller_gone, hold_creates, hold_rewrites,
+    hold_transitions, no_automatic_snapshots, rewrite_caller_gone, rewrite_reached,
+    snapshot_caller_gone, transition_caller_gone, transition_reached, web_connector,
 };
 use reef_lib::error::Classify as _;
 use reef_testing::synth::Preset;
@@ -1665,9 +1664,10 @@ async fn reset_move_counts_until_its_move_ends() {
 /// spawned comment write ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_comment_counts_until_its_work_ends() {
-    let (_daemon, repo, remote, workspace) = limited_remote().await;
-    let hold = hold_comments().await;
-    let gone = comment_caller_gone();
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    let writes = &daemon.handle.state().comments.test_hold;
+    let hold = writes.hold().await;
+    let gone = writes.caller_gone();
     reset_holds_slot(
         &remote,
         Duration::from_secs(120),
@@ -1680,7 +1680,7 @@ async fn reset_comment_counts_until_its_work_ends() {
             skip_snapshot: true,
             ..CreateCommentRequest::default()
         }),
-        comment_reached(),
+        writes.reached(),
         gone,
         hold,
         "comment",
@@ -1718,9 +1718,10 @@ async fn reset_transition_counts_until_its_work_ends() {
 /// spawned write ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_update_counts_until_its_work_ends() {
-    let (_daemon, repo, remote, _workspace) = limited_remote().await;
-    let hold = hold_comments().await;
-    let gone = comment_caller_gone();
+    let (daemon, repo, remote, _workspace) = limited_remote().await;
+    let writes = &daemon.handle.state().comments.test_hold;
+    let hold = writes.hold().await;
+    let gone = writes.caller_gone();
     reset_holds_slot(
         &remote,
         Duration::from_secs(120),
@@ -1730,7 +1731,7 @@ async fn reset_update_counts_until_its_work_ends() {
             to: v1::InstructionState::Running.into(),
             ..Default::default()
         }),
-        comment_reached(),
+        writes.reached(),
         gone,
         hold,
         "update",
@@ -1742,9 +1743,10 @@ async fn reset_update_counts_until_its_work_ends() {
 /// spawned write ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_claim_counts_until_its_work_ends() {
-    let (_daemon, repo, remote, workspace) = limited_remote().await;
-    let hold = hold_comments().await;
-    let gone = comment_caller_gone();
+    let (daemon, repo, remote, workspace) = limited_remote().await;
+    let writes = &daemon.handle.state().comments.test_hold;
+    let hold = writes.hold().await;
+    let gone = writes.caller_gone();
     reset_holds_slot(
         &remote,
         Duration::from_secs(120),
@@ -1753,7 +1755,7 @@ async fn reset_claim_counts_until_its_work_ends() {
             workspace: workspace.id.clone(),
             ..Default::default()
         }),
-        comment_reached(),
+        writes.reached(),
         gone,
         hold,
         "claim",
@@ -1765,9 +1767,10 @@ async fn reset_claim_counts_until_its_work_ends() {
 /// spawned write ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_withdraw_counts_until_its_work_ends() {
-    let (_daemon, repo, remote, _workspace) = limited_remote().await;
-    let hold = hold_comments().await;
-    let gone = comment_caller_gone();
+    let (daemon, repo, remote, _workspace) = limited_remote().await;
+    let writes = &daemon.handle.state().comments.test_hold;
+    let hold = writes.hold().await;
+    let gone = writes.caller_gone();
     reset_holds_slot(
         &remote,
         Duration::from_secs(120),
@@ -1776,7 +1779,7 @@ async fn reset_withdraw_counts_until_its_work_ends() {
             id: "nope".to_owned(),
             ..Default::default()
         }),
-        comment_reached(),
+        writes.reached(),
         gone,
         hold,
         "withdraw",

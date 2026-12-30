@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use jj_lib::backend::{CommitId, CopyId, TreeValue};
+use jj_lib::backend::{CommitId, CopyId, TreeId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -33,6 +33,7 @@ use reef_lib::jj::rewrite::{self, RewriteError};
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::undo::{Landings, UndoError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, Repo};
+use reef_objects::{EntryValue, GitMode, Object, ObjectId};
 use tempfile::TempDir;
 
 mod common;
@@ -114,6 +115,7 @@ impl Fixture {
         let options = ListOptions {
             dir: (!dir.is_empty()).then(|| path(dir)),
             recursive,
+            include_directories: false,
             after: None,
             limit: 1000,
         };
@@ -504,6 +506,7 @@ async fn list_files_on(backend: TestBackend) {
             let options = ListOptions {
                 dir: None,
                 recursive,
+                include_directories: false,
                 after: after.clone(),
                 limit: 2,
             };
@@ -549,6 +552,235 @@ async fn list_files_on(backend: TestBackend) {
             ("dir".into(), EntryKind::Directory)
         ]
     );
+}
+
+/// The listing `options` asks for, in pages of `options.limit`, as
+/// `(path, kind, git_mode)`; and each page's length.
+async fn pages(
+    fx: &Fixture,
+    commit: &CommitIdHex,
+    mut options: ListOptions,
+) -> (Vec<(String, EntryKind, String)>, Vec<usize>) {
+    let mut seen = Vec::new();
+    let mut lengths = Vec::new();
+    loop {
+        let page = files::list_files(&fx.head(), commit, &options, &|| false)
+            .await
+            .unwrap();
+        lengths.push(page.entries.len());
+        options.after = page.entries.last().map(|entry| path(&entry.path));
+        seen.extend(
+            page.entries
+                .into_iter()
+                .map(|entry| (entry.path, entry.kind, entry.git_mode)),
+        );
+        if !page.more {
+            return (seen, lengths);
+        }
+    }
+}
+
+fn listing(dir: &str, recursive: bool, include_directories: bool, limit: usize) -> ListOptions {
+    ListOptions {
+        dir: (!dir.is_empty()).then(|| path(dir)),
+        recursive,
+        include_directories,
+        after: None,
+        limit,
+    }
+}
+
+// R4.03 PR 9b: with `include_directories` a recursive listing holds every
+// directory, each before what is under it; directories count in a page, and a
+// page may end on any entry.
+#[tokio::test]
+async fn list_files_with_directories() {
+    for backend in TestBackend::ALL {
+        backend.announce();
+        list_files_with_directories_on(backend).await;
+    }
+}
+
+async fn list_files_with_directories_on(backend: TestBackend) {
+    let mut fx = Fixture::new(backend).await;
+    let mut tx = fx.tx();
+    let base = new_commit(
+        &mut tx,
+        &[],
+        &[
+            ("a.rs", Entry::File(b"1")),
+            ("a/b", Entry::File(b"2")),
+            ("a/c/d", Entry::File(b"3")),
+            ("dir/x", Entry::File(b"x")),
+            ("z", Entry::Exec(b"4")),
+        ],
+    )
+    .await;
+    let left = new_commit(
+        &mut tx,
+        &[&base],
+        &[("dir/x", Entry::File(b"l")), ("both", Entry::File(b"f"))],
+    )
+    .await;
+    let right = new_commit(
+        &mut tx,
+        &[&base],
+        &[("dir/x", Entry::File(b"r")), ("both/y", Entry::File(b"y"))],
+    )
+    .await;
+    let merged = new_commit(&mut tx, &[&left, &right], &[]).await;
+    fx.commit(tx).await;
+
+    let resolved = [
+        ("a", EntryKind::Directory),
+        ("a/b", EntryKind::File),
+        ("a/c", EntryKind::Directory),
+        ("a/c/d", EntryKind::File),
+        ("a.rs", EntryKind::File),
+        ("dir", EntryKind::Directory),
+        ("dir/x", EntryKind::File),
+        ("z", EntryKind::Executable),
+    ];
+    // A file against a directory is one conflict, with nothing under it; a
+    // directory that differs between sides is still a directory.
+    let conflicted = [
+        ("a", EntryKind::Directory),
+        ("a/b", EntryKind::File),
+        ("a/c", EntryKind::Directory),
+        ("a/c/d", EntryKind::File),
+        ("a.rs", EntryKind::File),
+        ("both", EntryKind::Conflict),
+        ("dir", EntryKind::Directory),
+        ("dir/x", EntryKind::Conflict),
+        ("z", EntryKind::Executable),
+    ];
+    for (commit, expected) in [(&base, &resolved[..]), (&merged, &conflicted[..])] {
+        let id = hex(commit);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(path, kind)| ((*path).to_owned(), *kind, String::new()))
+            .collect();
+        // Every page size ends a page on every entry: a directory, the entry
+        // before one, and between a directory and its first child.
+        for limit in 1..=expected.len() {
+            let (seen, lengths) = pages(&fx, &id, listing("", true, true, limit)).await;
+            assert_eq!(seen, expected, "limit {limit}");
+            let (full, last) = lengths.split_at(lengths.len() - 1);
+            assert!(full.iter().all(|&length| length == limit), "{lengths:?}");
+            assert!(last[0] <= limit, "{lengths:?}");
+        }
+        // The same entries as without the flag, and the directories.
+        let (plain, _) = pages(&fx, &id, listing("", true, false, 1000)).await;
+        let files: Vec<_> = expected
+            .iter()
+            .filter(|(_, kind, _)| *kind != EntryKind::Directory)
+            .cloned()
+            .collect();
+        assert_eq!(plain, files);
+        // Under a directory, which is not listed itself.
+        let (under, _) = pages(&fx, &id, listing("a", true, true, 1)).await;
+        let below: Vec<_> = expected
+            .iter()
+            .filter(|(path, _, _)| path.starts_with("a/"))
+            .cloned()
+            .collect();
+        assert_eq!(under, below);
+        // Not recursive, the flag changes no entry.
+        let (with, _) = pages(&fx, &id, listing("", false, true, 2)).await;
+        let (without, _) = pages(&fx, &id, listing("", false, false, 2)).await;
+        assert_eq!(with, without);
+    }
+}
+
+/// The Reef tree of `entries`, each `(name, value, git mode)` in name order,
+/// written into the repository's cache.
+fn reef_tree(fx: &Fixture, entries: &[(&str, EntryValue<'_>, &str)]) -> ObjectId {
+    let entries = entries
+        .iter()
+        .map(|(name, value, mode)| reef_objects::Entry {
+            name,
+            value: value.clone(),
+            git_mode: (!mode.is_empty()).then(|| GitMode::new(value, mode.as_bytes()).unwrap()),
+        })
+        .collect();
+    let mut encoding = Vec::new();
+    Object::Tree(reef_objects::Tree { entries }).encode(&mut encoding);
+    let cache = fx.repo.reef_cache().unwrap();
+    let id = cache.insert_local(&encoding, false).unwrap();
+    cache.flush().unwrap();
+    id
+}
+
+// R4.03 PR 9b: a listing with `include_directories` gives each entry's git
+// mode as the Reef tree holds it, an empty directory's too; a conflicted tree
+// has no id to recompute and gives none.
+#[tokio::test]
+async fn list_files_reports_git_modes() {
+    let mut fx = Fixture::new(TestBackend::Reef).await;
+    let mut tx = fx.tx();
+    let store = tx.repo().store().clone();
+    let file = store
+        .write_file(&path("d/f"), &mut &b"f"[..])
+        .await
+        .unwrap();
+    let inner = reef_tree(
+        &fx,
+        &[(
+            "f",
+            EntryValue::File {
+                id: ObjectId::from_bytes(file.as_bytes()).unwrap(),
+                executable: false,
+                size: 1,
+            },
+            "100664",
+        )],
+    );
+    let root = reef_tree(
+        &fx,
+        &[
+            ("d", EntryValue::Tree(inner), "040000"),
+            ("e", EntryValue::Tree(ObjectId::EMPTY_TREE), "040000"),
+            ("s", EntryValue::GitSubmodule(&[0x11; 20]), "0160000"),
+        ],
+    );
+    let tree = MergedTree::resolved(store.clone(), TreeId::new(root.as_bytes().to_vec()));
+    let commit = tx
+        .repo_mut()
+        .new_commit(vec![store.root_commit_id().clone()], tree)
+        .write()
+        .await
+        .unwrap();
+    let left = new_commit(&mut tx, &[&commit], &[("c", Entry::File(b"l"))]).await;
+    let right = new_commit(&mut tx, &[&commit], &[("c", Entry::File(b"r"))]).await;
+    let merged = new_commit(&mut tx, &[&left, &right], &[]).await;
+    fx.commit(tx).await;
+
+    let id = hex(&commit);
+    let entry = |path: &str, kind, mode: &str| (path.to_owned(), kind, mode.to_owned());
+    let whole = vec![
+        entry("d", EntryKind::Directory, "040000"),
+        entry("d/f", EntryKind::File, "100664"),
+        entry("e", EntryKind::Directory, "040000"),
+        entry("s", EntryKind::Submodule, "0160000"),
+    ];
+    let (seen, _) = pages(&fx, &id, listing("", true, true, 1)).await;
+    assert_eq!(seen, whole);
+    let (under, _) = pages(&fx, &id, listing("d", true, true, 1000)).await;
+    assert_eq!(under, whole[1..2]);
+    let (top, _) = pages(&fx, &id, listing("", false, true, 1000)).await;
+    assert_eq!(top, [whole[0].clone(), whole[2].clone(), whole[3].clone()]);
+    let (plain, _) = pages(&fx, &id, listing("", true, false, 1000)).await;
+    assert_eq!(
+        plain,
+        [
+            entry("d/f", EntryKind::File, ""),
+            entry("s", EntryKind::Submodule, ""),
+        ]
+    );
+
+    let (seen, _) = pages(&fx, &hex(&merged), listing("", true, true, 1000)).await;
+    assert!(seen.iter().all(|(_, _, mode)| mode.is_empty()), "{seen:?}");
+    assert_eq!(seen.len(), 5, "{seen:?}");
 }
 
 // 4

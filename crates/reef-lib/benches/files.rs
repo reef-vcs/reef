@@ -73,6 +73,7 @@ fn file_benches(c: &mut Criterion) {
         let options = ListOptions {
             dir: None,
             recursive: true,
+            include_directories: false,
             after: None,
             limit: usize::MAX,
         };
@@ -141,6 +142,7 @@ fn file_benches(c: &mut Criterion) {
     let list = |after: Option<RepoPathBuf>, recursive: bool| ListOptions {
         dir: None,
         recursive,
+        include_directories: false,
         after,
         limit: 100,
     };
