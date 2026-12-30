@@ -21,7 +21,9 @@ use jj_lib::op_store::OpStoreResult;
 use jj_lib::op_walk::walk_ancestors;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
+use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use jj_lib::workspace::Workspace;
+use jj_lib::workspace_store::WorkspaceStore as _;
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::oplog::OpEntry;
 use reef_lib::jj::revset::Destinations;
@@ -35,7 +37,7 @@ use reef_lib::jj::snapshot::{
 use reef_lib::jj::undo::{UNDO_OP_DESC_PREFIX, UndoError};
 use reef_lib::jj::{IgnoreSources, InitError, OpenError, Repo, StartPoint, commit_snapshot};
 use reef_lib::jj::{OpKind, OpMeta};
-use reef_lib::jj::{op_heads_dir, op_store_dir};
+use reef_lib::jj::{index_dir, op_heads_dir, op_store_dir};
 
 mod common;
 use common::{GIT_ONLY, TestBackend};
@@ -1140,6 +1142,83 @@ async fn a_gc_that_loaded_the_reef_store_deletes_nothing_after_undo() {
     assert_eq!(open(&git).await.op_id(), original);
 }
 
+/// Moves the `.jj/repo` at `git` aside and the one at `reef` over it, as migration's swap
+/// does.
+fn swap_in(git: &Path, reef: &Path) {
+    std::fs::rename(git.join(".jj/repo"), git.join(".jj/repo.git-backend")).unwrap();
+    std::fs::rename(reef.join(".jj/repo"), git.join(".jj/repo")).unwrap();
+}
+
+// The root operation has one id in both repositories, so a process that loads it after the
+// swap writes git's index link under a name the Reef index reads.
+#[tokio::test]
+async fn a_process_that_loaded_the_git_store_writes_no_index_into_a_reef_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let stale = open(&git).await.readonly();
+    let migrated = Repo::init_reef(&reef, &settings()).await.unwrap().op_id();
+    // A migrated repository starts with an empty index.
+    let mut dirs = vec![reef.join(".jj/repo/index")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().unwrap() != "type" {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    swap_in(&git, &reef);
+
+    let loader = stale.loader();
+    let root = loader.root_operation().await;
+    loader.load_at(&root).await.unwrap();
+
+    // jj recreates the directories it misses, so the write lands, where Reef does not read.
+    let link = git.join(".jj/repo/index/op_links").join(root.id().hex());
+    assert!(link.is_file());
+    let reopened = Repo::open(&git, &settings()).await;
+    assert!(
+        reopened.as_ref().is_ok_and(|repo| repo.op_id() == migrated),
+        "reopen: {:?}",
+        reopened.map(|repo| repo.op_id()),
+    );
+}
+
+// The map from workspace names to directories is read and replaced by path, so a process
+// that loaded the git store must not find the Reef repository's.
+#[tokio::test]
+async fn a_process_that_loaded_the_git_store_leaves_a_reef_workspace_map_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, reef) = (dir.path().join("git"), dir.path().join("reef"));
+    std::fs::create_dir(&git).unwrap();
+    std::fs::create_dir(&reef).unwrap();
+    init_colocated_git(&git).await;
+    let stale = open(&git).await.readonly();
+    Repo::init_reef(&reef, &settings()).await.unwrap();
+    swap_in(&git, &reef);
+
+    let name = jj_lib::ref_name::WorkspaceName::DEFAULT;
+    let forgotten = stale.loader().workspace_store().forget(&[name]);
+
+    let migrated = open(&git).await.readonly();
+    let path = migrated
+        .loader()
+        .workspace_store()
+        .get_workspace_path(name)
+        .unwrap();
+    assert_eq!(
+        path.map(|path| path.canonicalize().unwrap()),
+        Some(git.canonicalize().unwrap()),
+        "stale forget: {forgotten:?}"
+    );
+    assert!(forgotten.is_err());
+}
+
 // A Reef repository made before ADR 0128's 2026-12-29 amendment keeps its stores where jj
 // does, and is opened as it is.
 #[tokio::test]
@@ -1152,6 +1231,7 @@ async fn a_reef_repository_with_jj_store_directories_still_opens() {
     let jj = dir.path().join(".jj/repo");
     assert_eq!(op_store_dir(&jj).unwrap(), "op_store/reef");
     assert_eq!(op_heads_dir(&jj).unwrap(), "op_heads/reef/heads");
+    assert_eq!(index_dir(&jj).unwrap(), "index/reef");
     for moved in ["operations", "views"] {
         let from = jj.join("op_store/reef").join(moved);
         std::fs::rename(from, jj.join("op_store").join(moved)).unwrap();
@@ -1159,9 +1239,66 @@ async fn a_reef_repository_with_jj_store_directories_still_opens() {
     std::fs::write(jj.join("op_store/type"), "simple_op_store").unwrap();
     std::fs::rename(jj.join("op_heads/reef/heads"), jj.join("op_heads/heads")).unwrap();
     std::fs::write(jj.join("op_heads/type"), "simple_op_heads_store").unwrap();
+    for moved in ["op_links", "segments", "changed_paths"] {
+        let from = jj.join("index/reef").join(moved);
+        std::fs::rename(from, jj.join("index").join(moved)).unwrap();
+    }
+    std::fs::write(jj.join("index/type"), "default").unwrap();
+    // jj's store records a path relative to its own directory's parent.
+    let map = jj.join("workspace_store");
+    std::fs::remove_dir_all(map.join("reef")).unwrap();
+    let name = jj_lib::ref_name::WorkspaceName::DEFAULT;
+    SimpleWorkspaceStore::init(&map)
+        .unwrap()
+        .add(name, dir.path())
+        .unwrap();
+    std::fs::write(map.join("type"), "simple_workspace_store").unwrap();
 
     assert_eq!(op_store_dir(&jj).unwrap(), "op_store");
     assert_eq!(op_heads_dir(&jj).unwrap(), "op_heads/heads");
+    assert_eq!(index_dir(&jj).unwrap(), "index");
+    let mut repo = open(dir.path()).await;
+    assert_eq!(repo.op_id(), op_id);
+    let readonly = repo.readonly();
+    let found = readonly.loader().workspace_store().get_workspace_path(name);
+    assert_eq!(
+        found.unwrap().unwrap().canonicalize().unwrap(),
+        dir.path().canonicalize().unwrap()
+    );
+    write(dir.path(), "a.txt", "a");
+    assert!(repo.snapshot("test").await.unwrap().changed);
+}
+
+// Only a `reef` that is not there says there is no Reef map. Taking any other failure for
+// that would load jj's store, and with it an empty map.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_reef_workspace_map_link_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    Repo::init_reef(dir.path(), &settings()).await.unwrap();
+    let store = dir.path().join(".jj/repo/workspace_store");
+    std::fs::remove_dir_all(store.join("reef")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("gone"), store.join("reef")).unwrap();
+    std::fs::write(store.join("type"), "simple_workspace_store").unwrap();
+
+    let err = Repo::open(dir.path(), &settings()).await.err();
+    assert!(
+        format!("{err:?}").contains("workspace_store/reef"),
+        "{err:?}"
+    );
+}
+
+// Emptying the index by hand is how a damaged one is recovered, and a copy that drops empty
+// directories leaves it the same way. jj creates the directories inside it, not it.
+#[tokio::test]
+async fn a_reef_repository_opens_with_its_index_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_id = Repo::init_reef(dir.path(), &settings())
+        .await
+        .unwrap()
+        .op_id();
+    std::fs::remove_dir_all(dir.path().join(".jj/repo/index/reef")).unwrap();
+
     let mut repo = open(dir.path()).await;
     assert_eq!(repo.op_id(), op_id);
     write(dir.path(), "a.txt", "a");
@@ -1179,6 +1316,7 @@ async fn an_unknown_op_store_type_is_an_error_that_names_it() {
             op_store_dir as fn(&Path) -> std::io::Result<&'static str>,
         ),
         ("op_heads/type", op_heads_dir),
+        ("index/type", index_dir),
     ] {
         std::fs::write(jj.join(file), "other_store").unwrap();
         let error = dir_of(&jj).unwrap_err().to_string();

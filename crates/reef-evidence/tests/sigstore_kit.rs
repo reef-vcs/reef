@@ -17,7 +17,7 @@ use reef_evidence::sigstore::{
     BINDING_PREDICATE_TYPE, Step, TrustedRoot, binding_payload, check_sigstore_bundle,
 };
 use reef_evidence::{KeyId, SigningKey};
-use reef_testing::sigstore::{Entry, Leaf, San, TestSigstore};
+use reef_testing::sigstore::{Entry, Leaf, San, TestSigstore, envelope};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 
@@ -319,4 +319,56 @@ fn refusals() {
     // Not a bundle.
     assert_eq!(step(&kit, "{}"), Step::Json);
     assert_eq!(step(&kit, "not json"), Step::Json);
+}
+
+/// An `intoto` entry binds the key and not the certificate, so a bundle with
+/// two `certificate`s for one key verifies as the first, which is the one
+/// `sigstore-types` reads, while a reader of the JSON keeps the last.
+#[test]
+fn a_repeated_key_is_refused() {
+    let kit = TestSigstore::new();
+    let key = new_key();
+    let envelope = envelope(
+        &payload(&key),
+        &|message| key.sign_bytes(message),
+        key.public_key().id().as_str(),
+    );
+    let certificate = |email: &str| {
+        kit.certify(
+            key.public_key().spki(),
+            &Leaf::new(ISSUER, San::Email(email.into())),
+        )
+    };
+    let (one, two) = (
+        certificate("one@example.test"),
+        certificate("two@example.test"),
+    );
+    let entry = Entry {
+        intoto: true,
+        ..Entry::default()
+    };
+    let rekor = kit.log(&envelope, &two, entry);
+    let of_one = TestSigstore::bundle(&one, &rekor, &envelope);
+    let of_two = TestSigstore::bundle(&two, &rekor, &envelope);
+    for (bundle, email) in [(&of_one, "one@example.test"), (&of_two, "two@example.test")] {
+        let certified = check_sigstore_bundle(bundle.as_bytes(), &root(&kit)).unwrap();
+        assert_eq!(certified.oidc_subject, email);
+    }
+    let field = |bundle: &str| {
+        let start = bundle.find(r#""certificate":{"#).unwrap();
+        let end = start + bundle[start..].find('}').unwrap() + 1;
+        bundle[start..end].to_owned()
+    };
+    let both = format!("{},{}", field(&of_one), field(&of_two));
+    for repeated in [
+        of_two.replacen(&field(&of_two), &both, 1),
+        of_two.replacen(
+            r#""dsseEnvelope":"#,
+            &format!(r#""dsseEnvelope":{envelope},"dsseEnvelope":"#),
+            1,
+        ),
+        of_two.replacen('{', r#"{"unread":[{"a":1,"a":2}],"#, 1),
+    ] {
+        assert_eq!(step(&kit, &repeated), Step::Json, "{repeated}");
+    }
 }

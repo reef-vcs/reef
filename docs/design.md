@@ -70,7 +70,7 @@ Git worktrees are the current answer to agent isolation, and they fail in five w
 
 ## Data model
 
-Five object kinds, all content-addressed and stored in one Merkle structure. Through phase three the objects live in Jujutsu's git backend, so tree, blob, and snapshot identities are git SHA-1 hashes; Reef's own backend with BLAKE3 identities and chunked blobs arrives with the shared store in phase four, and change IDs, which are random rather than derived from content, are unaffected by the switch.
+Five object kinds, all content-addressed and stored in one Merkle structure. Through phase three the objects live in Jujutsu's git backend, so tree, blob, and snapshot identities are git SHA-1 hashes; Reef's own backend with BLAKE3 identities and chunked blobs arrives with the shared store in phase four, and change IDs are unaffected by the switch. A new change's ID is random; a git commit imported for the first time keeps the one its header names or gets one derived from its commit ID ([ADR 0130](adr/0130-change-ids-on-git-import.md)).
 
 | Object | Identity | Holds | Mutable |
 | --- | --- | --- | --- |

@@ -211,10 +211,14 @@ fn system_time(timestamp: &prost_types::Timestamp) -> SystemTime {
 
 /// The directory of jj's index links for `root`'s repository.
 fn op_links(root: &Path) -> BTreeSet<String> {
-    std::fs::read_dir(root.join(".jj/repo/index/op_links"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect()
+    let jj = root.join(".jj/repo");
+    std::fs::read_dir(
+        jj.join(reef_lib::jj::index_dir(&jj).unwrap())
+            .join("op_links"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+    .collect()
 }
 
 // 4

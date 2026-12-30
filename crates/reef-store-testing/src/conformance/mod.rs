@@ -669,9 +669,18 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     stray.issuer_public_key = signer.public_key().spki().to_vec();
     // An envelope within the limit as sent and over it as stored.
     let stretched = fixtures::stretched_attestation(&signer);
+    let authority = fixtures::key(198);
+    let (_, mut overcertified) = fixtures::evidence_attestation(&signer, tree, "long certificate");
+    overcertified.certificate = fixtures::stretched_certificate(&signer, &authority);
+    overcertified.issuer_public_key = authority.public_key().spki().to_vec();
     for (what, attestation, why) in [
         ("an issuer key and no certificate", stray, "certificate"),
         ("an envelope over 65,536 bytes as stored", stretched, "size"),
+        (
+            "a certificate over 65,536 bytes as stored",
+            overcertified,
+            "size",
+        ),
     ] {
         let detail = expect_error(
             &format!("PutAttestations with {what}"),

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::backend::BackendError;
-use jj_lib::default_index::{DefaultIndexStore, DefaultIndexStoreInitError};
+use jj_lib::default_index::DefaultIndexStoreInitError;
 use jj_lib::local_working_copy::{LocalWorkingCopy, TreeState, TreeStateSettings};
 use jj_lib::lock::{FileLock, FileLockError};
 use jj_lib::object_id::ObjectId as _;
@@ -40,7 +40,7 @@ use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoade
 use prost::Message as _;
 
 use super::factories::BackendKind;
-use super::fence::op_store_dir_of;
+use super::fence::{default_index_store, op_store_dir_of};
 use super::oplog::system_time;
 use super::repo::{OpenError, OperationIdHex, ReadError, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
@@ -423,7 +423,7 @@ impl Repo {
         let heads = loader.op_heads_store().get_op_heads().await?;
         loader.op_store().gc(&heads, keep_newer).await?;
 
-        if let Some(index_store) = self.repo.index_store().downcast_ref::<DefaultIndexStore>() {
+        if let Some(index_store) = default_index_store(&**self.repo.index_store()) {
             index_store.reinit()?;
         } else {
             tracing::warn!("the index is not jj's default; it is not rebuilt");

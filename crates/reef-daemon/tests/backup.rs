@@ -38,7 +38,7 @@ use reef_daemon::maintenance::restore::{RestoreError, RestoreOptions, RestoreRep
 use reef_daemon::model::{RepoId, Timestamp};
 use reef_daemon::testing::unmount_under;
 use reef_lib::error::{Classify as _, ErrorKind};
-use reef_lib::jj::{CommitIdHex, Repo, RepoPath, op_store_dir};
+use reef_lib::jj::{CommitIdHex, Repo, RepoPath, index_dir, op_store_dir};
 use reef_testing::synth::Preset;
 
 const OWNER: &str = "tester@host";
@@ -441,7 +441,7 @@ async fn manifest_is_consistent() {
         }
         assert!(copy.join("index/type").is_file());
         assert_eq!(
-            std::fs::read_dir(copy.join("index/segments"))
+            std::fs::read_dir(copy.join(index_dir(&copy).unwrap()).join("segments"))
                 .unwrap()
                 .count(),
             0,
@@ -996,6 +996,17 @@ async fn a_stray_reef_heads_directory_does_not_hide_the_heads() {
     assert_eq!(manifest.repos[0].op_heads, heads);
 }
 
+fn remove_empty_dirs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_empty_dirs(&path);
+            // Fails, and keeps the directory, when anything is left in it.
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
+}
+
 /// R4.03 PR 7 (ADR 0128 decision 11): a Reef-backend repository's backup
 /// copies the Reef index and packs, and restoring it reads the copied
 /// `store/type`, brings every object back with `on_store` 0, and serves the
@@ -1045,6 +1056,10 @@ async fn a_reef_backend_repository_restores() {
         assert!(rows > 0);
         conn.execute("UPDATE objects SET on_store = 1", []).unwrap();
     }
+
+    // As a copy that drops empty directories leaves the backup: its index holds no file.
+    remove_empty_dirs(&copied);
+    assert!(!copied.join("index/reef").exists());
 
     let stopped = daemon.stop_keeping().await;
     let state_dir = stopped.config.paths.state_dir.clone();

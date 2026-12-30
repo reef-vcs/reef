@@ -44,6 +44,14 @@ fn acknowledgement(stored: &StoredAtt) -> v1::StoredAttestation {
     }
 }
 
+fn key_ids(stored: &StoredAtt) -> Vec<String> {
+    stored
+        .witnesses
+        .iter()
+        .map(|witness| witness.key_id.clone())
+        .collect()
+}
+
 /// `PutAttestations` (ADR 0127 decision 11).
 pub(crate) fn put_attestations(
     shared: &Shared,
@@ -56,71 +64,74 @@ pub(crate) fn put_attestations(
     let Some(mut repo) = data.repos.get(&repo_id).cloned() else {
         return Err(repository_not_found(&request.repository));
     };
-    let mut responses = Vec::with_capacity(validated.len());
+    let mut rows = Vec::with_capacity(validated.len());
+    // The rows that take a new sequence, each once, in the order the put first
+    // changes them.
+    let mut changed = Vec::new();
     for (index, checked) in validated.into_iter().enumerate() {
-        if let Some(position) = repo.attestations.iter().position(|a| a.id == checked.id) {
-            let existing_entry = repo.attestations[position].clone();
-            let existing = Existing {
-                key_ids: existing_entry
-                    .witnesses
-                    .iter()
-                    .map(|witness| witness.key_id.clone())
-                    .collect(),
-                change_ids: existing_entry.change_ids.clone(),
-            };
-            let merged = merge(index, Some(&existing), &checked, &request.change_ids)?;
-            let mut updated = existing_entry;
-            updated.change_ids = merged.change_ids;
-            if merged.new_sequence {
-                updated.witnesses.extend(merged.witnesses);
-                let sequence = repo.attestation_sequence + 1;
-                repo.attestation_sequence = sequence;
-                updated.sequence = sequence;
-                let key_ids: Vec<String> = updated
-                    .witnesses
-                    .iter()
-                    .map(|witness| witness.key_id.clone())
-                    .collect();
-                let chain = att_chain(&repo.att_chain, &updated.id, &key_ids);
-                repo.att_chain = chain;
-                updated.chain = chain;
+        let found = repo.attestations.iter().position(|a| a.id == checked.id);
+        let existing = found.map(|position| {
+            let held = &repo.attestations[position];
+            Existing {
+                key_ids: key_ids(held),
+                change_ids: held.change_ids.clone(),
+                certificate: held.certificate.clone(),
+                issuer_public_key: held.issuer_public_key.clone(),
             }
-            responses.push(acknowledgement(&updated));
-            repo.attestations[position] = updated;
-        } else {
-            let merged = merge(index, None, &checked, &request.change_ids)?;
-            let sequence = repo.attestation_sequence + 1;
-            repo.attestation_sequence = sequence;
-            let key_ids: Vec<String> = merged
-                .witnesses
-                .iter()
-                .map(|witness| witness.key_id.clone())
-                .collect();
-            let chain = att_chain(&repo.att_chain, &checked.id, &key_ids);
-            repo.att_chain = chain;
-            let stored = StoredAtt {
+        });
+        let merged = merge(index, existing.as_ref(), &checked, &request.change_ids)?;
+        let position = found.unwrap_or_else(|| {
+            repo.attestations.push(StoredAtt {
                 id: checked.id,
-                sequence,
+                sequence: 0,
                 added_at_ms: now,
                 envelope: checked.canonical,
                 public_key: checked.public_key,
-                certificate: checked.certificate,
-                issuer_public_key: checked.issuer_public_key,
-                witnesses: merged.witnesses,
-                change_ids: merged.change_ids,
+                certificate: Vec::new(),
+                issuer_public_key: Vec::new(),
+                witnesses: Vec::new(),
+                change_ids: Vec::new(),
                 subject_key: checked.subject_key,
                 subject_hex: checked.subject_hex,
                 predicate_type: checked.predicate_type,
-                chain,
-            };
-            responses.push(acknowledgement(&stored));
-            repo.attestations.push(stored);
+                chain: [0; 32],
+            });
+            repo.attestations.len() - 1
+        });
+        let row = &mut repo.attestations[position];
+        if merged.takes_certificate {
+            row.certificate = checked.certificate;
+            row.issuer_public_key = checked.issuer_public_key;
         }
+        row.witnesses.extend(merged.witnesses);
+        row.change_ids = merged.change_ids;
+        if merged.new_sequence && !changed.contains(&position) {
+            changed.push(position);
+        }
+        rows.push(position);
     }
+    for position in changed {
+        repo.attestation_sequence += 1;
+        let row = &mut repo.attestations[position];
+        row.sequence = repo.attestation_sequence;
+        row.chain = att_chain(
+            &repo.att_chain,
+            &row.id,
+            &row.witnesses,
+            &row.certificate,
+            &row.issuer_public_key,
+            &row.change_ids,
+        );
+        repo.att_chain = row.chain;
+    }
+    let stored = rows
+        .into_iter()
+        .map(|position| acknowledgement(&repo.attestations[position]))
+        .collect();
     data.repos.insert(repo_id, repo);
     drop(data);
     shared.bump();
-    Ok(v1::PutAttestationsResponse { stored: responses })
+    Ok(v1::PutAttestationsResponse { stored })
 }
 
 /// `ListAttestations` (ADR 0127 decision 11), paged by keyset cursor.
