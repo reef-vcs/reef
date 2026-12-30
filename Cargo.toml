@@ -197,6 +197,8 @@ quick-xml = { version = "0.42", default-features = false }
 # The store server (R4.02, ADR 0129 decision 1). `tokio-postgres`: `reef-store` judges
 # `database.url`'s hosts with the parser that connects, and queries Postgres through it.
 tokio-postgres = "0.7"
+# Its pool, one per replica (ADR 0129 decision 3).
+deadpool-postgres = "0.15"
 # The store server's metrics (R4.02, ADR 0129 decision 14): the OpenMetrics text its ops
 # listener serves.
 prometheus-client = "0.26"

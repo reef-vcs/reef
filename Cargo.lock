@@ -789,6 +789,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "deadpool"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e98a7e119cd347f4201e1159b19831029e203e2d8b790547708e8157b4acf1e"
+dependencies = [
+ "deadpool-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "deadpool-postgres"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ae0d1a6b3abf2e959a982672706e462c200844d26372a4120d4c7585d41342"
+dependencies = [
+ "async-trait",
+ "deadpool",
+ "getrandom 0.4.3",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+]
+
+[[package]]
+name = "deadpool-runtime"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2657f61fb1dd8bf37a8d51093cc7cee4e77125b22f7753f49b289f831bec2bae"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "defmt"
 version = "0.3.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1225,9 +1258,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -4023,29 +4058,44 @@ dependencies = [
 name = "reef-store"
 version = "0.6.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "blake3",
+ "clap",
+ "deadpool-postgres",
+ "futures 0.3.34",
  "http-body-util",
  "hyper",
  "hyper-util",
  "jiff",
  "nix",
  "prometheus-client",
+ "prost",
+ "prost-types",
  "quick-xml",
  "rcgen",
+ "reef-api",
+ "reef-client",
  "reef-error",
+ "reef-evidence",
  "reef-store",
+ "reef-store-core",
+ "reef-store-testing",
  "ring",
  "rustls",
  "rustls-native-certs",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
  "toml",
+ "tonic",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 
