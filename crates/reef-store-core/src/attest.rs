@@ -11,7 +11,10 @@ use reef_evidence::witness::{self, MAX_WITNESS_ENVELOPE};
 use reef_evidence::{Invalid, MAX_ENVELOPE_BYTES, Verified, provenance};
 use tonic::Status;
 
-use crate::limits::{MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_RESPONSE_WITNESSES, MAX_WITNESSES};
+use crate::limits::{
+    MAX_ATTESTATIONS, MAX_BATCH_BYTES, MAX_CHANGE_IDS, MAX_RESPONSE_WITNESSES, MAX_WITNESSES,
+};
+use crate::names::parse_change_id;
 
 /// One verified witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +156,25 @@ fn check_attestation(
                 }
             },
         };
+    if canonical.len() > MAX_ENVELOPE_BYTES {
+        return Err(attestation_invalid(
+            index,
+            None,
+            "size",
+            format!(
+                "the envelope is {} bytes in canonical form; at most {MAX_ENVELOPE_BYTES}",
+                canonical.len()
+            ),
+        ));
+    }
+    if att.certificate.is_empty() && !att.issuer_public_key.is_empty() {
+        return Err(attestation_invalid(
+            index,
+            None,
+            "certificate",
+            "issuer_public_key is set without a certificate".to_owned(),
+        ));
+    }
     if !att.certificate.is_empty() {
         let signer = PublicKey::from_spki(&att.public_key)
             .map_err(|error| attestation_invalid(index, None, "certificate", error.to_string()))?;
@@ -233,7 +255,8 @@ fn check_attestation(
     })
 }
 
-/// Validates a `PutAttestations` request: bounds, then every attestation.
+/// Validates a `PutAttestations` request: bounds, the change ids, then every
+/// attestation.
 pub fn validate_put(
     request: &v1::PutAttestationsRequest,
     root: &TrustedRoot,
@@ -252,6 +275,19 @@ pub fn validate_put(
                 "PutAttestations takes at most {MAX_ATTESTATIONS} attestations, not {}",
                 request.attestations.len()
             ),
+            BTreeMap::new(),
+        ));
+    }
+    // A stored id stays in every listing of its attestation, and a client
+    // refuses a listing that holds one that is no change id.
+    if let Some(index) = request
+        .change_ids
+        .iter()
+        .position(|id| parse_change_id(id).is_none())
+    {
+        return Err(crate::errors::invalid_argument(
+            "",
+            format!("change id {index} is not 32 lowercase hex digits"),
             BTreeMap::new(),
         ));
     }
@@ -301,7 +337,6 @@ pub fn merge(
     checked: &Checked,
     change_ids: &[String],
 ) -> Result<Merge, Status> {
-    let mut merged_changes = Vec::new();
     match existing {
         None => {
             if checked.witnesses.len() > MAX_WITNESSES {
@@ -312,21 +347,13 @@ pub fn merge(
                     format!("an attestation keeps at most {MAX_WITNESSES} witnesses"),
                 ));
             }
-            for change_id in change_ids {
-                if !merged_changes.contains(change_id) {
-                    merged_changes.push(change_id.clone());
-                }
-            }
             Ok(Merge {
                 witnesses: checked.witnesses.clone(),
-                change_ids: merged_changes,
+                change_ids: link(index, &[], change_ids)?,
                 new_sequence: true,
             })
         }
         Some(existing) => {
-            for change_id in &existing.change_ids {
-                merged_changes.push(change_id.clone());
-            }
             let mut known: HashSet<String> = existing.key_ids.iter().cloned().collect();
             let mut added = Vec::new();
             for (witness_index, witness) in checked.witnesses.iter().enumerate() {
@@ -344,19 +371,35 @@ pub fn merge(
                 known.insert(witness.key_id.clone());
                 added.push(witness.clone());
             }
-            for change_id in change_ids {
-                if !merged_changes.contains(change_id) {
-                    merged_changes.push(change_id.clone());
-                }
-            }
             let new_sequence = !added.is_empty();
             Ok(Merge {
                 witnesses: added,
-                change_ids: merged_changes,
+                change_ids: link(index, &existing.change_ids, change_ids)?,
                 new_sequence,
             })
         }
     }
+}
+
+/// The change ids of attestation `index` once `asked` join `stored`, each
+/// once; more than [`MAX_CHANGE_IDS`] is refused.
+fn link(index: usize, stored: &[String], asked: &[String]) -> Result<Vec<String>, Status> {
+    let mut linked = stored.to_vec();
+    for change_id in asked {
+        if linked.contains(change_id) {
+            continue;
+        }
+        if linked.len() >= MAX_CHANGE_IDS {
+            return Err(attestation_invalid(
+                index,
+                None,
+                "change_ids",
+                format!("an attestation holds at most {MAX_CHANGE_IDS} change ids"),
+            ));
+        }
+        linked.push(change_id.clone());
+    }
+    Ok(linked)
 }
 
 /// The next attestation chain: `blake3(previous ‖ attestation id ‖ witness
@@ -410,26 +453,11 @@ pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Ve
         .collect()
 }
 
-/// The byte measure behind `ListAttestations`' 3 MiB page cap: every stored
-/// attestation bytes field and every stored witness, not only those a response
-/// carries.
-pub fn stored_bytes(
-    envelope: &[u8],
-    public_key: &[u8],
-    certificate: &[u8],
-    issuer_public_key: &[u8],
-    witnesses: &[CheckedWitness],
-) -> usize {
-    let witnesses: usize = witnesses
-        .iter()
-        .map(|w| w.envelope.len().saturating_add(w.public_key.len()))
-        .fold(0usize, usize::saturating_add);
-    envelope
-        .len()
-        .saturating_add(public_key.len())
-        .saturating_add(certificate.len())
-        .saturating_add(issuer_public_key.len())
-        .saturating_add(witnesses)
+/// How many bytes `stored` costs in a `ListAttestations` page: its whole
+/// encoding as the page carries it.
+pub fn page_weight(stored: &v1::StoredAttestation) -> usize {
+    use prost::Message as _;
+    stored.encoded_len()
 }
 
 /// A validated `ListAttestations` request's page limit.
@@ -613,14 +641,6 @@ mod tests {
             merged.change_ids,
             vec!["c2".to_owned(), "c1".to_owned(), "c0".to_owned()]
         );
-    }
-
-    #[test]
-    fn stored_bytes_counts_every_field_and_witness() {
-        let witnesses = vec![witness(1), witness(2)];
-        let total = stored_bytes(&[0u8; 7], &[0u8; 5], &[0u8; 3], &[0u8; 2], &witnesses);
-        // 7 + 5 + 3 + 2 + (1 + 2) + (1 + 2)
-        assert_eq!(total, 23);
     }
 
     #[test]

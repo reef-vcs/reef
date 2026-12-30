@@ -33,7 +33,8 @@ service FileService {
   // The entries of a directory at a revision, in jj's path order (by
   // component, so `a/b` is before `a.rs`), paged; the snapshot rule is
   // ReadFile's. Not recursive: the directory's own entries, directories
-  // among them. Recursive: every entry below it that is not a directory;
+  // among them. Recursive: every entry below it that is not a directory, or
+  // with `include_directories` those too, each before what is under it;
   // symlinks are listed, never followed. In a conflicted tree, a name whose
   // every present side is a directory is a DIRECTORY, and one whose sides
   // disagree otherwise is a CONFLICT.
@@ -131,6 +132,13 @@ message FileEntry {
   // The content's id in the store, in hex; empty for a directory or a
   // conflict.
   string file_id = 3;
+  // The entry's mode as a Reef tree holds it, in octal digits, when it is not
+  // the usual spelling for its type (`100644`, `100755`, `120000`, `40000`,
+  // `160000`), such as `100664` on a file or `040000` on a directory: what
+  // recomputing the tree's id needs. Set only by ListFiles with
+  // `include_directories`; empty for the usual spelling, on a git-backed
+  // repository, and in a conflicted tree, which has no single id.
+  string git_mode = 4;
 }
 
 // One path that differs between two trees.
@@ -206,6 +214,10 @@ message ListFilesRequest {
   // token sent with different fields is INVALID_ARGUMENT, reason
   // INVALID_PAGE_TOKEN.
   string page_token = 9;
+  // List everything a tree id is computed from: a recursive listing includes
+  // directories, which count toward `page_size`, and every listing sets
+  // `git_mode`. A daemon before API revision 82 ignores it.
+  bool include_directories = 10;
 }
 
 // A page of a directory listing.

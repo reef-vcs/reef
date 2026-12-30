@@ -15,7 +15,8 @@
 //! `reefTree`, ADR 0128 decision 16) check with `reef_objects` instead:
 //! each file's id and size is recomputed from its bytes with the Reef
 //! chunker, each symlink's id from its target, every tree is re-encoded from
-//! its entries and sizes, and the root tree id must equal `JobSpec.tree_id`.
+//! its entries, sizes and git modes, and the root tree id must equal
+//! `JobSpec.tree_id`.
 //! A job whose `tree_digest` this executor does not know is refused, never
 //! assumed to be git.
 //!
@@ -35,7 +36,7 @@ use reef_client::{Client, ClientError};
 use reef_objects::chunk::FileWriter;
 use reef_objects::git::{self, BlobHasher, GitHash, Mode, ObjectId, TreeBuilder};
 use reef_objects::{Entry as ReefTreeEntry, EntryValue, Kind as ReefKind, Object as ReefObject};
-use reef_objects::{ObjectId as ReefObjectId, Tree as ReefTree};
+use reef_objects::{GitMode, ObjectId as ReefObjectId, Tree as ReefTree};
 
 use crate::config::Verify;
 
@@ -44,6 +45,9 @@ const CONCURRENT_READS: usize = 8;
 
 /// The largest `reef-checks.toml` read.
 const MAX_CHECKS_FILE: u64 = 1 << 20;
+
+/// The API revision from which `ListFiles` takes `include_directories`.
+const GIT_MODE_REVISION: u32 = 82;
 
 /// Why a tree could not be materialized. Each names its step, which
 /// `CompleteJob(FAILED)`'s message carries.
@@ -498,6 +502,9 @@ enum ReefValue {
     Symlink(ReefObjectId),
     /// A git submodule: the commit id bytes jj holds.
     Submodule(Vec<u8>),
+    /// A directory. A listing from a daemon before [`GIT_MODE_REVISION`]
+    /// holds none; its directories are only in the paths.
+    Directory,
 }
 
 /// One entry of a Reef tree, before or after it is laid out.
@@ -505,6 +512,9 @@ enum ReefValue {
 struct ReefEntry {
     path: String,
     value: ReefValue,
+    /// The mode the Reef tree holds, when not the usual spelling; empty
+    /// otherwise. The daemon's word until [`reef_tree_id`] checks it.
+    git_mode: String,
 }
 
 /// The bytes of a Reef symlink object.
@@ -567,35 +577,55 @@ fn check_reef_paths(entries: &[ReefEntry]) -> Result<(), MaterializeError> {
 /// A directory tree node, for re-encoding a Reef tree from its listing.
 enum ReefNode {
     Leaf(usize),
-    Dir(BTreeMap<String, ReefNode>),
+    /// A directory's children, and its own listing entry if it has one.
+    Dir(BTreeMap<String, ReefNode>, Option<usize>),
 }
 
 /// The root tree id of `entries`, encoded as Reef trees (ADR 0128
-/// decision 2): every directory's entries in strict byte order of name.
+/// decision 2): every directory's entries in strict byte order of name. A
+/// `git_mode` the decoder would refuse for its entry is an error.
 fn reef_tree_id(entries: &[ReefEntry]) -> Result<ReefObjectId, String> {
-    fn encode(map: &BTreeMap<String, ReefNode>, entries: &[ReefEntry]) -> ReefObjectId {
+    fn encode(
+        map: &BTreeMap<String, ReefNode>,
+        entries: &[ReefEntry],
+    ) -> Result<ReefObjectId, String> {
         let mut tree_entries = Vec::with_capacity(map.len());
         for (name, node) in map {
-            let value = match node {
-                ReefNode::Leaf(index) => match &entries[*index].value {
-                    ReefValue::File {
-                        id,
-                        executable,
-                        size,
-                    } => EntryValue::File {
-                        id: *id,
-                        executable: *executable,
-                        size: *size,
-                    },
-                    ReefValue::Symlink(id) => EntryValue::Symlink(*id),
-                    ReefValue::Submodule(bytes) => EntryValue::GitSubmodule(bytes.as_slice()),
-                },
-                ReefNode::Dir(children) => EntryValue::Tree(encode(children, entries)),
+            let (value, listed) = match node {
+                ReefNode::Leaf(index) => {
+                    let value = match &entries[*index].value {
+                        ReefValue::File {
+                            id,
+                            executable,
+                            size,
+                        } => EntryValue::File {
+                            id: *id,
+                            executable: *executable,
+                            size: *size,
+                        },
+                        ReefValue::Symlink(id) => EntryValue::Symlink(*id),
+                        ReefValue::Submodule(bytes) => EntryValue::GitSubmodule(bytes.as_slice()),
+                        ReefValue::Directory => EntryValue::Tree(ReefObjectId::EMPTY_TREE),
+                    };
+                    (value, Some(*index))
+                }
+                ReefNode::Dir(children, listed) => {
+                    (EntryValue::Tree(encode(children, entries)?), *listed)
+                }
             };
+            let git_mode = listed
+                .map(|index| &entries[index])
+                .filter(|entry| !entry.git_mode.is_empty())
+                .map(|entry| {
+                    GitMode::new(&value, entry.git_mode.as_bytes()).map_err(|error| {
+                        format!("{}: git_mode {:?}: {error}", entry.path, entry.git_mode)
+                    })
+                })
+                .transpose()?;
             tree_entries.push(ReefTreeEntry {
                 name: name.as_str(),
                 value,
-                git_mode: None,
+                git_mode,
             });
         }
         let mut encoding = Vec::new();
@@ -603,31 +633,57 @@ fn reef_tree_id(entries: &[ReefEntry]) -> Result<ReefObjectId, String> {
             entries: tree_entries,
         })
         .encode(&mut encoding);
-        ReefObjectId::of(&encoding)
+        Ok(ReefObjectId::of(&encoding))
     }
 
     let mut root: BTreeMap<String, ReefNode> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
+        let clash = || {
+            format!(
+                "{}: a path component is both a file and a directory",
+                entry.path
+            )
+        };
         let parts: Vec<&str> = entry.path.split('/').collect();
         let mut dir = &mut root;
         for part in &parts[..parts.len() - 1] {
             let node = dir
                 .entry((*part).to_owned())
-                .or_insert_with(|| ReefNode::Dir(BTreeMap::new()));
-            let ReefNode::Dir(children) = node else {
-                return Err(format!(
-                    "{}: a path component is both a file and a directory",
-                    entry.path
-                ));
+                .or_insert_with(|| ReefNode::Dir(BTreeMap::new(), None));
+            let ReefNode::Dir(children, _) = node else {
+                return Err(clash());
             };
             dir = children;
         }
         let name = parts[parts.len() - 1].to_owned();
-        if dir.insert(name, ReefNode::Leaf(index)).is_some() {
+        let duplicate = if matches!(entry.value, ReefValue::Directory) {
+            let node = dir
+                .entry(name)
+                .or_insert_with(|| ReefNode::Dir(BTreeMap::new(), None));
+            let ReefNode::Dir(_, listed) = node else {
+                return Err(clash());
+            };
+            listed.replace(index).is_some()
+        } else {
+            dir.insert(name, ReefNode::Leaf(index)).is_some()
+        };
+        if duplicate {
             return Err(format!("{}: duplicate entry path", entry.path));
         }
     }
-    Ok(encode(&root, entries))
+    encode(&root, entries)
+}
+
+/// What a listing that does not hash to its tree may mean: a daemon that
+/// ignored `include_directories` sent no git modes.
+async fn older_daemon(client: &Client) -> Option<String> {
+    let status = client.daemon_status(true).await.ok()?;
+    (status.api_revision < GIT_MODE_REVISION).then(|| {
+        format!(
+            "; the daemon's API revision is {}, and a tree with unusual git file modes needs {GIT_MODE_REVISION}: upgrade the daemon",
+            status.api_revision
+        )
+    })
 }
 
 /// [`materialize`] for a Reef-tree job (protocol 2): verifies each file's
@@ -651,6 +707,7 @@ async fn materialize_reef(
             repo: repo.to_owned(),
             revision: spec.commit_id.clone(),
             recursive: true,
+            include_directories: true,
             skip_snapshot: true,
             ..v1::ListFilesRequest::default()
         })
@@ -678,7 +735,7 @@ async fn materialize_reef(
             EntryType::Submodule => {
                 ReefValue::Submodule(parse_submodule_id(&entry.file_id, &entry.path)?)
             }
-            EntryType::Directory => continue,
+            EntryType::Directory => ReefValue::Directory,
             EntryType::Conflict => {
                 return Err(MaterializeError::Listing(format!(
                     "{} is conflicted; a conflicted tree has no single Reef tree id to check",
@@ -695,6 +752,7 @@ async fn materialize_reef(
         entries.push(ReefEntry {
             path: entry.path,
             value,
+            git_mode: entry.git_mode,
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -745,7 +803,7 @@ async fn materialize_reef(
                         .or_insert_with(|| (entry.path.clone(), true));
                 }
             }
-            ReefValue::Submodule(_) => {}
+            ReefValue::Submodule(_) | ReefValue::Directory => {}
         }
     }
     let total = u64::try_from(wanted.len()).unwrap_or(u64::MAX);
@@ -779,24 +837,25 @@ async fn materialize_reef(
     let root = reef_tree_id(&entries).map_err(MaterializeError::Listing)?;
     if root.hex() != spec.tree_id {
         return Err(MaterializeError::Listing(format!(
-            "the entries hash to tree {}, not the job's {}",
+            "the entries hash to tree {}, not the job's {}{}",
             root.hex(),
-            spec.tree_id
+            spec.tree_id,
+            older_daemon(client).await.unwrap_or_default()
         )));
     }
 
     let into = into.to_owned();
     let dir = into.clone();
-    let layout_entries: Vec<(String, ReefValue, Option<PathBuf>)> = entries
+    let layout_entries: Vec<(ReefEntry, Option<PathBuf>)> = entries
         .iter()
         .map(|entry| {
             let blob = match &entry.value {
                 ReefValue::File { id, .. } | ReefValue::Symlink(id) => {
                     Some(cache.path_hex(&id.hex()))
                 }
-                ReefValue::Submodule(_) => None,
+                ReefValue::Submodule(_) | ReefValue::Directory => None,
             };
-            (entry.path.clone(), entry.value.clone(), blob)
+            (entry.clone(), blob)
         })
         .collect();
     let tree_id = spec.tree_id.clone();
@@ -812,7 +871,10 @@ async fn materialize_reef(
         .map_err(|error| MaterializeError::Io(std::io::Error::other(error)))??;
     Ok(Tree {
         dir: into,
-        entries: entries.len(),
+        entries: entries
+            .iter()
+            .filter(|entry| !matches!(entry.value, ReefValue::Directory))
+            .count(),
         bytes,
         fetched: wanted.len(),
         fetched_bytes,
@@ -919,14 +981,14 @@ async fn fetch_reef(
 /// the tree's `reef-checks.toml`.
 fn lay_out_reef(
     dir: &Path,
-    entries: &[(String, ReefValue, Option<PathBuf>)],
+    entries: &[(ReefEntry, Option<PathBuf>)],
 ) -> Result<(u64, Option<Vec<u8>>), MaterializeError> {
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
     let mut made: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut bytes = 0u64;
     let mut checks_file = None;
     let now = std::time::SystemTime::now();
-    for (path, value, blob) in entries {
+    for (ReefEntry { path, value, .. }, blob) in entries {
         let components: Vec<&str> = path.split('/').collect();
         let mut parent = String::new();
         for component in &components[..components.len() - 1] {
@@ -945,6 +1007,11 @@ fn lay_out_reef(
             ReefValue::Submodule(_) => {
                 std::fs::DirBuilder::new().mode(0o755).create(&target)?;
                 made.insert(path.clone());
+            }
+            ReefValue::Directory => {
+                if made.insert(path.clone()) {
+                    std::fs::DirBuilder::new().mode(0o755).create(&target)?;
+                }
             }
             ReefValue::Symlink(_) => {
                 let blob = blob
@@ -1015,17 +1082,17 @@ fn open_listed_file(
 )]
 fn verify_reef_disk(
     dir: &Path,
-    entries: &[(String, ReefValue, Option<PathBuf>)],
+    entries: &[(ReefEntry, Option<PathBuf>)],
     tree_id: &str,
 ) -> Result<(), MaterializeError> {
     use std::os::unix::ffi::OsStrExt as _;
-    let mut expected: BTreeMap<&str, &ReefValue> = entries
+    let mut expected: BTreeMap<&str, &ReefEntry> = entries
         .iter()
-        .map(|(path, value, _)| (path.as_str(), value))
+        .map(|(entry, _)| (entry.path.as_str(), entry))
         .collect();
     let mut expected_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (path, _, _) in entries {
-        let parts: Vec<&str> = path.split('/').collect();
+    for (entry, _) in entries {
+        let parts: Vec<&str> = entry.path.split('/').collect();
         let mut prefix = String::new();
         for part in &parts[..parts.len() - 1] {
             if !prefix.is_empty() {
@@ -1053,12 +1120,12 @@ fn verify_reef_disk(
             };
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
-                let Some(value) = expected.remove(path.as_str()) else {
+                let Some(listed) = expected.remove(path.as_str()) else {
                     return Err(MaterializeError::Disk(format!(
                         "{path}: the disk holds a symlink the listing does not name"
                     )));
                 };
-                let ReefValue::Symlink(id) = value else {
+                let ReefValue::Symlink(id) = &listed.value else {
                     return Err(MaterializeError::Disk(format!(
                         "{path}: the disk has a symlink where the listing does not"
                     )));
@@ -1075,14 +1142,15 @@ fn verify_reef_disk(
                 disk_entries.push(ReefEntry {
                     path,
                     value: ReefValue::Symlink(got),
+                    git_mode: listed.git_mode.clone(),
                 });
             } else if file_type.is_file() {
-                let Some(value) = expected.remove(path.as_str()) else {
+                let Some(listed) = expected.remove(path.as_str()) else {
                     return Err(MaterializeError::Disk(format!(
                         "{path}: the disk holds a file the listing does not name"
                     )));
                 };
-                let ReefValue::File { id, .. } = value else {
+                let ReefValue::File { id, .. } = &listed.value else {
                     return Err(MaterializeError::Disk(format!(
                         "{path}: the disk has a file where the listing does not"
                     )));
@@ -1104,20 +1172,32 @@ fn verify_reef_disk(
                         executable,
                         size,
                     },
+                    git_mode: listed.git_mode.clone(),
                 });
             } else if file_type.is_dir() {
                 match expected.remove(path.as_str()) {
-                    Some(ReefValue::Submodule(bytes)) => {
+                    Some(
+                        listed @ ReefEntry {
+                            value: ReefValue::Submodule(_),
+                            ..
+                        },
+                    ) => {
                         let mut children = std::fs::read_dir(entry.path())?;
                         if children.next().is_some() {
                             return Err(MaterializeError::Disk(format!(
                                 "{path}: the submodule directory is not empty"
                             )));
                         }
-                        disk_entries.push(ReefEntry {
-                            path,
-                            value: ReefValue::Submodule(bytes.clone()),
-                        });
+                        disk_entries.push(listed.clone());
+                    }
+                    Some(
+                        listed @ ReefEntry {
+                            value: ReefValue::Directory,
+                            ..
+                        },
+                    ) => {
+                        disk_entries.push(listed.clone());
+                        stack.push((entry.path(), path));
                     }
                     Some(_) => {
                         return Err(MaterializeError::Disk(format!(
@@ -1159,16 +1239,20 @@ fn verify_reef_disk(
 
 #[cfg(test)]
 mod tests {
+    use reef_api::v1::daemon_service_server::{DaemonService, DaemonServiceServer};
     use reef_api::v1::file_service_server::{FileService, FileServiceServer};
     use tokio_stream::wrappers::UnixListenerStream;
     use tonic::{Request, Response, Status};
 
     use super::*;
 
-    /// A daemon whose one commit lists a single file at `path`, whatever
-    /// the path: a real daemon cannot be made to list `.git`.
-    struct OneFile {
-        path: String,
+    /// A daemon whose one commit lists `entries`, whatever they are, and
+    /// serves [`CONTENT`] for every file: a real one cannot be made to list
+    /// `.git` or a git mode its tree does not hold.
+    #[derive(Clone)]
+    struct Fake {
+        entries: Vec<v1::FileEntry>,
+        api_revision: u32,
     }
 
     const COMMIT: &str = "c0";
@@ -1179,18 +1263,14 @@ mod tests {
     }
 
     #[tonic::async_trait]
-    impl FileService for OneFile {
+    impl FileService for Fake {
         async fn list_files(
             &self,
             _: Request<v1::ListFilesRequest>,
         ) -> Result<Response<v1::ListFilesResponse>, Status> {
             Ok(Response::new(v1::ListFilesResponse {
                 commit_id: COMMIT.to_owned(),
-                entries: vec![v1::FileEntry {
-                    path: self.path.clone(),
-                    r#type: EntryType::File.into(),
-                    file_id: content_id().hex(),
-                }],
+                entries: self.entries.clone(),
                 ..v1::ListFilesResponse::default()
             }))
         }
@@ -1215,38 +1295,42 @@ mod tests {
         }
     }
 
-    /// Runs [`materialize_reef`] in `work` on a job whose tree is the one
-    /// file at `path`. The job names that tree's true id, so only the path
-    /// can refuse it; a Reef tree cannot encode `..` or NUL, so those jobs
-    /// name no real tree.
-    async fn materialize_one_file(
+    #[tonic::async_trait]
+    impl DaemonService for Fake {
+        async fn get_daemon_status(
+            &self,
+            _: Request<v1::GetDaemonStatusRequest>,
+        ) -> Result<Response<v1::GetDaemonStatusResponse>, Status> {
+            Ok(Response::new(v1::GetDaemonStatusResponse {
+                api_revision: self.api_revision,
+                ..v1::GetDaemonStatusResponse::default()
+            }))
+        }
+
+        async fn create_web_session(
+            &self,
+            _: Request<v1::CreateWebSessionRequest>,
+        ) -> Result<Response<v1::CreateWebSessionResponse>, Status> {
+            Err(Status::unimplemented("an executor opens no web session"))
+        }
+    }
+
+    /// Runs [`materialize_reef`] in `work` against `fake`, on a job naming
+    /// `tree_id`. Returns the result, the job's directory and the cache's.
+    async fn materialize_listed(
         work: &Path,
-        path: &str,
+        fake: Fake,
+        tree_id: String,
     ) -> (Result<Tree, MaterializeError>, PathBuf, PathBuf) {
         let socket = work.join("sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let fake = OneFile {
-            path: path.to_owned(),
-        };
         let server = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(FileServiceServer::new(fake))
+                .add_service(FileServiceServer::new(fake.clone()))
+                .add_service(DaemonServiceServer::new(fake))
                 .serve_with_incoming(UnixListenerStream::new(listener)),
         );
         let client = Client::connect(&socket).await.unwrap();
-        let tree_id = if path.contains("..") || path.contains('\0') {
-            "0".repeat(64)
-        } else {
-            let entry = ReefEntry {
-                path: path.to_owned(),
-                value: ReefValue::File {
-                    id: content_id(),
-                    executable: false,
-                    size: CONTENT.len() as u64,
-                },
-            };
-            reef_tree_id(&[entry]).unwrap().hex()
-        };
         let spec = v1::JobSpec {
             commit_id: COMMIT.to_owned(),
             tree_id,
@@ -1269,6 +1353,55 @@ mod tests {
         (result, into, cache_dir)
     }
 
+    fn file_listed(path: &str, git_mode: &str) -> v1::FileEntry {
+        v1::FileEntry {
+            path: path.to_owned(),
+            r#type: EntryType::File.into(),
+            file_id: content_id().hex(),
+            git_mode: git_mode.to_owned(),
+        }
+    }
+
+    fn dir_listed(path: &str, git_mode: &str) -> v1::FileEntry {
+        v1::FileEntry {
+            path: path.to_owned(),
+            r#type: EntryType::Directory.into(),
+            file_id: String::new(),
+            git_mode: git_mode.to_owned(),
+        }
+    }
+
+    /// The id of the tree of one entry, encoded here and not by the code
+    /// under test.
+    fn one_entry(name: &str, value: EntryValue<'_>, git_mode: &str) -> ReefObjectId {
+        let git_mode =
+            (!git_mode.is_empty()).then(|| GitMode::new(&value, git_mode.as_bytes()).unwrap());
+        let mut encoding = Vec::new();
+        ReefObject::Tree(ReefTree {
+            entries: vec![ReefTreeEntry {
+                name,
+                value,
+                git_mode,
+            }],
+        })
+        .encode(&mut encoding);
+        ReefObjectId::of(&encoding)
+    }
+
+    fn content_file() -> EntryValue<'static> {
+        EntryValue::File {
+            id: content_id(),
+            executable: false,
+            size: CONTENT.len() as u64,
+        }
+    }
+
+    /// The tree `d/f`, with `dir_mode` on `d` and `file_mode` on `f`.
+    fn nested(dir_mode: &str, file_mode: &str) -> String {
+        let inner = one_entry("f", content_file(), file_mode);
+        one_entry("d", EntryValue::Tree(inner), dir_mode).hex()
+    }
+
     fn names(dir: &Path) -> Vec<std::ffi::OsString> {
         std::fs::read_dir(dir)
             .unwrap()
@@ -1286,7 +1419,28 @@ mod tests {
             "plain\0name",
         ] {
             let work = tempfile::tempdir().unwrap();
-            let (result, into, cache) = materialize_one_file(work.path(), bad).await;
+            // A Reef tree cannot encode `..` or NUL, so those name no real
+            // tree; the others name their true one, so only the path can
+            // refuse them.
+            let tree_id = if bad.contains("..") || bad.contains('\0') {
+                "0".repeat(64)
+            } else {
+                let entry = ReefEntry {
+                    path: bad.to_owned(),
+                    value: ReefValue::File {
+                        id: content_id(),
+                        executable: false,
+                        size: CONTENT.len() as u64,
+                    },
+                    git_mode: String::new(),
+                };
+                reef_tree_id(&[entry]).unwrap().hex()
+            };
+            let fake = Fake {
+                entries: vec![file_listed(bad, "")],
+                api_revision: reef_api::API_REVISION,
+            };
+            let (result, into, cache) = materialize_listed(work.path(), fake, tree_id).await;
             let error = result.unwrap_err();
             assert!(
                 matches!(error, MaterializeError::Listing(_)),
@@ -1297,9 +1451,99 @@ mod tests {
             assert!(names(&cache.join("tmp")).is_empty(), "{bad}");
         }
         let work = tempfile::tempdir().unwrap();
-        let (result, into, _) = materialize_one_file(work.path(), "nested/config").await;
+        let fake = Fake {
+            entries: vec![file_listed("d/f", "")],
+            api_revision: reef_api::API_REVISION,
+        };
+        let (result, into, _) = materialize_listed(work.path(), fake, nested("", "")).await;
         result.unwrap();
-        assert_eq!(std::fs::read(into.join("nested/config")).unwrap(), CONTENT);
+        assert_eq!(std::fs::read(into.join("d/f")).unwrap(), CONTENT);
+    }
+
+    // The tree holds `040000` on `d` and `100664` on `d/f`. The listing that
+    // says so is verified; every other word about a mode is refused before
+    // anything is laid out.
+    #[tokio::test]
+    async fn a_git_mode_the_tree_does_not_hold_is_refused() {
+        let listed = |dir_mode: &str, file_mode: &str| Fake {
+            entries: vec![dir_listed("d", dir_mode), file_listed("d/f", file_mode)],
+            api_revision: reef_api::API_REVISION,
+        };
+        let tree_id = nested("040000", "100664");
+        let work = tempfile::tempdir().unwrap();
+        let (result, into, _) =
+            materialize_listed(work.path(), listed("040000", "100664"), tree_id.clone()).await;
+        assert_eq!(result.unwrap().entries, 1);
+        assert_eq!(std::fs::read(into.join("d/f")).unwrap(), CONTENT);
+
+        let mismatch = "the entries hash to tree";
+        for (dir_mode, file_mode, why) in [
+            // Forged: a mode its entry could have.
+            ("040000", "100600", mismatch),
+            ("0040000", "100664", mismatch),
+            // Withheld.
+            ("040000", "", mismatch),
+            // Of another type.
+            (
+                "040000",
+                "040000",
+                "d/f: git_mode \"040000\": a git_mode does not have its entry's type",
+            ),
+            ("040000", "120000", "does not have its entry's type"),
+            ("040000", "100775", "does not have its entry's type"),
+            (
+                "100664",
+                "100664",
+                "d: git_mode \"100664\": a git_mode does not have its entry's type",
+            ),
+            // Not octal.
+            ("040000", "10066x", "not an octal digit"),
+            ("040000", "100668", "not an octal digit"),
+            ("04000 ", "100664", "not an octal digit"),
+            // The usual spelling is never sent as a mode.
+            ("040000", "100644", "canonical spelling"),
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            let (result, into, _) =
+                materialize_listed(work.path(), listed(dir_mode, file_mode), tree_id.clone()).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, MaterializeError::Listing(text) if text.contains(why)),
+                "{dir_mode:?} {file_mode:?}: {error}"
+            );
+            assert!(!error.to_string().contains("upgrade"), "{error}");
+            assert!(!into.exists(), "{dir_mode:?} {file_mode:?}");
+        }
+    }
+
+    // A daemon that does not know `include_directories` lists no directory
+    // and no mode: a usual tree is verified as before, and an unusual one is
+    // refused with what to do.
+    #[tokio::test]
+    async fn an_older_daemon_is_named_when_an_unusual_tree_does_not_hash() {
+        let older = Fake {
+            entries: vec![file_listed("d/f", "")],
+            api_revision: GIT_MODE_REVISION - 1,
+        };
+        let work = tempfile::tempdir().unwrap();
+        let (result, into, _) =
+            materialize_listed(work.path(), older.clone(), nested("", "")).await;
+        result.unwrap();
+        assert_eq!(std::fs::read(into.join("d/f")).unwrap(), CONTENT);
+
+        let work = tempfile::tempdir().unwrap();
+        let tree_id = nested("040000", "100664");
+        let (result, into, _) = materialize_listed(work.path(), older, tree_id.clone()).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "listing: the entries hash to tree {}, not the job's {tree_id}; the daemon's \
+                 API revision is 81, and a tree with unusual git file modes needs 82: upgrade \
+                 the daemon",
+                nested("", "")
+            )
+        );
+        assert!(!into.exists());
     }
 
     #[test]
@@ -1312,25 +1556,17 @@ mod tests {
         std::fs::set_permissions(dir.join("file.txt"), std::fs::Permissions::from_mode(0o644))
             .unwrap();
         let (id, size) = reef_objects::chunk::file_id(&b"hi\n"[..]).unwrap();
-        let entries = vec![(
-            "file.txt".to_owned(),
-            ReefValue::File {
-                id,
-                executable: false,
-                size,
-            },
-            None,
-        )];
-        let tree_id = reef_tree_id(&[ReefEntry {
+        let entry = ReefEntry {
             path: "file.txt".to_owned(),
             value: ReefValue::File {
                 id,
                 executable: false,
                 size,
             },
-        }])
-        .unwrap()
-        .hex();
+            git_mode: String::new(),
+        };
+        let tree_id = reef_tree_id(std::slice::from_ref(&entry)).unwrap().hex();
+        let entries = vec![(entry, None)];
         verify_reef_disk(&dir, &entries, &tree_id).unwrap();
 
         // A file the listing does not name.

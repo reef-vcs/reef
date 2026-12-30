@@ -1477,6 +1477,7 @@ tool!(list_files, args::ListFiles, |call, args| {
             revision: at(args.revision),
             path,
             recursive: args.recursive.unwrap_or(false),
+            include_directories: false,
             at_operation: args.at_operation.unwrap_or_default(),
             skip_snapshot: args.skip_snapshot.unwrap_or(false),
             page_size: page(args.page_size, 200),

@@ -6,7 +6,7 @@
 //! protocol rather than against itself.
 
 /// The store protocol revision this suite speaks: `STORE_REVISION`.
-pub(crate) const STORE_REVISION: u32 = 1;
+pub(crate) const STORE_REVISION: u32 = 2;
 /// The object format every store accepts.
 pub(crate) const OBJECT_FORMAT: u32 = 1;
 /// tonic's default message limit, which neither side changes: 4 MiB.
@@ -27,6 +27,10 @@ pub(crate) const MAX_ATTESTATIONS: usize = 50;
 pub(crate) const MAX_WITNESSES: usize = 16;
 /// The most witnesses a response carries per attestation.
 pub(crate) const MAX_RESPONSE_WITNESSES: usize = 4;
+/// The most change ids one attestation holds.
+pub(crate) const MAX_CHANGE_IDS: usize = 64;
+/// The largest attestation envelope, in its canonical form.
+pub(crate) const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 /// The most entries `REF_MOVED` and `OBJECTS_MISSING` metadata carry.
 pub(crate) const MAX_METADATA_ENTRIES: usize = 20;
 /// The most operations behind a subscription may be.

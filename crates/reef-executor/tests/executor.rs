@@ -15,6 +15,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report, and a skip is said"
 )]
 
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,13 +29,16 @@ use reef_api::v1::{
 use reef_daemon::client::Client;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::config::Config as DaemonConfig;
-use reef_daemon::testing::{SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{
+    SyntheticRepo, TestBackend, TestDaemon, no_automatic_snapshots, test_settings,
+};
 use reef_executor::config::{Config, SandboxKind, SandboxSection};
 use reef_executor::job::{Context, Hidden};
 use reef_executor::materialize::{self, BlobCache, MaterializeError};
 use reef_executor::report::JobReport;
 use reef_executor::sandbox::Backend;
 use reef_executor::serve::{self, Options};
+use reef_objects::{EntryValue, GitMode, Object, ObjectId};
 use reef_testing::synth::Preset;
 use tokio::sync::watch;
 
@@ -2511,5 +2516,238 @@ async fn a_job_end_to_end_on_a_reef_backend() {
         payload["subject"][0]["digest"]["reefTree"].is_string(),
         "{payload}"
     );
+    daemon.stop().await;
+}
+
+/// What an entry of a migrated repository's tree holds.
+#[derive(Clone, Copy)]
+enum Held<'a> {
+    File(&'a [u8]),
+    Executable(&'a [u8]),
+    Symlink(&'a str),
+    Submodule,
+    /// A directory; its entries are those listed under its path.
+    Directory,
+}
+
+/// `(path, what, git mode)`, an empty mode being the usual spelling.
+type Migrated<'a> = &'a [(&'a str, Held<'a>, &'a str)];
+
+const UNUSUAL: Migrated<'static> = &[
+    ("plain", Held::File(b"plain\n"), ""),
+    ("group-writable", Held::File(b"664\n"), "100664"),
+    ("link", Held::Symlink("plain"), "0120000"),
+    ("sub", Held::Submodule, "0160000"),
+    ("empty", Held::Directory, "040000"),
+    ("padded", Held::Directory, "040000"),
+    ("padded/group-writable", Held::File(b"nested\n"), "100664"),
+    ("padded/inner", Held::Directory, "040000"),
+    ("padded/inner/old", Held::File(b"old\n"), "0100644"),
+    (
+        "padded/inner/run",
+        Held::Executable(b"#!/bin/sh\n"),
+        "100775",
+    ),
+];
+
+/// Commits `entries` on the root, writing the trees into the Reef cache
+/// itself: jj never writes a `git_mode`, only a migration does (ADR 0128
+/// decision 2). Returns the commit id.
+async fn commit_migrated_tree(repo: &SyntheticRepo, entries: Migrated<'_>) -> String {
+    let jj = reef_lib::jj::Repo::open(&repo.root, &test_settings())
+        .await
+        .unwrap();
+    let cache = jj.reef_cache().unwrap();
+    let root = write_tree("", entries, &|object| {
+        let mut encoding = Vec::new();
+        object.encode(&mut encoding);
+        cache.insert_local(&encoding, false).unwrap()
+    });
+    cache.flush().unwrap();
+
+    let head = jj.head();
+    let store = jj_lib::repo::Repo::store(head.as_ref()).clone();
+    let mut tx = head.start_transaction();
+    let tree = jj_lib::merged_tree::MergedTree::resolved(
+        store.clone(),
+        jj_lib::backend::TreeId::new(root.as_bytes().to_vec()),
+    );
+    let commit = tx
+        .repo_mut()
+        .new_commit(vec![store.root_commit_id().clone()], tree)
+        .write()
+        .await
+        .unwrap();
+    tx.commit("a migrated tree").await.unwrap();
+    jj_lib::object_id::ObjectId::hex(commit.id())
+}
+
+/// Writes the Reef tree of the entries directly under `dir`.
+fn write_tree(
+    dir: &str,
+    entries: Migrated<'_>,
+    insert: &dyn Fn(&Object<'_>) -> ObjectId,
+) -> ObjectId {
+    let mut children: Vec<(&str, Held<'_>, &str, &str)> = entries
+        .iter()
+        .filter_map(|&(path, held, mode)| {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            (parent == dir).then_some((name, held, mode, path))
+        })
+        .collect();
+    children.sort_by_key(|child| child.0);
+    let tree = reef_objects::Tree {
+        entries: children
+            .into_iter()
+            .map(|(name, held, mode, path)| {
+                let value = match held {
+                    Held::File(content) | Held::Executable(content) => EntryValue::File {
+                        id: insert(&Object::Blob(content)),
+                        executable: matches!(held, Held::Executable(_)),
+                        size: content.len() as u64,
+                    },
+                    Held::Symlink(target) => {
+                        EntryValue::Symlink(insert(&Object::Symlink(target.as_bytes())))
+                    }
+                    Held::Submodule => EntryValue::GitSubmodule(&[0x11; 20]),
+                    Held::Directory => EntryValue::Tree(write_tree(path, entries, insert)),
+                };
+                let git_mode =
+                    (!mode.is_empty()).then(|| GitMode::new(&value, mode.as_bytes()).unwrap());
+                reef_objects::Entry {
+                    name,
+                    value,
+                    git_mode,
+                }
+            })
+            .collect(),
+    };
+    insert(&Object::Tree(tree))
+}
+
+/// A job on `commit`, submitted by revision.
+async fn submit_commit(client: &Client, repo: &str, commit: &str) -> v1::Job {
+    client
+        .submit_job(SubmitJobRequest {
+            repo: repo.to_owned(),
+            source: Some(submit_job_request::Source::Revision(commit.to_owned())),
+            kinds: vec!["test".to_owned()],
+            ..SubmitJobRequest::default()
+        })
+        .await
+        .unwrap()
+        .job
+        .unwrap()
+}
+
+// R4.03 PR 9b: a job on a migrated tree with unusual git modes runs, and its
+// files are laid out with the permissions their types give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_on_a_migrated_tree_with_unusual_git_modes_runs() {
+    let (daemon, repo) = reef_fixture().await;
+    let client = &daemon.client;
+    let commit = commit_migrated_tree(&repo, UNUSUAL).await;
+    let config = "[[check]]\nname = \"t\"\nkind = \"test\"\nrun = [\"true\"]\n";
+    let exec = executor(&daemon, client.clone(), config, false);
+    let job = submit_commit(client, &repo.id, &commit).await;
+    assert_eq!(job.protocol_version, 2);
+    let report = exec.once(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(report.job_id, job.job_id);
+    assert_eq!(report.outcome, "done", "{report:?}");
+    assert_eq!(report.pass, 1, "{report:?}");
+
+    let work = tempfile::tempdir().unwrap();
+    let laid = work.path().join("tree");
+    let cache = BlobCache::new(work.path().join("blobs"), 1 << 30).unwrap();
+    materialize::materialize(
+        client,
+        &repo.id,
+        job.spec.as_ref().unwrap(),
+        &laid,
+        &cache,
+        reef_executor::config::Verify::Disk,
+        &|_, _| {},
+    )
+    .await
+    .unwrap();
+    let mode = |path: &str| {
+        std::fs::metadata(laid.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("group-writable"), 0o644);
+    assert_eq!(mode("padded/group-writable"), 0o644);
+    assert_eq!(mode("padded/inner/old"), 0o644);
+    assert_eq!(mode("padded/inner/run"), 0o755);
+    assert!(laid.join("empty").is_dir());
+    assert_eq!(
+        std::fs::read_link(laid.join("link")).unwrap(),
+        PathBuf::from("plain")
+    );
+    daemon.stop().await;
+}
+
+/// What the three flagless listings below encoded to before `git_mode`.
+const FLAGLESS_BEFORE_GIT_MODES: &str = concat!(
+    "0a540a0e67726f75702d7772697461626c6510011a4063633538346430623431303262373662313435393735",
+    "6631643837383136313362663761663839333034643933393462313666626238643665303330656637650a4a",
+    "0a046c696e6b10031a4037326239313864613263633930656461303331393966653131316434626362613931",
+    "3334643231353736363239323866316366623161333961663830303238650a5b0a157061646465642f67726f",
+    "75702d7772697461626c6510011a406163303938623463653662633331663739323938396535613336323362",
+    "30623938363737626461613766356135386461646261666266313635633861376265650a560a107061646465",
+    "642f696e6e65722f6f6c6410011a406162663639313136653931633261633164373661376634653030633062",
+    "65326533393036653335653336623762646363363266636532653232343634353731650a560a107061646465",
+    "642f696e6e65722f72756e10021a406564653536376437666334626265633137653636333161356136366366",
+    "39333339653566306535653039393362663134646539656264646565366561623536320a4b0a05706c61696e",
+    "10011a4036333537356263323636386538353861313032636466376133653166316665333564666661306339",
+    "3264663131353465356431653737393663633664633833300a310a0373756210061a28313131313131313131",
+    "313131313131313131313131313131313131313131313131313131313131310a090a05656d70747910040a54",
+    "0a0e67726f75702d7772697461626c6510011a40636335383464306234313032623736623134353937356631",
+    "643837383136313362663761663839333034643933393462313666626238643665303330656637650a4a0a04",
+    "6c696e6b10031a40373262393138646132636339306564613033313939666531313164346263626139313334",
+    "643231353736363239323866316366623161333961663830303238650a0a0a0670616464656410040a4b0a05",
+    "706c61696e10011a403633353735626332363638653835386131303263646637613365316631666533356466",
+    "66613063393264663131353465356431653737393663633664633833300a310a0373756210061a2831313131",
+    "3131313131313131313131313131313131313131313131313131313131313131313131310a5b0a1570616464",
+    "65642f67726f75702d7772697461626c6510011a406163303938623463653662633331663739323938396535",
+    "61333632336230623938363737626461613766356135386461646261666266313635633861376265650a560a",
+    "107061646465642f696e6e65722f6f6c6410011a406162663639313136653931633261633164373661376634",
+    "65303063306265326533393036653335653336623762646363363266636532653232343634353731650a560a",
+    "107061646465642f696e6e65722f72756e10021a406564653536376437666334626265633137653636333161",
+    "3561363663663933333965356630653565303939336266313464653965626464656536656162353632",
+);
+
+// R4.03 PR 9b: a listing that does not ask for directories is what it was
+// before git modes, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flagless_listing_of_a_migrated_tree_is_as_before() {
+    let (daemon, repo) = reef_fixture().await;
+    let client = &daemon.client;
+    let commit = commit_migrated_tree(&repo, UNUSUAL).await;
+    let mut bytes = Vec::new();
+    for (path, recursive) in [("", true), ("", false), ("padded", true)] {
+        let listing = client
+            .list_files(v1::ListFilesRequest {
+                repo: repo.id.clone(),
+                revision: commit.clone(),
+                path: path.to_owned(),
+                recursive,
+                skip_snapshot: true,
+                ..v1::ListFilesRequest::default()
+            })
+            .await
+            .unwrap();
+        bytes.extend(prost::Message::encode_to_vec(&v1::ListFilesResponse {
+            entries: listing.entries,
+            ..v1::ListFilesResponse::default()
+        }));
+    }
+    let hex = bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
+    assert_eq!(hex, FLAGLESS_BEFORE_GIT_MODES);
     daemon.stop().await;
 }
