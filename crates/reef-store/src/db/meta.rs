@@ -97,6 +97,18 @@ pub(crate) async fn insert(
     Ok(())
 }
 
+/// Writes the row as it is, so that the commit of `client`'s transaction waits
+/// for every standby it has to, for this and for all that was committed before.
+pub(crate) async fn write_again(client: &impl GenericClient) -> Result<(), DbError> {
+    client
+        .execute(
+            "UPDATE store_meta SET store_id = store_id WHERE id = 1",
+            &[],
+        )
+        .await?;
+    Ok(())
+}
+
 /// Moves the row from `from` to `generation` and `write_id`, which may be what
 /// it holds already: the commit's acknowledgement is what the beat needs.
 pub(crate) async fn advance(

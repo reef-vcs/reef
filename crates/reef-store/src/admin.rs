@@ -24,9 +24,10 @@ use crate::store::{
 
 /// The retention window a new store starts with: 14 days.
 const RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
-/// The session `init` holds its locks on: it waits as long as it must.
+/// The session `init` holds its locks on: it waits as long as it must, and for
+/// the standby whatever the role's `synchronous_commit` says.
 const SESSION: &str = "-c statement_timeout=0 -c lock_timeout=0 \
-     -c idle_in_transaction_session_timeout=0";
+     -c idle_in_transaction_session_timeout=0 -c synchronous_commit=on";
 
 /// The body of `meta/epoch`: the store's floor, outside the database, so that
 /// a restore cannot lower it.
@@ -182,6 +183,12 @@ pub async fn init(
     };
     let row = found.row;
     let identity = owner::identity(row, &database, &config.ownership);
+
+    // The row may be a stopped `init`'s that no standby acknowledged, and a
+    // record made from it would be refused by the standby once promoted.
+    let tx = session.transaction().await.map_err(DbError::from)?;
+    meta::write_again(&tx).await?;
+    commit(tx).await?;
 
     // The signing key is `init`'s last step.
     if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms(), !has_key)?

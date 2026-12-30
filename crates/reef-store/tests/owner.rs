@@ -498,6 +498,87 @@ async fn a_dump_restored_under_the_same_name_does_not_write() {
     only_the_database_the_record_names_writes(CopiedBy::Dump).await;
 }
 
+/// An `init` stopped while it waited for its standby leaves a row that only the
+/// primary has. A record made from it would be refused for good once a standby
+/// without the row was promoted.
+#[tokio::test]
+async fn init_writes_the_record_only_once_the_standby_has_the_row() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    store.leave_database();
+    reef_store::migrate(&store.config, &SystemClock)
+        .await
+        .unwrap();
+    let admin = session(&server.superuser(OLD, "postgres")).await;
+    // A standby that never answers. The role would have `init` not wait for it.
+    for statement in [
+        &format!("ALTER ROLE {} SET synchronous_commit = local", store.name()),
+        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(statement).await.unwrap();
+    }
+    let init = || reef_store::init(&store.config, store.s3.clone(), &SystemClock, true);
+    let waiting = async || {
+        let mut found = Vec::new();
+        until("a commit waits for the standby", async || {
+            found = admin
+                .query(
+                    "SELECT pid FROM pg_stat_activity WHERE wait_event = 'SyncRep'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            !found.is_empty()
+        })
+        .await;
+        found[0].get::<_, i32>(0)
+    };
+    let meta = async || {
+        let mut found = Vec::new();
+        for key in ["meta/owner", "meta/epoch"] {
+            let head = store.client().head(&store.key(key)).await.unwrap();
+            found.push(head.is_some());
+        }
+        found
+    };
+
+    let (stopped, ()) = tokio::join!(init(), async {
+        let pid = waiting().await;
+        admin
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+    });
+    stopped.unwrap_err();
+    let rows = store.sql().await;
+    let rows = rows.query_one("SELECT count(*) FROM store_meta", &[]).await;
+    assert_eq!(rows.unwrap().get::<_, i64>(0), 1, "the row is visible");
+
+    let (finished, ()) = tokio::join!(init(), async {
+        waiting().await;
+        assert_eq!(meta().await, [false, false]);
+        for statement in [
+            "ALTER SYSTEM RESET synchronous_standby_names",
+            "SELECT pg_reload_conf()",
+        ] {
+            admin.batch_execute(statement).await.unwrap();
+        }
+    });
+    finished.unwrap();
+    assert_eq!(meta().await, [true, true]);
+}
+
 /// The takeover's PUT, as far as the old owner sees it. A replica that has not
 /// heard of it writes until its lease ends, which the takeover waits out.
 #[tokio::test(flavor = "multi_thread")]
