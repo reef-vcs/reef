@@ -654,10 +654,13 @@ pub struct Checked { pub id: String, pub canonical: Vec<u8>, pub public_key: Vec
                      pub issuer_public_key: Vec<u8>, pub witnesses: Vec<CheckedWitness>,
                      pub subject_key: String, pub subject_hex: String, pub predicate_type: String }
 pub fn validate_put(request: &v1::PutAttestationsRequest, root: &TrustedRoot) -> Result<Vec<Checked>, Status>;
-pub struct Existing { pub key_ids: Vec<String>, pub change_ids: Vec<String> } // stored order
-pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<String>, pub new_sequence: bool }
+pub struct Existing { pub key_ids: Vec<String>, pub change_ids: Vec<String>, // stored order
+                      pub certificate: Vec<u8>, pub issuer_public_key: Vec<u8> }
+pub struct Merge { pub witnesses: Vec<CheckedWitness>, pub change_ids: Vec<String>, pub takes_certificate: bool,
+                   pub new_sequence: bool }
 pub fn merge(index: usize, existing: Option<&Existing>, checked: &Checked, change_ids: &[String]) -> Result<Merge, Status>;
-pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witness_key_ids: &[String]) -> [u8; 32];
+pub fn att_chain(previous: &[u8; 32], attestation_id: &str, witnesses: &[CheckedWitness], certificate: &[u8],
+                 issuer_public_key: &[u8], change_ids: &[String]) -> [u8; 32];
 pub fn response_witnesses(stored: &[CheckedWitness], preferred: &[String]) -> Vec<v1::Witness>; // preferred, then earliest
 pub fn page_weight(stored: &v1::StoredAttestation) -> usize;                // ListAttestations' 3 MiB page measure
 pub struct ListFilter { pub limit: usize }

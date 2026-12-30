@@ -141,3 +141,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0127](0127-store-protocol.md) | Store protocol | accepted (amended by [0129](0129-store-server.md)) |
 | [0128](0128-reef-object-backend.md) | Reef object backend | accepted |
 | [0129](0129-store-server.md) | Store server | accepted |
+| [0130](0130-change-ids-on-git-import.md) | Change ids on git import | accepted |

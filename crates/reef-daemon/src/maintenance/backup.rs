@@ -77,7 +77,9 @@ use std::time::{Duration, Instant};
 
 use reef_api::v1::{BackupResponse, BackupStep};
 use reef_lib::error::{Classify, ErrorChain, ErrorKind, classify_by_source};
-use reef_lib::jj::{BackendKind, JJ_LIB_VERSION, OperationIdHex, op_heads_dir, op_store_dir};
+use reef_lib::jj::{
+    BackendKind, JJ_LIB_VERSION, OperationIdHex, index_dir, op_heads_dir, op_store_dir,
+};
 use reef_lib::telemetry::elapsed_ms;
 use tokio::sync::mpsc;
 
@@ -1080,8 +1082,9 @@ fn copy_operations(dest: &Path, jj: &Path, to: &Path) -> Result<(RepoHeads, u64,
     ] {
         add(copy(file, &[])?);
     }
+    let index = index_dir(jj).map_err(io_at(&jj.join("index/type")))?;
     for dir in INDEX_DIRS {
-        let path = to.join("index").join(dir);
+        let path = to.join(index).join(dir);
         make_dirs(Some(dest), &path).map_err(io_at(&path))?;
     }
     Ok((

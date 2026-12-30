@@ -179,7 +179,7 @@ impl CommentService for CommentHandler {
         mut request: Request<CreateCommentRequest>,
     ) -> Result<Response<CreateCommentResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
-        let _caller_gone = crate::testing::comment_caller();
+        let _caller_gone = self.state.comments.test_hold.caller();
         let arrived = Instant::now();
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
@@ -454,7 +454,7 @@ impl CommentService for CommentHandler {
         mut request: Request<UpdateInstructionRequest>,
     ) -> Result<Response<UpdateInstructionResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
-        let _caller_gone = crate::testing::comment_caller();
+        let _caller_gone = self.state.comments.test_hold.caller();
         let (agent, remote) = caller(&request)?;
         let page = super::page_of(&request);
         let (web, device) = (page.is_some(), page.is_some_and(super::Page::is_device));
@@ -520,7 +520,7 @@ impl CommentService for CommentHandler {
         mut request: Request<ClaimInstructionRequest>,
     ) -> Result<Response<ClaimInstructionResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
-        let _caller_gone = crate::testing::comment_caller();
+        let _caller_gone = self.state.comments.test_hold.caller();
         let (agent, remote) = caller(&request)?;
         let slot = super::take_slot(&mut request);
         let request = request.into_inner();
@@ -584,7 +584,7 @@ impl CommentService for CommentHandler {
         mut request: Request<WithdrawHelpRequestRequest>,
     ) -> Result<Response<WithdrawHelpRequestResponse>, Status> {
         #[cfg(any(test, feature = "testing"))]
-        let _caller_gone = crate::testing::comment_caller();
+        let _caller_gone = self.state.comments.test_hold.caller();
         let (agent, remote) = caller(&request)?;
         let slot = super::take_slot(&mut request);
         let request = request.into_inner();
