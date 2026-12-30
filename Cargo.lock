@@ -3750,6 +3750,7 @@ dependencies = [
  "blake3",
  "etcetera",
  "hyper-util",
+ "libc",
  "nix",
  "prost",
  "prost-types",

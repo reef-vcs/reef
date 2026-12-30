@@ -35,7 +35,8 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true      # the backup manifest
 thiserror.workspace = true
-nix = { workspace = true, features = ["hostname", "user"] }   # the default owner, `<user>@<host>`
+nix = { workspace = true, features = ["hostname", "user", "signal", "process"] }   # the default owner, `<user>@<host>`; the git guard's session and signals (R4.14)
+libc.workspace = true            # the git guard's process list and memory on macOS (R4.14)
 etcetera.workspace = true        # the platform's default state directory
 toml.workspace = true            # the client's three keys of config.toml
 time.workspace = true            # RFC 3339 timestamps in the JSON
