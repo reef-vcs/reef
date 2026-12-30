@@ -959,7 +959,7 @@ async fn run(global: Global, command: Command, out: &Out) -> Result<ExitCode, Cl
             return Box::pin(ws::run(&connect(&global, out).await?, &global, args)).await;
         }
         Command::Store(args) => return store::run(&connect(&global, out).await?, args).await,
-        Command::Backup(args) => return backup::run(&connect(&global, out).await?, args).await,
+        Command::Backup(args) => return backup::run(&global, out, args).await,
         Command::Restore(args) => restore::run(&global, out, &args),
     };
     done.map(|()| ExitCode::SUCCESS)

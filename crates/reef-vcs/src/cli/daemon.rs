@@ -12,7 +12,7 @@ use reef_client::json::Status;
 use reef_client::{Client, ClientError};
 use reef_error::ErrorKind;
 
-use super::{CliError, DEFAULT_TIMEOUT, Global, Out, absolute, autostart};
+use super::{CliError, Ctx, DEFAULT_TIMEOUT, Global, Out, absolute, autostart};
 
 /// How long `stop` waits for the daemon to exit after SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -170,6 +170,42 @@ async fn status_of(client: &Client, global: &Global) -> Result<Status, CliError>
 /// same version.
 fn current(status: &Status) -> bool {
     status.api == "v1" && status.version == reef_client::VERSION
+}
+
+/// Refuses a daemon older than this reef before `reef backup` asks anything
+/// of it: the daemon does the copy, and 0.5.1's deletes files behind a
+/// symbolic link (#761). A daemon of another API fails the status call, so
+/// the usual restart replaces it.
+pub(crate) async fn refuse_older(global: &Global, ctx: &Ctx) -> Result<(), CliError> {
+    let daemon = ctx.call(ctx.client.daemon_status(true)).await?.version;
+    if !older(&daemon, reef_client::VERSION) {
+        return Ok(());
+    }
+    Err(CliError::Precheck {
+        kind: ErrorKind::Unsupported,
+        reason: reef_api::error::API_VERSION_MISMATCH,
+        message: format!(
+            "the running daemon is reef {daemon}, older than this reef {}: not backing up with it",
+            reef_client::VERSION
+        ),
+        advice: reef_error::Advice::run(
+            "Run `reef daemon stop`, then the backup again.",
+            global.daemon_stop(),
+        ),
+    })
+}
+
+/// Whether release `theirs` comes before `ours`. A version that cannot be
+/// read counts as before.
+fn older(theirs: &str, ours: &str) -> bool {
+    fn release(version: &str) -> Option<[u64; 3]> {
+        let mut parts = version.split(['-', '+']).next()?.split('.');
+        let mut next = || parts.next()?.parse().ok();
+        Some([next()?, next()?, next()?])
+    }
+    release(theirs)
+        .zip(release(ours))
+        .is_none_or(|(theirs, ours)| theirs < ours)
 }
 
 /// Idempotent: a running daemon is reported, not restarted, unless it
@@ -500,5 +536,19 @@ impl Exited<'_> {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::older;
+
+    #[test]
+    fn a_daemon_is_older_by_its_release_numbers() {
+        assert!(older("0.5.1", "0.5.2"));
+        assert!(older("0.9.0", "0.10.0"));
+        assert!(older("unknown", "0.5.1"));
+        assert!(!older("0.5.1", "0.5.1"));
+        assert!(!older("0.6.0", "0.5.9"));
     }
 }

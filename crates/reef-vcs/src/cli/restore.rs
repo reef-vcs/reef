@@ -70,5 +70,9 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         src.display(),
         restored.workspaces_kept
     );
-    out.done(&restored, &note)
+    out.done(&restored, &note)?;
+    for warning in &restored.warnings {
+        out.note(&format!("warning: {warning}"));
+    }
+    Ok(())
 }
