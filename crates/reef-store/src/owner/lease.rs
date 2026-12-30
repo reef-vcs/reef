@@ -79,15 +79,22 @@ impl Lease {
         (record.identity == *identity).then_some(record.generation)
     }
 
-    /// How much longer the lease runs; zero when there is none.
+    /// How much longer the lease of the database `identity` runs; zero when it
+    /// has none.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the collector (PR 6) is its first caller")
     )]
-    pub(crate) fn left(&self, now: Duration) -> Duration {
+    pub(crate) fn left(&self, identity: &DbIdentity, now: Duration) -> Duration {
+        let names_it = |heard: &&Heard| {
+            heard
+                .record
+                .as_ref()
+                .is_some_and(|record| record.identity == *identity)
+        };
         self.heard
             .as_ref()
-            .filter(|heard| heard.record.is_some())
+            .filter(names_it)
             .map_or(Duration::ZERO, |heard| {
                 (heard.sent + LEASE).saturating_sub(now)
             })
@@ -154,9 +161,9 @@ mod tests {
         // However late the answer came, the lease is of the GET sent at 100.
         let lease = heard(record(5), 100);
         assert!(lease.held(&identity(), at(129)).is_some());
-        assert_eq!(lease.left(at(129)), at(1));
+        assert_eq!(lease.left(&identity(), at(129)), at(1));
         assert!(lease.held(&identity(), at(130)).is_none());
-        assert_eq!(lease.left(at(130)), Duration::ZERO);
+        assert_eq!(lease.left(&identity(), at(130)), Duration::ZERO);
     }
 
     #[test]
@@ -177,7 +184,7 @@ mod tests {
         lease.hear(None, at(101));
         assert!(lease.held(&identity(), at(101)).is_none());
         assert!(!lease.still(&held, &identity(), at(101)));
-        assert_eq!(lease.left(at(101)), Duration::ZERO);
+        assert_eq!(lease.left(&identity(), at(101)), Duration::ZERO);
     }
 
     #[test]
@@ -185,7 +192,9 @@ mod tests {
         // A restored copy: the same owner, another database.
         let mut copy = record(5);
         copy.identity.database_oid += 1;
-        assert!(heard(copy, 100).held(&identity(), at(100)).is_none());
+        let lease = heard(copy, 100);
+        assert!(lease.held(&identity(), at(100)).is_none());
+        assert_eq!(lease.left(&identity(), at(100)), Duration::ZERO);
     }
 
     #[test]
