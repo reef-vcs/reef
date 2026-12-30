@@ -25,6 +25,7 @@ use reef_store::clock::SystemClock;
 use support::TestServices;
 use support::postgres::{OLD, Servers, session};
 use support::store::{TestStore, add_operations, caller, cause, create_request, until};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 async fn get(replica: &Store, name: &str) -> Result<v1::Repository, tonic::Status> {
@@ -87,6 +88,15 @@ async fn chain(store: &TestStore, repo_id: i64, sequence: i64) -> Vec<u8> {
         .await
         .unwrap()
         .get(0)
+}
+
+async fn put_record(store: &TestStore, record: &serde_json::Value) {
+    let body = Bytes::from(serde_json::to_vec(record).unwrap());
+    store
+        .client()
+        .put(&store.key("meta/owner"), body, Condition::None)
+        .await
+        .unwrap();
 }
 
 async fn blocked(store: &TestStore, repo_id: i64) -> Option<i64> {
@@ -336,18 +346,147 @@ async fn each_window_is_read_under_the_record_heard_last() {
         let mut record = store.record().await;
         let generation = record["generation"].as_u64().unwrap();
         record["generation"] = (generation + 5).into();
-        let body = Bytes::from(serde_json::to_vec(&record).unwrap());
-        store
-            .client()
-            .put(&store.key("meta/owner"), body, Condition::None)
-            .await
-            .unwrap();
+        put_record(&store, &record).await;
         replica.hooks().poll().await;
     });
 
     assert_eq!(cause(&answered.unwrap_err()), "not_owner");
     assert!(store.object(&key(&hex, 1001)).await.is_some());
     assert!(store.object(&key(&hex, 1002)).await.is_none());
+}
+
+/// The walk down from a mark that no longer matches reads from whatever
+/// server the connection reaches. One whose row the record has passed, as an
+/// old primary's has, judges nothing: a block it led to could land on the new
+/// one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walk_down_judges_only_rows_that_cover_the_record() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, _) = owner(&store).await;
+    create(&replica, "a").await.unwrap();
+    let (repo_id, _) = id_of(&store, "a").await;
+    let sql = store.sql().await;
+    add_operations(&sql, repo_id, 2, 3, "shown").await;
+    get(&replica, "a").await.unwrap();
+    // Under the mark at 3, another history at 2.
+    sql.execute(
+        "DELETE FROM operations WHERE repo_id = $1 AND sequence > 1",
+        &[&repo_id],
+    )
+    .await
+    .unwrap();
+    add_operations(&sql, repo_id, 2, 2, "other").await;
+    let current = store.record().await;
+    let mut passed = current.clone();
+    passed["generation"] = (passed["generation"].as_u64().unwrap() + 5).into();
+    put_record(&store, &passed).await;
+    replica.hooks().poll().await;
+
+    let status = get(&replica, "a").await.unwrap_err();
+
+    assert_eq!(cause(&status), "not_owner");
+    assert_eq!(blocked(&store, repo_id).await, None);
+    // From a row that covers the record, the same walk blocks.
+    put_record(&store, &current).await;
+    assert!(replica.hooks().poll().await);
+    let status = get(&replica, "a").await.unwrap_err();
+    assert_eq!(cause(&status), "repository_blocked");
+    assert_eq!(blocked(&store, repo_id).await, Some(2));
+}
+
+/// A bucket that holds the first ledger GET after [`Gate::arm`] until it is
+/// opened.
+struct Gate {
+    inner: Arc<dyn Bucket>,
+    armed: AtomicBool,
+    reached: Notify,
+    open: Notify,
+}
+
+#[async_trait]
+impl Bucket for Gate {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        if key.as_str().contains("/l/") && self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.open.notified().await;
+        }
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
+/// A walk goes down 64 positions at a time. A database of the same identity
+/// that beats while one batch is compared with the keys refuses the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = Arc::new(Gate {
+        inner: store.s3.clone(),
+        armed: AtomicBool::new(false),
+        reached: Notify::new(),
+        open: Notify::new(),
+    });
+    let replica = store
+        .replica_with(bucket.clone(), Arc::new(SystemClock))
+        .await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    create(&replica, "a").await.unwrap();
+    let (repo_id, _) = id_of(&store, "a").await;
+    let sql = store.sql().await;
+    // A mark at 100 that the database does not bear out, no key above 1, and
+    // at 1 a chain that the key there does not hold.
+    add_operations(&sql, repo_id, 2, 100, "unkeyed").await;
+    sql.execute(
+        "UPDATE ledger_heads SET log_sequence = 100, log_chain = sha256('gone') WHERE repo_id = $1",
+        &[&repo_id],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        "UPDATE operations SET id = encode(sha256('other'), 'hex')
+         WHERE repo_id = $1 AND sequence = 1",
+        &[&repo_id],
+    )
+    .await
+    .unwrap();
+    bucket.armed.store(true, Ordering::SeqCst);
+
+    let (answered, ()) = tokio::join!(get(&replica, "a"), async {
+        bucket.reached.notified().await;
+        let mut record = store.record().await;
+        record["generation"] = (record["generation"].as_u64().unwrap() + 5).into();
+        put_record(&store, &record).await;
+        replica.hooks().poll().await;
+        bucket.open.notify_one();
+    });
+
+    assert_eq!(cause(&answered.unwrap_err()), "not_owner");
+    assert_eq!(blocked(&store, repo_id).await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

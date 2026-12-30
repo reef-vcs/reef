@@ -163,16 +163,36 @@ impl Ledger {
     }
 }
 
-/// The chains in `(after, through]`, committed, from a transaction whose row
-/// covers `held`; `None` where it does not.
+/// Which positions to read.
+#[derive(Clone, Copy)]
+enum Span {
+    /// Those in `(after, through]`, ascending.
+    Window(u64, u64),
+    /// Up to [`BELOW`] at or below this one, the highest first.
+    Below(u64),
+}
+
+async fn chains_of(
+    client: &impl tokio_postgres::GenericClient,
+    repo: RepoId,
+    kind: Kind,
+    span: Span,
+) -> Result<Vec<(u64, [u8; 32])>, DbError> {
+    match span {
+        Span::Window(after, through) => ledger::chains(client, repo, kind, after, through).await,
+        Span::Below(through) => ledger::below(client, repo, kind, through, BELOW).await,
+    }
+}
+
+/// The chains of `span`, committed, from a transaction whose row covers
+/// `held`; `None` where it does not.
 async fn committed_chains(
     client: &mut tokio_postgres::Client,
     owner: &Owner,
     held: &Held,
     repo: RepoId,
     kind: Kind,
-    after: u64,
-    through: u64,
+    span: Span,
 ) -> Result<Option<Vec<(u64, [u8; 32])>>, DbError> {
     let tx = client.transaction().await?;
     ledger::lock_head(&tx, repo).await?;
@@ -180,7 +200,7 @@ async fn committed_chains(
     if !row.is_some_and(|row| owner.covers(held, &row)) {
         return Ok(None);
     }
-    let chains = ledger::chains(&tx, repo, kind, after, through).await?;
+    let chains = chains_of(&tx, repo, kind, span).await?;
     commit(tx).await?;
     Ok(Some(chains))
 }
@@ -188,8 +208,8 @@ async fn committed_chains(
 /// One ensure's repository, kind and epoch.
 struct Ensure<'a> {
     ledger: &'a Ledger,
-    /// The record the keys are written under, taken again for each window;
-    /// `None` for a replica that only reads them.
+    /// The record the keys are written under, taken again before each read of
+    /// positions; `None` for a replica that only reads them.
     held: Option<Held>,
     repo: RepoId,
     kind: Kind,
@@ -256,16 +276,10 @@ impl Ensure<'_> {
 
     /// The highest position at or below `through` whose key agrees with the
     /// database, as a mark; the empty mark when none does.
-    async fn agreeing_at_or_below(&self, through: u64) -> Result<Mark, LedgerError> {
+    async fn agreeing_at_or_below(&mut self, through: u64) -> Result<Mark, LedgerError> {
         let mut through = through;
         while through > 0 {
-            let positions = self.ledger.pool.in_time(async {
-                let client = self.ledger.pool.get().await?;
-                let positions = ledger::below(&*client, self.repo, self.kind, through, BELOW).await;
-                client.answered();
-                positions
-            });
-            let positions = positions.await?;
+            let positions = self.positions(Span::Below(through)).await?;
             let Some((lowest, _)) = positions.last().copied() else {
                 break;
             };
@@ -286,15 +300,19 @@ impl Ensure<'_> {
         Ok(Mark::default())
     }
 
-    /// The database's chain at each position in `(after, through]`. Where
-    /// they may be keyed, they are read from a row that covers the record, and
-    /// the read is committed before any key is written from it.
-    async fn window(&self, after: u64, through: u64) -> Result<Vec<(u64, [u8; 32])>, LedgerError> {
+    /// The database's chain at each position of `span`. A replica with a lease
+    /// reads them from a row that covers the record it heard last, and commits
+    /// the read before anything is made of it: a key written, or a key that
+    /// differs taken for another history. A database of the same identity may
+    /// have beaten since the call began, and then its rows no longer cover the
+    /// record.
+    async fn positions(&mut self, span: Span) -> Result<Vec<(u64, [u8; 32])>, LedgerError> {
         let (repo, kind) = (self.repo, self.kind);
+        self.held = self.ledger.owner.held();
         let Some(held) = self.held.clone() else {
             let chains = self.ledger.pool.in_time(async {
                 let client = self.ledger.pool.get().await?;
-                let chains = ledger::chains(&*client, repo, kind, after, through).await;
+                let chains = chains_of(&*client, repo, kind, span).await;
                 client.answered();
                 chains
             });
@@ -302,8 +320,7 @@ impl Ensure<'_> {
         };
         let owner = self.ledger.owner.clone();
         let read = self.ledger.writes.run(move |mut client| async move {
-            let read =
-                committed_chains(&mut client, &owner, &held, repo, kind, after, through).await;
+            let read = committed_chains(&mut client, &owner, &held, repo, kind, span).await;
             // A connection to a server that is behind is closed, as every idle
             // one has been.
             if !matches!(read, Ok(None)) {
@@ -323,11 +340,8 @@ impl Ensure<'_> {
         let mut after = from.sequence;
         while after < position {
             let through = position.min(after.saturating_add(WINDOW));
-            // The record heard last, not the one this began with: a database of
-            // the same identity may have beaten since, and then these rows no
-            // longer cover the record.
-            self.held = self.ledger.owner.held();
-            let mut window = match self.window(after, through).await {
+            let span = Span::Window(after, through);
+            let mut window = match self.positions(span).await {
                 Ok(window) => window,
                 Err(error) => return (keyed, Err(error)),
             };
