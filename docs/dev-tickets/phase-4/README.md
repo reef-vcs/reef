@@ -42,8 +42,8 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | R4.11 | not yet briefed (Landing service on the store) | L | R4.07, R3.14 | R4.12, R4.19 |
 | R4.12 | not yet briefed (Federation) | L | R4.11 | R6.02 |
 | R4.13 | not yet briefed (Hosted web UI) | M | R4.09, R3.33, R3.40 | none listed |
-| R4.14 | not yet briefed (Git wire protocol hardening via gitoxide) | L | R3.17 | R4.15, R4.16 |
-| R4.15 | not yet briefed (Deterministic change IDs on import) | S | R4.14 | none listed |
+| R4.14 | not yet briefed (Git wire protocol hardening via gitoxide) | L | R3.17 | R4.16 |
+| R4.15 | not yet briefed (Deterministic change IDs on import) | S | R1.25 | none listed |
 | R4.16 | not yet briefed (Clean export of landed history) | L | R4.14, R3.16 | none listed |
 | R4.17 | not yet briefed (Signing and release engineering) | M | R1.28, R2.05, R3.39 | R6.01 |
 | R4.18 | not yet briefed (Store backup and restore) | M | R4.02 | none listed |
@@ -97,7 +97,7 @@ These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, ac
 
 ## Seams later rows inherit
 
-Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences), though ADR 0129 changes what the epoch, operation ids and two refusals' metadata mean; R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 derives change ids from `git_origin`, and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
+Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences), though ADR 0129 changes what the epoch, operation ids and two refusals' metadata mean; R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 fixes the change id each commit gets ([ADR 0130](../../adr/0130-change-ids-on-git-import.md)), and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
 
 ## Amended records
 
