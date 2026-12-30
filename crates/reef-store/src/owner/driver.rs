@@ -47,11 +47,23 @@ impl Backend {
 struct Said(bool);
 
 impl Said {
-    fn cannot_end(&mut self, why: &str) {
+    /// A session was lost, and the server refused to end it.
+    fn not_ended(&mut self, why: &str) {
         if !std::mem::replace(&mut self.0, true) {
             tracing::warn!(
                 error = why,
                 "a lost ownership session of this replica cannot be ended here; its lock \
+                 comes free after idle_session_timeout"
+            );
+        }
+    }
+
+    /// None is lost yet, and this one could not be ended if it were.
+    fn could_not_end(&mut self, why: &str) {
+        if !std::mem::replace(&mut self.0, true) {
+            tracing::warn!(
+                error = why,
+                "if this replica loses its ownership session, it cannot end it; the lock then \
                  comes free after idle_session_timeout"
             );
         }
@@ -330,12 +342,12 @@ impl Owner {
             if let Some(abandoned) = holder.locked_by
                 && let Err(error) = self.end(session, abandoned).await?
             {
-                holder.said.cannot_end(&DbError::from(error).to_string());
+                holder.said.not_ended(&DbError::from(error).to_string());
             }
             let backend = match self.backend(session).await? {
                 Ok(backend) => Some(backend),
                 Err(why) => {
-                    holder.said.cannot_end(&why);
+                    holder.said.could_not_end(&why);
                     None
                 }
             };
@@ -396,15 +408,20 @@ impl Owner {
     }
 
     /// The backend of `session`, by which it is ended if it is lost with the
-    /// lock, or why this role is not shown it.
+    /// lock, or why it could not be.
     async fn backend(&self, session: &Session) -> Result<Result<Backend, String>, BeatError> {
         let read = self
             .answered(session.query_opt(
-                "SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+                "SELECT pid, backend_start, state FROM pg_stat_activity
+                 WHERE pid = pg_backend_pid()",
                 &[],
             ))
             .await?;
         Ok(match read {
+            // With `track_activities` off, no session is ever shown as idle.
+            Ok(Some(row)) if row.try_get(2).ok() == Some("disabled") => {
+                Err("track_activities is off for this session".to_owned())
+            }
             Ok(row) => row
                 .as_ref()
                 .and_then(Backend::shown)

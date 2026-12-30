@@ -52,8 +52,8 @@ The role needs no superuser or replication privilege. It needs:
 
 With `SELECT` on `pg_stat_activity` and `pg_terminate_backend`, which a plain
 role that owns its tables also has, a replica ends a lock session it lost.
-Without them, or through `SET role`, it says so once and waits about 20 s for
-the server to end it.
+Without them, through `SET role` or with `track_activities` off, it says so
+once and waits about 20 s for the server to end it.
 
 The store takes every answer to come from one history of commits. A failover
 needs synchronous replication, or the old primary stopped before the standby

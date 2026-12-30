@@ -29,6 +29,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 enum Cut {
     Both,
     Answers,
+    /// Answers, from the first request that holds these bytes.
+    AnswersFrom(&'static [u8]),
 }
 
 pub(crate) struct Proxy {
@@ -96,6 +98,12 @@ impl Proxy {
         self.cut.send_replace(Cut::Answers);
     }
 
+    /// As [`Proxy::deafen`], for an open connection once it sends bytes that
+    /// hold `sent`: the server gets them, and nothing comes back from then on.
+    pub(crate) fn deafen_from(&self, sent: &'static [u8]) {
+        self.cut.send_replace(Cut::AnswersFrom(sent));
+    }
+
     /// Every open connection goes silent, and new ones are accepted and never
     /// answered, until [`Proxy::resume`].
     pub(crate) fn silence(&self) {
@@ -156,6 +164,30 @@ async fn relay(mut client: impl Duplex, upstream: Upstream, mut cut: watch::Rece
             let (mut from_client, _keep_open) = tokio::io::split(client);
             let (_unread, mut to_server) = tokio::io::split(server);
             drop(tokio::io::copy(&mut from_client, &mut to_server).await);
+            std::future::pending::<()>().await;
+        }
+        Cut::AnswersFrom(sent) => {
+            let (mut from_client, mut to_client) = tokio::io::split(client);
+            let (mut from_server, mut to_server) = tokio::io::split(server);
+            let (mut request, mut answer) = ([0_u8; 8192], [0_u8; 8192]);
+            let mut deaf = false;
+            loop {
+                tokio::select! {
+                    read = from_client.read(&mut request) => {
+                        let Ok(read @ 1..) = read else { break };
+                        deaf |= request[..read].windows(sent.len()).any(|part| part == sent);
+                        if to_server.write_all(&request[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                    read = from_server.read(&mut answer), if !deaf => {
+                        let Ok(read @ 1..) = read else { break };
+                        if to_client.write_all(&answer[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             std::future::pending::<()>().await;
         }
     }

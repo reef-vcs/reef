@@ -162,15 +162,17 @@ async fn hold_commits(store: &TestStore) -> tokio_postgres::Client {
     sql
 }
 
-async fn commit_waits(sql: &tokio_postgres::Client, store: &TestStore) -> bool {
+/// The backend whose commit waits for a lock. Its wait is not shown for a
+/// moment while Postgres looks for a deadlock, so this is polled.
+async fn waiting_commit(sql: &tokio_postgres::Client, store: &TestStore) -> Option<i32> {
     sql.query_opt(
-        "SELECT 1 FROM pg_stat_activity
+        "SELECT pid FROM pg_stat_activity
          WHERE usename = $1 AND wait_event = 'advisory' AND query = 'COMMIT'",
         &[&store.name()],
     )
     .await
     .unwrap()
-    .is_some()
+    .map(|row| row.get(0))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -184,21 +186,16 @@ async fn a_cancelled_create_leaves_no_connection_in_the_pool() {
     let owner = store.owner().await;
     let sql = hold_commits(&store).await;
 
-    let create = timeout(
-        Duration::from_secs(2),
-        owner.create_repository(&caller(), create_request("held")),
-    )
-    .await;
-    assert!(create.is_err(), "the commit was not held: {create:?}");
-    let waiting: String = sql
-        .query_one(
-            "SELECT query FROM pg_stat_activity WHERE usename = $1 AND wait_event = 'advisory'",
-            &[&store.name()],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(waiting, "COMMIT");
+    let writer = caller();
+    // The create is dropped once its commit is seen to wait.
+    tokio::select! {
+        created = owner.create_repository(&writer, create_request("held")) => {
+            panic!("the commit was not held: {created:?}")
+        }
+        () = until("the commit waits", async || {
+            waiting_commit(&sql, &store).await.is_some()
+        }) => {}
+    }
 
     let read = || {
         owner.get_repository(v1::GetRepositoryRequest {
@@ -235,7 +232,7 @@ async fn a_request_waits_2_s_for_a_pooled_connection() {
     let held = owner.create_repository(&writer, create_request("held"));
     let second = async {
         until("the create holds the only connection", async || {
-            commit_waits(&sql, &store).await
+            waiting_commit(&sql, &store).await.is_some()
         })
         .await;
         let started = Instant::now();
@@ -513,24 +510,16 @@ async fn a_busy_lock_session_is_left_to_finish_and_ended_once_it_has() {
     .unwrap();
     assert_eq!(replica.hooks().beat().await, "advanced");
     let sql = hold_fence_commits(&store).await;
-    let hooks = replica.hooks();
-    let (ended, ()) = tokio::join!(hooks.beat(), async {
-        until("the commit waits", async || {
-            commit_waits(&sql, &store).await
-        })
-        .await;
-        peer.deafen();
-    });
-    assert_eq!(ended, "failed");
-    let busy: i32 = sql
-        .query_one(
-            "SELECT pid FROM pg_stat_activity
-             WHERE usename = $1 AND wait_event = 'advisory' AND query = 'COMMIT'",
-            &[&store.name()],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    // The server is left running the commit, and the replica hears no more.
+    peer.deafen_from(b"COMMIT\0");
+    assert_eq!(replica.hooks().beat().await, "failed");
+    let mut busy = None;
+    until("the commit waits", async || {
+        busy = waiting_commit(&sql, &store).await;
+        busy.is_some()
+    })
+    .await;
+    let busy = busy.unwrap();
 
     assert_eq!(replica.hooks().beat().await, "not_holder");
     assert_eq!(state_of(&sql, busy).await.as_deref(), Some("active"));
