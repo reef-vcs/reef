@@ -492,6 +492,36 @@ async fn rotate_waits_for_init_to_finish() {
     assert!(finished.status.success(), "{}", stderr(&finished));
 }
 
+/// A beating replica holds the lock `init` takes. That is no reason to call a
+/// finished store locked, and every reason not to finish an unfinished one.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_beside_a_replica_says_whether_the_store_is_complete() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let replica = store.replica().await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+
+    let complete = reef_store::init(&store.config, store.s3.clone(), &SystemClock, false).await;
+    assert!(
+        matches!(complete, Err(StartError::AlreadyInitialized)),
+        "{complete:?}"
+    );
+
+    store
+        .client()
+        .delete(&store.key("meta/epoch"))
+        .await
+        .unwrap();
+    let incomplete = reef_store::init(&store.config, store.s3.clone(), &SystemClock, false).await;
+    assert!(
+        matches!(incomplete, Err(StartError::Locked)),
+        "{incomplete:?}"
+    );
+    assert_eq!(store.object("meta/epoch").await, None);
+}
+
 /// A listing that omits the newest key would let the sweeps delete what a
 /// write has just made.
 #[tokio::test(flavor = "multi_thread")]

@@ -140,9 +140,7 @@ pub async fn init(
         )
         .await
         .map_err(DbError::from)?;
-    if !locked.get::<_, bool>(0) {
-        return Err(StartError::Locked);
-    }
+    let locked = locked.get::<_, bool>(0);
 
     let record = read_record(&bucket, prefix).await?;
     let existing = meta::read(&*session).await?;
@@ -166,6 +164,11 @@ pub async fn init(
         if complete || !names_this {
             return Err(StartError::AlreadyInitialized);
         }
+    }
+    // What is left writes, which only the lock's holder may. A store with
+    // nothing left to do has been answered, whoever holds it.
+    if !locked {
+        return Err(StartError::Locked);
     }
 
     // Only now is it known that nothing here is sealed yet.
