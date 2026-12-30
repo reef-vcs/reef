@@ -991,7 +991,7 @@ pub(crate) async fn connect_with(
         };
         REMOTE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(Ctx {
-            client,
+            client: client.noting_git_ids(out.git_id_mark()),
             out: out.clone(),
             timeout: global.timeout.unwrap_or(DEFAULT_TIMEOUT),
             timeout_flag: global.timeout,
@@ -1025,7 +1025,7 @@ pub(crate) async fn connect_with(
         None => client,
     };
     Ok(Ctx {
-        client,
+        client: client.noting_git_ids(out.git_id_mark()),
         out: out.clone(),
         timeout: global.timeout.unwrap_or(DEFAULT_TIMEOUT),
         timeout_flag: global.timeout,

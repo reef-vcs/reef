@@ -58,6 +58,16 @@ pub struct Resolved {
     pub commit_id: CommitIdHex,
     /// Its change.
     pub change_id: ChangeIdHex,
+    /// Set when the revision did not name the commit by an id it has here.
+    pub resolved_from: Option<ResolvedFrom>,
+}
+
+/// What a revision named a commit by, when not by anything this repository calls it (ADR 0128
+/// decision 15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedFrom {
+    /// Its git commit id, from before the repository moved to the Reef backend.
+    Git,
 }
 
 /// Failure to resolve a bookmark ([`Repo::resolve_bookmark`]).
@@ -391,6 +401,7 @@ impl Repo {
         Ok(Some(Resolved {
             commit_id: CommitIdHex::of(commit.id()),
             change_id: ChangeIdHex::of(commit.change_id()),
+            resolved_from: None,
         }))
     }
 

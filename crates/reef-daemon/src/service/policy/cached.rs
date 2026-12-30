@@ -15,6 +15,7 @@ use futures::FutureExt as _;
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::diff::{DiffBase, DiffFormat, DiffOptions, DiffPair};
 use reef_lib::jj::files;
+use reef_lib::jj::git_check::checked_commit;
 use reef_lib::jj::land::{self, LandError};
 use reef_policy::input::{Cached, CachedSymbols};
 use reef_policy::{MAX_CACHED, MAX_CACHED_PATHS};
@@ -22,6 +23,7 @@ use reef_policy::{MAX_CACHED, MAX_CACHED_PATHS};
 use crate::daemon::AppState;
 use crate::db::{EvidenceFilter, LandingFilter};
 use crate::model::RepoId;
+use crate::old_ids;
 use crate::symbols::select::{self, Reached};
 use crate::symbols::{State, SymbolError};
 
@@ -116,8 +118,13 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
     let mut versions = Vec::new();
     if let Some(change) = offer.change
         && let Ok(Some(row)) = state.db.lifecycle_row(offer.repo, change)
-        && let Ok(transitions) = state.db.round_transitions(offer.repo, change, row.round)
+        && let Ok(mut transitions) = state.db.round_transitions(offer.repo, change, row.round)
     {
+        if let Err(error) =
+            super::earlier::under_checked_names(state, offer.repo, &mut transitions).await
+        {
+            tracing::warn!(repo = %offer.repo, %error, "cannot translate a change's versions");
+        }
         versions =
             super::earlier::versions(Some(&row), &transitions, offer.commit, offer.destination)
                 .into_iter()
@@ -154,11 +161,16 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
             None,
             MAX_CACHED,
         ) {
-            destination.extend(
-                landings
-                    .into_iter()
-                    .filter_map(|landing| landing.row.destination_after),
-            );
+            let mut landed: Vec<String> = landings
+                .into_iter()
+                .filter_map(|landing| landing.row.destination_after)
+                .collect();
+            let commits = landed.iter_mut().collect();
+            if let Err(error) = old_ids::translate(state, offer.repo, checked_commit, commits).await
+            {
+                tracing::warn!(repo = %offer.repo, %error, "cannot translate landed commits");
+            }
+            destination.extend(landed);
         }
     } else if let Some(commit) = offer.destination_commit.filter(|commit| !commit.is_empty()) {
         destination.push(commit.to_owned());
@@ -220,7 +232,7 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
         if tree == offer.tree || !seen_trees.insert(tree.clone()) {
             continue;
         }
-        if relation != "parent" && !holds_evidence(state, offer.repo, &tree, &kinds) {
+        if relation != "parent" && !holds_evidence(state, offer.repo, &tree, &kinds).await {
             continue;
         }
         kept.push((commit, tree, relation));
@@ -292,13 +304,17 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
 
 /// Whether `tree` holds evidence of a kind some `unaffected` rule names:
 /// after the parents, a tree with none is not offered.
-fn holds_evidence(state: &AppState, repo: RepoId, tree: &str, kinds: &[String]) -> bool {
+async fn holds_evidence(state: &AppState, repo: RepoId, tree: &str, kinds: &[String]) -> bool {
+    let tree_git_ids = old_ids::tree_names(state, repo, tree)
+        .await
+        .unwrap_or_default();
     state
         .db
         .list_evidence(
             repo,
             &EvidenceFilter {
                 tree_id: Some(tree.to_owned()),
+                tree_git_ids,
                 kinds: kinds.to_vec(),
                 ..EvidenceFilter::default()
             },

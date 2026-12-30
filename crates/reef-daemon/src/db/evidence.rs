@@ -165,6 +165,9 @@ pub struct Inserted {
 pub struct EvidenceFilter {
     /// Only evidence about this tree.
     pub tree_id: Option<String>,
+    /// Git ids that name `tree_id` too, by checked pairs (ADR 0128 decision
+    /// 16): evidence keyed `gitTree` about one of them is about `tree_id`.
+    pub tree_git_ids: Vec<String>,
     /// Only evidence linked to this change.
     pub change_id: Option<String>,
     /// Only these kinds.
@@ -653,8 +656,19 @@ impl Db {
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(repo.as_hex())];
         let text = |value: &str| SqlValue::Text(value.to_owned());
         if let Some(tree) = &filter.tree_id {
-            sql.push_str(" AND e.tree_id = ?");
-            values.push(text(tree));
+            if filter.tree_git_ids.is_empty() {
+                sql.push_str(" AND e.tree_id = ?");
+                values.push(text(tree));
+            } else {
+                sql.push_str(" AND e.tree_id IN (?");
+                values.push(text(tree));
+                for old in &filter.tree_git_ids {
+                    sql.push_str(", ?");
+                    values.push(text(old));
+                }
+                sql.push_str(") AND (e.tree_id = ? OR e.digest = 'gitTree')");
+                values.push(text(tree));
+            }
         }
         if let Some(change) = &filter.change_id {
             sql.push_str(

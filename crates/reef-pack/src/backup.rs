@@ -46,6 +46,7 @@ pub(crate) fn backup_to(cache: &ObjectCache, dest: &Path) -> Result<BackupStats,
         )?;
     }
     hook::hit(HookPoint::BackupAfterIndexCopy);
+    crate::migration::backup(&cache.dir, dest)?;
 
     let pack_rows: Vec<(String, i64)> = {
         let conn = index::connect(&dest_index)?;

@@ -1057,6 +1057,12 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
 /// How to fix a revision that did not resolve (R2.02).
 fn revision_advice(error: &RevisionError) -> Option<Advice> {
     match error {
+        RevisionError::NotFound {
+            old_id_prefix: true,
+            ..
+        } => Some(Advice::hint(
+            "Give all of the old commit id: 40 hex digits, or 64 in a SHA-256 repository.",
+        )),
         RevisionError::NotFound { candidates, .. } if !candidates.is_empty() => Some(Advice::hint(
             format!("Did you mean {}?", candidates.join(", ")),
         )),

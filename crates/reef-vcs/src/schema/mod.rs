@@ -39,7 +39,7 @@ pub(crate) fn document() -> Result<Value, String> {
     let mut document = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": format!("urn:reef-vcs:schema:{version}"),
-        "description": "Reef's commands, MCP tools and API as JSON Schema (`reef schema`, ADR 0050). Each `cli.commands[]` entry gives an input schema, the `argv` that turns an input into words, and the output with -o json, -o brief and on a pipe; `mcp.tools` are the MCP tools with output schemas; `api.services` are the gRPC services, whose messages are described as canonical proto3 JSON; `evidence` is the format of evidence objects, for executors (ADR 0055); `policy` is reef-policy.toml, the input a policy sees and its evaluation (ADR 0061).",
+        "description": "Reef's commands, MCP tools and API as JSON Schema (`reef schema`, ADR 0050). Each `cli.commands[]` entry gives an input schema, the `argv` that turns an input into words, and the output with -o json, -o brief and on a pipe (an object also has `resolved_from`, `\"git\"`, when a revision the command named was a git commit id from before the repository moved to the Reef backend); `mcp.tools` are the MCP tools with output schemas; `api.services` are the gRPC services, whose messages are described as canonical proto3 JSON; `evidence` is the format of evidence objects, for executors (ADR 0055); `policy` is reef-policy.toml, the input a policy sees and its evaluation (ADR 0061).",
         "reef": {
             "version": version,
             "commit": env!("REEF_BUILD_COMMIT"),

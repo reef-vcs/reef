@@ -45,7 +45,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use hyper_util::rt::TokioIo;
 use reef_api::v0::daemon_client::DaemonClient as V0DaemonClient;
@@ -167,7 +170,7 @@ pub fn any_call_answered() -> bool {
 /// share the connection.
 #[derive(Clone, Debug)]
 pub struct Client {
-    channel: Channel,
+    channel: Watched,
     /// The socket; for a remote daemon, its URL, which errors print.
     socket: PathBuf,
     /// The remote daemon, when connected to one (R2.08).
@@ -229,7 +232,51 @@ impl tonic::service::Interceptor for AgentInterceptor {
 }
 
 /// The transport of every generated client: the channel, with the agent.
-type Svc = tonic::service::interceptor::InterceptedService<Channel, AgentInterceptor>;
+type Svc = tonic::service::interceptor::InterceptedService<Watched, AgentInterceptor>;
+
+/// The channel, noting a response that says a revision of its request was a
+/// git id (`reef-resolved-from`).
+#[derive(Clone, Debug)]
+struct Watched {
+    channel: Channel,
+    from_git: Arc<AtomicBool>,
+}
+
+impl From<Channel> for Watched {
+    fn from(channel: Channel) -> Self {
+        Self {
+            channel,
+            from_git: Arc::default(),
+        }
+    }
+}
+
+type ChannelRequest = tonic::codegen::http::Request<tonic::body::Body>;
+
+impl tower::Service<ChannelRequest> for Watched {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = tonic::transport::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.channel.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: ChannelRequest) -> Self::Future {
+        let response = self.channel.call(request);
+        let from_git = Arc::clone(&self.from_git);
+        Box::pin(async move {
+            let response = response.await?;
+            if response
+                .headers()
+                .contains_key(reef_api::RESOLVED_FROM_METADATA)
+            {
+                from_git.store(true, Ordering::Relaxed);
+            }
+            Ok(response)
+        })
+    }
+}
 
 /// Failure to reach the daemon or of a request.
 #[derive(Debug, thiserror::Error)]
@@ -498,6 +545,15 @@ fn remote_tls_advice(failure: &remote::TlsFailure) -> Advice {
 }
 
 impl Client {
+    /// This client, setting `noted` once the daemon answers any of its calls
+    /// with `reef-resolved-from`: a revision it named was a git commit id from
+    /// before the repository moved to the Reef backend.
+    #[must_use]
+    pub fn noting_git_ids(mut self, noted: Arc<AtomicBool>) -> Client {
+        self.channel.from_git = noted;
+        self
+    }
+
     /// Connects to the daemon listening on `socket`.
     pub async fn connect(socket: &Path) -> Result<Client, ClientError> {
         let path = socket.to_owned();
@@ -513,7 +569,7 @@ impl Client {
                 source,
             })?;
         Ok(Client {
-            channel,
+            channel: channel.into(),
             socket: socket.to_owned(),
             remote: None,
             agent: AgentInterceptor::default(),
@@ -538,7 +594,7 @@ impl Client {
         let first = remote::tls_connect(&url, target.fingerprint.as_deref())
             .await
             .map_err(|error| remote_error(&origin, error))?;
-        let first = std::sync::Arc::new(std::sync::Mutex::new(Some(first)));
+        let first = Arc::new(std::sync::Mutex::new(Some(first)));
         let pin = target.fingerprint.clone();
         let reconnect_url = url.clone();
         let channel = Endpoint::from_shared(origin.clone())
@@ -574,7 +630,7 @@ impl Client {
                 source: io::Error::other(source),
             })?;
         Ok(Client {
-            channel,
+            channel: channel.into(),
             socket: PathBuf::from(&origin),
             remote: Some(target.clone()),
             agent: AgentInterceptor {
@@ -2049,12 +2105,12 @@ impl Client {
             path: path.to_owned(),
             source,
         };
-        let file = std::sync::Arc::new(std::fs::File::open(path).map_err(io)?);
+        let file = Arc::new(std::fs::File::open(path).map_err(io)?);
         let size = file.metadata().map_err(io)?.len();
         let sha256 = if let Some(sha256) = sha256 {
             sha256.to_owned()
         } else {
-            let hashed = std::sync::Arc::clone(&file);
+            let hashed = Arc::clone(&file);
             tokio::task::spawn_blocking(move || reef_evidence::sha256_hex_of(&*hashed))
                 .await
                 .map_err(|error| io(io::Error::other(error)))?
@@ -2087,7 +2143,7 @@ impl Client {
             let offset = response.received;
             let want =
                 usize::try_from((size - offset.min(size)).min(chunk)).unwrap_or(ARTIFACT_CHUNK);
-            let reading = std::sync::Arc::clone(&file);
+            let reading = Arc::clone(&file);
             let data = tokio::task::spawn_blocking(move || {
                 let mut data = vec![0; want];
                 reading.read_exact_at(&mut data, offset).map(|()| data)

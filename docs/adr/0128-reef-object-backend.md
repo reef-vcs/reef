@@ -324,3 +324,15 @@ Steps 1 and 2 of decision 14 are `reef_lib::jj::migrate`. Where this differs fro
 - **What stays in git.** An annotated tag's message, tagger and signature, and git notes, are not converted; a tag's name and target are. The result lists their refs. They stay in the git repository, which `--finish` keeps: `.git`, or `.jj/git-kept` where it was not colocated. Reef shows neither and carries neither to a store.
 - **Refusals**, beside decision 14's: a shallow clone; a git object that does not hash to its id; a tree entry whose name is not UTF-8 or that a Reef tree does not allow; a symlink target that is not UTF-8 or is over 65,535 bytes; a workspace with no recorded directory or an unreadable `tree_state`; a `.jj/repo` that is a symlink; an existing `.jj/repo.git-backend`; a link or a file at `.jj/repo.migrating`.
 - **Success means read back.** The staging repository is opened afresh, every object the rewritten operations reach is read, git's id is recomputed for every commit, tree and file and compared with the source, `git_map` must pair exactly those that match, the record must hold a row for each commit and tree read and no other, and every view and operation must equal its source under the id map. The read-back takes entry types from git's raw modes, and finds each commit's predecessors and each working copy's trees in the source again. It shares jj's reading of git with the converter. Then `PRAGMA integrity_check` must pass on the object index and the record, and every file is synced.
+
+## Amendment, 2026-12-30 (R4.03 PR 9d-1): resolving an old id, and what grants on one
+
+Where this differs from decisions 15 and 16, this is newer.
+
+- **One resolve computes git's id of one tree at most.** Several claims can name one git commit id and differ only in their trees, and checking a tree reads its files. A claim whose tree has no checked pair, after the call has computed one, waits for a later call. What was computed is kept in `git_map`, so the later call skips it. A claim is compared with the commit and its parents first, so only one that agrees in everything else costs a computation. A full id that no pair and no claim names costs two lookups.
+- **The change id a claim must have** is ADR 0130's: a repository on Reef keeps none of jj's record of a git commit. A commit whose recorded id differed stays a claim on any machine but the one that migrated it.
+- **The order of claims** follows `trunk()`. The store's `default_bookmark` on a clone is R4.03 PR 11's.
+- **A tree with no row is computed for the alias rule** only where the repository pairs or claims git trees at all, which also says which hash to use.
+- **The reads that grant translate the history they join.** `lifecycle_transitions` keeps git ids while `evidence_links` is rewritten, so a carried approval names a version by its checked pair. A behavioral diff's `baseTree` and a landed head offered for reuse are translated the same way. The migrator's record is not read.
+- **A partial old id** fails as `REVISION_NOT_FOUND` and says that only a full id resolves, in a repository that pairs git commits.
+
