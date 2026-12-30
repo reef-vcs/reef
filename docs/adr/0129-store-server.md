@@ -1137,7 +1137,7 @@ A request can also be late. A process stopped between its check and its request 
 - The commit of a transaction that only took `FOR KEY SHARE` waits for the synchronous standby, as a write's does. Where the row is missing it does not, and there is nothing to key.
 - A row comes from the database that the oid and system identifier read with it name. With `ownership.system_identifier` configured, only the oid is read.
 
-**What the model does not cover.** Two sessions beating with a restored record: a search of it that kept only hashes of its states reached 2.2 billion states without a finding, and did not end. A second restore. Pooled connections that reach different servers, with the mark and more than one position: a walk that judged rows from one server and blocked on another, and an `ensure` that keyed two histories, were both found there, outside the model.
+**What the model does not cover.** Two sessions beating with a restored record: a search of it that kept only hashes of its states reached 2.2 billion states without a finding, and did not end. A second restore. Pooled connections that reach different servers, with the mark and more than one position. A walk that judged rows from one server and blocked on another was found there, outside the model. So, on one server with its tables put back by hand, was an `ensure` that keyed two histories.
 
 An old primary left up that still acknowledges commits is not solved. Its acknowledgements say nothing of the new primary, so replicas can write there and lose those writes, and the ledger can key a position that the new primary never had. Stop it, or cut it off, before the promotion.
 

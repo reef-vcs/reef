@@ -2,11 +2,11 @@
 //! bucket holds, under the repository's epoch, the chain at it and at every
 //! position below it.
 //!
-//! `ledger_heads` marks the highest position this database has seen keyed,
-//! and the chain it had there. A chain at the mark that no longer matches
-//! says the database's history moved under the mark, and then nothing below
-//! the mark is taken on trust: the keys are read back down to the last one
-//! that agrees.
+//! `ledger_heads` marks a position this database has seen keyed, and the chain
+//! it had there. It is the last one an ensure set, not the highest: it moves
+//! down after a rollback. A chain at the mark that no longer matches says the
+//! database's history moved under the mark, and then nothing below the mark is
+//! taken on trust: the keys are read back down to the last one that agrees.
 
 use std::sync::Arc;
 use std::time::SystemTime;

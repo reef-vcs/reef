@@ -11,8 +11,8 @@
 mod support;
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +22,7 @@ use reef_store::Store;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::clock::SystemClock;
+use reef_store::testing::ManualClock;
 use support::TestServices;
 use support::postgres::{OLD, Servers, session};
 use support::store::{TestStore, add_operations, caller, cause, create_request, until};
@@ -224,6 +225,67 @@ async fn a_conflicting_key_blocks_only_its_repository() {
     assert_eq!(get(&replica, "b").await.unwrap().head_sequence, 1);
 }
 
+/// The walk down reads rows as a window does: nothing is compared with a key
+/// until the commit after the read is acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walk_down_compares_nothing_until_its_read_is_acknowledged() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    // Its database goes with its server, which by then acknowledges nothing.
+    store.leave_database();
+    store.init().await;
+    let owner = store.owner().await;
+    create(&owner, "a").await.unwrap();
+    let (repo_id, _) = id_of(&store, "a").await;
+    // A mark the database does not bear out, over a key that agrees with it.
+    store
+        .sql()
+        .await
+        .execute(
+            "UPDATE ledger_heads SET log_chain = sha256('gone') WHERE repo_id = $1",
+            &[&repo_id],
+        )
+        .await
+        .unwrap();
+    let admin = session(&server.superuser(OLD, store.name())).await;
+    wait_for_a_standby_that_is_not_there(&admin).await;
+
+    let answered = timeout(Duration::from_secs(20), get(&owner, "a")).await;
+
+    let status = answered
+        .expect("the wait is bounded")
+        .expect_err("a position read by nobody's leave is shown");
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+}
+
+/// From here on every commit on `admin`'s server waits.
+async fn wait_for_a_standby_that_is_not_there(admin: &tokio_postgres::Client) {
+    for statement in [
+        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(statement).await.unwrap();
+    }
+    until("the setting is read", async || {
+        let set = admin
+            .query_one("SHOW synchronous_standby_names", &[])
+            .await
+            .unwrap();
+        set.get::<_, &str>(0) == "absent"
+    })
+    .await;
+}
+
 /// A replica without a lease reads rows that nothing has judged, maybe from a
 /// server the database has left, so another history there blocks nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -397,13 +459,36 @@ async fn the_walk_down_judges_only_rows_that_cover_the_record() {
     assert_eq!(blocked(&store, repo_id).await, Some(2));
 }
 
-/// A bucket that holds the first ledger GET after [`Gate::arm`] until it is
-/// opened.
+/// A bucket that holds the next ledger GET whose key ends as [`Gate::hold`]
+/// said, until it is opened.
 struct Gate {
     inner: Arc<dyn Bucket>,
-    armed: AtomicBool,
+    held: Mutex<Option<String>>,
     reached: Notify,
     open: Notify,
+}
+
+impl Gate {
+    fn new(inner: Arc<dyn Bucket>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            held: Mutex::new(None),
+            reached: Notify::new(),
+            open: Notify::new(),
+        })
+    }
+
+    fn hold(&self, suffix: &str) {
+        *self.held.lock().unwrap() = Some(suffix.to_owned());
+    }
+
+    fn holds(&self, key: &str) -> bool {
+        self.held
+            .lock()
+            .unwrap()
+            .take_if(|suffix| key.contains("/l/") && key.ends_with(suffix.as_str()))
+            .is_some()
+    }
 }
 
 #[async_trait]
@@ -417,7 +502,7 @@ impl Bucket for Gate {
         key: &Key,
         range: Option<Range<u64>>,
     ) -> Result<Option<(Bytes, String)>, BucketError> {
-        if key.as_str().contains("/l/") && self.armed.swap(false, Ordering::SeqCst) {
+        if self.holds(key.as_str()) {
             self.reached.notify_one();
             self.open.notified().await;
         }
@@ -437,26 +522,11 @@ impl Bucket for Gate {
     }
 }
 
-/// A walk goes down 64 positions at a time. A database of the same identity
-/// that beats while one batch is compared with the keys refuses the next.
-#[tokio::test(flavor = "multi_thread")]
-async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let store = TestStore::start(&services).await;
-    let bucket = Arc::new(Gate {
-        inner: store.s3.clone(),
-        armed: AtomicBool::new(false),
-        reached: Notify::new(),
-        open: Notify::new(),
-    });
-    let replica = store
-        .replica_with(bucket.clone(), Arc::new(SystemClock))
-        .await;
-    assert_eq!(replica.hooks().beat().await, "advanced");
-    create(&replica, "a").await.unwrap();
-    let (repo_id, _) = id_of(&store, "a").await;
+/// A repository whose next read walks down two batches of positions, 100 to 37
+/// and 36 to 1, and finds another history at 1.
+async fn a_walk_of_two_batches(store: &TestStore, replica: &Store) -> i64 {
+    create(replica, "a").await.unwrap();
+    let (repo_id, _) = id_of(store, "a").await;
     let sql = store.sql().await;
     // A mark at 100 that the database does not bear out, no key above 1, and
     // at 1 a chain that the key there does not hold.
@@ -474,7 +544,24 @@ async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
     )
     .await
     .unwrap();
-    bucket.armed.store(true, Ordering::SeqCst);
+    repo_id
+}
+
+/// A walk goes down 64 positions at a time. A database of the same identity
+/// that beats while one batch is compared with the keys refuses the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = Gate::new(store.s3.clone());
+    let replica = store
+        .replica_with(bucket.clone(), Arc::new(SystemClock))
+        .await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    let repo_id = a_walk_of_two_batches(&store, &replica).await;
+    bucket.hold("");
 
     let (answered, ()) = tokio::join!(get(&replica, "a"), async {
         bucket.reached.notified().await;
@@ -482,6 +569,38 @@ async fn each_batch_of_the_walk_is_read_under_the_record_heard_last() {
         record["generation"] = (record["generation"].as_u64().unwrap() + 5).into();
         put_record(&store, &record).await;
         replica.hooks().poll().await;
+        bucket.open.notify_one();
+    });
+
+    assert_eq!(cause(&answered.unwrap_err()), "not_owner");
+    assert_eq!(blocked(&store, repo_id).await, None);
+}
+
+/// A batch read after the lease ended was judged by nothing, so a lease that is
+/// back before its keys are compared blocks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_of_the_walk_read_without_a_lease_blocks_nothing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = Gate::new(store.s3.clone());
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(bucket.clone(), clock.clone()).await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    let repo_id = a_walk_of_two_batches(&store, &replica).await;
+    let (_, hex) = id_of(&store, "a").await;
+    bucket.hold("");
+
+    let (answered, ()) = tokio::join!(get(&replica, "a"), async {
+        bucket.reached.notified().await;
+        clock.advance(Duration::from_secs(31));
+        // The second batch is read now; its key at 1 is its last GET.
+        bucket.hold(&key(&hex, 1));
+        bucket.open.notify_one();
+        bucket.reached.notified().await;
+        assert!(replica.hooks().poll().await);
+        assert!(replica.hooks().is_owner_valid());
         bucket.open.notify_one();
     });
 
@@ -759,21 +878,7 @@ async fn an_unacknowledged_position_is_never_keyed() {
     store.init().await;
     let owner = store.owner().await;
     let admin = session(&server.superuser(OLD, store.name())).await;
-    // From here on every commit waits for a standby that is not there.
-    for statement in [
-        "ALTER SYSTEM SET synchronous_standby_names = 'absent'",
-        "SELECT pg_reload_conf()",
-    ] {
-        admin.batch_execute(statement).await.unwrap();
-    }
-    until("the setting is read", async || {
-        let set = admin
-            .query_one("SHOW synchronous_standby_names", &[])
-            .await
-            .unwrap();
-        set.get::<_, &str>(0) == "absent"
-    })
-    .await;
+    wait_for_a_standby_that_is_not_there(&admin).await;
     let waiting = async || {
         admin
             .query_opt(

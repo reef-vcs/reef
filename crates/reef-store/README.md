@@ -60,7 +60,11 @@ connection pooler in transaction mode is unsupported.
    reader of its log.
 2. **Promote a standby that has every commit the old one acknowledged.** This
    needs synchronous replication. With a quorum, such as `ANY 1`, promote the
-   standby that is furthest ahead (`pg_last_wal_receive_lsn()`).
+   standby that is furthest ahead. On each standby, with replay not paused, run
+   `SELECT greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())` and
+   compare the answers. The received position alone can name the wrong one: a
+   standby that restarted after the old primary stopped reports it from the
+   start of a WAL segment, behind what it holds.
 
 One case may stop the old primary afterwards: a single synchronous standby that
 is itself promoted, when nothing else that streams from the old primary matches
