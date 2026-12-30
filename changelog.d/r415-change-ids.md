@@ -1,3 +1,0 @@
-section: Added
-
-- Reef promises that every import of one git history gives the same change ids, in a repository that jj has not used before and that has no replace refs, for commits whose `change-id` header jj wrote and commits without one ([ADR 0130](docs/adr/0130-change-ids-on-git-import.md)). Elsewhere you can see another change id than a colleague does, while the commit id agrees: a repository that jj older than 0.29 used before Reef keeps the ids that jj recorded, and a commit with a `refs/replace/` ref takes its id from the replacement. A commit that jj wrote without the header has its original change id only in its author's repository.
