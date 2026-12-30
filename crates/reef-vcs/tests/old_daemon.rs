@@ -458,9 +458,6 @@ fn backup_refuses_an_older_daemon() {
         error["hint"],
         "Run `reef daemon stop`, then the backup again."
     );
-    assert!(
-        error["next"].as_str().unwrap().ends_with("daemon stop"),
-        "{error}"
-    );
+    assert_eq!(error["next"], json!(["reef", "daemon", "stop"]), "{error}");
     assert!(!dest.exists());
 }
