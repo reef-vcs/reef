@@ -644,7 +644,7 @@ fn available_cores() -> usize {
 
 /// The machine's memory in bytes: `hw.memsize` on macOS; on Linux the
 /// smaller of physical memory and the cgroup's `memory.max`.
-fn machine_memory() -> u64 {
+pub(crate) fn machine_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
         let mut size: u64 = 0;

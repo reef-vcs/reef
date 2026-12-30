@@ -37,6 +37,11 @@ pub enum Mode {
     HangAfterUpdate,
     /// An update is never answered.
     HangUpdate,
+    /// An update's connection is closed, and git runs it all the same, as a
+    /// server whose client has gone does.
+    CutThenApply,
+    /// An update is answered with a report that leaves the branch out.
+    ReportWithoutTheRef,
     /// A read is never answered.
     HangRead,
     /// An update is answered with progress that never ends.
@@ -159,6 +164,13 @@ impl SmartHttp {
             Mode::HangUpdate if update => return hang(out),
             Mode::CutBeforeUpdate if update => return,
             Mode::EndlessUpdate if update => return endless(out),
+            Mode::CutThenApply if update => {
+                drop(reader);
+                let _ = out.shutdown(std::net::Shutdown::Both);
+                request.backend(&self.root);
+                return;
+            }
+            Mode::ReportWithoutTheRef if update => return report_without_the_ref(out),
             Mode::Basic(expected) if request.authorization != format!("Basic {expected}") => {
                 let _ = out.write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -215,6 +227,17 @@ fn hang(mut stream: TcpStream) {
     let mut byte = [0];
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let _ = stream.read(&mut byte);
+}
+
+/// A receive-pack report of "unpack ok" and no line for the branch.
+fn report_without_the_ref(mut stream: TcpStream) {
+    // The report, itself in a packet of side-band channel 1.
+    let body = "0017\u{1}000eunpack ok\n00000000";
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 /// A receive-pack report that is all progress and never ends.

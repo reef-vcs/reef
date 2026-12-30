@@ -8,8 +8,8 @@
 //! 2. [`push`], anywhere: jj-lib's `push_refs` on a transaction started
 //!    from the plan's repository and then dropped, so the remote and git's
 //!    fetched ref (`refs/jj/remote-bookmarks/…`, which only `push_refs`
-//!    writes) change and nothing else does. A push that ends without a
-//!    report reads the branch again ([`super::outcome`]).
+//!    writes) change and nothing else does. A push git's report does not
+//!    settle reads the branch ([`super::outcome`]).
 //! 3. [`Repo::record_push`], on the repository thread: the tracked remote
 //!    bookmark and the local bookmark, in one operation of kind
 //!    [`OpKind::Publish`](super::oplog::OpKind::Publish).
@@ -40,7 +40,7 @@ use futures::StreamExt as _;
 use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::git::{
-    GitPushError, GitPushOptions, GitPushRefTargets, GitSidebandLineTerminator,
+    GitPushError, GitPushOptions, GitPushRefTargets, GitPushStats, GitSidebandLineTerminator,
     GitSubprocessCallback,
 };
 use jj_lib::index::IndexError;
@@ -54,7 +54,7 @@ use jj_lib::transaction::TransactionCommitError;
 use super::factories::BackendKind;
 use super::log::Describer;
 use super::oplog::OpMeta;
-use super::outcome::{self, GitRunner, PushOutcome, RemoteBranch, Seen, UnknownPush};
+use super::outcome::{self, GitRunner, PushOutcome, Seen, UnknownPush};
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset::{Destinations, RevisionError, RevsetScope};
 use super::rewrite::{self, RewriteError};
@@ -384,7 +384,7 @@ pub enum PushError {
         /// Its stderr, redacted and capped.
         stderr: String,
     },
-    /// The push gave no report, and the remote does not settle it.
+    /// git's report did not settle the push, and the remote does not either.
     #[error(
         "cannot tell whether {}/{} was updated: {}",
         .0.remote, .0.branch, .0.seen
@@ -1192,16 +1192,17 @@ pub struct Pushed {
 /// Pushes `plan` on a transaction started from `repo` and dropped: the
 /// remote and git's fetched ref change, the view does not. Runs git through
 /// `runner` with [`push_environment`] over the process environment `env`
-/// reads. A push that gives no report for the branch reads it again through
-/// `confirm` and compares it with `before`, what [`outcome::read_branch`]
-/// found before the push. Blocks on git; call it off the repository thread.
+/// reads. `targets` is everywhere the push goes
+/// ([`outcome::push_targets`]). A push that git's report does not settle
+/// reads the branch there through `confirm` ([`super::outcome`]). Blocks on
+/// git; call it off the repository thread.
 pub fn push(
     repo: &Arc<ReadonlyRepo>,
     plan: &PushPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
     runner: &GitRunner,
+    urls: &[String],
     confirm: impl FnOnce() -> GitRunner,
-    before: &RemoteBranch,
 ) -> PushOutcome {
     let not_done = |cause: PushError| PushOutcome::NotDone(Box::new(cause));
     if backend_kind_of(repo.store()) == BackendKind::Reef {
@@ -1233,67 +1234,126 @@ pub fn push(
         &GitPushOptions::default(),
     );
     drop(tx);
-    // Why the push gave no report for the branch.
-    let cause = match stats {
-        Ok(stats) => {
-            if let Some((_, reason)) = stats.remote_rejected.first() {
-                return not_done(PushError::RemoteRejected {
-                    reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
-                });
-            }
-            match stats.rejected.first() {
-                // git's own refusal, before it sends anything: the lease.
-                Some((_, Some(reason))) if reason == "stale info" => {
-                    return not_done(PushError::Moved {
-                        remote: plan.remote.clone(),
-                        branch: plan.branch.clone(),
-                    });
-                }
-                Some((_, reason)) => no_report(reason.as_deref().unwrap_or("rejected")),
-                // With several push URLs jj reads the report of the first.
-                None if stats.pushed.is_empty() || before.0.len() > 1 => {
-                    no_report("git reported no result for the branch")
-                }
-                None => {
-                    return PushOutcome::Done(Pushed {
-                        remote_messages: callback.lines,
-                    });
-                }
-            }
-        }
-        Err(GitPushError::NoSuchRemote(name)) => {
-            return not_done(PushError::RemoteNotFound {
-                remote: name.as_str().to_owned(),
-                remotes: Vec::new(),
+    // With several push URLs jj reads the report of the first, and git's
+    // message may be about any of them: nothing but a read says what all did.
+    let several = urls.len() > 1;
+    let cause = match word_of(stats, plan, several, &callback.local, &executable) {
+        Word::Done => {
+            return PushOutcome::Done(Pushed {
+                remote_messages: callback.lines,
             });
         }
-        Err(GitPushError::RemoteName(_)) => {
-            return not_done(PushError::InvalidRemote(plan.remote.clone()));
-        }
-        Err(GitPushError::UnexpectedBackend(_)) => return not_done(PushError::NoGitBackend),
-        Err(GitPushError::Subprocess(error)) => {
-            match subprocess_error(&error.to_string(), &callback.local, &executable) {
-                never_ran @ (PushError::GitNotFound(_) | PushError::GitTooOld(_)) => {
-                    return not_done(never_ran);
-                }
-                cause => cause,
-            }
-        }
+        Word::NotDone(why) => return not_done(why),
+        Word::Silent(cause) => cause,
     };
-    let seen = match outcome::read_branch(repo, &plan.remote, &plan.branch, env, &confirm()) {
+    let seen = match outcome::read_branch(repo, urls, &plan.branch, env, &confirm()) {
+        Ok(branch) if branch.is(&plan.commit) => {
+            return PushOutcome::Done(Pushed {
+                remote_messages: callback.lines,
+            });
+        }
         Ok(branch) => Seen::Branch(branch),
         Err(error) => Seen::Unreadable(Box::new(error)),
     };
-    match PushOutcome::judge(&plan.commit, before, seen) {
-        PushOutcome::Done(()) => PushOutcome::Done(Pushed {
-            remote_messages: callback.lines,
-        }),
-        PushOutcome::NotDone(()) => not_done(cause),
-        PushOutcome::Unknown { seen, cause: () } => PushOutcome::Unknown {
-            seen,
-            cause: Box::new(cause),
-        },
+    PushOutcome::Unknown {
+        seen,
+        cause: Box::new(cause),
     }
+}
+
+/// What git itself said of the ref.
+enum Word {
+    /// Updated, or already up to date.
+    Done,
+    /// Rejected, never ran, or never got in.
+    NotDone(PushError),
+    /// Nothing that settles it, and why.
+    Silent(PushError),
+}
+
+/// git's word in jj's `stats`, which with `several` push URLs speaks for the
+/// first only.
+fn word_of(
+    stats: Result<GitPushStats, GitPushError>,
+    plan: &PushPlan,
+    several: bool,
+    local: &[String],
+    executable: &str,
+) -> Word {
+    match stats {
+        Ok(stats) => {
+            let refused =
+                stats
+                    .remote_rejected
+                    .first()
+                    .map(|(_, reason)| PushError::RemoteRejected {
+                        reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
+                    });
+            let refused = refused.or_else(|| {
+                let (_, why) = stats.rejected.first()?;
+                Some(match why.as_deref() {
+                    // git's own refusal, before it sends anything: the lease.
+                    Some("stale info") => PushError::Moved {
+                        remote: plan.remote.clone(),
+                        branch: plan.branch.clone(),
+                    },
+                    why => no_report(why.unwrap_or("rejected")),
+                })
+            });
+            // Listed with the refusals, and none: the remote's report left
+            // the ref out, or ended before it.
+            let unreported = stats.rejected.iter().any(|(_, why)| {
+                matches!(
+                    why.as_deref(),
+                    Some("remote failed to report status" | "expecting report")
+                )
+            });
+            match refused {
+                Some(refused) if !several && !unreported => Word::NotDone(refused),
+                Some(refused) => Word::Silent(refused),
+                None if several || stats.pushed.is_empty() => {
+                    Word::Silent(no_report("git reported no result for the branch"))
+                }
+                None => Word::Done,
+            }
+        }
+        Err(GitPushError::NoSuchRemote(name)) => Word::NotDone(PushError::RemoteNotFound {
+            remote: name.as_str().to_owned(),
+            remotes: Vec::new(),
+        }),
+        Err(GitPushError::RemoteName(_)) => {
+            Word::NotDone(PushError::InvalidRemote(plan.remote.clone()))
+        }
+        Err(GitPushError::UnexpectedBackend(_)) => Word::NotDone(PushError::NoGitBackend),
+        Err(GitPushError::Subprocess(error)) => {
+            match subprocess_error(&error.to_string(), local, executable) {
+                never_ran @ (PushError::GitNotFound(_) | PushError::GitTooOld(_)) => {
+                    Word::NotDone(never_ran)
+                }
+                PushError::Git { failure, stderr } if !several && never_got_in(&stderr) => {
+                    Word::NotDone(PushError::Git { failure, stderr })
+                }
+                cause => Word::Silent(cause),
+            }
+        }
+    }
+}
+
+/// Whether git's `stderr` says it never reached the branch: these are the
+/// words for a first answer it did not get, or a login it was refused. A
+/// push cut later reads otherwise, and stays unsettled.
+fn never_got_in(stderr: &str) -> bool {
+    const SAID: [&str; 7] = [
+        "could not read from remote repository",
+        "hung up upon initial contact",
+        "fatal: unable to access '",
+        "fatal: repository '",
+        "authentication failed for '",
+        "could not read username for",
+        "could not read password for",
+    ];
+    let lower = stderr.to_lowercase();
+    SAID.iter().any(|said| lower.contains(said))
 }
 
 /// The failure of a push that named no result: git's `why`.

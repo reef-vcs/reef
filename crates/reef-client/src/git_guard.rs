@@ -4,9 +4,10 @@
 //! The daemon puts an [`Order`] in [`ENV`]. A `reef` that finds it runs the
 //! real git in a session of its own, passes its arguments, standard streams
 //! and exit status through, and ends every process of that session at the
-//! deadline, at the memory limit, when the daemon cancels or dies, or on a
-//! signal. It says what it did in the order's report file, so the daemon
-//! never has to read it out of git's text.
+//! deadline, at the memory limit, at the bound on what git writes, when the
+//! daemon cancels or dies, or on a signal. It says what it did, and what the
+//! system refused it, in the order's report file, so the daemon never has to
+//! read either out of git's text.
 //!
 //! A guard that is itself killed cannot do that, so the daemon does, from
 //! the same report ([`end_left_behind`]).
@@ -24,12 +25,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::errno::Errno;
+use nix::sys::signal::{SigHandler, Signal, kill, killpg, signal};
 use nix::unistd::{Pid, getppid, setsid};
 use serde::{Deserialize, Serialize};
 
 /// The variable that makes `reef` a git guard. Its value is an [`Order`].
 pub const ENV: &str = "REEF_GIT_GUARD";
+
+/// The most git may write to its standard output and error: the daemon holds
+/// it in memory, and is given no more. Measured with git 2.54: a push of
+/// 3.9 GiB writes under 20 KiB, and a fetch of 100,000 branches 15 MiB.
+pub const MOST_WRITTEN: u64 = 64 << 20;
 
 /// What the daemon asks of one guarded git process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +47,7 @@ pub struct Order {
     pub parent: u32,
     /// How long git may run, in milliseconds.
     pub deadline_ms: u64,
-    /// The most memory git's processes may hold, together with what they
-    /// write to the daemon, in bytes.
+    /// The most memory git's processes may hold, in bytes.
     pub memory: u64,
     /// Where the guard appends what happened ([`Report`]).
     pub report: PathBuf,
@@ -56,6 +62,8 @@ pub enum Ended {
     Deadline,
     /// It held more than the memory limit.
     Memory,
+    /// It wrote more than [`MOST_WRITTEN`].
+    Output,
     /// The daemon stopped or died, or the guard was signalled.
     Cancelled,
 }
@@ -65,7 +73,31 @@ impl Ended {
         match self {
             Ended::Deadline => "deadline",
             Ended::Memory => "memory",
+            Ended::Output => "output",
             Ended::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A call the guard needs and the system refuses it, as a sandbox does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Listing processes: what left git's group outlives it, and the memory
+    /// limit is off.
+    List,
+    /// Reading a process's memory: the memory limit is off.
+    Measure,
+    /// Signalling: what git started cannot be ended.
+    Signal,
+}
+
+impl Refused {
+    /// The word for it in a report and a log.
+    pub fn word(self) -> &'static str {
+        match self {
+            Refused::List => "list",
+            Refused::Measure => "measure",
+            Refused::Signal => "signal",
         }
     }
 }
@@ -79,10 +111,12 @@ pub struct Report {
     pub ended: Option<Ended>,
     /// Why it could not start git, if it could not.
     pub no_git: Option<String>,
-    /// The session git runs in.
+    /// The session the last git runs in.
     pub session: Option<u32>,
-    /// git is gone: it ended, or the guard ended it.
+    /// That git is gone: it ended, or the guard ended it.
     pub done: bool,
+    /// What the system refused.
+    pub refused: Vec<Refused>,
 }
 
 impl Report {
@@ -95,9 +129,23 @@ impl Report {
                 ("started", _) => report.started = true,
                 ("ended", "deadline") => report.ended = Some(Ended::Deadline),
                 ("ended", "memory") => report.ended = Some(Ended::Memory),
+                ("ended", "output") => report.ended = Some(Ended::Output),
                 ("ended", _) => report.ended = Some(Ended::Cancelled),
                 ("no-git", why) => report.no_git = Some(why.to_owned()),
-                ("session", id) => report.session = id.parse().ok(),
+                // A step runs git more than once on one report: an earlier
+                // run's `done` says nothing of this one.
+                ("session", id) => {
+                    report.session = id.parse().ok();
+                    report.done = false;
+                }
+                ("refused", word) => {
+                    let all = [Refused::List, Refused::Measure, Refused::Signal];
+                    if let Some(what) = all.into_iter().find(|what| what.word() == word)
+                        && !report.refused.contains(&what)
+                    {
+                        report.refused.push(what);
+                    }
+                }
                 ("done", _) => report.done = true,
                 _ => {}
             }
@@ -114,7 +162,7 @@ pub fn end_left_behind(path: &Path) {
     if let Some(session) = report.session
         && !report.done
     {
-        end_session(session);
+        end_session(session, &mut Refusals::new(path));
     }
 }
 
@@ -155,7 +203,10 @@ pub fn run() -> ExitCode {
             return fail("cannot install a signal handler");
         }
     }
-    if let Some(why) = stop_wanted(&order) {
+    // A deadline already past leaves git no time: do not start what would be
+    // ended at once, so the daemon can say nothing was sent.
+    let expired = (order.deadline_ms == 0).then_some(Ended::Deadline);
+    if let Some(why) = stop_wanted(&order).or(expired) {
         note(&order.report, &format!("ended {}", why.word()));
         return fail("reef ended git before it started");
     }
@@ -191,48 +242,28 @@ pub fn run() -> ExitCode {
 
     let session = child.id();
     note(&order.report, &format!("session {session}"));
-    let started = Instant::now();
-    let deadline = Duration::from_millis(order.deadline_ms);
-    let mut measured = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    let mut held = 0;
-    let (status, ended) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (Some(status), None),
-            Ok(None) => {}
-            Err(_) => break (None, Some(Ended::Cancelled)),
+    let mut refusals = Refusals::new(&order.report);
+    let (status, ended) = watch(&order, &mut child, &written, &mut refusals);
+    let gone = ended.is_none() || {
+        end_session(session, &mut refusals);
+        if let Err(error) = child.kill()
+            && error.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            refusals.note(Refused::Signal);
         }
-        let mut why = stop_wanted(&order);
-        if why.is_none() && started.elapsed() >= deadline {
-            why = Some(Ended::Deadline);
-        }
-        // What git wrote is counted at every look: at local speed a flood
-        // passes gigabytes between two measures of its processes.
-        if why.is_none() && measured.elapsed() >= MEMORY_EVERY {
-            measured = Instant::now();
-            held = session_memory(session);
-        }
-        if why.is_none() && held.saturating_add(written.load(Ordering::Relaxed)) > order.memory {
-            why = Some(Ended::Memory);
-        }
-        if let Some(why) = why {
-            break (None, Some(why));
-        }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(TICK);
+        reap(&mut child)
     };
-    if ended.is_some() {
-        end_session(session);
-        // git itself, should the session not list: the wait below must end.
-        let _ = child.kill();
-        let _ = child.wait();
+    if gone {
+        note(&order.report, "done");
     }
-    note(&order.report, "done");
     let until = Instant::now() + DRAIN;
     while drained
         .recv_timeout(until.saturating_duration_since(Instant::now()))
         .is_ok()
     {}
+    // One that wrote past the bound and exited between two looks.
+    let ended =
+        ended.or_else(|| (written.load(Ordering::Relaxed) > MOST_WRITTEN).then_some(Ended::Output));
     if let Some(why) = ended {
         note(&order.report, &format!("ended {}", why.word()));
         return fail(&format!(
@@ -240,11 +271,55 @@ pub fn run() -> ExitCode {
             match why {
                 Ended::Deadline => "it did not finish in time",
                 Ended::Memory => "it used more than the memory limit",
+                Ended::Output => "it wrote more than any fetch or push does",
                 Ended::Cancelled => "the daemon stopped",
             }
         ));
     }
     status.map_or_else(|| ExitCode::from(128), pass_on)
+}
+
+/// Waits for git, until it ends by itself or `order` says to end it.
+fn watch(
+    order: &Order,
+    child: &mut std::process::Child,
+    written: &AtomicU64,
+    refusals: &mut Refusals<'_>,
+) -> (Option<ExitStatus>, Option<Ended>) {
+    let started = Instant::now();
+    let deadline = Duration::from_millis(order.deadline_ms);
+    // Measured at the first look too, which is when a refusal shows.
+    let mut measured: Option<Instant> = None;
+    let mut pause = Duration::from_millis(1);
+    let mut held = 0;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(status), None),
+            Ok(None) => {}
+            Err(_) => return (None, Some(Ended::Cancelled)),
+        }
+        let mut why = stop_wanted(order);
+        if why.is_none() && started.elapsed() >= deadline {
+            why = Some(Ended::Deadline);
+        }
+        if why.is_none() && measured.is_none_or(|at| at.elapsed() >= MEMORY_EVERY) {
+            measured = Some(Instant::now());
+            held = session_memory(child.id(), refusals);
+        }
+        if why.is_none() && held > order.memory {
+            why = Some(Ended::Memory);
+        }
+        // What git wrote is counted at every look: at local speed a flood
+        // passes gigabytes between two measures of its processes.
+        if why.is_none() && written.load(Ordering::Relaxed) > MOST_WRITTEN {
+            why = Some(Ended::Output);
+        }
+        if why.is_some() {
+            return (None, why);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(TICK);
+    }
 }
 
 /// Whether something other than git's own run asks for it to end.
@@ -286,8 +361,11 @@ fn relay(
             match from.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
-                    written.fetch_add(read as u64, Ordering::Relaxed);
+                    // Past the bound nothing more is passed on: between two
+                    // looks at git a flood would give the daemon gigabytes.
+                    let before = written.fetch_add(read as u64, Ordering::Relaxed);
                     open = open
+                        && before + read as u64 <= MOST_WRITTEN
                         && to
                             .write_all(&buffer[..read])
                             .and_then(|()| to.flush())
@@ -314,29 +392,103 @@ fn fail(why: &str) -> ExitCode {
     ExitCode::from(128)
 }
 
-/// Kills every process of `session`, again until none is left: one may fork
-/// while the others die.
-fn end_session(session: u32) {
-    let until = Instant::now() + Duration::from_secs(5);
+/// What the system has refused this process, each written once to a report.
+struct Refusals<'a> {
+    report: &'a Path,
+    noted: Vec<Refused>,
+}
+
+impl<'a> Refusals<'a> {
+    fn new(report: &'a Path) -> Refusals<'a> {
+        Refusals {
+            report,
+            noted: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, what: Refused) {
+        if !self.noted.contains(&what) {
+            self.noted.push(what);
+            note(self.report, &format!("refused {}", what.word()));
+        }
+    }
+}
+
+/// How long git is waited for after it was killed: where signals are refused
+/// it runs on, and the guard must end all the same.
+const REAP: Duration = Duration::from_secs(5);
+
+/// Whether git is gone, waiting at most [`REAP`].
+fn reap(child: &mut std::process::Child) -> bool {
+    let until = Instant::now() + REAP;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Whether a report's `session` may be ended: never 0 or 1, which on macOS
+/// holds nearly every process of the user, and never the caller's own, so a
+/// wrong report cannot end the daemon and what it runs.
+fn may_end(session: u32) -> bool {
+    let own = nix::unistd::getsid(None)
+        .ok()
+        .and_then(|own| u32::try_from(own.as_raw()).ok());
+    session > 1 && own.is_some_and(|own| own != session)
+}
+
+/// Kills git's process group, which needs no list of processes, and every
+/// process of `session`, again until none is left: one may fork while the
+/// others die.
+fn end_session(session: u32, refusals: &mut Refusals<'_>) {
+    let Some(leader) = i32::try_from(session).ok().filter(|_| may_end(session)) else {
+        return;
+    };
+    let leader = Pid::from_raw(leader);
+    let until = Instant::now() + REAP;
     loop {
-        let members = members(session);
+        // macOS answers EPERM for a group of zombies only, so the leader is
+        // asked before that counts as a refusal.
+        if killpg(leader, Signal::SIGKILL) == Err(Errno::EPERM)
+            && kill(leader, None) == Err(Errno::EPERM)
+        {
+            refusals.note(Refused::Signal);
+        }
+        let members = members(session, refusals);
         if members.is_empty() || Instant::now() >= until {
             return;
         }
+        let (mut killed, mut refused) = (false, false);
         for pid in members {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            match kill(Pid::from_raw(pid), Signal::SIGKILL) {
+                Ok(()) => killed = true,
+                Err(Errno::EPERM) => refused = true,
+                Err(_) => {}
+            }
+        }
+        if refused {
+            refusals.note(Refused::Signal);
+            if !killed {
+                return;
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 /// The living processes of `session`.
-fn members(session: u32) -> Vec<i32> {
+fn members(session: u32, refusals: &mut Refusals<'_>) -> Vec<i32> {
     let Ok(session) = i32::try_from(session) else {
         return Vec::new();
     };
-    all_processes()
-        .into_iter()
+    let Some(all) = all_processes() else {
+        refusals.note(Refused::List);
+        return Vec::new();
+    };
+    all.into_iter()
         .filter(|pid| {
             nix::unistd::getsid(Some(Pid::from_raw(*pid))).is_ok_and(|sid| sid.as_raw() == session)
                 && alive(*pid)
@@ -346,20 +498,26 @@ fn members(session: u32) -> Vec<i32> {
 
 /// The memory `session`'s processes hold that is not a mapped file: git maps
 /// its packs, which the system takes back when it needs to.
-fn session_memory(session: u32) -> u64 {
-    members(session)
-        .into_iter()
-        .map(memory_of)
-        .fold(0, u64::saturating_add)
+fn session_memory(session: u32, refusals: &mut Refusals<'_>) -> u64 {
+    let mut held = 0_u64;
+    for pid in members(session, refusals) {
+        match memory_of(pid) {
+            Some(bytes) => held = held.saturating_add(bytes),
+            None => refusals.note(Refused::Measure),
+        }
+    }
+    held
 }
 
+/// Every process's id; `None` where listing them is refused.
 #[cfg(target_os = "linux")]
-fn all_processes() -> Vec<i32> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect()
+fn all_processes() -> Option<Vec<i32>> {
+    let listed = std::fs::read_dir("/proc").ok()?;
+    Some(
+        listed
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -373,30 +531,39 @@ fn alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// What `pid` holds, 0 for one that is gone; `None` where reading it is
+/// refused.
 #[cfg(target_os = "linux")]
-fn memory_of(pid: i32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    status
-        .lines()
-        .filter_map(|line| line.strip_prefix("RssAnon:"))
-        .filter_map(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
-        .map(|kib| kib.saturating_mul(1024))
-        .sum()
+fn memory_of(pid: i32) -> Option<u64> {
+    let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+        Err(_) => return Some(0),
+    };
+    Some(
+        status
+            .lines()
+            .filter_map(|line| line.strip_prefix("RssAnon:"))
+            .filter_map(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+            .map(|kib| kib.saturating_mul(1024))
+            .sum(),
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn all_processes() -> Vec<i32> {
+fn all_processes() -> Option<Vec<i32>> {
     #[allow(unsafe_code, reason = "listing processes")]
     // SAFETY: a null buffer asks for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut pids = vec![0_i32; usize::try_from(count).unwrap_or(0) + 64];
+    let count = usize::try_from(count).ok().filter(|count| *count > 0)?;
+    let mut pids = vec![0_i32; count + 64];
     let bytes = i32::try_from(size_of_val(pids.as_slice())).unwrap_or(i32::MAX);
     #[allow(unsafe_code, reason = "listing processes")]
     // SAFETY: the buffer is `bytes` long.
     let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    pids.truncate(usize::try_from(filled).unwrap_or(0));
+    pids.truncate(usize::try_from(filled).ok().filter(|filled| *filled > 0)?);
     pids.retain(|pid| *pid > 0);
-    pids
+    Some(pids)
 }
 
 /// `proc_listallpids` leaves zombies out, and `getsid` refuses them.
@@ -406,7 +573,7 @@ fn alive(_: i32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn memory_of(pid: i32) -> u64 {
+fn memory_of(pid: i32) -> Option<u64> {
     #[allow(unsafe_code, reason = "a plain C struct")]
     // SAFETY: all zeroes is a valid rusage_info_v2.
     let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
@@ -419,16 +586,16 @@ fn memory_of(pid: i32) -> u64 {
             std::ptr::from_mut(&mut usage).cast(),
         )
     };
-    if read == 0 {
-        usage.ri_phys_footprint
-    } else {
-        0
+    match read {
+        0 => Some(usage.ri_phys_footprint),
+        _ if Errno::last() == Errno::EPERM => None,
+        _ => Some(0),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn all_processes() -> Vec<i32> {
-    Vec::new()
+fn all_processes() -> Option<Vec<i32>> {
+    Some(Vec::new())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -437,13 +604,22 @@ fn alive(_: i32) -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn memory_of(_: i32) -> u64 {
-    0
+fn memory_of(_: i32) -> Option<u64> {
+    Some(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_session_of_gits_may_be_ended() {
+        let own = u32::try_from(nix::unistd::getsid(None).unwrap().as_raw()).unwrap();
+        assert!(!may_end(0));
+        assert!(!may_end(1));
+        assert!(!may_end(own));
+        assert!(may_end(own + 1));
+    }
 
     #[test]
     fn reports_read() {

@@ -1452,6 +1452,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_push_state_keeps_the_daemons_reason() {
+        use reef_api::error as reason;
+        for known in [
+            reason::PUSH_OUTCOME_UNKNOWN,
+            reason::GIT_MEMORY_LIMIT,
+            reason::GIT_GUARD_UNAVAILABLE,
+            reason::PUBLISH_TIMEOUT,
+        ] {
+            assert_eq!(push_reason(known), known);
+        }
+    }
+
+    #[test]
     fn a_transferred_pair_prints_its_tree() {
         let tree = "24e853a656d18e6a56efc15c600e50f10a87fe66";
         let landing = landing_of(&v1::Landing {
@@ -1875,32 +1888,9 @@ async fn pushes(ctx: &Ctx, args: PushesArgs) -> Result<(), CliError> {
     })
 }
 
-/// A push state's reason as the constant the error carries.
+/// A push state's reason as the error carries it: the daemon's own, so this
+/// keeps no list to fall behind. The process exits after it, so the leak is
+/// one string.
 fn push_reason(text: &str) -> &'static str {
-    use reef_api::error as reason;
-    [
-        reason::GIT_UNREACHABLE,
-        reason::GIT_AUTH_FAILED,
-        reason::GIT_NOT_FOUND,
-        reason::GIT_PUSH_FAILED,
-        reason::GIT_TOO_OLD,
-        reason::GIT_REMOTE_NOT_FOUND,
-        reason::GIT_REMOTE_NOT_ALLOWED,
-        reason::PUBLISH_TIMEOUT,
-        reason::PUBLISH_IN_PROGRESS,
-        reason::PUBLISH_DISABLED,
-        reason::REMOTE_REJECTED,
-        reason::REMOTE_POLICY_CHANGED,
-        reason::BRANCH_DIVERGED,
-        reason::BRANCH_MOVED,
-        reason::BRANCH_CONFLICTED,
-        reason::CHANGE_CONFLICTED,
-        reason::RANGE_TOO_LARGE,
-        reason::IDENTITY_UNSET,
-        reason::DESTINATION_NOT_FOUND,
-        reason::DESTINATION_CONFLICTED,
-    ]
-    .into_iter()
-    .find(|known| *known == text)
-    .unwrap_or(reason::GIT_PUSH_FAILED)
+    Box::leak(text.to_owned().into_boxed_str())
 }

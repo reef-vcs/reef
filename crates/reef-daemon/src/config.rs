@@ -1196,18 +1196,24 @@ impl FetchSection {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GitSection {
-    /// The most memory git and what it starts may hold, together with what
-    /// they write to the daemon, before all of it is ended. Default 4 GiB, a
-    /// judgment; at least 64 MiB.
+    /// The most memory git and what it starts may hold before all of it is
+    /// ended. Default three quarters of the machine's memory in whole GiB,
+    /// never less than 4 GiB: it stops a runaway, not a large push. At least
+    /// 64 MiB.
     pub memory_limit: ByteSize,
 }
 
 impl Default for GitSection {
     fn default() -> Self {
         Self {
-            memory_limit: ByteSize(4 << 30),
+            memory_limit: default_memory_limit(crate::build::machine_memory()),
         }
     }
+}
+
+/// `[git] memory_limit` on a machine with `memory` bytes.
+fn default_memory_limit(memory: u64) -> ByteSize {
+    ByteSize(((memory / 4 * 3) >> 30 << 30).max(4 << 30))
 }
 
 /// `[build] jobs`: how many jobs the machine runs at once for every

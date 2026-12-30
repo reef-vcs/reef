@@ -1,9 +1,11 @@
-//! What a push did to its remote branch (R4.14, ADR 0070): read from the
-//! remote itself, never guessed from git's words.
+//! What a push did to its remote branch (R4.14, ADR 0070).
 //!
-//! The daemon reads the branch before it pushes ([`read_branch`]). A push
-//! that reports the ref settles the outcome; any other end reads the branch
-//! again and [`PushOutcome::judge`] decides.
+//! git's own word on the ref settles it: updated or up to date is done,
+//! rejected is not done, and so is a push that never ran or never got in.
+//! After any other end the branch is read from where the push goes
+//! ([`read_branch`]), and only one answer is safe: at the pushed commit,
+//! done. An unchanged branch says nothing, for a server goes on with a push
+//! after its client is gone.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -95,34 +97,20 @@ impl fmt::Display for Seen {
     }
 }
 
-/// The outcome of a push, with `D` what a done one carries and `C` why the
-/// other two did not report it.
+/// The outcome of a push.
 #[derive(Debug)]
-pub enum PushOutcome<D = Pushed, C = Box<PushError>> {
+pub enum PushOutcome {
     /// The branch is at the pushed commit.
-    Done(D),
-    /// The branch was not updated.
-    NotDone(C),
+    Done(Pushed),
+    /// This push changed nothing, and never will.
+    NotDone(Box<PushError>),
     /// Neither can be said.
     Unknown {
         /// What is there now.
         seen: Seen,
-        /// Why the push gave no report.
-        cause: C,
+        /// Why git's report did not settle it.
+        cause: Box<PushError>,
     },
-}
-
-impl PushOutcome<(), ()> {
-    /// The one rule for a push that gave no report: the branch at the pushed
-    /// commit is done, unchanged since `before` is not done, and anything
-    /// else, or no answer, is unknown.
-    pub fn judge(pushed: &CommitIdHex, before: &RemoteBranch, seen: Seen) -> Self {
-        match seen {
-            Seen::Branch(now) if now.is(pushed) => PushOutcome::Done(()),
-            Seen::Branch(now) if now == *before => PushOutcome::NotDone(()),
-            seen => PushOutcome::Unknown { seen, cause: () },
-        }
-    }
 }
 
 /// A push whose outcome is unknown, for [`PushError::OutcomeUnknown`].
@@ -134,29 +122,35 @@ pub struct UnknownPush {
     pub branch: String,
     /// The commit that was pushed.
     pub commit: CommitIdHex,
+    /// What the branch was leased on: `None` for a branch that had to be new.
+    pub previous: Option<CommitIdHex>,
     /// What is there now.
     pub seen: Seen,
-    /// Why the push gave no report.
+    /// Why git's report did not settle it.
     pub cause: Box<PushError>,
 }
 
+impl UnknownPush {
+    /// Whether every push URL still holds what the push leased on.
+    pub fn unchanged(&self) -> bool {
+        matches!(&self.seen, Seen::Branch(RemoteBranch(held))
+            if held.iter().all(|held| *held == self.previous))
+    }
+}
+
 impl PushOutcome {
-    /// The outcome as a publish reports it: unknown is
-    /// [`PushError::OutcomeUnknown`], naming `remote`, `branch` and `commit`.
-    pub fn into_result(
-        self,
-        remote: &str,
-        branch: &str,
-        commit: &CommitIdHex,
-    ) -> Result<Pushed, PushError> {
+    /// The outcome as a publish of `plan` reports it: unknown is
+    /// [`PushError::OutcomeUnknown`].
+    pub fn into_result(self, plan: &PushPlan) -> Result<Pushed, PushError> {
         match self {
             PushOutcome::Done(pushed) => Ok(pushed),
             PushOutcome::NotDone(cause) => Err(*cause),
             PushOutcome::Unknown { seen, cause } => {
                 Err(PushError::OutcomeUnknown(Box::new(UnknownPush {
-                    remote: remote.to_owned(),
-                    branch: branch.to_owned(),
-                    commit: commit.clone(),
+                    remote: plan.remote.clone(),
+                    branch: plan.branch.clone(),
+                    commit: plan.commit.clone(),
+                    previous: plan.previous.clone(),
                     seen,
                     cause,
                 })))
@@ -165,23 +159,45 @@ impl PushOutcome {
     }
 }
 
-/// Reads `refs/heads/<branch>` from where a push to `remote` goes, with the
-/// git, environment and credentials a push uses. Blocks on git.
-pub fn read_branch(
+/// What to give `ls-remote` to read everywhere a push of `remote` goes, one
+/// for each push URL. Runs git, but not the network.
+pub fn push_targets(
     repo: &Arc<ReadonlyRepo>,
     remote: &str,
-    branch: &str,
     env: &dyn Fn(&str) -> Option<OsString>,
     runner: &GitRunner,
-) -> Result<RemoteBranch, PushError> {
+) -> Result<Vec<String>, PushError> {
+    let (options, git_dir) = git_for(repo, env, runner)?;
+    let listed = git(&options, &git_dir, &["remote", "-v"])?;
+    Ok(targets_of(&listed, remote))
+}
+
+/// The options and git directory git runs on `repo` with.
+fn git_for(
+    repo: &Arc<ReadonlyRepo>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    runner: &GitRunner,
+) -> Result<(GitSubprocessOptions, PathBuf), PushError> {
     let git_dir = jj_lib::git::get_git_backend(repo.store())
         .map_err(|_| PushError::NoGitBackend)?
         .git_repo_path()
         .to_owned();
-    let options = runner.options(repo, env)?;
-    let listed = git(&options, &git_dir, &["remote", "-v"])?;
+    Ok((runner.options(repo, env)?, git_dir))
+}
+
+/// Reads `refs/heads/<branch>` from each of `targets`
+/// ([`push_targets`]), with the git, environment and credentials a push uses.
+/// Blocks on git.
+pub fn read_branch(
+    repo: &Arc<ReadonlyRepo>,
+    targets: &[String],
+    branch: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    runner: &GitRunner,
+) -> Result<RemoteBranch, PushError> {
+    let (options, git_dir) = git_for(repo, env, runner)?;
     let name = format!("refs/heads/{branch}");
-    push_targets(&listed, remote)
+    targets
         .iter()
         .map(|target| {
             let found = git(
@@ -198,30 +214,9 @@ pub fn read_branch(
         .map(RemoteBranch)
 }
 
-/// The branch a fetch from `remote` just read as `commit`, as
-/// [`read_branch`] would give it; `None` when a push of `remote` goes
-/// somewhere else than the fetch read, so it says nothing. Runs git, but
-/// not the network.
-pub fn fetched_branch(
-    repo: &Arc<ReadonlyRepo>,
-    remote: &str,
-    commit: Option<CommitIdHex>,
-    env: &dyn Fn(&str) -> Option<OsString>,
-    runner: &GitRunner,
-) -> Option<RemoteBranch> {
-    let git_dir = jj_lib::git::get_git_backend(repo.store())
-        .ok()?
-        .git_repo_path()
-        .to_owned();
-    let options = runner.options(repo, env).ok()?;
-    let listed = git(&options, &git_dir, &["remote", "-v"]).ok()?;
-    (push_targets(&listed, remote) == [remote]).then(|| RemoteBranch(vec![commit]))
-}
-
-/// What to give `ls-remote` to read where a push of `remote` goes, from `git
-/// remote -v`: the remote's name, which keeps its settings, unless its push
-/// URLs differ from its fetch URL.
-fn push_targets(listed: &str, remote: &str) -> Vec<String> {
+/// [`push_targets`] from `git remote -v`: the remote's name, which keeps its
+/// settings, unless its push URLs differ from its fetch URL.
+fn targets_of(listed: &str, remote: &str) -> Vec<String> {
     let urls = |kind: &str| -> Vec<&str> {
         listed
             .lines()
@@ -271,42 +266,12 @@ fn git(options: &GitSubprocessOptions, git_dir: &Path, args: &[&str]) -> Result<
 mod tests {
     use super::*;
 
-    fn id(byte: u8) -> CommitIdHex {
-        format!("{byte:02x}").repeat(20).parse().unwrap()
-    }
-
-    #[test]
-    fn the_rule() {
-        let (old, new, other) = (id(1), id(2), id(3));
-        let before = RemoteBranch(vec![Some(old.clone())]);
-        let judge = |now: Option<&CommitIdHex>| {
-            let seen = Seen::Branch(RemoteBranch(vec![now.cloned()]));
-            PushOutcome::judge(&new, &before, seen)
-        };
-        assert!(matches!(judge(Some(&new)), PushOutcome::Done(())));
-        assert!(matches!(judge(Some(&old)), PushOutcome::NotDone(())));
-        assert!(matches!(judge(Some(&other)), PushOutcome::Unknown { .. }));
-        assert!(matches!(judge(None), PushOutcome::Unknown { .. }));
-        let lost = Seen::Unreadable(Box::new(PushError::NoGitBackend));
-        assert!(matches!(
-            PushOutcome::judge(&new, &before, lost),
-            PushOutcome::Unknown { .. }
-        ));
-        // Two push URLs: done only where both have it.
-        let before = RemoteBranch(vec![Some(old.clone()), None]);
-        let half = Seen::Branch(RemoteBranch(vec![Some(new.clone()), None]));
-        assert!(matches!(
-            PushOutcome::judge(&new, &before, half),
-            PushOutcome::Unknown { .. }
-        ));
-    }
-
     #[test]
     fn push_targets_follow_pushurl() {
         let same = "origin\t/r (fetch) [blob:none]\norigin\t/r (push)\nother\t/o (push)\n";
-        assert_eq!(push_targets(same, "origin"), ["origin"]);
+        assert_eq!(targets_of(same, "origin"), ["origin"]);
         let apart = "origin\thttps://h/r (fetch)\norigin\tssh://h/r (push)\norigin\t/m (push)\n";
-        assert_eq!(push_targets(apart, "origin"), ["ssh://h/r", "/m"]);
+        assert_eq!(targets_of(apart, "origin"), ["ssh://h/r", "/m"]);
     }
 }
 

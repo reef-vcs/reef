@@ -2,14 +2,16 @@
 //! the guard (`reef_client::git_guard`, a mode of the `reef` binary), and
 //! what the guard reports, never git's words, says why git was ended.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reef_client::git_guard::{self, Ended, Order, Report};
 use reef_lib::jj::outcome::GitRunner;
 use tokio::time::Instant;
 
-use crate::config::Config;
+use crate::config::{ByteSize, Config};
 
 /// Under the state directory: the guards' reports and the cancel file.
 const DIR: &str = "git-guard";
@@ -22,6 +24,8 @@ pub struct Guards {
     beside: PathBuf,
     dir: PathBuf,
     next: AtomicU64,
+    /// That a refusal was logged: once is enough.
+    said: Arc<AtomicBool>,
 }
 
 impl Guards {
@@ -43,6 +47,7 @@ impl Guards {
             beside,
             dir,
             next: AtomicU64::new(0),
+            said: Arc::default(),
         }
     }
 
@@ -91,6 +96,7 @@ impl Guards {
             report,
             git,
             memory,
+            said: Arc::clone(&self.said),
         }
     }
 
@@ -107,13 +113,45 @@ impl Guards {
     }
 }
 
+/// Which bound git passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Excess {
+    /// Its processes held more than `[git] memory_limit`, in bytes.
+    Held(u64),
+    /// It wrote the daemon more than [`git_guard::MOST_WRITTEN`].
+    Wrote,
+}
+
+impl Excess {
+    /// The bound, as an error's metadata names it.
+    pub(crate) fn metadata(self) -> (&'static str, String) {
+        match self {
+            Excess::Held(limit) => ("memory_limit", ByteSize(limit).to_string()),
+            Excess::Wrote => (
+                "output_limit",
+                ByteSize(git_guard::MOST_WRITTEN).to_string(),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Excess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, bound) = self.metadata();
+        match name {
+            "memory_limit" => write!(f, "git held more than {bound}"),
+            _ => write!(f, "git wrote more than {bound}"),
+        }
+    }
+}
+
 /// Why git did not run to its own end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stopped {
     /// It reached the deadline.
     Deadline,
-    /// It held more than `[git] memory_limit`, here in bytes.
-    Memory(u64),
+    /// It passed a bound.
+    Over(Excess),
     /// The guard did not run: `reef` is missing, or too old.
     NoGuard(PathBuf),
     /// The guard ran and could not start git.
@@ -128,12 +166,22 @@ pub(crate) struct Step {
     report: PathBuf,
     git: PathBuf,
     memory: u64,
+    said: Arc<AtomicBool>,
 }
 
 impl Step {
     /// Ends what this step's guard left running because it was killed.
     pub(crate) fn sweep(&self) {
         git_guard::end_left_behind(&self.report);
+    }
+
+    /// Whether git surely never ran: no guard ran, the guard could not start
+    /// it, or ended before it did.
+    pub(crate) fn never_ran(&self) -> bool {
+        let report = Report::read(&self.report);
+        !report.started
+            || report.no_git.is_some()
+            || (report.session.is_none() && report.ended.is_some())
     }
 
     /// After git failed: why, when the failure is not git's own. `None` also
@@ -149,7 +197,8 @@ impl Step {
         }
         match report.ended? {
             Ended::Deadline => Some(Stopped::Deadline),
-            Ended::Memory => Some(Stopped::Memory(self.memory)),
+            Ended::Memory => Some(Stopped::Over(Excess::Held(self.memory))),
+            Ended::Output => Some(Stopped::Over(Excess::Wrote)),
             Ended::Cancelled => None,
         }
     }
@@ -158,6 +207,14 @@ impl Step {
 impl Drop for Step {
     fn drop(&mut self) {
         self.sweep();
+        let refused = Report::read(&self.report).refused;
+        if !refused.is_empty() && !self.said.swap(true, Ordering::Relaxed) {
+            let refused: Vec<&str> = refused.iter().map(|what| what.word()).collect();
+            tracing::warn!(
+                refused = refused.join(", "),
+                "the system refuses the git guard what it needs, as a sandbox does: [git] memory_limit is off, and what git starts may outlive a timeout"
+            );
+        }
         let _ = std::fs::remove_file(&self.report);
     }
 }

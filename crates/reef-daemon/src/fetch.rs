@@ -26,10 +26,9 @@ use reef_lib::jj::{OpKind, OpMeta};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
-use crate::config::ByteSize;
 use crate::daemon::AppState;
 use crate::error::{Advice, Advise};
-use crate::git::Stopped;
+use crate::git::{Excess, Stopped};
 use crate::model::{RepoId, WorkspaceRecord};
 use crate::repo::{RepoHandle, RepoThreadError};
 use crate::workspace::ManagerError;
@@ -56,9 +55,9 @@ pub enum FetchFailure {
     /// Another fetch from the remote is still running.
     #[error("another fetch from {0} is still running")]
     InProgress(String),
-    /// Git held more memory than `[git] memory_limit` and was ended.
-    #[error("git held more than {} and was ended", ByteSize(*.0))]
-    MemoryLimit(u64),
+    /// Git passed a bound and was ended.
+    #[error("{0} and was ended")]
+    MemoryLimit(Excess),
     /// The guard git runs under did not run.
     #[error("cannot run git under its guard, {}", .0.display())]
     GuardUnavailable(PathBuf),
@@ -110,10 +109,9 @@ impl FetchFailure {
                 reason::FETCH_IN_PROGRESS,
                 vec![("git_remote", remote.clone())],
             ),
-            FetchFailure::MemoryLimit(limit) => (
-                reason::GIT_MEMORY_LIMIT,
-                vec![("memory_limit", ByteSize(*limit).to_string())],
-            ),
+            FetchFailure::MemoryLimit(excess) => {
+                (reason::GIT_MEMORY_LIMIT, vec![excess.metadata()])
+            }
             FetchFailure::GuardUnavailable(program) => (
                 reason::GIT_GUARD_UNAVAILABLE,
                 vec![("program", program.display().to_string())],
@@ -181,8 +179,11 @@ impl Advise for FetchFailure {
                 "Git did not finish within {}. Fetch again, or raise [fetch] timeout.",
                 crate::config::format_duration(*after)
             ))),
-            FetchFailure::MemoryLimit(_) => Some(Advice::hint(
-                "Git, and what it started and wrote, passed [git] memory_limit. A large or damaged repository, or a remote that never stops sending, does this; raise the limit in the daemon's config file if this fetch needs more.",
+            FetchFailure::MemoryLimit(Excess::Held(_)) => Some(Advice::hint(
+                "Git and what it started passed [git] memory_limit. A large or damaged repository does this; raise the limit in the daemon's config file if this fetch needs more.",
+            )),
+            FetchFailure::MemoryLimit(Excess::Wrote) => Some(Advice::hint(
+                "Git wrote more than any healthy fetch does: the remote sends without end.",
             )),
             FetchFailure::GuardUnavailable(_) => Some(Advice::hint(
                 "Git runs under `reef`, which the daemon did not find or cannot run; after an upgrade or a moved install, restart the daemon (`reef daemon stop`).",
@@ -359,7 +360,7 @@ fn fetch_guarded(
         {
             return Err(match stopped {
                 Stopped::Deadline => FetchFailure::Timeout(state.config.file.fetch.timeout),
-                Stopped::Memory(limit) => FetchFailure::MemoryLimit(limit),
+                Stopped::Over(excess) => FetchFailure::MemoryLimit(excess),
                 Stopped::NoGuard(program) => FetchFailure::GuardUnavailable(program),
                 Stopped::NoGit(git) => FetchError::GitNotFound(git).into(),
             });
@@ -457,11 +458,8 @@ async fn record(
     };
     for one in &fetched.refs {
         let held = RemoteBranch(vec![one.commit.clone()]);
-        let deadline = Instant::now() + state.config.file.publish.timeout;
         let branch = (fetched.remote.as_str(), one.branch.as_str());
-        if let Err(error) =
-            crate::publish::record_fetched(state, &target, branch, &held, deadline).await
-        {
+        if let Err(error) = crate::publish::record_fetched(state, &target, branch, &held).await {
             tracing::warn!(error = %ErrorChain(&error), branch = %one.branch, "cannot record an earlier push");
         }
     }

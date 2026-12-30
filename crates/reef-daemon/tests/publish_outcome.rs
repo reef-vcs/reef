@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use processes::left_running;
+use nix::unistd::Pid;
+use processes::{left_running, pgrep, running};
 use reef_api::v1::{
     self, CreateWorkspaceRequest, EditFilesRequest, FetchGitRemoteRequest, FileEdit, IfNotJj,
     LandChangeRequest, ListOperationsRequest, OperationFilter, OperationKind, PublishChangeRequest,
@@ -260,6 +261,31 @@ impl Fixture {
         assert!(left.is_empty(), "left running: {left:#?}");
     }
 
+    /// The remote holds each update in its `pre-receive` hook until the gate
+    /// file exists, so the server is still applying a push after the client
+    /// has gone.
+    fn hold_updates(&self) -> PathBuf {
+        let gate = self.tmp.join("gate");
+        pre_receive(
+            &self.remote,
+            &format!(
+                "n=0\nwhile [ ! -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done",
+                gate.display()
+            ),
+        );
+        gate
+    }
+
+    /// Waits for the server to have applied a publish's push.
+    async fn applied(&self) -> (String, String) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.pushed().is_empty() {
+            assert!(Instant::now() < deadline, "the push never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.branch()
+    }
+
     /// A commit of someone else's on the remote, on top of `main`.
     fn foreign_commit(&self) -> String {
         let tree = git(&self.remote, &["rev-parse", "main^{tree}"]);
@@ -274,6 +300,30 @@ fn write(ws: &v1::Workspace, path: &str, contents: &str) {
     let path = Path::new(&ws.path).join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
+}
+
+fn open(gate: &Path) {
+    std::fs::write(gate, "").unwrap();
+}
+
+fn pre_receive(repo: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn hint(error: &ClientError) -> String {
+    match error {
+        ClientError::Rpc { status, .. } => reef_api::error::detail(status).unwrap().hint,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The branch is where it was and nobody can say it stays there.
+fn assert_unsettled(error: &ClientError) {
+    let hint = hint(error);
+    assert!(hint.contains("may still be applying"), "{hint}");
 }
 
 fn reason(error: &ClientError) -> &str {
@@ -306,7 +356,7 @@ async fn a_report_lost_after_the_update_is_done() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_push_cut_before_the_update_is_not_done() {
+async fn a_push_cut_before_the_update_is_unknown() {
     if !has_git() {
         return;
     }
@@ -314,7 +364,13 @@ async fn a_push_cut_before_the_update_is_not_done() {
     let ws = fx.workspace("a.txt").await;
     fx.server.set(Mode::CutBeforeUpdate);
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
-    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    assert_unsettled(&error);
+    // A branch that is not there is left out, not named in a commit's place.
+    assert!(
+        !metadata(&error).contains_key("remote_commit_id"),
+        "{error:?}"
+    );
     assert_eq!(fx.pushed(), []);
     assert_eq!(fx.publishes().await, 0);
     // Not repeated by itself.
@@ -323,6 +379,71 @@ async fn a_push_cut_before_the_update_is_not_done() {
     fx.server.set(Mode::Serve);
     fx.publish(&ws, "").await.unwrap();
     fx.branch();
+}
+
+/// The client is gone and the server goes on: the branch moves after git
+/// ended, whatever ended it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_the_server_is_still_applying_at_the_timeout_is_unknown() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::with(|config| config.file.publish.timeout = Duration::from_secs(5)).await;
+    let ws = fx.workspace("a.txt").await;
+    let gate = fx.hold_updates();
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "PUBLISH_TIMEOUT", "{error:?}");
+    assert_unsettled(&error);
+    assert_eq!(fx.pushed(), []);
+    fx.assert_nothing_left();
+    let commit = metadata(&error)["commit_id"].clone();
+    open(&gate);
+    let (branch, pushed) = fx.applied().await;
+    assert_eq!(pushed, commit);
+    // The next fetch finds the commit.
+    write(&ws, "a.txt", "two\n");
+    fx.fetch(&branch).await.unwrap();
+    assert_eq!(fx.publishes().await, 1);
+    fx.publish(&ws, "").await.unwrap();
+    assert_ne!(fx.branch().1, pushed);
+}
+
+/// git ends by itself, as at its low-speed limit, while the server goes on:
+/// the next publish finds the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_git_gave_up_on_is_unknown_and_the_next_publish_records_it() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let ws = fx.workspace("a.txt").await;
+    let gate = fx.hold_updates();
+    fx.server.set(Mode::CutThenApply);
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    assert_unsettled(&error);
+    assert_eq!(fx.pushed(), []);
+    open(&gate);
+    let pushed = fx.applied().await.1;
+    fx.server.set(Mode::Serve);
+    write(&ws, "a.txt", "two\n");
+    fx.publish(&ws, "").await.unwrap();
+    assert_ne!(fx.branch().1, pushed);
+    assert_eq!(fx.publishes().await, 2);
+}
+
+/// A report with no line for the branch is no word on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_without_the_ref_is_unknown() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let ws = fx.workspace("a.txt").await;
+    fx.server.set(Mode::ReportWithoutTheRef);
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    fx.assert_nothing_left();
 }
 
 /// The amend after a lost answer: the change must not end divergent.
@@ -409,19 +530,54 @@ async fn a_refused_ref_is_the_remotes_refusal() {
         return;
     }
     let fx = Fixture::new().await;
-    let hook = fx.remote.join("hooks/pre-receive");
-    std::fs::write(&hook, "#!/bin/sh\necho no thanks >&2\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    pre_receive(&fx.remote, "echo no thanks >&2\nexit 1");
     let ws = fx.workspace("a.txt").await;
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
     assert_eq!(reason(&error), "REMOTE_REJECTED", "{error:?}");
     assert_eq!(fx.pushed(), []);
     assert_eq!(fx.publishes().await, 0);
-    // The report settles it: no read after the one before.
-    assert_eq!(fx.server.reads(), 1);
+    fx.assert_nothing_left();
+    // A refused push leaves nothing to look for.
+    std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.server.reads(), 0);
+}
+
+/// One URL's refusal says nothing of what the other did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_by_one_of_two_push_urls_is_unknown() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let other = fx.tmp.join("served/other.git");
+    let status = Command::new("git")
+        .args(["init", "--bare", "--quiet"])
+        .arg(&other)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    git(&other, &["config", "http.receivepack", "true"]);
+    let store = fx.repo.root.join(".git");
+    for name in ["remote.git", "other.git"] {
+        let url = fx.server.url(name);
+        git(
+            &store,
+            &["remote", "set-url", "--add", "--push", "origin", &url],
+        );
+    }
+    for (refusing, taking, file) in [(&fx.remote, &other, "a.txt"), (&other, &fx.remote, "b.txt")] {
+        pre_receive(refusing, "exit 1");
+        let ws = fx.workspace(file).await;
+        let error = fx.publish(&ws, "Add one").await.unwrap_err();
+        assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+        let branch = format!("refs/heads/{}", branch_of(&ws));
+        assert_eq!(
+            git(taking, &["rev-parse", &branch]),
+            metadata(&error)["commit_id"]
+        );
+        std::fs::remove_file(refusing.join("hooks/pre-receive")).unwrap();
+    }
     fx.assert_nothing_left();
 }
 
@@ -437,6 +593,7 @@ async fn a_hung_push_ends_at_the_timeout_and_frees_the_branch() {
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
     assert_eq!(reason(&error), "PUBLISH_TIMEOUT", "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(40));
+    assert_unsettled(&error);
     assert_eq!(fx.pushed(), []);
     fx.assert_nothing_left();
     fx.server.set(Mode::Serve);
@@ -458,22 +615,58 @@ async fn a_hang_after_the_update_is_done() {
     fx.assert_nothing_left();
 }
 
+/// No read goes before a push: a hung one holds up nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hung_read_sends_nothing() {
+async fn a_publish_asks_nothing_of_the_remote_but_the_push() {
     if !has_git() {
         return;
     }
-    let fx = Fixture::with(|config| config.file.publish.timeout = Duration::from_secs(5)).await;
+    let fx = Fixture::with(|config| config.file.publish.timeout = Duration::from_secs(10)).await;
     let ws = fx.workspace("a.txt").await;
     fx.server.set(Mode::HangRead);
-    let error = fx.publish(&ws, "Add a").await.unwrap_err();
-    assert_eq!(reason(&error), "PUBLISH_TIMEOUT", "{error:?}");
-    assert_eq!(fx.server.updates(), 0);
+    fx.publish(&ws, "Add a").await.unwrap();
+    fx.branch();
+    assert_eq!(fx.server.reads(), 0);
     fx.assert_nothing_left();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_that_cannot_be_read_gets_no_push() {
+async fn a_push_url_that_cannot_be_read_publishes() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    git(&fx.remote, &["config", "http.uploadpack", "false"]);
+    let ws = fx.workspace("a.txt").await;
+    fx.publish(&ws, "Add a").await.unwrap();
+    fx.branch();
+    assert_eq!(fx.publishes().await, 1);
+    fx.assert_nothing_left();
+}
+
+/// With an earlier push open the branch is read first; a read that fails
+/// stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_fails_never_stops_the_push() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    git(&fx.remote, &["config", "http.uploadpack", "false"]);
+    let ws = fx.workspace("a.txt").await;
+    fx.server.set(Mode::CutAfterUpdate);
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    assert!(!metadata(&error).contains_key("remote_commit_id"));
+    fx.server.set(Mode::Serve);
+    // git finds the branch up to date, so the publish is recorded.
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.publishes().await, 1);
+    fx.assert_nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_never_got_in_is_not_done() {
     if !has_git() {
         return;
     }
@@ -482,12 +675,55 @@ async fn a_remote_that_cannot_be_read_gets_no_push() {
     fx.server.set(Mode::Basic("bm90OnRoaXM=".to_owned()));
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
     assert_eq!(reason(&error), "GIT_AUTH_FAILED", "{error:?}");
+    fx.server.set(Mode::Down);
+    let error = fx.publish(&ws, "").await.unwrap_err();
+    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    // Nothing listens on port 1.
+    let store = fx.repo.root.join(".git");
+    git(
+        &store,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "http://127.0.0.1:1/x.git",
+        ],
+    );
+    let error = fx.publish(&ws, "").await.unwrap_err();
+    assert_eq!(reason(&error), "GIT_UNREACHABLE", "{error:?}");
     assert_eq!(fx.server.updates(), 0);
+    // Nothing to look for, so the next publish reads nothing.
+    git(&store, &["config", "--unset", "remote.origin.pushurl"]);
+    fx.server.set(Mode::Serve);
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.server.reads(), 0);
     fx.assert_nothing_left();
 }
 
-/// A replica that answers the read after the push with the old value makes
-/// "not done" wrong; the lease still refuses the repeated push.
+/// A fetch does not wait for a publish of the branch it reads: that one
+/// records itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_never_waits_for_a_running_publish() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::with(|config| config.file.fetch.timeout = Duration::from_secs(10)).await;
+    let ws = fx.workspace("a.txt").await;
+    let branch = branch_of(&ws);
+    let gate = fx.hold_updates();
+    let publishing = publish_in_the_background(&fx, &ws);
+    fx.server.wait_for_update(1);
+    let started = Instant::now();
+    fx.fetch(&branch).await.unwrap();
+    fx.fetch("main").await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    open(&gate);
+    publishing.await.unwrap().unwrap();
+    assert_eq!(fx.branch().0, branch);
+    assert_eq!(fx.publishes().await, 1);
+}
+
+/// A replica that answers a read with the old value: the push is unknown, and
+/// the lease refuses the next one until the replica has caught up.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_replica_loses_nothing_for_a_new_or_forced_branch() {
     if !has_git() {
@@ -513,7 +749,7 @@ async fn a_stale_replica_loses_nothing_for_a_new_or_forced_branch() {
     fx.server.serve_reads_from(Some(stale.clone()));
     fx.server.set(Mode::CutAfterUpdate);
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
-    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
     let (branch, pushed) = fx.branch();
     fx.server.set(Mode::Serve);
     write(&ws, "a.txt", "two\n");
@@ -546,7 +782,7 @@ async fn a_stale_replica_loses_nothing_for_a_new_or_forced_branch() {
         ..PublishChangeRequest::default()
     };
     let error = fx.client().publish_change(force.clone()).await.unwrap_err();
-    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
     let forced = fx.branch().1;
     assert_ne!(forced, theirs);
     fx.server.set(Mode::Serve);
@@ -589,8 +825,8 @@ async fn a_hung_fetch_ends_at_the_timeout() {
     fx.fetch("main").await.unwrap();
 }
 
-/// A guard that is killed cannot end git, so the daemon does, before it reads
-/// the branch again.
+/// A guard that is killed cannot end git, so the daemon does. The server has
+/// the push by then, and goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_guard_leaves_nothing() {
     if !has_git() {
@@ -598,50 +834,106 @@ async fn a_killed_guard_leaves_nothing() {
     }
     let fx = Fixture::new().await;
     let ws = fx.workspace("a.txt").await;
-    fx.server.set(Mode::HangUpdate);
+    let gate = fx.hold_updates();
     let publishing = publish_in_the_background(&fx, &ws);
     fx.server.wait_for_update(1);
     kill_guard(&format!("127.0.0.1:{}", fx.server.port()));
     let error = publishing.await.unwrap().unwrap_err();
-    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    assert_unsettled(&error);
     assert_eq!(fx.pushed(), []);
     assert_eq!(fx.publishes().await, 0);
     fx.assert_nothing_left();
+    open(&gate);
+    let (branch, _) = fx.applied().await;
+    fx.fetch(&branch).await.unwrap();
+    assert_eq!(fx.publishes().await, 1);
+}
+
+/// The branch a publish of `ws` goes to: `reef/` and its change id as jj
+/// writes it, with `z` for 0 down to `k` for f.
+fn branch_of(ws: &v1::Workspace) -> String {
+    let letters = ws.change_id[..12]
+        .chars()
+        .map(|digit| char::from(b"zyxwvutsrqponmlk"[digit.to_digit(16).unwrap() as usize]));
+    format!("reef/{}", letters.collect::<String>())
 }
 
 /// SIGKILLs the guard over the git whose helper's command line has `needle`:
 /// the helper's session leader is git, and git's parent is the guard.
 fn kill_guard(needle: &str) {
-    let ps = |args: &[&str]| {
-        let output = Command::new("ps").args(args).output().unwrap();
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let listed = ps(&["-A", "-ww", "-o", "pid=,command="]);
-    let helper = listed
-        .lines()
-        .find(|line| line.contains(needle))
-        .and_then(|line| line.split_whitespace().next()?.parse().ok())
+    let helper = *running(needle)
+        .first()
         .expect("a helper of git's is running");
-    let git = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(helper))).unwrap();
-    let guard = ps(&["-o", "ppid=", "-p", &git.to_string()]);
-    let guard = nix::unistd::Pid::from_raw(guard.trim().parse().unwrap());
-    nix::sys::signal::kill(guard, nix::sys::signal::Signal::SIGKILL).unwrap();
+    let git = nix::unistd::getsid(Some(Pid::from_raw(helper))).unwrap();
+    // Whichever `reef` the daemon runs as its guard.
+    let guard = pgrep(&["-f", "--", "reef"])
+        .into_iter()
+        .find(|guard| pgrep(&["-P", &guard.to_string()]).contains(&git.as_raw()))
+        .expect("git's guard is running");
+    nix::sys::signal::kill(Pid::from_raw(guard), nix::sys::signal::Signal::SIGKILL).unwrap();
 }
 
-/// A remote that never stops sending reaches `[git] memory_limit`.
+/// A remote that never stops sending reaches the bound on what git writes.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_endless_answer_ends_at_the_memory_limit() {
+async fn an_endless_answer_ends_at_the_output_bound() {
     if !has_git() {
         return;
     }
-    let fx = Fixture::with(|config| config.file.git.memory_limit = ByteSize(64 << 20)).await;
+    let fx = Fixture::new().await;
     let ws = fx.workspace("a.txt").await;
     fx.server.set(Mode::EndlessUpdate);
     let error = fx.publish(&ws, "Add a").await.unwrap_err();
     assert_eq!(reason(&error), "GIT_MEMORY_LIMIT", "{error:?}");
+    assert_eq!(metadata(&error)["output_limit"], "64MiB");
+    assert_unsettled(&error);
     assert_eq!(fx.pushed(), []);
     assert_eq!(fx.publishes().await, 0);
     fx.assert_nothing_left();
+}
+
+/// The memory limit passed while the server applies the push. A credential
+/// helper's background job stands in for a git that grows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_ended_at_the_memory_limit_is_unknown() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::with(|config| config.file.git.memory_limit = ByteSize(100 << 20)).await;
+    let ws = fx.workspace("a.txt").await;
+    let grow = fx.tmp.join("grow");
+    let store = fx.repo.root.join(".git");
+    git(
+        &store,
+        &[
+            "config",
+            "--add",
+            "credential.helper",
+            &format!(
+                "!f() {{ test \"$1\" = get || return 0; (while [ ! -e '{}' ]; do sleep 0.05; done; (head -c 300000000 /dev/zero; sleep 60) | tail) >/dev/null 2>&1 & echo username=u; echo password=p; }}; f",
+                grow.display()
+            ),
+        ],
+    );
+    fx.server.set(Mode::Basic("dTpw".to_owned()));
+    let gate = fx.hold_updates();
+    let publishing = publish_in_the_background(&fx, &ws);
+    fx.server.wait_for_update(1);
+    open(&grow);
+    let error = publishing.await.unwrap().unwrap_err();
+    assert_eq!(reason(&error), "GIT_MEMORY_LIMIT", "{error:?}");
+    assert_eq!(metadata(&error)["memory_limit"], "100MiB");
+    assert!(
+        hint(&error).contains("pack.windowMemory"),
+        "{}",
+        hint(&error)
+    );
+    assert_unsettled(&error);
+    fx.assert_nothing_left();
+    open(&gate);
+    let (branch, _) = fx.applied().await;
+    fx.fetch(&branch).await.unwrap();
+    assert_eq!(fx.publishes().await, 1);
 }
 
 /// A credential helper that needs no terminal answers from git's session of
@@ -678,23 +970,71 @@ async fn a_landing_push_lost_and_unreadable_is_recorded_by_the_next() {
     if !has_git() {
         return;
     }
+    let fx = landing_fixture().await;
+    fx.server.set(Mode::CutAfterUpdateThenDown);
+    land(&fx, "a.txt", &fx.base).await;
+    let row = fx.push_row(PushState::Retrying).await;
+    assert_eq!(row.reason, "PUSH_OUTCOME_UNKNOWN", "{row:#?}");
+    assert!(row.hint.contains("tries again by itself"), "{row:#?}");
+    assert_eq!(fx.publishes().await, 0);
+    fx.assert_nothing_left();
+
+    fx.server.set(Mode::Serve);
+    fx.client()
+        .push_landed(PushLandedRequest {
+            repo: fx.repo.id.clone(),
+            destination: "main".to_owned(),
+            wait: true,
+        })
+        .await
+        .unwrap();
+    fx.push_row(PushState::Pushed).await;
+    assert_eq!(fx.publishes().await, 1);
+    assert_eq!(fx.server.updates(), 1);
+}
+
+/// The destination has moved on by the next push: its lease fails, and the
+/// fetch that follows records the earlier one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_after_an_unknown_push_records_both() {
+    if !has_git() {
+        return;
+    }
+    let fx = landing_fixture().await;
+    fx.server.set(Mode::CutAfterUpdateThenDown);
+    let first = land(&fx, "a.txt", &fx.base).await;
+    fx.push_row(PushState::Retrying).await;
+    fx.server.set(Mode::Serve);
+    land(&fx, "b.txt", &first).await;
+    fx.push_row(PushState::Pushed).await;
+    assert_eq!(fx.publishes().await, 2);
+    fx.assert_nothing_left();
+}
+
+/// A repository whose `main` pushes what lands on it.
+async fn landing_fixture() -> Fixture {
     let daemon = TestDaemon::start_with(with_identity).await;
     let (tmp, client) = (daemon.tmp.path().to_owned(), daemon.client.clone());
     let policy = "version = 1\n[owners]\nidentities = [\"pat\"]\n[landing]\nchecks = \"proposal\"\npush = \"origin\"\n";
     let fx = Fixture::over(tmp, client, Some(daemon), &[("reef-policy.toml", policy)]).await;
     // No branch checked out at the root, as docs/landing.md advises.
     std::fs::write(fx.repo.root.join(".git/HEAD"), format!("{}\n", fx.base)).unwrap();
+    fx
+}
+
+/// Lands a new change adding `path` on `parent`, and returns its commit.
+async fn land(fx: &Fixture, path: &str, parent: &str) -> String {
     let change = fx
         .client()
         .edit_files(EditFilesRequest {
             repo: fx.repo.id.clone(),
-            target: Some(edit_files_request::Target::NewOn(fx.base.clone())),
+            target: Some(edit_files_request::Target::NewOn(parent.to_owned())),
             edits: vec![FileEdit {
-                path: "a.txt".to_owned(),
+                path: path.to_owned(),
                 action: Some(file_edit::Action::Content(b"one\n".to_vec())),
                 executable: None,
             }],
-            description: Some("Add a".to_owned()),
+            description: Some(format!("Add {path}")),
             ..EditFilesRequest::default()
         })
         .await
@@ -711,7 +1051,6 @@ async fn a_landing_push_lost_and_unreadable_is_recorded_by_the_next() {
         })
         .await
         .unwrap();
-    fx.server.set(Mode::CutAfterUpdateThenDown);
     fx.client()
         .land_change(LandChangeRequest {
             repo: fx.repo.id.clone(),
@@ -722,23 +1061,7 @@ async fn a_landing_push_lost_and_unreadable_is_recorded_by_the_next() {
         })
         .await
         .unwrap();
-    let row = fx.push_row(PushState::Retrying).await;
-    assert_eq!(row.reason, "PUSH_OUTCOME_UNKNOWN", "{row:#?}");
-    assert_eq!(fx.publishes().await, 0);
-    fx.assert_nothing_left();
-
-    fx.server.set(Mode::Serve);
-    fx.client()
-        .push_landed(PushLandedRequest {
-            repo: fx.repo.id.clone(),
-            destination: "main".to_owned(),
-            wait: true,
-        })
-        .await
-        .unwrap();
-    fx.push_row(PushState::Pushed).await;
-    assert_eq!(fx.publishes().await, 1);
-    assert_eq!(fx.server.updates(), 1);
+    change.commit_id
 }
 
 /// A `reef-daemon` process of its own, with `reef` beside it as an install
@@ -801,7 +1124,7 @@ impl Installed {
 
     fn signal(&mut self, signal: nix::sys::signal::Signal) {
         let mut child = self.child.take().unwrap();
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
         nix::sys::signal::kill(pid, signal).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {

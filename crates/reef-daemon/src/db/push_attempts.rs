@@ -82,6 +82,24 @@ impl Db {
         })
     }
 
+    /// Forgets the push of `commit` to `branch`: it changed nothing.
+    pub fn delete_push_attempt(
+        &self,
+        repo: RepoId,
+        remote: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<(), DbError> {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM push_attempts
+                 WHERE repo_id = ?1 AND git_remote = ?2 AND branch = ?3 AND commit_id = ?4",
+                params![repo, remote, branch, commit],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Forgets `branch`'s unrecorded pushes to `remote`: one was recorded.
     pub fn delete_push_attempts(
         &self,

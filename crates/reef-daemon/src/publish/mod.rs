@@ -15,10 +15,9 @@
 //! one after the other.
 //!
 //! **What happened** (R4.14). Git runs under a guard (`crate::git`) that
-//! ends it at `[publish] timeout`. The branch is read before the push, and
-//! again when git gave no report, so a push ends done, not done or unknown
-//! (`reef_lib::jj::outcome`). The push is written down before git runs: a
-//! later push or fetch that finds its commit on the remote records it
+//! ends it at `[publish] timeout`. A push ends done, not done or unknown
+//! (`reef_lib::jj::outcome`). It is written down before git runs: a later
+//! push or fetch that finds its commit on the remote records it
 //! (`record_attempts`).
 
 pub mod hosts;
@@ -33,7 +32,7 @@ use futures::FutureExt as _;
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::log::{ChangeInfo, Describer};
-use reef_lib::jj::outcome::{self, PushOutcome, RemoteBranch, Seen};
+use reef_lib::jj::outcome::{self, PushOutcome, RemoteBranch, Seen, UnknownPush};
 use reef_lib::jj::push::{
     self, GitFailure, PushError, PushMode, PushPlan, PushRequest, PushUpdate, Pushed, RecordedPush,
     Unpublishable,
@@ -43,11 +42,10 @@ use reef_lib::jj::{OpKind, OpMeta};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
-use crate::config::ByteSize;
 use crate::daemon::AppState;
 use crate::db::PushAttempt;
 use crate::error::Advice;
-use crate::git::Stopped;
+use crate::git::{Excess, Stopped};
 use crate::model::{RepoId, Timestamp, WorkspaceRecord};
 use crate::repo::{RepoHandle, RepoThreadError};
 use crate::snapshot::index;
@@ -72,9 +70,14 @@ pub enum PublishError {
         /// The default email.
         email: String,
     },
-    /// The push did not finish in time and the remote does not have it.
-    #[error("the push did not finish within {}", crate::config::format_duration(*.0))]
-    Timeout(Duration),
+    /// The push did not finish in time.
+    #[error("the push did not finish within {}", crate::config::format_duration(*after))]
+    Timeout {
+        /// `[publish] timeout`.
+        after: Duration,
+        /// What is known of the push; `None` when nothing was sent.
+        push: Option<Box<UnknownPush>>,
+    },
     /// Another publish of the branch is still pushing.
     #[error("another publish of {remote}/{branch} is still pushing")]
     InProgress {
@@ -83,9 +86,14 @@ pub enum PublishError {
         /// The branch.
         branch: String,
     },
-    /// Git held more memory than `[git] memory_limit` and was ended.
-    #[error("git held more than {} and was ended", ByteSize(*.0))]
-    MemoryLimit(u64),
+    /// Git passed a bound and was ended.
+    #[error("{excess} and was ended")]
+    MemoryLimit {
+        /// The bound.
+        excess: Excess,
+        /// What is known of the push; `None` when nothing was sent.
+        push: Option<Box<UnknownPush>>,
+    },
     /// The guard git runs under did not run.
     #[error("cannot run git under its guard, {}", .0.display())]
     GuardUnavailable(PathBuf),
@@ -109,9 +117,9 @@ impl Classify for PublishError {
             PublishError::Push(error) => error.kind(),
             PublishError::Disabled | PublishError::RemoteDenied => ErrorKind::PermissionDenied,
             PublishError::IdentityUnset { .. } => ErrorKind::Conflict,
-            PublishError::Timeout(_)
+            PublishError::Timeout { .. }
             | PublishError::InProgress { .. }
-            | PublishError::MemoryLimit(_)
+            | PublishError::MemoryLimit { .. }
             | PublishError::GuardUnavailable(_) => ErrorKind::Unavailable,
             PublishError::Thread(error) => error.kind(),
             PublishError::Manager(error) => error.kind(),
@@ -137,6 +145,8 @@ pub struct Context {
     pub config_path: PathBuf,
     /// The configured remotes, when known.
     pub remotes: Vec<String>,
+    /// Whether this is a landing push, which the landing worker tries again.
+    pub landing: bool,
 }
 
 impl Context {
@@ -149,7 +159,14 @@ impl Context {
             revision: revision.to_owned(),
             config_path: state.config.paths.config_file.clone(),
             remotes: Vec::new(),
+            landing: false,
         }
+    }
+
+    /// The context of a landing push, which the landing worker tries again.
+    pub(crate) fn of_landing(mut self) -> Context {
+        self.landing = true;
+        self
     }
 }
 
@@ -226,22 +243,44 @@ fn describe(error: &PublishError, context: &Context) -> Option<Described> {
                 context.config_path.display()
             )),
         ),
-        PublishError::Timeout(after) => (
-            reason::PUBLISH_TIMEOUT,
-            BTreeMap::new(),
-            hint(format!(
-                "Git was ended after {}, and the remote branch is as it was. Publish again, or raise [publish] timeout.",
+        PublishError::Timeout { after, push } => {
+            let why = format!(
+                "Git was ended after {}.",
                 crate::config::format_duration(*after)
-            )),
-        ),
-        PublishError::MemoryLimit(limit) => (
-            reason::GIT_MEMORY_LIMIT,
-            meta(&[("memory_limit", ByteSize(*limit).to_string())]),
-            hint(format!(
-                "Git, and what it started and wrote, passed [git] memory_limit, and the remote branch is as it was. A large or damaged repository, or a remote that never stops sending, does this; raise the limit in {} if this push needs more.",
-                context.config_path.display()
-            )),
-        ),
+            );
+            (
+                reason::PUBLISH_TIMEOUT,
+                push.as_deref().map(unknown_metadata).unwrap_or_default(),
+                unsettled(
+                    &why,
+                    push.as_deref(),
+                    context,
+                    "Raise [publish] timeout if the push needs longer.",
+                ),
+            )
+        }
+        PublishError::MemoryLimit { excess, push } => {
+            let (why, then) = match excess {
+                Excess::Held(_) => (
+                    "Git and what it started passed [git] memory_limit and were ended.",
+                    format!(
+                        "A large push may need more: raise the limit in {}, or make git hold less with its own `git config pack.windowMemory` (such as 1g).",
+                        context.config_path.display()
+                    ),
+                ),
+                Excess::Wrote => (
+                    "Git wrote more than any healthy push does and was ended: the remote, or a hook on it, sends without end.",
+                    String::new(),
+                ),
+            };
+            let mut metadata = push.as_deref().map(unknown_metadata).unwrap_or_default();
+            metadata.extend([excess.metadata()].map(|(key, value)| (key.to_owned(), value)));
+            (
+                reason::GIT_MEMORY_LIMIT,
+                metadata,
+                unsettled(why, push.as_deref(), context, &then),
+            )
+        }
         PublishError::GuardUnavailable(program) => (
             reason::GIT_GUARD_UNAVAILABLE,
             meta(&[("program", program.display().to_string())]),
@@ -534,37 +573,11 @@ fn describe_push(error: &PushError, context: &Context) -> Option<Described> {
                 argv(&["reef", "fetch", "--git-remote", remote, "--branch", branch]),
             ),
         ),
-        PushError::OutcomeUnknown(unknown) => {
-            let mut metadata = meta(&[
-                ("git_remote", unknown.remote.clone()),
-                ("branch", unknown.branch.clone()),
-                ("commit_id", unknown.commit.to_string()),
-            ]);
-            if let Seen::Branch(held) = &unknown.seen {
-                metadata.insert("remote_commit_id".to_owned(), held.to_string());
-            }
-            if let PushError::Git { stderr, .. } = unknown.cause.as_ref() {
-                metadata.insert("git_stderr".to_owned(), stderr.clone());
-            }
-            (
-                reason::PUSH_OUTCOME_UNKNOWN,
-                metadata,
-                with(
-                    format!(
-                        "Nothing is pushed again. Fetch the branch: if it holds {}, the fetch records your push; otherwise publish again.",
-                        unknown.commit
-                    ),
-                    argv(&[
-                        "reef",
-                        "fetch",
-                        "--git-remote",
-                        &unknown.remote,
-                        "--branch",
-                        &unknown.branch,
-                    ]),
-                ),
-            )
-        }
+        PushError::OutcomeUnknown(unknown) => (
+            reason::PUSH_OUTCOME_UNKNOWN,
+            unknown_metadata(unknown),
+            unsettled("", Some(unknown), context, ""),
+        ),
         PushError::RemoteRejected { reason: why } => (
             reason::REMOTE_REJECTED,
             meta(&[("remote_reason", why.clone().unwrap_or_default())]),
@@ -612,6 +625,87 @@ fn describe_push(error: &PushError, context: &Context) -> Option<Described> {
         ),
         _ => return None,
     })
+}
+
+/// What is known of a push git's report did not settle, as metadata.
+fn unknown_metadata(push: &UnknownPush) -> BTreeMap<String, String> {
+    let mut metadata = meta(&[
+        ("git_remote", push.remote.clone()),
+        ("branch", push.branch.clone()),
+        ("commit_id", push.commit.to_string()),
+    ]);
+    if let Seen::Branch(held) = &push.seen
+        && held.0.iter().any(Option::is_some)
+    {
+        metadata.insert("remote_commit_id".to_owned(), held.to_string());
+    }
+    match push.cause.as_ref() {
+        PushError::Git { stderr, .. } => {
+            metadata.insert("git_stderr".to_owned(), stderr.clone());
+        }
+        PushError::RemoteRejected { reason: Some(why) } => {
+            metadata.insert("remote_reason".to_owned(), why.clone());
+        }
+        _ => {}
+    }
+    metadata
+}
+
+/// The advice for a push that did not settle: `why` git ended, what the
+/// remote shows, what follows, and `then` what to change. `None` for a push
+/// that sent nothing.
+fn unsettled(why: &str, push: Option<&UnknownPush>, context: &Context, then: &str) -> Advice {
+    let Some(push) = push else {
+        return Advice {
+            hint: format!("{why} Nothing was sent. {then}").trim().to_owned(),
+            next: Vec::new(),
+        };
+    };
+    let at = format!("{}/{}", push.remote, push.branch);
+    let commit = &push.commit;
+    let refused = match push.cause.as_ref() {
+        PushError::RemoteRejected { .. } => {
+            "A push URL refused it, which says nothing of the others."
+        }
+        _ => "",
+    };
+    let now = match &push.seen {
+        _ if push.unchanged() => {
+            format!("{at} is unchanged so far, but the server may still be applying the push.")
+        }
+        Seen::Branch(held) => format!("{at} holds {held}, and {commit} was pushed."),
+        Seen::Unreadable(_) => {
+            format!("{at} could not be read, so it may or may not hold {commit}.")
+        }
+    };
+    let (follows, next) = if context.landing {
+        (
+            "Reef tries again by itself; `reef landing push` tries now.".to_owned(),
+            argv(&["reef", "landing", "pushes"]),
+        )
+    } else {
+        (
+            format!(
+                "Fetch the branch later: once it holds {commit}, the fetch records your push. Publishing again is safe: the lease refuses a branch that moved."
+            ),
+            argv(&[
+                "reef",
+                "fetch",
+                "--git-remote",
+                &push.remote,
+                "--branch",
+                &push.branch,
+            ]),
+        )
+    };
+    let hint: Vec<&str> = [why, refused, &now, &follows, then]
+        .into_iter()
+        .filter(|sentence| !sentence.is_empty())
+        .collect();
+    Advice {
+        hint: hint.join(" "),
+        next,
+    }
 }
 
 /// One branch's publish lock. Landing pushes (R3.17) take the same lock: one
@@ -694,7 +788,7 @@ pub async fn publish(
             published_rows: 0,
         });
     }
-    let deadline = Instant::now() + input.timeout;
+    let mut deadline = Instant::now() + input.timeout;
     let mut key = (first.remote, first.branch);
     // Planned again under the lock: a publish of the branch that ran
     // meanwhile moved what this one leases on. If that plan names another
@@ -704,30 +798,26 @@ pub async fn publish(
         let lock = lock_for((input.repo, key.0.clone(), key.1.clone()));
         let guard = acquire(lock, &key, deadline).await?;
         // Before the plan: an earlier push the remote turns out to hold is
-        // recorded, so the plan leases on what is there.
-        let known = settle(
+        // recorded, so the plan leases on what is there. The read's time is
+        // not the push's.
+        let reading = Instant::now();
+        settle(
             state,
             &PushTarget::of_settle(&input),
             (&key.0, &key.1),
             &readonly,
-            deadline,
+            input.timeout,
         )
         .await?;
+        deadline += reading.elapsed();
         let (plan, info, readonly) = plan_job(state, &input).await?;
         if plan.remote != key.0 || plan.branch != key.1 {
             key = (plan.remote, plan.branch);
             continue;
         }
         let target = PushTarget::of_publish(&input, &plan);
-        let (pushed, recorded, published_rows) = push_and_record(
-            state,
-            target,
-            plan.clone(),
-            readonly,
-            guard,
-            (deadline, known),
-        )
-        .await?;
+        let (pushed, recorded, published_rows) =
+            push_and_record(state, target, plan.clone(), readonly, guard, deadline).await?;
         return Ok(PublishOutcome {
             plan,
             info,
@@ -797,16 +887,15 @@ impl PushTarget {
 
 /// Pushes and records `plan` in a task that holds the branch's lock until it
 /// ends, so a request that is cancelled (its client went away) never leaves
-/// a push unrecorded. `known` is the branch as this operation just read it,
-/// if it did. The one push path: publishes and landing pushes (R3.17) both
-/// run here.
+/// a push unrecorded. The one push path: publishes and landing pushes (R3.17)
+/// both run here.
 pub(crate) async fn push_and_record(
     state: &Arc<AppState>,
     target: PushTarget,
     plan: PushPlan,
     readonly: Arc<reef_lib::jj::ReadonlyRepo>,
     guard: OwnedMutexGuard<()>,
-    (deadline, known): (Instant, Option<RemoteBranch>),
+    deadline: Instant,
 ) -> Result<(Pushed, RecordedPush, u64), PublishError> {
     let state = Arc::clone(state);
     let work = tokio::spawn(async move {
@@ -815,7 +904,7 @@ pub(crate) async fn push_and_record(
             let (state, plan) = (Arc::clone(&state), plan.clone());
             let (repo, timeout) = (target.repo, target.timeout);
             tokio::task::spawn_blocking(move || {
-                push_guarded(&state, repo, &readonly, &plan, known, (deadline, timeout))
+                push_guarded(&state, repo, &readonly, &plan, (deadline, timeout))
             })
         };
         let pushed = pushing.await.map_err(|_| PublishError::Panicked)??;
@@ -825,31 +914,30 @@ pub(crate) async fn push_and_record(
     work.await.map_err(|_| PublishError::Panicked)?
 }
 
-/// The push under its guards: reads the branch, writes the attempt down,
-/// pushes, and reads again when git gave no report. Blocks on git.
+/// The push under its guards: writes the attempt down, pushes, and reads the
+/// branch when git's report does not settle it. Blocks on git.
 fn push_guarded(
     state: &AppState,
     repo: RepoId,
     readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
     plan: &PushPlan,
-    known: Option<RemoteBranch>,
     (deadline, timeout): (Instant, Duration),
 ) -> Result<Pushed, PublishError> {
-    let before = match known {
-        Some(branch) => branch,
-        // Nothing is sent yet: a failure here is "not done".
-        None => read_guarded(
-            state,
-            readonly,
-            (&plan.remote, &plan.branch),
-            (deadline, timeout),
-        )?,
-    };
+    // git says from its configuration where the push goes: nothing is sent.
+    let local = state.git.step(&state.config, deadline);
+    let targets = outcome::push_targets(readonly, &plan.remote, &env, &local.runner)
+        .map_err(|error| guarded(error, &local, timeout))?;
+    let commit = plan.commit.to_string();
+    let open = state
+        .db
+        .push_attempts(repo, &plan.remote, &plan.branch)?
+        .iter()
+        .any(|attempt| attempt.commit_id == commit);
     state.db.put_push_attempt(&PushAttempt {
         repo_id: repo,
         git_remote: plan.remote.clone(),
         branch: plan.branch.clone(),
-        commit_id: plan.commit.to_string(),
+        commit_id: commit.clone(),
         record: plan.to_record(),
         started_at: Timestamp::now(),
     })?;
@@ -864,81 +952,99 @@ fn push_guarded(
             .step(&state.config, deadline.max(Instant::now() + CONFIRM));
         read_back.insert(step).runner.clone()
     };
-    let outcome = push::push(readonly, plan, &env, &send.runner, confirm, &before);
-    match outcome {
-        PushOutcome::NotDone(cause) => Err(guarded(*cause, &send, timeout)),
-        outcome => Ok(outcome.into_result(&plan.remote, &plan.branch, &plan.commit)?),
+    let outcome = match push::push(readonly, plan, &env, &send.runner, &targets, confirm) {
+        // git's failure to run reads as any other one.
+        PushOutcome::Unknown { cause, .. } if send.never_ran() => PushOutcome::NotDone(cause),
+        outcome => outcome,
+    };
+    // A push that changed nothing leaves nothing to look for, unless an
+    // earlier one of the same commit may have.
+    if matches!(outcome, PushOutcome::NotDone(_)) && !open {
+        state
+            .db
+            .delete_push_attempt(repo, &plan.remote, &plan.branch, &commit)?;
     }
+    outcome
+        .into_result(plan)
+        .map_err(|error| guarded(error, &send, timeout))
 }
 
-/// [`outcome::read_branch`] under a guard. Blocks on git.
-fn read_guarded(
-    state: &AppState,
-    readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
-    (remote, branch): (&str, &str),
-    (deadline, timeout): (Instant, Duration),
-) -> Result<RemoteBranch, PublishError> {
-    let step = state.git.step(&state.config, deadline);
-    outcome::read_branch(readonly, remote, branch, &env, &step.runner)
-        .map_err(|error| guarded(error, &step, timeout))
-}
-
-/// A push that did not happen, as what the guard says ended git when that is
-/// why, else as git's own failure.
+/// A push's failure, as what the guard says ended git when that is why, else
+/// as it is.
 fn guarded(error: PushError, step: &crate::git::Step, timeout: Duration) -> PublishError {
-    let git_failed = matches!(
-        error,
-        PushError::Git { .. } | PushError::GitNotFound(_) | PushError::GitTooOld(_)
-    );
-    match git_failed.then(|| step.stopped()).flatten() {
-        Some(Stopped::Deadline) => PublishError::Timeout(timeout),
-        Some(Stopped::Memory(limit)) => PublishError::MemoryLimit(limit),
-        Some(Stopped::NoGuard(program)) => PublishError::GuardUnavailable(program),
-        Some(Stopped::NoGit(git)) => PushError::GitNotFound(git).into(),
-        None => error.into(),
+    let stopped = match error {
+        PushError::Git { .. }
+        | PushError::GitNotFound(_)
+        | PushError::GitTooOld(_)
+        | PushError::OutcomeUnknown(_) => step.stopped(),
+        _ => None,
+    };
+    let Some(stopped) = stopped else {
+        return error.into();
+    };
+    let push = match error {
+        PushError::OutcomeUnknown(push) => Some(push),
+        _ => None,
+    };
+    match stopped {
+        Stopped::Deadline => PublishError::Timeout {
+            after: timeout,
+            push,
+        },
+        Stopped::Over(excess) => PublishError::MemoryLimit { excess, push },
+        Stopped::NoGuard(program) => PublishError::GuardUnavailable(program),
+        Stopped::NoGit(git) => PushError::GitNotFound(git).into(),
     }
 }
 
 /// Reads `branch` on `remote` when a push of it is written down and not
 /// recorded (its outcome stayed unknown, or the daemon stopped in it), and
-/// records the one the remote holds. The caller holds the branch's lock, and
-/// passes what this read to the push.
-pub(crate) async fn settle(
+/// records the one the remote holds. A read that fails records nothing and
+/// stops nothing: the push that follows has its own answer. The caller holds
+/// the branch's lock.
+async fn settle(
     state: &Arc<AppState>,
     target: &PushTarget,
     (remote, branch): (&str, &str),
     readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
-    deadline: Instant,
-) -> Result<Option<RemoteBranch>, PublishError> {
+    timeout: Duration,
+) -> Result<(), PublishError> {
     if state
         .db
         .push_attempts(target.repo, remote, branch)?
         .is_empty()
     {
-        return Ok(None);
+        return Ok(());
     }
     let held = {
         let (state, readonly) = (Arc::clone(state), Arc::clone(readonly));
         let (remote, branch) = (remote.to_owned(), branch.to_owned());
-        let timeout = target.timeout;
         tokio::task::spawn_blocking(move || {
-            read_guarded(&state, &readonly, (&remote, &branch), (deadline, timeout))
+            let until = Instant::now() + CONFIRM.min(timeout);
+            let local = state.git.step(&state.config, until);
+            let targets = outcome::push_targets(&readonly, &remote, &env, &local.runner)?;
+            let read = state.git.step(&state.config, until);
+            outcome::read_branch(&readonly, &targets, &branch, &env, &read.runner)
         })
         .await
-        .map_err(|_| PublishError::Panicked)??
+        .map_err(|_| PublishError::Panicked)?
     };
-    record_attempts(state, target, (remote, branch), &held).await?;
-    Ok(Some(held))
+    match held {
+        Ok(held) => record_attempts(state, target, (remote, branch), &held).await,
+        Err(error) => {
+            tracing::info!(git_remote = %remote, branch = %branch, error = %ErrorChain(&error), "cannot read the branch for an earlier push");
+            Ok(())
+        }
+    }
 }
 
-/// [`record_attempts`] for a fetch, which does not hold the branch's lock: a
-/// push of the branch still running records itself first.
+/// [`record_attempts`] for a fetch, which does not hold the branch's lock and
+/// never waits for it: a push of the branch still running records itself.
 pub(crate) async fn record_fetched(
     state: &AppState,
     target: &PushTarget,
     (remote, branch): (&str, &str),
     held: &RemoteBranch,
-    deadline: Instant,
 ) -> Result<(), PublishError> {
     if state
         .db
@@ -948,13 +1054,15 @@ pub(crate) async fn record_fetched(
         return Ok(());
     }
     let lock = lock_for((target.repo, remote.to_owned(), branch.to_owned()));
-    let _guard = acquire(lock, &(remote.to_owned(), branch.to_owned()), deadline).await?;
+    let Ok(_guard) = lock.try_lock_owned() else {
+        return Ok(());
+    };
     record_attempts(state, target, (remote, branch), held).await
 }
 
 /// Records the push written down for `branch` whose commit `held` shows on
 /// the remote, as if it had reported.
-pub(crate) async fn record_attempts(
+async fn record_attempts(
     state: &AppState,
     target: &PushTarget,
     (remote, branch): (&str, &str),
@@ -1129,8 +1237,8 @@ async fn record(
     Ok((recorded, published))
 }
 
-/// How long the read after a lost report may take, past the request's
-/// deadline.
+/// How long a read of the branch may take: after a push, past the request's
+/// deadline; before one, out of nobody's.
 const CONFIRM: Duration = Duration::from_secs(30);
 
 /// The process environment variable `name`.

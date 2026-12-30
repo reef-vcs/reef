@@ -25,11 +25,8 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use reef_lib::error::{Classify as _, ErrorChain, ErrorKind};
-use reef_lib::jj::fetch::RecordedFetch;
-use reef_lib::jj::outcome::{self, RemoteBranch};
 use reef_lib::jj::push::{self, GitFailure, LandedPlan, LandedUpdate, PushError};
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, ReadonlyRepo};
-use tokio::sync::OwnedMutexGuard;
 
 use crate::daemon::AppState;
 use crate::db::DestinationPushRow;
@@ -409,17 +406,18 @@ pub(crate) async fn fetch_before_batch(
     }
     fetch_destination(state, repo, destination, remote, Some(BATCH_FETCH_WAIT))
         .await
-        .is_ok_and(|recorded| recorded.branches.iter().any(|branch| branch.local_moved))
+        .unwrap_or(false)
 }
 
-/// Fetches `destination`'s branch from `remote`, following it.
+/// Fetches `destination`'s branch from `remote`, following it: whether
+/// the destination moved, or why the fetch failed.
 async fn fetch_destination(
     state: &Arc<AppState>,
     repo: RepoId,
     destination: &str,
     remote: &str,
     wait: Option<Duration>,
-) -> Result<RecordedFetch, crate::fetch::FetchFailure> {
+) -> Result<bool, crate::fetch::FetchFailure> {
     let handle = state
         .manager
         .handle(repo)
@@ -436,7 +434,7 @@ async fn fetch_destination(
         timeout: wait,
     };
     match crate::fetch::fetch(state, input).await {
-        Ok(recorded) => Ok(recorded),
+        Ok(recorded) => Ok(recorded.branches.iter().any(|branch| branch.local_moved)),
         Err(error) => {
             tracing::info!(repo = %repo, destination, error = %ErrorChain(&error), "could not fetch a pushing destination");
             Err(error)
@@ -616,8 +614,6 @@ async fn push_and_follow(
 ) -> Result<(), LandingError> {
     let timeout = state.config.file.publish.timeout;
     let mut fetched = false;
-    // The branch as the last fetch here read it, for the push that follows.
-    let mut known = None;
     // A plan, at most one fetch, a plan again; and a plan under the lock.
     for _ in 0..4 {
         let planned = match plan(state, repo, destination, remote).await {
@@ -636,9 +632,9 @@ async fn push_and_follow(
             LandedUpdate::Created | LandedUpdate::FastForward => {}
             LandedUpdate::RemoteAhead if !fetched => {
                 fetched = true;
-                match refetch(state, repo, destination, remote, &planned.readonly).await {
-                    Ok(read) => known = read,
-                    Err(error) => return fetch_failed(state, row, &error),
+                if let Err(error) = fetch_destination(state, repo, destination, remote, None).await
+                {
+                    return fetch_failed(state, row, &error);
                 }
                 continue;
             }
@@ -646,27 +642,23 @@ async fn push_and_follow(
             LandedUpdate::Diverged if !fetched => {
                 // The remote may have been reset since Reef last saw it.
                 fetched = true;
-                match refetch(state, repo, destination, remote, &planned.readonly).await {
-                    Ok(read) => known = read,
-                    Err(error) => return fetch_failed(state, row, &error),
+                if let Err(error) = fetch_destination(state, repo, destination, remote, None).await
+                {
+                    return fetch_failed(state, row, &error);
                 }
                 continue;
             }
             LandedUpdate::Diverged => return diverged(state, row, &planned.plan),
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        let held = hold_branch(
-            state,
-            repo,
-            (remote, destination),
-            &planned.readonly,
-            deadline,
-        );
-        let (guard, mut target, read) = match held.await {
-            Ok(held) => held,
-            Err(error) => return failed(state, row, &error),
-        };
-        known = read.or(known);
+        let lock = publish::lock_for((repo, remote.to_owned(), destination.to_owned()));
+        let guard =
+            match publish::acquire(lock, &(remote.to_owned(), destination.to_owned()), deadline)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(error) => return failed(state, row, &error),
+            };
         // Planned again under the lock: another push of the branch may have
         // run meanwhile.
         let planned = match plan(state, repo, destination, remote).await {
@@ -677,17 +669,16 @@ async fn push_and_follow(
             drop(guard);
             continue;
         };
-        target.meta.description = push::push_landed_description(&push_plan);
-        let readonly = Arc::clone(&planned.readonly);
-        match publish::push_and_record(
-            state,
-            target,
-            push_plan,
-            planned.readonly,
-            guard,
-            (deadline, known.take()),
-        )
-        .await
+        let mut meta = OpMeta::new(OpKind::Publish, push::push_landed_description(&push_plan));
+        meta.agent = Some(super::BATCH_AGENT.to_owned());
+        let target = publish::PushTarget {
+            repo,
+            handle: state.manager.handle(repo)?,
+            meta,
+            timeout,
+        };
+        match publish::push_and_record(state, target, push_plan, planned.readonly, guard, deadline)
+            .await
         {
             Ok((_, recorded, _)) => {
                 let op = recorded.op_id.map(|id| id.to_string());
@@ -695,9 +686,9 @@ async fn push_and_follow(
             }
             Err(PublishError::Push(PushError::Moved { .. })) if !fetched => {
                 fetched = true;
-                match refetch(state, repo, destination, remote, &readonly).await {
-                    Ok(read) => known = read,
-                    Err(error) => return fetch_failed(state, row, &error),
+                if let Err(error) = fetch_destination(state, repo, destination, remote, None).await
+                {
+                    return fetch_failed(state, row, &error);
                 }
             }
             Err(error) => return failed(state, row, &error),
@@ -708,67 +699,6 @@ async fn push_and_follow(
         branch: destination.to_owned(),
     };
     failed(state, row, &error)
-}
-
-/// [`fetch_destination`], and the branch as it read it, when that is where
-/// the push goes.
-async fn refetch(
-    state: &Arc<AppState>,
-    repo: RepoId,
-    destination: &str,
-    remote: &str,
-    readonly: &Arc<ReadonlyRepo>,
-) -> Result<Option<RemoteBranch>, crate::fetch::FetchFailure> {
-    let recorded = fetch_destination(state, repo, destination, remote, None).await?;
-    let Some(branch) = recorded
-        .branches
-        .into_iter()
-        .find(|branch| branch.branch == destination)
-    else {
-        return Ok(None);
-    };
-    let commit = branch.commit.filter(|_| !branch.missing);
-    let step = state.git.step(
-        &state.config,
-        tokio::time::Instant::now() + state.config.file.publish.timeout,
-    );
-    let (readonly, remote) = (Arc::clone(readonly), remote.to_owned());
-    Ok(tokio::task::spawn_blocking(move || {
-        outcome::fetched_branch(&readonly, &remote, commit, &publish::env, &step.runner)
-    })
-    .await
-    .unwrap_or_default())
-}
-
-/// The branch's publish lock, what records a push of it, and the branch as
-/// read to record an earlier push the remote turns out to hold.
-async fn hold_branch(
-    state: &Arc<AppState>,
-    repo: RepoId,
-    (remote, destination): (&str, &str),
-    readonly: &Arc<ReadonlyRepo>,
-    deadline: tokio::time::Instant,
-) -> Result<
-    (
-        OwnedMutexGuard<()>,
-        publish::PushTarget,
-        Option<RemoteBranch>,
-    ),
-    PublishError,
-> {
-    let key = (remote.to_owned(), destination.to_owned());
-    let lock = publish::lock_for((repo, key.0.clone(), key.1.clone()));
-    let guard = publish::acquire(lock, &key, deadline).await?;
-    let mut meta = OpMeta::new(OpKind::Publish, String::new());
-    meta.agent = Some(super::BATCH_AGENT.to_owned());
-    let target = publish::PushTarget {
-        repo,
-        handle: state.manager.handle(repo)?,
-        meta,
-        timeout: state.config.file.publish.timeout,
-    };
-    let read = publish::settle(state, &target, (remote, destination), readonly, deadline).await?;
-    Ok((guard, target, read))
 }
 
 /// A landed plan and the repository it was planned in.
@@ -986,7 +916,7 @@ fn failed(
         .repository(row.repo_id)
         .map(|record| record.root)
         .unwrap_or_default();
-    let context = publish::Context::new(state, root, &row.destination);
+    let context = publish::Context::new(state, root, &row.destination).of_landing();
     let message = ErrorChain(error).to_string();
     let (reason, advice) = match error {
         PublishError::Push(PushError::DestinationNotFound(_)) => (
@@ -1058,7 +988,7 @@ fn failed(
         PublishError::Push(
             PushError::Git { .. } | PushError::Moved { .. } | PushError::OutcomeUnknown(_),
         )
-        | PublishError::Timeout(_)
+        | PublishError::Timeout { .. }
         | PublishError::InProgress { .. } => Some(backoff(row.attempts + 1)),
         other if matches!(other.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
             Some(backoff(row.attempts + 1))

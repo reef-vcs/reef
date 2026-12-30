@@ -446,10 +446,11 @@ async fn fetch_following(fixture: &mut Fixture) -> fetch::RecordedFetch {
 fn push_to_done(fixture: &Fixture, plan: &reef_lib::jj::push::PushPlan) {
     let runner = GitRunner::default();
     let head = fixture.head();
-    let before = outcome::read_branch(&head, "origin", &plan.branch, &|_| None, &runner).unwrap();
+    let targets = outcome::push_targets(&head, "origin", &|_| None, &runner).unwrap();
+    let before = outcome::read_branch(&head, &targets, &plan.branch, &|_| None, &runner).unwrap();
     assert!(before.is(plan.previous.as_ref().unwrap()), "{before}");
     let pushed =
-        reef_lib::jj::push::push(&head, plan, &|_| None, &runner, || runner.clone(), &before);
+        reef_lib::jj::push::push(&head, plan, &|_| None, &runner, &targets, || runner.clone());
     assert!(matches!(pushed, PushOutcome::Done(_)), "{pushed:?}");
 }
 
