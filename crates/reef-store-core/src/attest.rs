@@ -461,6 +461,9 @@ fn link(index: usize, stored: &[String], asked: &[String]) -> Result<Vec<String>
 /// histories (ADR 0129 decision 8's G1): its id, each witness's key id and
 /// envelope in stored order, certificate, issuer key and change ids in byte
 /// order, each length-prefixed and each list counted.
+///
+/// It covers neither `added_at` nor the order the change ids are stored and
+/// listed in: two histories that differ only there have one chain.
 pub fn att_chain(
     previous: &[u8; 32],
     attestation_id: &str,

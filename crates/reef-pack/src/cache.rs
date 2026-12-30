@@ -61,6 +61,18 @@ pub enum CacheError {
     /// The cache's state or bytes are corrupt.
     #[error("corrupt cache: {0}")]
     Corrupt(String),
+    /// A walk reached an object the cache does not hold.
+    #[error(
+        "object {} is not in the cache, referred to by {}",
+        .id.hex(),
+        .referrer.map_or_else(|| "the caller".to_owned(), |referrer| referrer.hex())
+    )]
+    Absent {
+        /// The absent object.
+        id: ObjectId,
+        /// The object that refers to it; `None` when the walk started there.
+        referrer: Option<ObjectId>,
+    },
 }
 
 impl Classify for CacheError {
@@ -74,6 +86,7 @@ impl Classify for CacheError {
             CacheError::UnsupportedFormat(_) => ErrorKind::Unsupported,
             CacheError::Busy(_) | CacheError::MissingIndex(_) => ErrorKind::Conflict,
             CacheError::Sqlite(_) | CacheError::Corrupt(_) => ErrorKind::Internal,
+            CacheError::Absent { .. } => ErrorKind::NotFound,
         }
     }
 }
@@ -89,6 +102,39 @@ pub struct Stat {
     pub on_store: bool,
     /// Unix milliseconds when the id was last written or refreshed.
     pub added_at_ms: i64,
+}
+
+/// Whether [`ObjectCache::upload_order`] stops at an object marked as held by the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marks {
+    /// The walk ends at a marked object, which is listed in [`Walk::marked`] and not entered.
+    Trust,
+    /// Every object is walked, for when a mark has proved wrong. The marks stay as they are.
+    Ignore,
+}
+
+/// One object of [`ObjectCache::upload_order`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// The object.
+    pub id: ObjectId,
+    /// Its kind.
+    pub kind: Kind,
+    /// The decoded encoding's length in bytes.
+    pub raw_len: u32,
+    /// The object the walk reached it from; `None` for a root.
+    pub referrer: Option<ObjectId>,
+}
+
+/// What [`ObjectCache::upload_order`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Walk {
+    /// The objects walked, each after everything it references.
+    pub order: Vec<Reached>,
+    /// The marked objects the walk ended at, each once: what the marks say the store holds, for
+    /// the caller to ask it about. 32 bytes each. The width of the trees that lead to them sets
+    /// their number, not the number of commits walked. Empty with [`Marks::Ignore`].
+    pub marked: Vec<ObjectId>,
 }
 
 /// Lowercase hex.
@@ -1098,6 +1144,67 @@ impl ObjectCache {
             queue.extend(object.references());
         }
         Ok(result.into_iter().collect())
+    }
+
+    /// Every object reachable from `roots` by references, each after everything it references,
+    /// so that a store sent them in this order has each object's closure when it arrives, and the
+    /// marked objects the walk ended at. A
+    /// commit's first parent's history comes first, then its other parents', then its trees.
+    ///
+    /// An object the cache does not hold is [`CacheError::Absent`]. The walk keeps ids, never
+    /// encodings, and no call stack grows with the length of the history.
+    pub fn upload_order(&self, roots: &[ObjectId], marks: Marks) -> Result<Walk, CacheError> {
+        enum Visit {
+            Enter(ObjectId, Option<ObjectId>),
+            Leave(Reached),
+        }
+        let mut stack: Vec<Visit> = roots
+            .iter()
+            .rev()
+            .map(|&id| Visit::Enter(id, None))
+            .collect();
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        let mut order = Vec::new();
+        let mut marked = Vec::new();
+        while let Some(visit) = stack.pop() {
+            let (id, referrer) = match visit {
+                Visit::Leave(reached) => {
+                    order.push(reached);
+                    continue;
+                }
+                Visit::Enter(id, referrer) => (id, referrer),
+            };
+            if id == ObjectId::ROOT_COMMIT || id == ObjectId::EMPTY_TREE || !seen.insert(id) {
+                continue;
+            }
+            let absent = || CacheError::Absent { id, referrer };
+            let stat = self.stat(&id)?.ok_or_else(absent)?;
+            if marks == Marks::Trust && stat.on_store {
+                marked.push(id);
+                continue;
+            }
+            stack.push(Visit::Leave(Reached {
+                id,
+                kind: stat.kind,
+                raw_len: stat.raw_len,
+                referrer,
+            }));
+            // Neither refers to anything, so their bytes are left unread.
+            if matches!(stat.kind, Kind::Blob | Kind::Symlink) {
+                continue;
+            }
+            let encoding = self.get(&id)?.ok_or_else(absent)?;
+            let references: Vec<ObjectId> = decode(&encoding)?.references().collect();
+            // Reversed, so that the first reference is the next one walked.
+            stack.extend(
+                references
+                    .into_iter()
+                    .rev()
+                    .filter(|reference| !seen.contains(reference))
+                    .map(|reference| Visit::Enter(reference, Some(id))),
+            );
+        }
+        Ok(Walk { order, marked })
     }
 
     /// Collects the local cache from `heads`, keeping rows newer than `keep_newer_ms`, then
