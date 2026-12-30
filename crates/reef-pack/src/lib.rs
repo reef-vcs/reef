@@ -39,6 +39,6 @@ pub use backup::BackupStats;
 pub use cache::{CacheError, Marks, ObjectCache, Reached, Stat, Walk};
 pub use gc::GcStats;
 pub use gitmap::{GitMap, MapKind, Recorded};
-pub use migration::{Converted, MigrationRecord};
+pub use migration::{Converted, MigrationRecord, check_databases};
 pub use rebuild::RebuildStats;
 pub use source::{Closure, ObjectSink, ObjectSource, SourceError, Want};

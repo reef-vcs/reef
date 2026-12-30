@@ -16,7 +16,7 @@ use jj_lib::settings::UserSettings;
 use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
 use jj_lib::simple_op_store::SimpleOpStore;
 
-use super::{MigrateError, Result, io_at};
+use super::{MigrateError, Result, git_command, io_at, jj_command, quoted};
 
 /// Where the source keeps its parts, after checking that it is one migration can read.
 pub(super) struct Layout {
@@ -68,7 +68,9 @@ impl Layout {
         let options = gix::open::Options::default().open_path_as_is(true);
         let git = gix::open_opts(&git_dir, options).map_err(MigrateError::git)?;
         if git.is_shallow().map_err(MigrateError::git)? {
-            return Err(MigrateError::Shallow);
+            return Err(MigrateError::Shallow {
+                git: git_command(git.git_dir()),
+            });
         }
         Ok(Self { repo_path, git })
     }
@@ -76,6 +78,8 @@ impl Layout {
 
 /// The source, opened for reading.
 pub(super) struct Source {
+    /// The main workspace's root.
+    pub root: PathBuf,
     pub layout: Layout,
     pub hash: gix::hash::Kind,
     /// jj's git backend over the scratch repository.
@@ -85,6 +89,11 @@ pub(super) struct Source {
     pub op_store: SimpleOpStore,
     pub op_heads: Vec<OperationId>,
     replaced: HashSet<gix::ObjectId>,
+    /// `git` and `jj` naming the repository, to start the commands a message prints.
+    git: String,
+    pub jj: String,
+    /// What to do about an object git does not have.
+    missing: String,
 }
 
 /// An entry of a raw git tree, with its mode as the tree spells it.
@@ -127,6 +136,7 @@ impl Source {
     /// Opens the source through a scratch repository it creates at `scratch`.
     pub(super) async fn open(
         layout: Layout,
+        workspace_root: &Path,
         scratch: &Path,
         settings: &UserSettings,
     ) -> Result<Self> {
@@ -189,7 +199,11 @@ impl Source {
         let op_heads = SimpleOpHeadsStore::load(&layout.repo_path.join("op_heads"))
             .get_op_heads()
             .await?;
+        let git = git_command(layout.git.git_dir());
+        let jj = jj_command(workspace_root);
+        let missing = missing_remedy(&layout.git, &git, &jj);
         Ok(Self {
+            root: workspace_root.to_owned(),
             layout,
             hash,
             backend,
@@ -197,6 +211,9 @@ impl Source {
             op_store,
             op_heads,
             replaced,
+            git,
+            jj,
+            missing,
         })
     }
 
@@ -212,9 +229,12 @@ impl Source {
         if kind == Kind::Tree && id == gix::ObjectId::empty_tree(self.hash) {
             return Ok(Vec::new());
         }
-        let found = self.objects.try_find_object(id).map_err(|_| corrupt(id))?;
+        let found = self
+            .objects
+            .try_find_object(id)
+            .map_err(|_| self.corrupt(id))?;
         let Some(mut object) = found else {
-            return Err(missing(kind, id, needed_by()));
+            return Err(self.missing(kind, id, needed_by()));
         };
         if object.kind != kind {
             return Err(MigrateError::unrepresentable(
@@ -225,7 +245,7 @@ impl Source {
         let data = std::mem::take(&mut object.data);
         match gix::objs::compute_hash(self.hash, kind, &data) {
             Ok(found) if found == id => Ok(data),
-            _ => Err(corrupt(id)),
+            _ => Err(self.corrupt(id)),
         }
     }
 
@@ -236,33 +256,100 @@ impl Source {
         needed_by: impl FnOnce() -> String,
     ) -> Result<u64> {
         self.check_replaced(id)?;
-        match self.objects.try_find_header(id).map_err(|_| corrupt(id))? {
+        let header = self.objects.try_find_header(id);
+        match header.map_err(|_| self.corrupt(id))? {
             Some(header) if header.kind() == Kind::Blob => Ok(header.size()),
             Some(header) => Err(MigrateError::unrepresentable(
                 format!("git object {id}"),
                 format!("it is a {} where a blob is named", header.kind()),
             )),
-            None => Err(missing(Kind::Blob, id, needed_by())),
+            None => Err(self.missing(Kind::Blob, id, needed_by())),
         }
     }
 
     fn check_replaced(&self, id: gix::ObjectId) -> Result<()> {
         if self.replaced.contains(&id) {
-            return Err(MigrateError::Replaced { id: id.to_string() });
+            return Err(MigrateError::Replaced {
+                id: id.to_string(),
+                git: self.git.clone(),
+            });
         }
         Ok(())
     }
-}
 
-fn missing(kind: Kind, id: gix::ObjectId, needed_by: String) -> MigrateError {
-    MigrateError::Missing {
-        object: format!("{kind} {id}"),
-        needed_by,
+    fn missing(&self, kind: Kind, id: gix::ObjectId, needed_by: String) -> MigrateError {
+        MigrateError::Missing {
+            object: format!("{kind} {id}"),
+            needed_by,
+            remedy: self.missing.clone(),
+        }
+    }
+
+    fn corrupt(&self, id: gix::ObjectId) -> MigrateError {
+        MigrateError::Corrupt {
+            id: id.to_string(),
+            git: self.git.clone(),
+        }
     }
 }
 
-fn corrupt(id: gix::ObjectId) -> MigrateError {
-    MigrateError::Corrupt { id: id.to_string() }
+/// How to get an object the history names back, or to stop naming it.
+fn missing_remedy(repo: &gix::Repository, git: &str, jj: &str) -> String {
+    let mut fetch = Vec::new();
+    let config = repo.config_snapshot();
+    let remotes = config.plumbing().sections_by_name("remote");
+    for section in remotes.into_iter().flatten() {
+        let name = section.header().subsection_name();
+        let filtered = section.value("partialclonefilter").is_some();
+        if let Some(name) = name.filter(|_| filtered) {
+            let name = quoted(&name.to_string()).into_owned();
+            fetch.push(format!(
+                "`{git} config --unset remote.{name}.partialclonefilter`, then \
+                 `{git} fetch --refetch {name}`"
+            ));
+        }
+    }
+    let fetch = if fetch.is_empty() {
+        "restore it".to_owned()
+    } else {
+        format!("fetch it with {}", fetch.join(" and "))
+    };
+    format!(
+        "{fetch}, or, if only old operations name it, drop them and the undo history with \
+         `{jj} op abandon ..@-`"
+    )
+}
+
+/// The git refs of the annotated tags and of the notes: what a person has in git that the
+/// migrated repository does not show.
+pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<String>)> {
+    let references = git.references().map_err(MigrateError::git)?;
+    let mut tags = Vec::new();
+    for reference in references
+        .prefixed("refs/tags/")
+        .map_err(MigrateError::git)?
+    {
+        let reference = reference.map_err(MigrateError::git)?;
+        let annotated = reference.target().try_id().is_some_and(|id| {
+            let header = git.try_find_header(id.to_owned());
+            header
+                .ok()
+                .flatten()
+                .is_some_and(|header| header.kind() == Kind::Tag)
+        });
+        if annotated {
+            tags.push(reference.name().as_bstr().to_string());
+        }
+    }
+    let mut notes = Vec::new();
+    for reference in references
+        .prefixed("refs/notes/")
+        .map_err(MigrateError::git)?
+    {
+        let reference = reference.map_err(MigrateError::git)?;
+        notes.push(reference.name().as_bstr().to_string());
+    }
+    Ok((tags, notes))
 }
 
 /// Copies the files directly in `from` to `to`, leaving lock files behind.

@@ -1,9 +1,5 @@
 //! Step 1 of ADR 0128 decision 14: every planned object, written to the staging store after
 //! all it names.
-//!
-//! Each object is derived from the source on every run, and written only when the store does
-//! not already read it back, so an interrupted run continues without trusting what it left:
-//! a missing or damaged object is written again.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,7 +9,7 @@ use jj_lib::backend::{Backend as _, CommitId, TreeId};
 use jj_lib::object_id::ObjectId as _;
 use reef_objects::git::{GitEntry, GitHash, tree_id};
 use reef_objects::{Entry, EntryValue, FileWriter, GitMode, MAX_OBJECT, Object, ObjectId};
-use reef_pack::{CacheError, Converted, MapKind, MigrationRecord, ObjectCache, Recorded};
+use reef_pack::{CacheError, Converted, MapKind, MigrationRecord, ObjectCache};
 
 use super::plan::{Plan, git_id};
 use super::source::{Source, parse_tree};
@@ -21,8 +17,10 @@ use super::{MigrateError, Point, Result, Step, Watch, hit};
 use crate::jj::git_check::commit_matches_origin;
 use crate::jj::reef_backend::{encoded_tree_len, jj_commit_to_encoding};
 
-/// How many objects, or bytes of them, one flush and one record transaction cover.
-const BATCH: usize = 1000;
+/// One flush and one record transaction cover this many objects, or this many bytes of git
+/// objects and one object more, whichever comes first. So no more is ever held unflushed.
+/// The cache also flushes by itself, at 8 MiB of records.
+const BATCH: usize = 16_384;
 const BATCH_BYTES: usize = 64 << 20;
 
 /// What one git object became.
@@ -73,10 +71,9 @@ struct Writer<'a> {
     bytes: usize,
 }
 
-/// Writes `encoding` unless the store already reads it back. A read drops a damaged record,
-/// so the good bytes replace it.
-fn ensure(cache: &ObjectCache, id: ObjectId, encoding: &[u8]) -> Result<(), CacheError> {
-    if id != ObjectId::EMPTY_TREE && cache.get(&id)?.is_none() {
+/// Writes `encoding`. The empty tree is never stored.
+fn put(cache: &ObjectCache, id: ObjectId, encoding: &[u8]) -> Result<(), CacheError> {
+    if id != ObjectId::EMPTY_TREE {
         cache.insert_local(encoding, false)?;
     }
     Ok(())
@@ -87,7 +84,7 @@ impl Writer<'_> {
         let mut encoding = Vec::new();
         object.encode(&mut encoding);
         let id = ObjectId::of(&encoding);
-        ensure(self.cache, id, &encoding)?;
+        put(self.cache, id, &encoding)?;
         Ok(id)
     }
 
@@ -95,17 +92,10 @@ impl Writer<'_> {
     fn finish(&mut self, kind: MapKind, id: gix::ObjectId, done: Done, bytes: usize) -> Result<()> {
         let checked = done.git == id.as_bytes();
         if checked {
-            let recorded = self
-                .cache
+            // Each git object is converted once into a new store, so its pairing is the first.
+            self.cache
                 .git_map()
                 .record_checked(kind, id.as_bytes(), &done.reef)?;
-            // Never take `kept` on trust: it need not be here.
-            if let Recorded::RefusedSecond { kept } = recorded {
-                return Err(MigrateError::StalePairing {
-                    git: id.to_string(),
-                    kept: kept.hex(),
-                });
-            }
         }
         // A blob's pair is always checked, so `git_map` alone translates it.
         if matches!(kind, MapKind::Commit | MapKind::Tree) {
@@ -143,7 +133,7 @@ impl Writer<'_> {
             self.objects.lfs_pointers += 1;
         }
         let cache = self.cache;
-        let mut writer = FileWriter::new(|id, encoding: &[u8]| ensure(cache, id, encoding));
+        let mut writer = FileWriter::new(|id, encoding: &[u8]| put(cache, id, encoding));
         writer.write(&data)?;
         let (reef, size) = writer.finish()?;
         cache.set_file_size(&reef, size)?;
@@ -250,6 +240,8 @@ impl Writer<'_> {
             .backend
             .read_commit(&CommitId::from_bytes(id.as_bytes()))
             .await?;
+        // jj's id for the git commit: the one it has recorded, else ADR 0130's.
+        let change_id = commit.change_id.clone();
         let parents = commit
             .parents
             .iter()
@@ -270,19 +262,25 @@ impl Writer<'_> {
             git_tree.clone_from(&done.git);
             Ok::<_, MigrateError>(TreeId::from_bytes(done.reef.as_bytes()))
         })?;
-        commit.secure_sig = None;
         let encoding = jj_commit_to_encoding(&commit, &[], &origin).map_err(|error| {
             MigrateError::unrepresentable(format!("commit {id}"), error.to_string())
         })?;
         let reef = ObjectId::of(&encoding);
-        ensure(self.cache, reef, &encoding)?;
+        put(self.cache, reef, &encoding)?;
         let conflicted = !commit.root_tree.is_resolved();
         if conflicted {
             self.objects.conflicted.insert(id);
         }
         let parents: Vec<gix::ObjectId> = parents.into_iter().filter(|id| !id.is_null()).collect();
         let pair = !conflicted
-            && commit_matches_origin(&origin, source.hash, &commit, &parents, &git_tree);
+            && commit_matches_origin(
+                &origin,
+                source.hash,
+                &commit,
+                &change_id,
+                &parents,
+                &git_tree,
+            );
         let done = Done {
             reef,
             git: if pair {

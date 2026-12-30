@@ -8,7 +8,7 @@ use jj_lib::backend::{
 use jj_lib::merge::Merge;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathComponentBuf;
-use reef_objects::git::{GitHash, origin_signature};
+use reef_objects::git::{GitHash, origin_signature, origin_tree};
 use reef_objects::id::{ID_LEN, ObjectId};
 use reef_objects::{EntryValue, FormatError, MAX_OBJECT, Object, Person, Tree as ReefTree};
 
@@ -109,9 +109,13 @@ pub(crate) fn reef_commit_to_jj(
         if commit.git_origin.is_empty() {
             None
         } else {
-            origin_signature(GitHash::Sha1, commit.git_origin)
-                .or_else(|| origin_signature(GitHash::Sha256, commit.git_origin))
-                .map(|(sig, data)| SecureSig { data, sig })
+            // The header of the repository's hash, as jj reads git: a SHA-1 commit's
+            // `gpgsig-sha256` is not its signature. The origin's tree id says which.
+            let kind = match origin_tree(commit.git_origin) {
+                Ok(tree) if tree.len() == 32 => GitHash::Sha256,
+                _ => GitHash::Sha1,
+            };
+            origin_signature(kind, commit.git_origin).map(|(sig, data)| SecureSig { data, sig })
         }
     } else {
         let prefix = reef_objects::Commit::signed_prefix_len(encoding)?;

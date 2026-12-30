@@ -1,14 +1,16 @@
 //! Migration of a git-backed repository into Reef's own format, in a staging directory
 //! (ADR 0128 decision 14, steps 1 and 2). It reads the repository and writes only under
-//! [`STAGING_DIR`]; the swap, the locks that keep the repository still across it, and the
-//! import of git's refs before it are the caller's.
+//! [`STAGING_DIR`], which no run reuses; the swap, the locks that keep the repository still
+//! across it, and the import of git's refs before it are the caller's.
 
 mod convert;
 mod operations;
 mod plan;
 mod source;
+mod staging;
 mod verify;
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +28,12 @@ use self::plan::Plan;
 use self::source::{Layout, Source};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
 use super::reef_backend::ReefBackend;
-use super::repo::CommitIdHex;
+use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use staging::SYNCED;
 
 /// The staging repository, relative to the workspace root. The swap renames it to
 /// `.jj/repo`.
@@ -36,10 +42,9 @@ pub const STAGING_DIR: &str = ".jj/repo.migrating";
 /// What bounds a run of [`migrate`].
 #[derive(Clone, Copy, Debug)]
 pub struct MigrateOptions<'a> {
-    /// The free space to leave on the volume. A run that finds less stops and keeps the
-    /// staging directory.
+    /// The free space to leave on the volume. A run that finds less stops.
     pub min_free_bytes: u64,
-    /// Set it to stop the run at its next check, keeping the staging directory.
+    /// Set it to stop the run at its next check.
     pub cancel: &'a AtomicBool,
 }
 
@@ -71,36 +76,69 @@ pub struct Progress {
 pub struct SizeEstimate {
     /// The bytes git's object files take, alternates included.
     pub git_objects: u64,
-    /// Every git object's size uncompressed, added up: the worst the store could take.
+    /// Every git object's size uncompressed, added up.
     pub git_raw: u64,
+    /// How many objects git has.
+    pub git_count: u64,
     /// The bytes jj's operation store takes.
     pub op_store: u64,
     /// The free space on the repository's volume.
     pub free: u64,
 }
 
+/// What staging may take for each git object beyond its bytes: its index and record rows, its
+/// pack record, a commit's two copies of its message and the rounding of small files.
+const PER_OBJECT: u64 = 1000;
+
 impl SizeEstimate {
-    /// The free space to ask for before a first run that leaves `floor` free: four times
-    /// git's objects, as much again as the operation store, and the floor.
-    pub fn required_free(&self, floor: u64) -> u64 {
+    /// The free space a run typically needs to leave `floor` free: four times git's objects,
+    /// as much again as the operation store, and the floor. It is not enough for a history of
+    /// large directories, which git stores as small deltas, or of very many small objects.
+    pub fn typical_free(&self, floor: u64) -> u64 {
         self.git_objects
             .saturating_mul(4)
             .saturating_add(self.op_store)
             .saturating_add(floor)
     }
+
+    /// The free space to warn below: every git object uncompressed and half as much again,
+    /// 1,000 bytes for each, the operation store and the floor. The half is for tree entries,
+    /// which hold a longer id than git's. It is under the typical figure where git's objects
+    /// barely compress.
+    pub fn upper_free(&self, floor: u64) -> u64 {
+        self.git_raw
+            .saturating_add(self.git_raw / 2)
+            .saturating_add(self.git_count.saturating_mul(PER_OBJECT))
+            .saturating_add(self.op_store)
+            .saturating_add(floor)
+    }
 }
 
-/// What a staging repository that read back as its source does not carry over whole.
+/// What a migration converted, and what the repository it staged does not carry over whole.
 #[derive(Debug)]
 pub struct Migrated {
+    /// The source's operation heads that were converted. A swap compares them with the heads
+    /// it finds under jj's op heads lock.
+    pub op_heads: Vec<OperationIdHex>,
     /// The commits with a conflict, which are among the unresolved.
     pub conflicted_commits: usize,
-    /// Git commit ids that will not resolve in the migrated repository.
+    /// Of the commits converted, the git ids that will not resolve in the migrated
+    /// repository. A commit that only a git ref names and a predecessor git no longer has
+    /// were not converted, and are not listed.
     pub unresolved_commits: Vec<CommitIdHex>,
-    /// Git tree ids that will not resolve.
+    /// Of the trees converted, and the root trees of conflicted commits, the git ids that
+    /// will not resolve.
     pub unresolved_trees: Vec<String>,
     /// Files that are Git LFS pointers: the content they stand for is not in the store.
     pub lfs_pointers: u64,
+    /// The git refs of annotated tags, whose message, tagger and signature are not converted.
+    /// They stay in the git repository.
+    pub annotated_tags: Vec<String>,
+    /// The git refs of notes, which are not converted and stay in the git repository.
+    pub note_refs: Vec<String>,
+    /// Reef's own jj workspaces (`reef-` and a workspace id), which the staged repository's
+    /// workspace map leaves out.
+    pub reef_workspaces: Vec<String>,
     /// Entries of `.jj/repo` that the staging repository does not carry.
     pub not_carried: Vec<String>,
 }
@@ -110,7 +148,7 @@ pub struct Migrated {
 #[non_exhaustive]
 pub enum MigrateError {
     /// Not the main workspace of a git-backed repository with jj's own stores, or one with
-    /// something in the way of the swap.
+    /// something in the way of the staging directory or the swap.
     #[error("{} cannot be migrated: {reason}", path.display())]
     Unsupported {
         /// The workspace root.
@@ -119,37 +157,42 @@ pub enum MigrateError {
         reason: String,
     },
     /// The git repository is shallow.
-    #[error("the git repository is shallow: run `git fetch --unshallow`, then migrate again")]
-    Shallow,
+    #[error("the git repository is shallow: run `{git} fetch --unshallow`, then migrate again")]
+    Shallow {
+        /// `git` naming the repository.
+        git: String,
+    },
     /// An object the history reaches has a replace ref.
     #[error(
         "git object {id} is replaced by a ref under refs/replace: delete it with \
-         `git replace -d {id}`, then migrate again"
+         `{git} replace -d {id}`, then migrate again"
     )]
     Replaced {
         /// The replaced object.
         id: String,
+        /// `git` naming the repository.
+        git: String,
     },
     /// The git repository lacks an object the history reaches.
-    #[error(
-        "{object}{needed_by} is not in the git repository: fetch it (in a partial clone, \
-         remove the remote's partialclonefilter and run `git fetch --refetch`), or drop the \
-         operations that name it with `jj op abandon`; then migrate again"
-    )]
+    #[error("{object}{needed_by} is not in the git repository: {remedy}; then migrate again")]
     Missing {
         /// The object's kind and id.
         object: String,
         /// What names it: empty, or a phrase with a leading space.
         needed_by: String,
+        /// What to run.
+        remedy: String,
     },
     /// A git object's bytes do not hash to its id.
     #[error(
-        "git object {id} does not read back as itself (`git fsck` reports it): restore it, \
+        "git object {id} does not read back as itself (`{git} fsck` reports it): restore it, \
          then migrate again"
     )]
     Corrupt {
         /// The object.
         id: String,
+        /// `git` naming the repository.
+        git: String,
     },
     /// Something Reef's format cannot hold.
     #[error(
@@ -165,33 +208,22 @@ pub enum MigrateError {
     /// A workspace's working copy cannot be found or read.
     #[error(
         "workspace `{name}` {reason}: restore its directory, or run \
-         `jj workspace forget {name}`; then migrate again"
+         `{jj} workspace forget {}`; then migrate again",
+        quoted(name)
     )]
     Workspace {
         /// The workspace's name.
         name: String,
         /// What is wrong with it.
         reason: String,
-    },
-    /// An earlier run paired a git object with another Reef object.
-    #[error(
-        "git object {git} was paired with the Reef object {kept} by an earlier run: delete \
-         `{STAGING_DIR}`, then migrate again"
-    )]
-    StalePairing {
-        /// The git object.
-        git: String,
-        /// The Reef object that keeps the pairing.
-        kept: String,
+        /// `jj` naming the repository.
+        jj: String,
     },
     /// The staging repository does not say what the source says.
     #[error("the converted repository differs from its source: {0}")]
     Differs(String),
     /// The volume has less than the free space to keep.
-    #[error(
-        "{free} bytes are free, under the {floor} to keep: make room, then migrate again. \
-         `{STAGING_DIR}` is kept"
-    )]
+    #[error("{free} bytes are free, under the {floor} to keep: make room, then migrate again")]
     LowDiskSpace {
         /// The free space found.
         free: u64,
@@ -199,8 +231,19 @@ pub enum MigrateError {
         floor: u64,
     },
     /// The caller set [`MigrateOptions::cancel`].
-    #[error("migration cancelled; `{STAGING_DIR}` is kept for the next run")]
+    #[error("migration cancelled")]
     Cancelled,
+    /// A staging directory, an earlier run's or this failed run's own, is still there.
+    #[error("{} could not be removed ({why}): remove it, then migrate again", path.display())]
+    Leftover {
+        /// The staging directory.
+        path: PathBuf,
+        /// Why it is still there.
+        why: String,
+        /// The failure of the run that was removing it, if a run had one.
+        #[source]
+        run: Option<Box<MigrateError>>,
+    },
     /// A file could not be read or written.
     #[error("{}", path.display())]
     Io {
@@ -256,15 +299,17 @@ impl Classify for MigrateError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Unsupported { .. } => ErrorKind::Unsupported,
-            Self::Shallow
+            Self::Shallow { .. }
             | Self::Replaced { .. }
             | Self::Missing { .. }
             | Self::Unrepresentable { .. }
             | Self::Workspace { .. }
-            | Self::StalePairing { .. }
             | Self::Cancelled => ErrorKind::Conflict,
             Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
             Self::Corrupt { .. } | Self::Differs(_) => ErrorKind::Internal,
+            Self::Leftover { run, .. } => {
+                run.as_ref().map_or(ErrorKind::Conflict, |run| run.kind())
+            }
             Self::Io { source, .. } => classify_by_source(source),
             Self::Cache(error) => error.kind(),
             Self::Backend(error) => classify_by_source(error),
@@ -278,6 +323,26 @@ impl Classify for MigrateError {
 }
 
 type Result<T, E = MigrateError> = std::result::Result<T, E>;
+
+/// `word` as a shell reads it back, quoted only when it must be.
+fn quoted(word: &str) -> Cow<'_, str> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+    if !word.is_empty() && word.bytes().all(plain) {
+        return Cow::Borrowed(word);
+    }
+    Cow::Owned(format!("'{}'", word.replace('\'', r"'\''")))
+}
+
+/// `git` on the repository at `git_dir`, to start a command a message prints.
+fn git_command(git_dir: &Path) -> String {
+    format!("git --git-dir={}", quoted(&git_dir.to_string_lossy()))
+}
+
+/// `jj` on the repository whose main workspace is at `workspace_root`, likewise.
+fn jj_command(workspace_root: &Path) -> String {
+    let root = std::path::absolute(workspace_root).unwrap_or_else(|_| workspace_root.to_owned());
+    format!("jj -R {}", quoted(&root.to_string_lossy()))
+}
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> MigrateError + use<'_> {
     move |source| MigrateError::Io {
@@ -324,7 +389,8 @@ impl Watch<'_> {
         self.check()
     }
 
-    /// Counts one object or operation of `bytes` bytes.
+    /// Counts one object or operation of `bytes` bytes. A cancel is seen at once; free space
+    /// is read every 1,000 of them or 64 MiB, and so at least once for each batch written.
     fn tick(&mut self, bytes: usize) -> Result<()> {
         self.step.done += 1;
         self.bytes += bytes;
@@ -332,6 +398,7 @@ impl Watch<'_> {
         if report || self.step.done == self.step.total {
             (self.progress)(self.step);
         }
+        self.check_cancel()?;
         if report || self.bytes >= 64 << 20 {
             self.check()?;
         }
@@ -349,18 +416,11 @@ enum Point {
     ReadingBack,
 }
 
-/// With the `testing` feature, aborts the process at the point `REEF_MIGRATE_ABORT` names:
-/// `ObjectsFlushed`, or `ObjectsFlushed:3` for the third time there.
+/// With the `testing` feature, aborts the process at the point `REEF_MIGRATE_ABORT` names.
 fn hit(point: Point) {
     #[cfg(feature = "testing")]
-    if let Ok(wanted) = std::env::var("REEF_MIGRATE_ABORT") {
-        static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (name, count) = wanted.split_once(':').unwrap_or((&wanted, "1"));
-        if name == format!("{point:?}")
-            && count.parse() == Ok(HITS.fetch_add(1, Ordering::SeqCst) + 1)
-        {
-            std::process::abort();
-        }
+    if std::env::var("REEF_MIGRATE_ABORT").is_ok_and(|wanted| wanted == format!("{point:?}")) {
+        std::process::abort();
     }
     let _ = point;
 }
@@ -374,12 +434,17 @@ fn free_bytes(path: &Path) -> Result<u64> {
     Ok(u64::from(stat.blocks_available()).saturating_mul(u64::from(stat.fragment_size())))
 }
 
-/// The bytes of every file under `dir`, or 0 when there is none.
+/// The bytes of every file under `dir`, or 0 when there is no such directory.
 fn files_size(dir: &Path) -> Result<u64> {
     let mut size = 0;
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(io_at(&dir))? {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_at(&dir)(error)),
+        };
+        for entry in entries {
             let entry = entry.map_err(io_at(&dir))?;
             let metadata = entry.metadata().map_err(io_at(&dir))?;
             if metadata.is_dir() {
@@ -421,34 +486,49 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         }
         seen.push(dir);
     }
-    let mut git_raw = 0;
+    let (mut git_raw, mut git_count) = (0, 0);
     for id in layout.git.objects.iter().map_err(MigrateError::git)? {
-        let id = id.map_err(MigrateError::git)?;
+        let id = match id {
+            Ok(id) => id,
+            // An alternate whose directory is gone holds no objects, as git has it.
+            Err(error)
+                if error.depth() == 0
+                    && error
+                        .io_error()
+                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(MigrateError::git(error)),
+        };
         let header = layout.git.find_header(id).map_err(MigrateError::git)?;
         git_raw += header.size();
+        git_count += 1;
     }
     Ok(SizeEstimate {
         git_objects,
         git_raw,
+        git_count,
         op_store: files_size(&layout.repo_path.join("op_store"))?,
         free: free_bytes(&layout.repo_path)?,
     })
 }
 
 /// Converts the git-backed repository whose main workspace is at `workspace_root` into a
-/// Reef repository at [`STAGING_DIR`], and returns once that reads back as its source. It
-/// writes nowhere else: not to the repository, nor to git, nor to a working copy.
+/// Reef repository at [`STAGING_DIR`], and returns once that reads back as its source and is
+/// synced. It writes nowhere else: not to the repository, nor to git, nor to a working copy.
 ///
-/// A run after an interrupted, cancelled or refused one continues in the same directory. Two
-/// runs on one repository must not overlap, since each clears what the other writes: the
-/// caller holds a lock that keeps them apart. The caller also keeps the repository still
-/// while this runs if the result is to be swapped in, and has imported git's refs and HEAD:
-/// the new view has what jj's view had.
+/// A [`STAGING_DIR`] that is already there is removed first, once the source's layout has
+/// been read and accepted, and a run that fails or is cancelled removes its own: no run
+/// reuses one. Two runs on one repository must not overlap, since each removes what the
+/// other writes: the caller holds a lock that keeps them apart. The caller also keeps the
+/// repository still while this runs if the result is to be swapped in, and has imported git's
+/// refs and HEAD: the new view has what jj's view had.
 ///
 /// # Errors
 ///
 /// [`MigrateError`], which names what stands in the way and the way out. The source is
-/// unchanged, and the staging directory is kept.
+/// unchanged, and no staging directory is left unless the error names it.
 pub async fn migrate(
     workspace_root: &Path,
     settings: &UserSettings,
@@ -456,8 +536,11 @@ pub async fn migrate(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Migrated> {
     let layout = Layout::read(workspace_root)?;
+    staging::remove(workspace_root)?;
     let staging = workspace_root.join(STAGING_DIR);
-    let mut watch = Watch {
+    // `create_dir`, so that one that has reappeared is an error.
+    std::fs::create_dir(&staging).map_err(io_at(&staging))?;
+    let watch = Watch {
         options,
         progress,
         volume: layout.repo_path.clone(),
@@ -468,41 +551,38 @@ pub async fn migrate(
         },
         bytes: 0,
     };
-    watch.check()?;
-    prepare(&staging)?;
-    let scratch = staging.join("source");
-    let result = run(layout, workspace_root, &staging, settings, &mut watch).await;
-    let removed = std::fs::remove_dir_all(&scratch);
-    let migrated = result?;
-    removed.map_err(io_at(&scratch))?;
-    sync_tree(&staging)?;
-    let jj = workspace_root.join(".jj");
-    sync(&jj)?;
-    Ok(migrated)
+    match run(layout, workspace_root, &staging, settings, watch).await {
+        Ok(migrated) => Ok(migrated),
+        Err(error) => Err(match staging::remove(workspace_root) {
+            Ok(()) => error,
+            Err(kept) => MigrateError::Leftover {
+                path: staging,
+                why: match kept {
+                    MigrateError::Leftover { why, .. } => why,
+                    other => other.to_string(),
+                },
+                run: Some(Box::new(error)),
+            },
+        }),
+    }
 }
 
 /// What of `.jj/repo` is copied as it is. `jj config --repo` finds the repository's settings
 /// by the id, or in the file or link jj used before that.
 const SETTINGS: [&str; 2] = ["config-id", "config.toml"];
 
-/// Makes `staging` a directory holding what an earlier run converted and nothing else of it:
-/// all but the object store is written again on every run.
-fn prepare(staging: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(staging) {
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(MigrateError::Unsupported {
-                path: staging.to_owned(),
-                reason: "it is not a directory".to_owned(),
-            });
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir(staging).map_err(io_at(staging))?;
-        }
-        Err(error) => return Err(io_at(staging)(error)),
-    }
+/// Fills the new directory `staging`, reads it back and syncs it.
+async fn run(
+    layout: Layout,
+    workspace_root: &Path,
+    staging: &Path,
+    settings: &UserSettings,
+    mut watch: Watch<'_>,
+) -> Result<Migrated> {
+    watch.check()?;
     for name in [
         "source",
+        "store",
         "op_store",
         "op_heads",
         "index",
@@ -510,36 +590,12 @@ fn prepare(staging: &Path) -> Result<()> {
         "submodule_store",
     ] {
         let dir = staging.join(name);
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_at(&dir)(error)),
-        }
         std::fs::create_dir(&dir).map_err(io_at(&dir))?;
     }
-    // A link among these is removed, so the copy never writes through it.
-    for name in SETTINGS {
-        let file = staging.join(name);
-        match std::fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_at(&file)(error)),
-        }
-    }
-    let store = staging.join("store");
-    std::fs::create_dir_all(&store).map_err(io_at(&store))
-}
-
-async fn run(
-    layout: Layout,
-    workspace_root: &Path,
-    staging: &Path,
-    settings: &UserSettings,
-    watch: &mut Watch<'_>,
-) -> Result<Migrated> {
-    let source = Source::open(layout, &staging.join("source"), settings).await?;
+    let scratch = staging.join("source");
+    let source = Source::open(layout, workspace_root, &scratch, settings).await?;
     hit(Point::ScratchReady);
-    let plan = Plan::new(&source, workspace_root, watch).await?;
+    let plan = Plan::new(&source, workspace_root, &watch).await?;
 
     for (file, name) in [
         ("store/type", ReefBackend::NAME),
@@ -562,12 +618,12 @@ async fn run(
     let store = staging.join("store/reef");
     let cache = ObjectCache::init(&store)?;
     let record = MigrationRecord::open(&store)?;
-    let objects = convert::convert(&source, &plan, &cache, record, watch).await?;
+    let objects = convert::convert(&source, &plan, &cache, record, &mut watch).await?;
     // The read-back reads what is on disk, through a cache of its own.
     drop(cache);
 
     let commit = |id: &_| objects.commit(id);
-    let rewritten = operations::rewrite(&source, &plan, &commit, staging, watch).await?;
+    let rewritten = operations::rewrite(&source, &plan, &commit, staging, &mut watch).await?;
 
     hit(Point::ReadingBack);
     let unresolved = verify::read_back(
@@ -577,11 +633,13 @@ async fn run(
         &rewritten,
         staging,
         settings,
-        watch,
+        &mut watch,
     )
     .await?;
+    let (annotated_tags, note_refs) = source::kept_in_git(&source.layout.git)?;
 
-    Ok(Migrated {
+    let migrated = Migrated {
+        op_heads: source.op_heads.iter().map(OperationIdHex::of).collect(),
         conflicted_commits: objects.conflicted.len(),
         unresolved_commits: unresolved
             .commits
@@ -594,8 +652,17 @@ async fn run(
             .map(|id| hex(id.as_bytes()))
             .collect(),
         lfs_pointers: objects.lfs_pointers,
+        annotated_tags,
+        note_refs,
+        reef_workspaces: plan.reef_workspaces.into_iter().collect(),
         not_carried,
-    })
+    };
+    std::fs::remove_dir_all(&scratch).map_err(io_at(&scratch))?;
+    // A read finds objects by id and leaves the other indexes unread, which compaction uses.
+    reef_pack::check_databases(&store)?;
+    staging::sync_tree(staging)?;
+    staging::sync(&workspace_root.join(".jj"))?;
+    Ok(migrated)
 }
 
 /// Copies what `.jj/repo` holds outside its stores, and the submodule store, and returns
@@ -631,31 +698,30 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
     Ok(not_carried)
 }
 
-fn sync(path: &Path) -> Result<()> {
-    std::fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io_at(path))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Syncs every directory and file of the staging repository that its writer did not: the
-/// object store syncs its own, and jj syncs what it writes in the operation store.
-fn sync_tree(staging: &Path) -> Result<()> {
-    let mut dirs = vec![staging.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(io_at(&dir))? {
-            let entry = entry.map_err(io_at(&dir))?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(io_at(&path))?;
-            if kind.is_dir() {
-                dirs.push(path);
-            } else if kind.is_file()
-                && !path.starts_with(staging.join("op_store"))
-                && !path.starts_with(staging.join("store/reef"))
-            {
-                sync(&path)?;
-            }
-        }
-        sync(&dir)?;
+    #[test]
+    fn a_cancel_is_seen_at_the_next_object() {
+        let cancel = AtomicBool::new(false);
+        let mut progress = |_| {};
+        let mut watch = Watch {
+            options: MigrateOptions {
+                min_free_bytes: 0,
+                cancel: &cancel,
+            },
+            progress: &mut progress,
+            volume: PathBuf::from("."),
+            step: Progress {
+                step: Step::Objects,
+                done: 0,
+                total: 100_000,
+            },
+            bytes: 0,
+        };
+        assert!(watch.tick(1).is_ok());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(watch.tick(1), Err(MigrateError::Cancelled)));
     }
-    Ok(())
 }

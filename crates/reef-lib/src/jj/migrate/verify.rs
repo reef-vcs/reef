@@ -1,27 +1,29 @@
 //! The read-back: the staging repository, opened afresh, compared with the source. Every
 //! object is read through its own references, side by side with the git object it came
-//! from, and git's id is recomputed from what was read.
+//! from, and git's id is recomputed from what was read. What a commit's predecessors and a
+//! working copy's trees must be is asked of the source again, not of the plan.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::objs::Kind;
 use gix::objs::tree::EntryKind;
-use jj_lib::backend::{Backend as _, CommitId};
+use jj_lib::backend::{Backend as _, ChangeId, CommitId};
 use jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OpStore as _;
+use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::RepoLoader;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace_store::WorkspaceStore as _;
 use reef_objects::git::{BlobHasher, GitEntry, commit_id, tree_id};
 use reef_objects::{EntryValue, GitMode, Object, ObjectId, decode};
-use reef_pack::{MapKind, ObjectCache};
+use reef_pack::{Converted, MapKind, MigrationRecord, ObjectCache};
 
 use super::convert::{Map, git_hash};
 use super::operations::{Rewritten, map_predecessors, map_view};
-use super::plan::{Plan, git_id, view_commits};
+use super::plan::{Plan, git_id, is_reefs_own, tree_state_trees, view_commits, workspaces};
 use super::source::{Source, parse_tree};
 use super::{MigrateError, Result, Step, Watch, io_at};
 use crate::jj::factories::{NoSources, store_factories};
@@ -48,8 +50,13 @@ enum Frame {
 struct Reader<'a> {
     source: &'a Source,
     cache: Arc<ObjectCache>,
-    /// The predecessors each git commit kept.
-    predecessors: HashMap<gix::ObjectId, &'a [gix::ObjectId]>,
+    record: MigrationRecord,
+    /// The commits and trees read, each of which has its row in the record.
+    recorded: HashSet<(MapKind, gix::ObjectId)>,
+    /// The commits git has whole: with all their ancestors.
+    whole: HashSet<gix::ObjectId>,
+    /// The change id each commit that is being read must have.
+    change_ids: HashMap<gix::ObjectId, ChangeId>,
     entered: HashSet<Pair>,
     /// Git's id recomputed for each Reef file, symlink and tree read.
     computed: HashMap<(MapKind, ObjectId), Vec<u8>>,
@@ -62,6 +69,22 @@ fn differs(what: impl std::fmt::Display) -> MigrateError {
     MigrateError::Differs(what.to_string())
 }
 
+/// The type git gives a tree entry of the raw mode `mode`, as jj's reader takes it: of a
+/// mode longer than six digits only the low sixteen bits count, and `040000` spelled with its
+/// zero reads as `140000`.
+fn raw_kind(mode: &[u8]) -> EntryKind {
+    let value = mode.iter().fold(0u16, |value, digit| {
+        (value << 3) | u16::from(digit.wrapping_sub(b'0') & 7)
+    });
+    match value & 0o170_000 {
+        0o100_000 if value & 0o100 != 0 => EntryKind::BlobExecutable,
+        0o100_000 => EntryKind::Blob,
+        0o120_000 => EntryKind::Link,
+        0o040_000 | 0o140_000 => EntryKind::Tree,
+        _ => EntryKind::Commit,
+    }
+}
+
 impl Reader<'_> {
     fn bytes(&self, id: ObjectId) -> Result<Arc<[u8]>> {
         if id == ObjectId::EMPTY_TREE {
@@ -70,6 +93,94 @@ impl Reader<'_> {
         self.cache
             .get(&id)?
             .ok_or_else(|| differs(format_args!("object {} does not read back", id.hex())))
+    }
+
+    /// The Reef object the record says the commit or tree `git` became.
+    fn converted(&self, kind: MapKind, git: gix::ObjectId) -> Result<ObjectId> {
+        let row = self.record.get(kind, git.as_bytes())?;
+        row.map(|row| row.reef_id)
+            .ok_or_else(|| differs(format_args!("git object {git} was not converted")))
+    }
+
+    /// The git id a staged commit's own origin hashes to.
+    fn origin_id(&self, reef: ObjectId) -> Result<gix::ObjectId> {
+        if reef == ObjectId::ROOT_COMMIT {
+            return Ok(gix::ObjectId::null(self.source.hash));
+        }
+        let bytes = self.bytes(reef)?;
+        let Ok(Object::Commit(stored)) = decode(&bytes) else {
+            return Err(differs(format_args!("{} is not a commit", reef.hex())));
+        };
+        let id = commit_id(git_hash(self.source.hash), stored.git_origin).map_err(differs)?;
+        git_id(&id)
+    }
+
+    /// Whether git has the commit `id` and all its ancestors.
+    fn whole(&mut self, id: gix::ObjectId) -> Result<bool> {
+        let mut stack = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id.is_null() || self.whole.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            let data = match self.source.read(id, Kind::Commit, String::new) {
+                Err(MigrateError::Missing { .. }) => return Ok(false),
+                data => data?,
+            };
+            let commit = gix::objs::CommitRef::from_bytes(&data, self.source.hash)
+                .map_err(|_| differs(format_args!("git object {id} is not a commit")))?;
+            stack.extend(commit.parents());
+        }
+        self.whole.extend(seen);
+        Ok(true)
+    }
+
+    /// Whether the commit `from` names `to` through parents and predecessors, so that `to`
+    /// cannot keep `from` without a cycle.
+    async fn reaches(&mut self, from: gix::ObjectId, to: gix::ObjectId) -> Result<bool> {
+        let mut stack = vec![from];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == to {
+                return Ok(true);
+            }
+            if id.is_null() || !seen.insert(id) || !self.whole(id)? {
+                continue;
+            }
+            let id = CommitId::from_bytes(id.as_bytes());
+            let commit = self.source.backend.read_commit(&id).await?;
+            for id in commit.parents.iter().chain(&commit.predecessors) {
+                stack.push(git_id(id.as_bytes())?);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads what no view reaches: the trees only a working copy names.
+    async fn walk_working_copies(
+        &mut self,
+        workspaces: &[(WorkspaceNameBuf, PathBuf)],
+        watch: &mut Watch<'_>,
+    ) -> Result<()> {
+        for (name, path) in workspaces {
+            for tree in tree_state_trees(self.source, name, path)? {
+                let reef = self.converted(MapKind::Tree, tree)?;
+                self.walk((MapKind::Tree, reef, tree), watch).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The record holds a row for each commit and tree read, and no other.
+    fn check_record_count(&self) -> Result<()> {
+        let rows = self.record.count()?;
+        if rows != self.recorded.len() as u64 {
+            return Err(differs(format_args!(
+                "the record has {rows} rows for {} commits and trees",
+                self.recorded.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Reads `root` and everything it names that has not been read.
@@ -123,17 +234,15 @@ impl Reader<'_> {
             || staged.author != source.author
             || staged.committer != source.committer
             || staged.conflict_labels != source.conflict_labels
+            || staged.secure_sig != source.secure_sig
         {
             return Err(differs(format_args!("commit {git} says something else")));
         }
-        let kept = self.predecessors.get(&git).copied().unwrap_or_default();
         let trees: Vec<_> = source.root_tree.iter().collect();
-        if stored.parents.len() != source.parents.len()
-            || stored.predecessors.len() != kept.len()
-            || stored.trees.len() != trees.len()
-        {
+        if stored.parents.len() != source.parents.len() || stored.trees.len() != trees.len() {
             return Err(differs(format_args!("commit {git} has other references")));
         }
+        self.change_ids.insert(git, source.change_id);
         stack.push(Frame::Leave((MapKind::Commit, reef, git)));
         for (reef, git_parent) in stored.parents.iter().zip(&source.parents) {
             let git_parent = git_id(git_parent.as_bytes())?;
@@ -144,15 +253,49 @@ impl Reader<'_> {
                 stack.push(Frame::Enter((MapKind::Commit, *reef, git_parent)));
             }
         }
-        for (reef, git) in stored.predecessors.iter().zip(kept) {
-            stack.push(Frame::Enter((MapKind::Commit, *reef, *git)));
-        }
+        self.enter_predecessors(git, &stored.predecessors, &source.predecessors, stack)
+            .await?;
         for (reef, git) in stored.trees.iter().zip(trees) {
             stack.push(Frame::Enter((
                 MapKind::Tree,
                 *reef,
                 git_id(git.as_bytes())?,
             )));
+        }
+        Ok(())
+    }
+
+    /// Compares the predecessors `staged` with those the source gives the commit `git`: all
+    /// of them in order, but for one git does not have whole, or one that would close a cycle.
+    async fn enter_predecessors(
+        &mut self,
+        git: gix::ObjectId,
+        staged: &[ObjectId],
+        source: &[CommitId],
+        stack: &mut Vec<Frame>,
+    ) -> Result<()> {
+        let mut kept = Vec::with_capacity(staged.len());
+        for reef in staged {
+            kept.push((self.origin_id(*reef)?, *reef));
+        }
+        let mut kept = kept.into_iter().peekable();
+        for old in source {
+            let old = git_id(old.as_bytes())?;
+            if let Some((_, reef)) = kept.next_if(|(found, _)| *found == old) {
+                if !old.is_null() {
+                    stack.push(Frame::Enter((MapKind::Commit, reef, old)));
+                }
+            } else if !old.is_null() && self.whole(old)? {
+                if !self.reaches(old, git).await? {
+                    return Err(differs(format_args!("commit {git} lost a predecessor")));
+                }
+                // Left out to break a cycle, and converted all the same.
+                let reef = self.converted(MapKind::Commit, old)?;
+                stack.push(Frame::Enter((MapKind::Commit, reef, old)));
+            }
+        }
+        if kept.next().is_some() {
+            return Err(differs(format_args!("commit {git} gained a predecessor")));
         }
         Ok(())
     }
@@ -166,15 +309,27 @@ impl Reader<'_> {
         let origin = gix::objs::CommitRef::from_bytes(stored.git_origin, self.source.hash)
             .map_err(|_| differs(format_args!("commit {git} has an unreadable origin")))?;
         let parents: Vec<_> = origin.parents().collect();
-        let pair = match stored.trees.as_slice() {
-            [tree] => commit_matches_origin(
+        let change_id = self
+            .change_ids
+            .remove(&git)
+            .ok_or_else(|| differs(format_args!("commit {git} was not entered")))?;
+        let pair = if let [tree] = stored.trees.as_slice() {
+            commit_matches_origin(
                 stored.git_origin,
                 self.source.hash,
                 &commit,
+                &change_id,
                 &parents,
                 &self.computed[&(MapKind::Tree, *tree)],
-            ),
-            _ => false,
+            )
+        } else {
+            // Git's tree for a conflict is jj's own, which is not converted.
+            let tree = origin.tree();
+            let git_map = self.cache.git_map();
+            if git_map.to_reef(MapKind::Tree, tree.as_bytes())?.is_none() {
+                self.unresolved.trees.insert(tree);
+            }
+            false
         };
         if !self.paired(MapKind::Commit, reef, git, pair)? {
             self.unresolved.commits.insert(git);
@@ -217,13 +372,14 @@ impl Reader<'_> {
             if entry.name.as_bytes() != raw.name || !mode {
                 return Err(other());
             }
-            let child = match (&entry.value, raw.kind) {
+            let kind = raw_kind(raw.mode);
+            let child = match (&entry.value, kind) {
                 (EntryValue::Tree(id), EntryKind::Tree) => (MapKind::Tree, *id),
                 (EntryValue::Symlink(id), EntryKind::Link) => (MapKind::Symlink, *id),
                 (
                     EntryValue::File { id, executable, .. },
                     EntryKind::Blob | EntryKind::BlobExecutable,
-                ) if *executable == (raw.kind == EntryKind::BlobExecutable) => (MapKind::File, *id),
+                ) if *executable == (kind == EntryKind::BlobExecutable) => (MapKind::File, *id),
                 (EntryValue::GitSubmodule(id), EntryKind::Commit) if *id == raw.id.as_bytes() => {
                     continue;
                 }
@@ -325,12 +481,26 @@ impl Reader<'_> {
 
     /// Whether `git_map` pairs `git` with `reef`, which it must do exactly when `pair`.
     fn paired(
-        &self,
+        &mut self,
         kind: MapKind,
         reef: ObjectId,
         git: gix::ObjectId,
         pair: bool,
     ) -> Result<bool> {
+        if matches!(kind, MapKind::Commit | MapKind::Tree) {
+            let wanted = Converted {
+                kind,
+                git_id: git.as_bytes().to_vec(),
+                reef_id: reef,
+                checked: pair,
+            };
+            if self.record.get(kind, git.as_bytes())? != Some(wanted) {
+                return Err(differs(format_args!(
+                    "the record of git object {git} is another"
+                )));
+            }
+            self.recorded.insert((kind, git));
+        }
         let paired = self.cache.git_map().to_reef(kind, git.as_bytes())?;
         match (paired, pair) {
             (Some(found), true) if found == reef => Ok(true),
@@ -342,15 +512,27 @@ impl Reader<'_> {
     }
 }
 
-/// Compares the workspace map written into staging with the directories the source's
-/// workspaces have. Its paths are relative, and the swap keeps its depth.
-fn check_workspaces(plan: &Plan, staging: &Path) -> Result<()> {
+/// The user's workspaces that the source's head views name, with their directories, each of
+/// which the workspace map written into staging must give. The map's paths are relative, and
+/// the swap keeps its depth.
+async fn check_workspaces(
+    source: &Source,
+    staging: &Path,
+) -> Result<Vec<(WorkspaceNameBuf, PathBuf)>> {
+    let mut names = BTreeSet::new();
+    for head in &source.op_heads {
+        let operation = source.op_store.read_operation(head).await?;
+        let view = source.op_store.read_view(&operation.view_id).await?;
+        let users = view.wc_commit_ids.keys();
+        names.extend(users.filter(|name| !is_reefs_own(name.as_str())).cloned());
+    }
+    let wanted = workspaces(source, &source.root, names)?;
     let map =
         ReefWorkspaceStore::load(&staging.join("workspace_store")).map_err(MigrateError::load)?;
-    for (name, path) in &plan.workspaces {
-        let wanted = std::fs::canonicalize(path).map_err(io_at(path))?;
+    for (name, path) in &wanted {
+        let real = std::fs::canonicalize(path).map_err(io_at(path))?;
         let found = map.get_workspace_path(name)?;
-        if found.and_then(|found| std::fs::canonicalize(found).ok()) != Some(wanted) {
+        if found.and_then(|found| std::fs::canonicalize(found).ok()) != Some(real) {
             return Err(differs(format_args!(
                 "workspace `{}` is not recorded at {}",
                 name.as_str(),
@@ -358,7 +540,7 @@ fn check_workspaces(plan: &Plan, staging: &Path) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(wanted)
 }
 
 /// Opens the staging repository afresh and compares it with the source.
@@ -381,11 +563,10 @@ pub(super) async fn read_back(
     let mut reader = Reader {
         source,
         cache: Arc::clone(backend.cache()),
-        predecessors: plan
-            .commits
-            .iter()
-            .map(|(id, kept)| (*id, kept.as_slice()))
-            .collect(),
+        record: MigrationRecord::open(&staging.join("store/reef"))?,
+        recorded: HashSet::new(),
+        whole: HashSet::new(),
+        change_ids: HashMap::new(),
         entered: HashSet::new(),
         computed: HashMap::new(),
         sizes: HashMap::new(),
@@ -423,7 +604,7 @@ pub(super) async fn read_back(
         return Err(differs("its operation heads are not the rewritten heads"));
     }
 
-    check_workspaces(plan, staging)?;
+    let workspaces = check_workspaces(source, staging).await?;
 
     watch.start(Step::ReadBack, plan.operations.len() + plan.objects())?;
     for (old, operation) in &plan.operations {
@@ -462,10 +643,8 @@ pub(super) async fn read_back(
         }
         watch.tick(0)?;
     }
-    // What no view reaches: the trees only a working copy names.
-    for ((kind, git), done) in objects {
-        reader.walk((*kind, done.reef, *git), watch).await?;
-    }
+    reader.walk_working_copies(&workspaces, watch).await?;
+    reader.check_record_count()?;
 
     // jj builds the index from what the operations name.
     for id in &heads {

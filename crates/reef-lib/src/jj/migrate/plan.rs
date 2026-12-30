@@ -31,6 +31,8 @@ pub(super) struct Plan {
     pub operations: Vec<(OperationId, Operation)>,
     /// The user's workspaces that the head views name, with their directories.
     pub workspaces: Vec<(WorkspaceNameBuf, PathBuf)>,
+    /// Reef's own workspaces that the head views name, which are left out.
+    pub reef_workspaces: BTreeSet<String>,
     pub files: Vec<gix::ObjectId>,
     pub symlinks: Vec<gix::ObjectId>,
     pub trees: Vec<gix::ObjectId>,
@@ -49,6 +51,17 @@ struct Found {
     parents: Vec<gix::ObjectId>,
     predecessors: Vec<gix::ObjectId>,
     trees: Vec<gix::ObjectId>,
+}
+
+/// Whether `name` is one Reef gives its own workspaces: `reef-` and the 16 hex digits of a
+/// workspace id (ADR 0014). A user's workspace may start the same way.
+pub(super) fn is_reefs_own(name: &str) -> bool {
+    name.strip_prefix(REEF_WORKSPACE_PREFIX).is_some_and(|id| {
+        id.len() == 16
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// The git id of jj's commit or tree id in a git-backed repository.
@@ -106,12 +119,13 @@ impl Plan {
                 add_commit(source, &mut found, git_id(commit.as_bytes())?, &named_by).await?;
             }
             if source.op_heads.contains(id) {
-                workspace_names.extend(
-                    view.wc_commit_ids
-                        .keys()
-                        .filter(|name| !name.as_str().starts_with(REEF_WORKSPACE_PREFIX))
-                        .cloned(),
-                );
+                for name in view.wc_commit_ids.keys() {
+                    if is_reefs_own(name.as_str()) {
+                        plan.reef_workspaces.insert(name.as_str().to_owned());
+                    } else {
+                        workspace_names.insert(name.clone());
+                    }
+                }
             }
         }
         // A predecessor git no longer has, with everything below it, is left out.
@@ -139,7 +153,7 @@ impl Plan {
 
         let mut seen = Seen::default();
         for (name, path) in workspaces(source, workspace_root, workspace_names)? {
-            for tree in tree_state_trees(&name, &path)? {
+            for tree in tree_state_trees(source, &name, &path)? {
                 let needed_by = format!(" (checked out in workspace `{}`)", name.as_str());
                 seen.walk(source, &mut plan, tree, &needed_by, watch)?;
             }
@@ -208,9 +222,9 @@ async fn add_commit(
         new.push((id, parents));
     }
     let ids = new.iter().map(|(id, _)| *id).collect();
-    // Ancestors first: jj's read imports a commit it has no extras row for, and its
-    // ancestors with it.
-    for (id, parents) in new.into_iter().rev() {
+    // The newest first: jj's read imports a commit it has no extras row for and all its
+    // ancestors in one write.
+    for (id, parents) in new {
         let commit = source
             .backend
             .read_commit(&CommitId::from_bytes(id.as_bytes()))
@@ -388,7 +402,7 @@ impl Seen {
 }
 
 /// Where each of the workspaces `names` is checked out.
-fn workspaces(
+pub(super) fn workspaces(
     source: &Source,
     workspace_root: &Path,
     names: BTreeSet<WorkspaceNameBuf>,
@@ -420,6 +434,7 @@ fn workspaces(
                 None => Err(MigrateError::Workspace {
                     name: name.as_str().to_owned(),
                     reason: "has no recorded directory".to_owned(),
+                    jj: source.jj.clone(),
                 }),
             }
         })
@@ -428,11 +443,16 @@ fn workspaces(
 
 /// The trees the working copy of the workspace at `path` was last written from, which a
 /// snapshot may have written without a commit.
-fn tree_state_trees(name: &WorkspaceNameBuf, path: &Path) -> Result<Vec<gix::ObjectId>> {
+pub(super) fn tree_state_trees(
+    source: &Source,
+    name: &WorkspaceNameBuf,
+    path: &Path,
+) -> Result<Vec<gix::ObjectId>> {
     let state = path.join(".jj/working_copy/tree_state");
     let bytes = std::fs::read(&state).map_err(|error| MigrateError::Workspace {
         name: name.as_str().to_owned(),
         reason: format!("cannot be read at {}: {error}", state.display()),
+        jj: source.jj.clone(),
     })?;
     let state = TreeState::decode(&*bytes).map_err(MigrateError::load)?;
     #[allow(

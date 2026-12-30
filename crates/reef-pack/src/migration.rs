@@ -87,6 +87,13 @@ impl MigrationRecord {
         .transpose()
     }
 
+    /// How many rows the record holds.
+    pub fn count(&self) -> Result<u64, CacheError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows: i64 = conn.query_row("SELECT count(*) FROM converted", [], |row| row.get(0))?;
+        Ok(rows.unsigned_abs())
+    }
+
     /// Writes `rows` in one transaction, replacing any row for the same git object. The
     /// objects they name must already be durable: flush their cache first.
     pub fn put(&self, rows: &[Converted]) -> Result<(), CacheError> {
@@ -109,4 +116,18 @@ impl MigrationRecord {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Runs SQLite's own check over the object index and the migrator's record in the store
+/// directory `dir`. A read by id answers from one b-tree, so a damaged one of the others shows
+/// only here.
+pub fn check_databases(dir: &Path) -> Result<(), CacheError> {
+    for file in ["index.sqlite3", FILE] {
+        let conn = index::connect(&dir.join(file))?;
+        let found: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if found != "ok" {
+            return Err(CacheError::Corrupt(format!("{file}: {found}")));
+        }
+    }
+    Ok(())
 }

@@ -3,7 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -14,17 +15,21 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OperationId, RefTarget};
+use jj_lib::protos::local_working_copy::TreeState;
 use jj_lib::ref_name::{RefName, WorkspaceNameBuf};
-use jj_lib::repo::RepoLoader;
+use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
+use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use jj_lib::stacked_table::TableStore;
+use jj_lib::workspace_store::WorkspaceStore as _;
+use prost::Message as _;
 use reef_lib::jj::migrate::{
-    MigrateError, MigrateOptions, Migrated, STAGING_DIR, Step, estimate, migrate,
+    MigrateError, MigrateOptions, Migrated, STAGING_DIR, SYNCED, Step, estimate, migrate,
 };
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{BackendKind, NoSources, OpKind, OpMeta, Repo, UserSettings, store_factories};
 use reef_objects::git::{GitHash, commit_id};
 use reef_objects::{Object, ObjectId, decode};
-use reef_pack::{MapKind, ObjectCache};
+use reef_pack::{CacheError, MapKind, ObjectCache};
 use reef_testing::git::{blob, commit_tree, raw_tree};
 
 fn settings() -> UserSettings {
@@ -255,7 +260,7 @@ async fn dump(repo_path: &Path) -> Vec<String> {
     let mut seen = HashMap::new();
     let mut operations = Vec::new();
     let mut stack = loader.op_heads_store().get_op_heads().await.unwrap();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = HashSet::new();
     while let Some(id) = stack.pop() {
         if !visited.insert(id.clone()) || id == *loader.op_store().root_operation_id() {
             continue;
@@ -381,7 +386,7 @@ async fn corpus(root: &Path) {
     git_history(root, &[]);
     write(root, "dir/nested/file", "nested\n");
     write(root, "run.sh", "#!/bin/sh\n");
-    std::os::unix::fs::symlink("f.txt", root.join("link")).unwrap();
+    symlink("f.txt", root.join("link")).unwrap();
     write(
         root,
         "large.bin",
@@ -445,6 +450,18 @@ async fn ids_survive() {
     assert_eq!(migrated.unresolved_trees, Vec::<String>::new());
     assert_eq!(migrated.conflicted_commits, 0);
     assert_eq!(migrated.lfs_pointers, 1);
+    let heads = loader(&root.join(".jj/repo"))
+        .op_heads_store()
+        .get_op_heads()
+        .await
+        .unwrap();
+    let heads: Vec<String> = heads.iter().map(jj_lib::object_id::ObjectId::hex).collect();
+    let converted: Vec<&str> = migrated
+        .op_heads
+        .iter()
+        .map(reef_lib::jj::OperationIdHex::as_str)
+        .collect();
+    assert_eq!(converted, heads);
     assert_ids_resolve(root);
     let source = dump(&root.join(".jj/repo")).await;
     assert_eq!(dump(&staging(root)).await, source);
@@ -678,6 +695,8 @@ async fn unusual(dir: &Path, name: &str) -> PathBuf {
             }
         }
         "workspace with no directory" => name_a_workspace(&root, "elsewhere").await,
+        "a user's reef- workspace with no directory" => name_a_workspace(&root, "reef-mine").await,
+        "a workspace name with a space" => name_a_workspace(&root, "odd name").await,
         "working copy unreadable" => {
             std::fs::remove_file(root.join(".jj/working_copy/tree_state")).unwrap();
         }
@@ -685,7 +704,7 @@ async fn unusual(dir: &Path, name: &str) -> PathBuf {
         "kept git backend" => std::fs::create_dir(root.join(".jj/repo.git-backend")).unwrap(),
         "symlinked repo" => {
             std::fs::rename(root.join(".jj/repo"), root.join(".jj/real-repo")).unwrap();
-            std::os::unix::fs::symlink("real-repo", root.join(".jj/repo")).unwrap();
+            symlink("real-repo", root.join(".jj/repo")).unwrap();
         }
         _ => {}
     }
@@ -717,6 +736,10 @@ async fn unusual_sources() {
         ("tree over 16 MiB", Unrepresentable("16 MiB")),
         ("commit over 16 MiB", Unrepresentable("16 MiB")),
         ("workspace with no directory", Workspace("elsewhere")),
+        (
+            "a user's reef- workspace with no directory",
+            Workspace("reef-mine"),
+        ),
         ("working copy unreadable", Workspace("cannot be read")),
         ("another op store", Unsupported("op_store/type")),
         ("kept git backend", Unsupported("repo.git-backend")),
@@ -734,7 +757,7 @@ async fn unusual_sources() {
             .unwrap_or_default();
         let ok = match (&expect, &result) {
             (Converts, Ok(_))
-            | (Shallow, Err(MigrateError::Shallow))
+            | (Shallow, Err(MigrateError::Shallow { .. }))
             | (Replaced, Err(MigrateError::Replaced { .. }))
             | (Corrupt, Err(MigrateError::Corrupt { .. })) => true,
             (Missing(part), Err(MigrateError::Missing { .. }))
@@ -745,6 +768,9 @@ async fn unusual_sources() {
         };
         if !ok {
             wrong.push(format!("{name}: {result:?} {message}"));
+        }
+        if result.is_err() && staging(&root).exists() {
+            wrong.push(format!("{name}: a staging directory is left"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -846,28 +872,6 @@ async fn change_ids_survive_and_their_commits_pair() {
     }
 }
 
-// The staging directory outlives a run, and must not keep a setting the source has dropped.
-#[tokio::test]
-async fn a_rerun_drops_a_setting_the_source_dropped() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    git_history(root, &[]);
-    import(root).await;
-    write(root, ".jj/repo/config.toml", "[ui]\n");
-    write(root, ".jj/repo/other", "not one of jj's\n");
-    let migrated = run(root).await.unwrap();
-    assert_eq!(migrated.not_carried, ["other"]);
-    assert_eq!(
-        std::fs::read(staging(root).join("config.toml")).unwrap(),
-        b"[ui]\n"
-    );
-    std::fs::remove_file(root.join(".jj/repo/config.toml")).unwrap();
-
-    run(root).await.unwrap();
-
-    assert!(!staging(root).join("config.toml").exists());
-}
-
 // A commit git signed over SSH keeps a signature that verifies against what it signed.
 #[tokio::test]
 async fn a_signed_commit_still_verifies() {
@@ -943,6 +947,7 @@ async fn cancel_and_the_disk_floor_stop_cleanly() {
         matches!(full, Err(MigrateError::LowDiskSpace { .. })),
         "{full:?}"
     );
+    assert!(!staging(root).exists());
 
     for stop_after in [Step::Objects, Step::Operations] {
         let cancel = AtomicBool::new(false);
@@ -956,8 +961,10 @@ async fn cancel_and_the_disk_floor_stop_cleanly() {
             matches!(stopped, Err(MigrateError::Cancelled)),
             "{stopped:?}"
         );
-        assert!(staging(root).join("store/reef/migration.sqlite3").is_file());
-        assert!(!staging(root).join("source").exists());
+        assert!(
+            !staging(root).exists(),
+            "the failed run's staging is removed"
+        );
     }
     assert_same_files(&before, root);
     run(root).await.unwrap();
@@ -978,10 +985,26 @@ async fn the_estimate_is_data() {
     assert!(!staging(root).exists());
     assert!(estimate.git_objects > 0 && estimate.git_raw > 0);
     assert!(estimate.op_store > 0 && estimate.free > 0);
+    let objects = git(
+        root,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    );
+    assert_eq!(estimate.git_count, objects.lines().count() as u64);
     assert_eq!(
-        estimate.required_free(7),
+        estimate.typical_free(7),
         4 * estimate.git_objects + estimate.op_store + 7
     );
+    assert!(estimate.upper_free(7) > estimate.git_raw + estimate.op_store + 7);
+
+    // git and `migrate` work without an alternate that is gone, and so does this.
+    write(root, ".git/objects/info/alternates", "/no/such/objects\n");
+    let without = reef_lib::jj::migrate::estimate(root).unwrap();
+    assert_eq!(without.git_raw, estimate.git_raw);
+    run(root).await.unwrap();
 }
 
 type Row = (u8, Vec<u8>, Vec<u8>, bool);
@@ -1030,7 +1053,7 @@ fn assert_rows_have_objects(root: &Path) {
 }
 
 #[tokio::test]
-#[ignore = "child helper spawned by a_killed_run_resumes"]
+#[ignore = "child helper spawned by a_killed_run_leaves_the_next_one_whole"]
 async fn child_migration() {
     let Ok(root) = std::env::var("REEF_MIGRATE_ROOT") else {
         return;
@@ -1040,16 +1063,10 @@ async fn child_migration() {
 }
 
 #[tokio::test]
-async fn a_killed_run_resumes() {
+async fn a_killed_run_leaves_the_next_one_whole() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     corpus(root).await;
-    // Two batches of objects, so a kill can fall between them.
-    for n in 0..1_200 {
-        write(root, &format!("many/{n}"), format!("{n}\n"));
-    }
-    commit_all(root, "many files");
-    reimport(root).await;
     run(root).await.unwrap();
     let wanted = result_of(root).await;
     let wanted_dump = dump(&staging(root)).await;
@@ -1058,14 +1075,10 @@ async fn a_killed_run_resumes() {
     for point in [
         "ScratchReady",
         "ObjectsFlushed",
-        "ObjectsFlushed:2",
         "BatchRecorded",
-        "BatchRecorded:2",
         "OperationWritten",
-        "OperationWritten:2",
         "ReadingBack",
     ] {
-        std::fs::remove_dir_all(staging(root)).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child_migration", "--ignored", "--nocapture"])
             .env("REEF_MIGRATE_ROOT", root)
@@ -1087,137 +1100,6 @@ async fn a_killed_run_resumes() {
         assert!(result_of(root).await == wanted, "{point}: another result");
         assert_eq!(dump(&staging(root)).await, wanted_dump, "{point}");
     }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let to = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            std::fs::create_dir(&to).unwrap();
-            copy_dir(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), to).unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_damaged_and_a_removed_object_are_converted_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    git_history(root, &[]);
-    write(root, "dir/damaged", "one file\n".repeat(100));
-    write(root, "dir/removed", "another file\n".repeat(100));
-    commit_all(root, "two files");
-    import(root).await;
-    run(root).await.unwrap();
-
-    let reef = |path: &str| {
-        let git_id = git(root, &["rev-parse", &format!("HEAD:{path}")]);
-        staged_cache(root)
-            .git_map()
-            .to_reef(MapKind::File, &oid(&git_id))
-            .unwrap()
-            .unwrap()
-    };
-    let (damaged, removed) = (reef("dir/damaged"), reef("dir/removed"));
-    let dir_tree = oid(&git(root, &["rev-parse", "HEAD:dir"]));
-    let tree = staged_cache(root)
-        .git_map()
-        .to_reef(MapKind::Tree, &dir_tree)
-        .unwrap()
-        .unwrap();
-    let store = staging(root).join("store/reef");
-    {
-        let index = rusqlite::Connection::open(store.join("index.sqlite3")).unwrap();
-        let (pack, end): (String, i64) = index
-            .query_row(
-                "SELECT name, offset + stored FROM objects JOIN packs USING (pack) WHERE id = ?1",
-                [damaged.as_bytes().as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        let pack = std::fs::read_dir(store.join("packs"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .starts_with(&pack)
-            })
-            .expect("the pack");
-        let mut bytes = std::fs::read(&pack).unwrap();
-        bytes[usize::try_from(end - 1).unwrap()] ^= 0xff;
-        std::fs::write(&pack, bytes).unwrap();
-        for id in [removed, tree] {
-            let rows = index
-                .execute(
-                    "DELETE FROM objects WHERE id = ?1",
-                    [id.as_bytes().as_slice()],
-                )
-                .unwrap();
-            assert_eq!(rows, 1);
-        }
-        // The record still says the tree's pair was checked. Only `git_map` grants it.
-        let rows = index
-            .execute(
-                "DELETE FROM git_map WHERE reef_id = ?1",
-                [tree.as_bytes().as_slice()],
-            )
-            .unwrap();
-        assert_eq!(rows, 1);
-    }
-    // Reading a damaged object drops its row, so prove the damage on a copy.
-    let copy = tempfile::tempdir().unwrap();
-    copy_dir(&store, copy.path());
-    let cache = ObjectCache::init(copy.path()).unwrap();
-    assert_eq!(cache.get(&damaged).unwrap(), None);
-    assert_eq!(cache.get(&removed).unwrap(), None);
-    assert_eq!(cache.get(&tree).unwrap(), None);
-
-    run(root).await.unwrap();
-
-    let cache = staged_cache(root);
-    assert!(cache.get(&damaged).unwrap().is_some());
-    assert!(cache.get(&removed).unwrap().is_some());
-    assert!(cache.get(&tree).unwrap().is_some());
-    assert_eq!(
-        cache.git_map().to_reef(MapKind::Tree, &dir_tree).unwrap(),
-        Some(tree),
-        "the pair is not granted again"
-    );
-}
-
-// `git_map` keeps the first pairing, whose object need not be here: a run that reaches
-// another object for the same git id stops instead of using it.
-#[tokio::test]
-async fn an_earlier_pairing_is_not_overwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    git_history(root, &[]);
-    import(root).await;
-    run(root).await.unwrap();
-    let head = git(root, &["rev-parse", "HEAD"]);
-    let other = ObjectId::of(b"another object");
-    let index = rusqlite::Connection::open(staging(root).join("store/reef/index.sqlite3")).unwrap();
-    let rows = index
-        .execute(
-            "UPDATE git_map SET reef_id = ?1 WHERE git_id = ?2",
-            rusqlite::params![other.as_bytes().as_slice(), oid(&head)],
-        )
-        .unwrap();
-    assert_eq!(rows, 1);
-    drop(index);
-
-    let refused = run(root).await;
-
-    let Err(MigrateError::StalePairing { git, kept }) = &refused else {
-        panic!("{refused:?}");
-    };
-    assert_eq!((git, kept), (&head, &other.hex()));
 }
 
 /// Runs the `jj` CLI in `dir`, or returns false when none at jj-lib's minor or the one
@@ -1293,6 +1175,19 @@ async fn a_repository_jj_made() {
 
     assert!(migrated.conflicted_commits > 0, "{migrated:?}");
     assert!(migrated.unresolved_commits.len() >= migrated.conflicted_commits);
+    // git's tree for a conflict is jj's own, and is not converted.
+    let conflicted = jj(&[
+        "log",
+        "--no-graph",
+        "-r",
+        "conflicts()",
+        "-T",
+        r#"commit_id ++ "\n""#,
+    ]);
+    for id in conflicted.lines() {
+        let tree = git(&root, &["rev-parse", &format!("{id}^{{tree}}")]);
+        assert!(migrated.unresolved_trees.contains(&tree), "{id}: {tree}");
+    }
     let source = dump(&root.join(".jj/repo")).await;
     assert_eq!(dump(&staging(&root)).await, source);
     let staged = loader(&staging(&root));
@@ -1308,13 +1203,11 @@ async fn a_repository_jj_made() {
     let merge = staged.store().get_commit_async(&merge).await.unwrap();
     let terms = merge.store_commit().root_tree.iter().count();
     assert!(terms >= 5, "three sides are five terms, not {terms}");
-    let map = jj_lib::simple_workspace_store::SimpleWorkspaceStore::load(
-        &staging(&root).join("workspace_store/reef"),
-    )
-    .unwrap();
+    let map = SimpleWorkspaceStore::load(&staging(&root).join("workspace_store/reef")).unwrap();
     for (name, dir) in [("default", &root), ("second", &second)] {
         let name = WorkspaceNameBuf::from(name.to_owned());
-        let path = jj_lib::workspace_store::WorkspaceStore::get_workspace_path(&map, &name)
+        let path = map
+            .get_workspace_path(&name)
             .unwrap()
             .unwrap_or_else(|| panic!("{name:?} has no recorded directory"));
         assert_eq!(
@@ -1363,4 +1256,578 @@ async fn a_pruned_predecessor_is_left_out() {
         panic!("{new} is paired with no commit");
     };
     assert_eq!(commit.predecessors, []);
+}
+
+async fn head_repo(loader: &RepoLoader) -> Arc<ReadonlyRepo> {
+    let heads = loader.op_heads_store().get_op_heads().await.unwrap();
+    let head = loader.load_operation(&heads[0]).await.unwrap();
+    loader.load_at(&head).await.unwrap()
+}
+
+/// The Reef object `git_map` pairs `git` with in the staging store.
+fn paired(root: &Path, kind: MapKind, git: &str) -> Option<ObjectId> {
+    staged_cache(root)
+        .git_map()
+        .to_reef(kind, &oid(git))
+        .unwrap()
+}
+
+// The data-loss review's table: what a link in an old staging directory reached. A run
+// removes the directory, following no link, before it writes anything.
+#[tokio::test]
+async fn links_in_an_old_staging_directory_are_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    git_history(&root, &[]);
+    git(&root, &["gc", "-q"]);
+    import(&root).await;
+    let other = dir.path().join("other");
+    git_history(&other, &[]);
+    import(&other).await;
+    run(&other).await.unwrap();
+    write(dir.path(), "outside", "kept\n");
+    // git's packs are read-only, which would stop their deletion.
+    for entry in std::fs::read_dir(root.join(".git/objects/pack")).unwrap() {
+        let writable = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(entry.unwrap().path(), writable).unwrap();
+    }
+    let others_packs = staging(&other).join("store/reef/packs");
+    run(&root).await.unwrap();
+
+    for (link, target) in [
+        ("store/type", "repo/.git/HEAD"),
+        ("store/type", "outside"),
+        ("store/type", "repo/.jj/repo/store/type"),
+        ("store", "repo/.jj/repo/store"),
+        ("store/reef/packs", "repo/.git/objects/pack"),
+        (
+            "store/reef/packs",
+            "other/.jj/repo.migrating/store/reef/packs",
+        ),
+    ] {
+        for relative in [false, true] {
+            let link = staging(&root).join(link);
+            if link.is_dir() {
+                std::fs::remove_dir_all(&link).unwrap();
+            } else {
+                std::fs::remove_file(&link).unwrap();
+            }
+            let up = link.strip_prefix(dir.path()).unwrap().components().count() - 1;
+            let to = if relative {
+                PathBuf::from("../".repeat(up) + target)
+            } else {
+                dir.path().join(target)
+            };
+            symlink(&to, &link).unwrap();
+            assert!(link.exists(), "{}: the link leads nowhere", to.display());
+            let others = snapshot(&others_packs);
+
+            run(&root)
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error}", to.display()));
+
+            assert_same_files(&others, &others_packs);
+            assert_eq!(
+                std::fs::read(dir.path().join("outside")).unwrap(),
+                b"kept\n"
+            );
+            let found = std::fs::symlink_metadata(&link).unwrap();
+            assert!(!found.is_symlink(), "{}", to.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_staging_path_that_is_no_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(elsewhere.path(), "kept", "kept\n");
+    let before = snapshot(elsewhere.path());
+
+    symlink(elsewhere.path(), staging(root)).unwrap();
+    let refused = run(root).await;
+    let message = refused.map_err(|error| error.to_string()).unwrap_err();
+    assert!(message.contains("a link or a file"), "{message}");
+    assert_same_files(&before, elsewhere.path());
+    assert_eq!(std::fs::read_link(staging(root)).unwrap(), elsewhere.path());
+
+    std::fs::remove_file(staging(root)).unwrap();
+    std::fs::write(staging(root), "a file\n").unwrap();
+    let refused = run(root).await;
+    assert!(matches!(refused, Err(MigrateError::Unsupported { .. })));
+    assert_eq!(std::fs::read(staging(root)).unwrap(), b"a file\n");
+}
+
+// A swap that stopped between its two renames leaves no `.jj/repo`, and staging may then
+// be the only copy.
+#[tokio::test]
+async fn without_a_repository_beside_it_staging_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    run(root).await.unwrap();
+    let moved = root.join(".jj/moved");
+
+    std::fs::rename(root.join(".jj/repo"), &moved).unwrap();
+    let before = snapshot(&staging(root));
+    let refused = run(root).await;
+    assert!(matches!(refused, Err(MigrateError::Unsupported { .. })));
+    assert_same_files(&before, &staging(root));
+    std::fs::rename(&moved, root.join(".jj/repo")).unwrap();
+
+    // Gone while a run is under way: what the run made stays too.
+    let cancel = AtomicBool::new(false);
+    let failed = run_bounded(root, 0, &cancel, &mut |progress| {
+        if progress.step == Step::Objects && progress.done == progress.total {
+            std::fs::rename(root.join(".jj/repo"), &moved).unwrap();
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .await;
+    let message = failed.unwrap_err().to_string();
+    assert!(message.contains("may be the only copy"), "{message}");
+    assert!(staging(root).join("store/reef/index.sqlite3").is_file());
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn a_staging_directory_that_cannot_be_removed_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    run(root).await.unwrap();
+    let closed = staging(root).join("store/closed");
+    write(&closed, "kept", "kept\n");
+    set_mode(&closed, 0o000);
+    // Root reads and removes everything.
+    if std::fs::read_dir(&closed).is_ok() {
+        return;
+    }
+
+    let refused = run(root).await;
+    set_mode(&closed, 0o700);
+    let message = refused.map_err(|error| error.to_string()).unwrap_err();
+    assert!(
+        message.contains("repo.migrating could not be removed"),
+        "{message}"
+    );
+    assert!(staging(root).join("store/type").is_file(), "nothing went");
+
+    // A failed run's own.
+    let stuck = staging(root).join("stuck");
+    let cancel = AtomicBool::new(false);
+    let failed = run_bounded(root, 0, &cancel, &mut |progress| {
+        if progress.step == Step::Objects && progress.done == progress.total {
+            write(&stuck, "f", "f\n");
+            set_mode(&stuck, 0o500);
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .await;
+    set_mode(&stuck, 0o700);
+    let Err(MigrateError::Leftover { path, run: ran, .. }) = &failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(path, &staging(root));
+    assert!(matches!(ran.as_deref(), Some(MigrateError::Cancelled)));
+    run(root).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn hdiutil(args: &[&std::ffi::OsStr]) {
+    let status = Command::new("hdiutil").args(args).status().unwrap();
+    assert!(status.success(), "hdiutil {args:?}");
+}
+
+/// A volume mounted until it is dropped.
+#[cfg(target_os = "macos")]
+struct Mounted(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Mounted {
+    fn new(image: &Path, at: &Path) -> Self {
+        let args = ["attach", "-quiet", "-nobrowse", "-mountpoint"];
+        let mut args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
+        args.extend([at.as_os_str(), image.as_os_str()]);
+        hdiutil(&args);
+        Self(at.to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        hdiutil(&["detach".as_ref(), "-quiet".as_ref(), self.0.as_os_str()]);
+    }
+}
+
+// `remove_dir_all` empties a volume mounted inside what it removes.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_mount_in_the_staging_directory_is_not_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    git_history(&root, &[]);
+    import(&root).await;
+    run(&root).await.unwrap();
+    let image = dir.path().join("image.dmg");
+    let create = ["create", "-quiet", "-size", "2m", "-fs", "HFS+"];
+    let mut create: Vec<&std::ffi::OsStr> = create.iter().map(AsRef::as_ref).collect();
+    create.push(image.as_os_str());
+    hdiutil(&create);
+
+    for at in [staging(&root).join("store/inside"), staging(&root)] {
+        std::fs::create_dir_all(&at).unwrap();
+        let mounted = Mounted::new(&image, &at);
+        write(&at, "kept", "kept\n");
+
+        let refused = run(&root).await;
+
+        let message = refused.map_err(|error| error.to_string()).unwrap_err();
+        assert!(message.contains("something is mounted on it"), "{message}");
+        assert_eq!(std::fs::read(at.join("kept")).unwrap(), b"kept\n");
+        drop(mounted);
+    }
+}
+
+// jj syncs what it writes in the operation store and the object store its own. All else is
+// synced here, before success.
+#[tokio::test]
+async fn every_file_is_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    corpus(root).await;
+    run(root).await.unwrap();
+
+    let synced: HashSet<PathBuf> = SYNCED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.starts_with(root))
+        .cloned()
+        .collect();
+    let writers = ["op_store/reef", "store/reef"].map(|own| staging(root).join(own));
+    let mut dirs = vec![staging(root)];
+    while let Some(dir) = dirs.pop() {
+        assert!(synced.contains(&dir), "{} is not synced", dir.display());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && !writers.iter().any(|own| path.starts_with(own)) {
+                assert!(synced.contains(&path), "{} is not synced", path.display());
+            }
+        }
+    }
+    assert!(synced.contains(&staging(root).join("op_store/type")));
+    assert!(synced.contains(&root.join(".jj")));
+}
+
+// Reading by id never looks at `objects_pack`, which compaction moves objects by.
+#[tokio::test]
+async fn a_damaged_index_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    let damaged = run_bounded(root, 0, &AtomicBool::new(false), &mut |progress| {
+        // The object cache has flushed by now, and the read-back reads no object by this
+        // index.
+        if progress.step == Step::Operations && progress.done == progress.total {
+            let index = staging(root).join("store/reef/index.sqlite3");
+            let index = rusqlite::Connection::open(index).unwrap();
+            index
+                .execute_batch(
+                    "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                     SET sql = 'CREATE INDEX objects_pack ON objects(offset, pack)'
+                     WHERE name = 'objects_pack';
+                     PRAGMA writable_schema = RESET;",
+                )
+                .unwrap();
+        }
+    })
+    .await;
+
+    let Err(MigrateError::Cache(CacheError::Corrupt(found))) = &damaged else {
+        panic!("{damaged:?}");
+    };
+    assert!(found.starts_with("index.sqlite3"), "{found}");
+    assert!(!staging(root).exists());
+}
+
+// Only the commit's own record names its predecessor here.
+#[tokio::test]
+async fn a_rewritten_commit_keeps_its_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    let source = loader(&root.join(".jj/repo"));
+    let repo = head_repo(&source).await;
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let old = CommitId::new(oid(&head));
+    let commit = repo.store().get_commit_async(&old).await.unwrap();
+    let mut tx = repo.start_transaction();
+    let rewritten = tx
+        .repo_mut()
+        .rewrite_commit(&commit)
+        .set_description("rewritten")
+        .write()
+        .await
+        .unwrap();
+    tx.repo_mut().rebase_descendants().await.unwrap();
+    tx.commit("rewrite").await.unwrap();
+    let kept = source
+        .store()
+        .get_commit_async(rewritten.id())
+        .await
+        .unwrap();
+    assert_eq!(kept.store_commit().predecessors, [old], "the fixture");
+
+    run(root).await.unwrap();
+
+    let new = paired(root, MapKind::Commit, &rewritten.id().hex()).unwrap();
+    let bytes = staged_cache(root).get(&new).unwrap().unwrap();
+    let Ok(Object::Commit(commit)) = decode(&bytes) else {
+        panic!("{} is paired with no commit", new.hex());
+    };
+    assert_eq!(
+        commit.predecessors,
+        [paired(root, MapKind::Commit, &head).unwrap()]
+    );
+}
+
+// A snapshot may write a tree that no commit has.
+#[tokio::test]
+async fn a_tree_only_a_working_copy_names_is_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    let file = blob(root, b"not committed\n");
+    let tree = raw_tree(root, &[("100644", b"dirty", &file)]);
+    let path = root.join(".jj/working_copy/tree_state");
+    let mut state = TreeState::decode(&*std::fs::read(&path).unwrap()).unwrap();
+    state.tree_ids = vec![oid(&tree)];
+    std::fs::write(&path, state.encode_to_vec()).unwrap();
+
+    run(root).await.unwrap();
+
+    assert!(paired(root, MapKind::Tree, &tree).is_some());
+}
+
+#[tokio::test]
+async fn the_record_has_a_row_for_each_commit_and_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    corpus(root).await;
+
+    run(root).await.unwrap();
+
+    let rows: HashMap<Vec<u8>, (Vec<u8>, bool)> = rows(root)
+        .into_iter()
+        .map(|(_, git, reef, checked)| (git, (reef, checked)))
+        .collect();
+    for commit in git(root, &["rev-list", "--all"]).lines() {
+        let tree = git(root, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        // `-d` lists submodules too, which are commits.
+        let below = git(root, &["ls-tree", "-r", "-d", &tree]);
+        let trees = below
+            .lines()
+            .filter_map(
+                |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    [_, "tree", id, ..] => Some(id),
+                    _ => None,
+                },
+            )
+            .chain([tree.as_str()]);
+        let wanted = trees
+            .map(|id| (MapKind::Tree, id))
+            .chain([(MapKind::Commit, commit)]);
+        for (kind, id) in wanted {
+            let (reef, checked) = rows
+                .get(&oid(id))
+                .unwrap_or_else(|| panic!("{id} has no row"));
+            // A row is checked exactly when `git_map` pairs the two.
+            let pair = paired(root, kind, id);
+            assert_eq!(*checked, pair.is_some(), "{id}");
+            if let Some(pair) = pair {
+                assert_eq!(reef, pair.as_bytes(), "{id}");
+            }
+        }
+    }
+}
+
+// jj reads a SHA-1 commit's `gpgsig-sha256` header as no signature, and so does Reef.
+#[tokio::test]
+async fn a_signature_is_the_one_of_the_repositorys_hash() {
+    let header = "gpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n AAAA\n \
+                  -----END SSH SIGNATURE-----\n";
+    for (init, signed) in [(&[][..], false), (&["--object-format=sha256"][..], true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        git_history(&root, init);
+        let id = commit_with_headers(dir.path(), &root, "signed", header);
+        import(&root).await;
+        let is_signed = async |loader: &RepoLoader, commit: &[u8]| {
+            let commit = CommitId::from_bytes(commit);
+            let commit = loader.store().get_commit_async(&commit).await.unwrap();
+            commit.store_commit().secure_sig.is_some()
+        };
+        let source = loader(&root.join(".jj/repo"));
+        assert_eq!(is_signed(&source, &oid(&id)).await, signed, "{init:?}");
+
+        let migrated = run(&root).await.unwrap();
+
+        assert_eq!(migrated.unresolved_commits, [], "{init:?}");
+        let reef = paired(&root, MapKind::Commit, &id).unwrap();
+        let staged = loader(&staging(&root));
+        assert_eq!(
+            is_signed(&staged, reef.as_bytes()).await,
+            signed,
+            "{init:?}"
+        );
+    }
+}
+
+/// Gives the workspace `name` of the repository at `root` a working copy at `dir`.
+fn check_out(root: &Path, name: &str, dir: &Path) {
+    for file in ["tree_state", "checkout"] {
+        let from = std::fs::read(root.join(".jj/working_copy").join(file)).unwrap();
+        write(dir, &format!(".jj/working_copy/{file}"), from);
+    }
+    let store = SimpleWorkspaceStore::load(&root.join(".jj/repo/workspace_store")).unwrap();
+    store
+        .add(&WorkspaceNameBuf::from(name.to_owned()), dir)
+        .unwrap();
+}
+
+// Reef names its own workspaces `reef-` and a workspace id (ADR 0014); a user's may start
+// the same way.
+#[tokio::test]
+async fn a_users_workspace_is_converted_whatever_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    git_history(&root, &[]);
+    import(&root).await;
+    let mine = dir.path().join("mine");
+    for name in ["reef-mine", "reef-0123456789abcdef"] {
+        name_a_workspace(&root, name).await;
+    }
+    check_out(&root, "reef-mine", &mine);
+
+    let migrated = run(&root).await.unwrap();
+
+    assert_eq!(migrated.reef_workspaces, ["reef-0123456789abcdef"]);
+    let map = SimpleWorkspaceStore::load(&staging(&root).join("workspace_store/reef")).unwrap();
+    let path = |name: &str| {
+        map.get_workspace_path(&WorkspaceNameBuf::from(name.to_owned()))
+            .unwrap()
+    };
+    let found = path("reef-mine").expect("the user's workspace is mapped");
+    assert_eq!(found.canonicalize().unwrap(), mine.canonicalize().unwrap());
+    assert_eq!(path("reef-0123456789abcdef"), None);
+}
+
+#[tokio::test]
+async fn annotated_tags_and_notes_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    git(root, &["tag", "-a", "-m", "a release", "v2"]);
+    git(root, &["tag", "v3"]);
+    git(root, &["notes", "add", "-m", "a note"]);
+    import(root).await;
+
+    let migrated = run(root).await.unwrap();
+
+    assert_eq!(migrated.annotated_tags, ["refs/tags/v2"]);
+    assert_eq!(migrated.note_refs, ["refs/notes/commits"]);
+}
+
+/// Moves the git repository into `.jj`, where one that is not colocated has it.
+fn internalize(root: &Path) {
+    std::fs::rename(root.join(".git"), root.join(".jj/repo/store/git")).unwrap();
+    write(root, ".jj/repo/store/git_target", "git");
+}
+
+/// Runs `command` as a person would paste it, from a directory of its own.
+fn paste(command: &str, config: &Path) -> std::process::Output {
+    let elsewhere = tempfile::tempdir().unwrap();
+    Command::new("sh")
+        .args(["-c", command])
+        .current_dir(elsewhere.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("JJ_CONFIG", config)
+        .env("JJ_USER", "Reef Test")
+        .env("JJ_EMAIL", "reef-test@example.com")
+        .output()
+        .unwrap()
+}
+
+// What a message says to run works as printed, from anywhere, where the git repository is
+// inside `.jj` and paths and names have spaces.
+#[tokio::test]
+async fn the_printed_commands_work() {
+    let has_jj = jj_available();
+    for name in [
+        "shallow",
+        "partial clone",
+        "replaced commit",
+        "another file's bytes",
+        "missing commit",
+        "a workspace name with a space",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my repos");
+        std::fs::create_dir(&spaced).unwrap();
+        let config = dir.path().join("jj.toml");
+        std::fs::write(&config, "").unwrap();
+        let root = unusual(&spaced, name).await;
+        internalize(&root);
+        let message = run(&root).await.unwrap_err().to_string();
+        let commands: Vec<&str> = message.split('`').skip(1).step_by(2).collect();
+        let starting = |tool: &str| -> Vec<&str> {
+            let found = commands.iter().filter(|command| command.starts_with(tool));
+            found.copied().collect()
+        };
+        // A git command where there is one: the `jj` one then gives up the history.
+        let mut wanted = starting("git --git-dir=");
+        if wanted.is_empty() {
+            if !has_jj {
+                continue;
+            }
+            wanted = starting("jj -R ");
+        }
+        assert!(!wanted.is_empty(), "{name}: {message}");
+
+        for command in wanted {
+            let output = paste(command, &config);
+            let said = String::from_utf8_lossy(&output.stderr);
+            // `fsck` is there to report, and fails when it has something to report.
+            let report = command.ends_with(" fsck");
+            assert_eq!(
+                output.status.success(),
+                !report,
+                "{name}: {command}: {said}"
+            );
+        }
+
+        if name != "another file's bytes" {
+            run(&root)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
 }
