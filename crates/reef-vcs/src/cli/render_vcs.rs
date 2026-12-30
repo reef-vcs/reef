@@ -1349,11 +1349,13 @@ mod tests {
                 path: "src".into(),
                 r#type: v1::EntryType::Directory.into(),
                 file_id: String::new(),
+                git_mode: String::new(),
             }),
             FileEntry::from(&v1::FileEntry {
                 path: "a.rs".into(),
                 r#type: v1::EntryType::File.into(),
                 file_id: "ff".into(),
+                git_mode: String::new(),
             }),
         ]);
         assert_eq!(render(&lines), "src/\na.rs\n");

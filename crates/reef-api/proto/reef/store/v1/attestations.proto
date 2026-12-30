@@ -24,16 +24,23 @@ service AttestationService {
   // address: IDEMPOTENT.
   //
   // Limits: 1 to 50 `attestations`; at most 3,145,728 bytes of their bytes
-  // fields together; an envelope at most 65,536 bytes; a witness envelope
-  // at most 4,096 bytes; up to 4 witnesses in a response and at most 16
-  // stored per attestation.
+  // fields together; an envelope at most 65,536 bytes as sent and in
+  // canonical form; a witness envelope at most 4,096 bytes; at most 16
+  // witnesses stored per attestation, and at most 64 change ids, counted
+  // after the call's are merged with the stored ones, duplicates once. The
+  // response acknowledges and leaves `attestation` unset: a caller that wants
+  // the stored form lists by `ids`.
   //
   // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
   // with reason BATCH_TOO_LARGE for more than 50 attestations or more than
   // 3 MiB of bytes fields, or with reason ATTESTATION_INVALID (metadata
   // `index`, `witness` and `why`) for an invalid attestation or witness,
-  // including a 17th witness (`why` `witnesses`), which refuses the whole
-  // call.
+  // including a 17th witness (`why` `witnesses`), a 65th change id (`why`
+  // `change_ids`), an `issuer_public_key` with no certificate (`why`
+  // `certificate`) and an envelope over 65,536 bytes as sent or in canonical
+  // form (`why` `size`), which refuses the whole call; INVALID_ARGUMENT with
+  // an empty reason for a change id that is not 32 lowercase hex digits, and
+  // nothing is stored.
   rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
     option idempotency_level = IDEMPOTENT;
@@ -45,7 +52,8 @@ service AttestationService {
   // of it. Idempotent: NO_SIDE_EFFECTS.
   //
   // Limits: `page_size` 0 means 100, more than 1,000 means 1,000; a page is
-  // also cut at 3,145,728 bytes. A response carries at most 4 witnesses per
+  // also cut at 3,145,728 bytes of its encoded attestations, and holds at
+  // least one while any remain. A response carries at most 4 witnesses per
   // attestation: those whose key ids `witness_key_ids` names, then the
   // earliest stored.
   //
@@ -70,13 +78,15 @@ message Witness {
 // An attestation by value: its envelope, what verifies it and who witnessed
 // it.
 message Attestation {
-  // ADR 0055's canonical DSSE envelope, at most 65,536 bytes.
+  // ADR 0055's canonical DSSE envelope, at most 65,536 bytes as sent and in
+  // canonical form.
   bytes envelope = 1;
   // DER SubjectPublicKeyInfo of the signer.
   bytes public_key = 2;
   // A canonical envelope binding the key; empty when the key is uncertified.
   bytes certificate = 3;
-  // DER SubjectPublicKeyInfo of the certificate's signer.
+  // DER SubjectPublicKeyInfo of the certificate's signer; empty when there
+  // is no certificate.
   bytes issuer_public_key = 4;
   // At most 4 in a response: `witness_key_ids`' first, then the earliest
   // stored.
@@ -85,10 +95,11 @@ message Attestation {
 
 // An attestation as a store holds it.
 message StoredAttestation {
-  // The attestation.
+  // The attestation; unset in a `PutAttestationsResponse`.
   Attestation attestation = 1;
-  // SHA-256 hex of the envelope; a client recomputes it and ignores this
-  // when they differ.
+  // SHA-256 hex of the envelope. A client that lists computes it itself and
+  // ignores this when they differ; after a put it checks this against the
+  // envelope it sent.
   string id = 2;
   // The store's sequence for it; new when the attestation gains a witness.
   uint64 sequence = 3;
@@ -113,14 +124,15 @@ message PutAttestationsRequest {
   // 1 to 50 attestations; at most 3,145,728 bytes of their bytes fields
   // together.
   repeated Attestation attestations = 2;
-  // Links for every attestation in the call.
+  // Links for every attestation in the call, each 32 lowercase hex digits.
+  // An attestation holds at most 64.
   repeated string change_ids = 3;
 }
 
-// The stored attestations, in request order. An existing one keeps its
-// sequence unless it gains a witness.
+// What the store now holds, acknowledged in request order. An existing one
+// keeps its sequence unless it gains a witness.
 message PutAttestationsResponse {
-  // One per attestation of the request, in order.
+  // One per attestation of the request, in order, with `attestation` unset.
   repeated StoredAttestation stored = 1;
 }
 
@@ -139,7 +151,8 @@ message ListAttestationsRequest {
   // Only attestations with a sequence after this; 0 from the first.
   uint64 after_sequence = 6;
   // At most this many attestations per page: 0 means 100, more than 1,000
-  // means 1,000; a page is also cut at 3,145,728 bytes.
+  // means 1,000; a page is also cut at 3,145,728 bytes of its encoded
+  // attestations.
   int32 page_size = 7;
   // A previous response's `next_page_token`; empty for the first page.
   string page_token = 8;

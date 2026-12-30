@@ -4,7 +4,7 @@
 
 use reef_api::store::v1;
 use reef_store_core::attest::{
-    Existing, att_chain, merge, response_witnesses, stored_bytes, validate_list, validate_put,
+    Existing, att_chain, merge, page_weight, response_witnesses, validate_list, validate_put,
 };
 use reef_store_core::errors::{invalid_page_token, repository_not_found};
 use reef_store_core::limits::MAX_BATCH_BYTES;
@@ -25,6 +25,18 @@ fn wire_attestation(stored: &StoredAtt, preferred: &[String]) -> v1::StoredAttes
             issuer_public_key: stored.issuer_public_key.clone(),
             witnesses: response_witnesses(&stored.witnesses, preferred),
         }),
+        id: stored.id.clone(),
+        sequence: stored.sequence,
+        added_at: Some(ts(stored.added_at_ms)),
+        change_ids: stored.change_ids.clone(),
+    }
+}
+
+/// One stored attestation as `PutAttestations` acknowledges it: without the
+/// attestation, so the answer's size does not depend on what is stored.
+fn acknowledgement(stored: &StoredAtt) -> v1::StoredAttestation {
+    v1::StoredAttestation {
+        attestation: None,
         id: stored.id.clone(),
         sequence: stored.sequence,
         added_at: Some(ts(stored.added_at_ms)),
@@ -73,7 +85,7 @@ pub(crate) fn put_attestations(
                 repo.att_chain = chain;
                 updated.chain = chain;
             }
-            responses.push(wire_attestation(&updated, &[]));
+            responses.push(acknowledgement(&updated));
             repo.attestations[position] = updated;
         } else {
             let merged = merge(index, None, &checked, &request.change_ids)?;
@@ -101,7 +113,7 @@ pub(crate) fn put_attestations(
                 predicate_type: checked.predicate_type,
                 chain,
             };
-            responses.push(wire_attestation(&stored, &[]));
+            responses.push(acknowledgement(&stored));
             repo.attestations.push(stored);
         }
     }
@@ -172,37 +184,21 @@ pub(crate) fn list_attestations(
         })
         .collect();
     matching.sort_by_key(|stored| stored.sequence);
-    let mut chosen: Vec<&StoredAtt> = Vec::new();
-    let mut bytes = 0usize;
-    let mut end = 0usize;
-    for (index, stored) in matching.iter().enumerate() {
-        if chosen.len() >= limit {
+    let mut attestations: Vec<v1::StoredAttestation> = Vec::new();
+    let mut bytes = 0;
+    for stored in matching.iter().take(limit) {
+        let listed = wire_attestation(stored, &request.witness_key_ids);
+        bytes += page_weight(&listed);
+        if !attestations.is_empty() && bytes > MAX_BATCH_BYTES {
             break;
         }
-        let size = stored_bytes(
-            &stored.envelope,
-            &stored.public_key,
-            &stored.certificate,
-            &stored.issuer_public_key,
-            &stored.witnesses,
-        );
-        if !chosen.is_empty() && bytes + size > MAX_BATCH_BYTES {
-            break;
-        }
-        bytes += size;
-        chosen.push(stored);
-        end = index + 1;
+        attestations.push(listed);
     }
-    let attestations = chosen
-        .iter()
-        .map(|stored| wire_attestation(stored, &request.witness_key_ids))
-        .collect();
-    let next_page_token = if end < matching.len() {
-        chosen.last().map_or_else(String::new, |stored| {
-            make(fp, &Cursor::AfterSequence(stored.sequence))
-        })
-    } else {
-        String::new()
+    let next_page_token = match attestations.last() {
+        Some(last) if attestations.len() < matching.len() => {
+            make(fp, &Cursor::AfterSequence(last.sequence))
+        }
+        _ => String::new(),
     };
     Ok(v1::ListAttestationsResponse {
         attestations,

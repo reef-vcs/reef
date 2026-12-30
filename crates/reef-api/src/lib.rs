@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 81;
+pub const API_REVISION: u32 = 82;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -322,6 +322,9 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 8: `Evidence.tree_digest`, `ProvenanceRecord.commit_digest`
     // and `JobSpec.tree_digest` (ADR 0128 decision 16); executor protocol 2.
     "2fa5e1701bcc95a00a75b81d8755d644cf56520fc3fe1917df70b5fee1b4ac7f",
+    // R4.03 PR 9b: `ListFilesRequest.include_directories` and
+    // `FileEntry.git_mode`.
+    "1bfdd66cacd5d5a4ee057be51c77fc3195f1d1ca0ecbcdcd0b2bb4d8563d9b11",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -336,14 +339,17 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 /// decision 2). It starts at 1 and increases by one with every change to the
 /// package. Separate from [`API_REVISION`], which moves with changes that
 /// mean nothing to a store. `GetStoreInfo` reports it.
-pub const STORE_REVISION: u32 = 1;
+pub const STORE_REVISION: u32 = 2;
 
 /// blake3 of the `reef.store.v1` descriptors without comments, one per
 /// revision, oldest first: entry `n - 1` is revision `n`'s (ADR 0127 decision
 /// 2). A schema change appends one entry and bumps [`STORE_REVISION`]; a test
 /// fails until both are done.
-pub const STORE_DIGESTS: &[&str] =
-    &["4a55acf6bc006e80d1b6a77229643d236c6679b8ab51d2d7573e84b9566ffa90"];
+pub const STORE_DIGESTS: &[&str] = &[
+    "4a55acf6bc006e80d1b6a77229643d236c6679b8ab51d2d7573e84b9566ffa90",
+    // R4.03: `ListStoreOperationsResponse.head_sequence` and `epoch`.
+    "708b36e14578164f8a515833f3f7745327bda921572de6828375e978ed83e566",
+];
 
 /// The `reef.store.v1` files and their imports, with comments, as an encoded
 /// `google.protobuf.FileDescriptorSet`.

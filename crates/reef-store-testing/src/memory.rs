@@ -30,7 +30,7 @@ use reef_objects::ObjectId;
 use reef_store_core::attest::CheckedWitness;
 use reef_store_core::errors::repository_not_found;
 use reef_store_core::grpc::NotImplementedLayer;
-use reef_store_core::limits::MAX_BATCH_BYTES;
+use reef_store_core::limits::{MAX_BATCH_BYTES, MAX_BATCH_ENTRIES};
 use reef_store_core::log::op_chain;
 use reef_store_core::names::{RefKey, hex_of, parse_object_id};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -42,10 +42,12 @@ use tonic::transport::Server;
 use tonic::transport::server::Connected;
 
 use crate::conformance::{Control, Endpoint, Snapshot};
+use crate::memory::faults::{Fault, FaultLayer, Faults};
 use crate::memory::handlers::Store;
 pub(crate) use crate::memory::objects::{now_ms, ts};
 
 mod attest;
+mod faults;
 mod fetch;
 mod handlers;
 mod log;
@@ -210,6 +212,10 @@ pub(crate) struct Shared {
     pub(crate) cut_after: AtomicUsize,
     /// `MemoryStoreBuilder::unreferenced_object_quota`, off by default.
     pub(crate) unreferenced_object_quota: Option<usize>,
+    /// `MemoryStoreBuilder::max_batch_entries`.
+    pub(crate) max_batch_entries: usize,
+    /// The faults armed on unary calls.
+    pub(crate) faults: Arc<Mutex<Faults>>,
 }
 
 impl Shared {
@@ -291,6 +297,40 @@ impl MemoryStore {
         restore(&self.inner.shared, &snapshot);
     }
 
+    /// Runs the `nth` unary call from now (1 is the next) and answers
+    /// `UNAVAILABLE`, `retry_after_ms` 1,000, in place of its answer.
+    pub fn lose_answer(&self, nth: usize) {
+        self.arm(nth, Fault::LoseAnswer);
+    }
+
+    /// Answers `UNAVAILABLE` to the `nth` unary call from now (1 is the
+    /// next) without running it.
+    pub fn refuse_call(&self, nth: usize) {
+        self.arm(nth, Fault::Refuse);
+    }
+
+    fn arm(&self, nth: usize, fault: Fault) {
+        self.inner
+            .shared
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .arm(nth, fault);
+    }
+
+    /// Rolls the store back to `snapshot` and keeps its epoch: a store gone
+    /// back without saying so, which a client must see for itself.
+    pub fn simulate_rollback(&self, snapshot: &Snapshot) {
+        if let Some(snapshot) = snapshot.get::<Data>() {
+            let mut data = self.inner.shared.lock();
+            let epoch = data.epoch;
+            *data = snapshot.clone();
+            data.epoch = epoch;
+            drop(data);
+            self.inner.shared.bump();
+        }
+    }
+
     /// Stops the store, waiting for its server task. Live subscriptions end
     /// with their streams closed so the graceful shutdown can finish.
     pub async fn shutdown(&self) {
@@ -323,6 +363,7 @@ pub struct MemoryStoreBuilder {
     subscription_limit: Option<usize>,
     trusted_root: Option<String>,
     unreferenced_object_quota: Option<usize>,
+    max_batch_entries: Option<usize>,
 }
 
 impl MemoryStoreBuilder {
@@ -354,6 +395,14 @@ impl MemoryStoreBuilder {
     #[must_use]
     pub fn unreferenced_object_quota(mut self, n: usize) -> Self {
         self.unreferenced_object_quota = Some(n);
+        self
+    }
+
+    /// Advertises `n` as `max_batch_entries` and refuses a `PutObjects` of
+    /// more (default: the protocol's 4,096).
+    #[must_use]
+    pub fn max_batch_entries(mut self, n: usize) -> Self {
+        self.max_batch_entries = Some(n);
         self
     }
 
@@ -402,6 +451,8 @@ impl MemoryStoreBuilder {
             frame_bytes: AtomicUsize::new(0),
             cut_after: AtomicUsize::new(usize::MAX),
             unreferenced_object_quota: self.unreferenced_object_quota,
+            max_batch_entries: self.max_batch_entries.unwrap_or(MAX_BATCH_ENTRIES),
+            faults: Arc::default(),
         });
         let (cert_der, key_der, pin) = certificate()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -444,6 +495,7 @@ impl MemoryStoreBuilder {
             .send_compressed(tonic::codec::CompressionEncoding::Zstd);
         let router = Server::builder()
             .layer(auth)
+            .layer(FaultLayer(Arc::clone(&shared.faults)))
             .layer(NotImplementedLayer)
             .add_service(v1::repository_service_server::RepositoryServiceServer::new(
                 handler.clone(),
@@ -957,8 +1009,18 @@ mod tests {
             .await
             .expect("the store accepts a Sigstore-certified attestation");
         assert_eq!(stored.stored.len(), 1);
+        let listed = suite
+            .list_attestations(
+                ADMIN,
+                v1::ListAttestationsRequest {
+                    repository: repo.id.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("listed");
         assert_eq!(
-            stored.stored[0]
+            listed.attestations[0]
                 .attestation
                 .as_ref()
                 .map(|stored| stored.certificate.clone()),

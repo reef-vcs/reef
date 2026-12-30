@@ -41,7 +41,7 @@ pub fn op_matches(op: &v1::StoreOperation, change_ids: &[String], bookmarks: &[S
     })
 }
 
-/// How many encoded bytes `op` costs in a subscription frame.
+/// How many encoded bytes `op` costs in a subscription frame or a listing page.
 pub fn op_weight(op: &v1::StoreOperation) -> usize {
     use prost::Message as _;
     op.encoded_len()
