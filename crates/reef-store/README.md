@@ -107,8 +107,9 @@ set -a && . target/store-services.env && set +a
 cargo nextest run -p reef-store
 ```
 
-One ledger test needs commits that wait for a standby, so it starts a Postgres
-of its own: `PG_BIN`, or else `pg_config`, has to lead to `initdb`.
+Some tests need what the shared server cannot be set to do, such as commits
+that wait for a standby, and start a Postgres of their own: `PG_BIN`, or else
+`pg_config`, has to lead to `initdb`.
 
 `tests/lease_pair.rs` runs the ownership rules against a real primary and
 synchronous standby that it makes and removes itself, promotes the standby, and

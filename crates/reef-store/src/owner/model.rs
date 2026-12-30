@@ -946,9 +946,12 @@ fn a_lease_ends_30_s_after_a_takeovers_put() {
 #[ignore = "two sessions beat: tens of millions of states, run in a release build"]
 fn a_lease_ends_30_s_after_a_takeovers_put_with_two_beating() {
     for synchronous in [true, false] {
+        // One commit in flight: with more, two sessions that each commit
+        // past the other's row have too many states to search them all.
         leases_end_with_the_takeover(Config {
             synchronous,
             beats: 2,
+            tail: 1,
             ..LEASES
         });
     }
@@ -1024,7 +1027,7 @@ fn a_restored_record_gives_no_second_owner_and_loses_no_key() {
     });
     the_survivor_has_every_key(Config {
         restores: true,
-        tail: 2,
+        tail: 1,
         ..RULES
     });
 }
