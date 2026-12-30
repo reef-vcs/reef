@@ -360,6 +360,28 @@ impl ReefBackend {
         load_object(&self.store, id, object_type).await
     }
 
+    /// The git mode of each entry of tree `id` that is not its type's usual
+    /// spelling, by name (ADR 0128 decision 2). jj's `TreeValue` holds none,
+    /// so this reads the Reef tree itself.
+    pub(crate) async fn git_modes(&self, id: &TreeId) -> BackendResult<BTreeMap<String, String>> {
+        if id == &self.empty_tree_id {
+            return Ok(BTreeMap::new());
+        }
+        let object_id = convert::tree_id(id)?;
+        let bytes = self.object(object_id, "tree").await?;
+        match decode(&bytes).map_err(|error| read_error("tree", id.hex(), error))? {
+            Object::Tree(tree) => Ok(tree
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let mode = String::from_utf8_lossy(entry.git_mode?.as_bytes());
+                    Some((entry.name.to_owned(), mode.into_owned()))
+                })
+                .collect()),
+            _ => Err(wrong_kind(&object_id, "tree")),
+        }
+    }
+
     /// Records a file's content length from its content when the row is absent
     /// or disagrees, logging the disagreement (ADR 0128 decision 8).
     fn note_file_size(&self, id: ObjectId, len: u64) -> BackendResult<()> {

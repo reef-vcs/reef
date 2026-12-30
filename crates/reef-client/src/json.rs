@@ -5124,6 +5124,7 @@ mod tests {
                     path: "a".into(),
                     r#type: v1::EntryType::File.into(),
                     file_id: "ff".into(),
+                    git_mode: String::new(),
                 }),
                 content: content.to_vec(),
                 size: 3,

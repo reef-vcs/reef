@@ -30,10 +30,11 @@ use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
-use jj_lib::tree::TreeMergeExt as _;
+use jj_lib::tree::{Tree as DirTree, TreeMergeExt as _};
 
 use super::diff::{self, DiffError, EntryKind, PathError};
 use super::oplog::OpMeta;
+use super::reef_backend::ReefBackend;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
 use super::rewrite::{RewriteError, normalize_description};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -127,6 +128,10 @@ pub struct FileEntryInfo {
     /// The file's, symlink's or submodule's id in hex; `None` for a
     /// directory or a conflict.
     pub id: Option<String>,
+    /// The git mode the Reef tree holds when it is not the usual spelling;
+    /// empty otherwise, and always unless a listing set
+    /// [`ListOptions::include_directories`].
+    pub git_mode: String,
 }
 
 /// What [`read_file`] read.
@@ -286,6 +291,7 @@ pub async fn read_file(
             path: text,
             kind,
             id,
+            git_mode: String::new(),
         },
         content: bytes[start..end].to_vec(),
         size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -300,6 +306,9 @@ pub struct ListOptions {
     /// Everything below it that is not a directory, instead of its own
     /// entries.
     pub recursive: bool,
+    /// Also the directories below it when `recursive`, and each entry's git
+    /// mode: what a tree id is computed from.
+    pub include_directories: bool,
     /// Entries at or before this path, in jj's path order, are skipped.
     pub after: Option<RepoPathBuf>,
     /// Entries per page at most.
@@ -348,11 +357,42 @@ impl Matcher for Below<'_> {
     }
 }
 
+/// One directory a listing is in the middle of.
+struct Level {
+    dir: RepoPathBuf,
+    trees: Merge<DirTree>,
+    git_modes: BTreeMap<String, String>,
+    names: std::vec::IntoIter<RepoPathComponentBuf>,
+}
+
+impl Level {
+    /// `reef` is set when the listing reports git modes.
+    async fn new(
+        dir: RepoPathBuf,
+        trees: Merge<DirTree>,
+        reef: Option<&ReefBackend>,
+    ) -> Result<Level, BackendError> {
+        let git_modes = match (reef, trees.as_resolved()) {
+            (Some(reef), Some(tree)) => reef.git_modes(tree.id()).await?,
+            _ => BTreeMap::new(),
+        };
+        let names: Vec<RepoPathComponentBuf> = all_merged_tree_entries(&trees)
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        Ok(Level {
+            dir,
+            trees,
+            git_modes,
+            names: names.into_iter(),
+        })
+    }
+}
+
 /// A page of the entries of a directory of `commit`. Not recursive: its
 /// own entries, directories among them. Recursive: every entry below it
-/// that is not a directory, symlinks not followed. `should_stop` is checked
-/// between entries; when it returns true the page ends there, with `more`
-/// set.
+/// that is not a directory, or with [`ListOptions::include_directories`]
+/// those too, symlinks not followed. `should_stop` is checked between
+/// entries; when it returns true the page ends there, with `more` set.
 pub async fn list_files(
     repo: &ReadonlyRepo,
     commit: &CommitIdHex,
@@ -386,7 +426,7 @@ pub async fn list_files(
         entries: Vec::new(),
         more: false,
     };
-    let mut push = |path: &RepoPath, value: &MergedTreeValue| -> bool {
+    let mut push = |path: &RepoPath, value: &MergedTreeValue, git_mode: Option<&String>| -> bool {
         if page.entries.len() == options.limit || should_stop() {
             page.more = true;
             return false;
@@ -396,18 +436,21 @@ pub async fn list_files(
                 path: path.as_internal_file_string().to_owned(),
                 kind,
                 id: id_of(value),
+                git_mode: git_mode.cloned().unwrap_or_default(),
             });
         }
         true
     };
-    if options.recursive {
+    // jj's walk skips directories, so a listing that wants them takes the
+    // walk below.
+    if options.recursive && !options.include_directories {
         let matcher = Below {
             dir,
             after: options.after.as_deref(),
         };
         let mut entries = tree.entries_matching(&matcher);
         while let Some((path, value)) = entries.next().await {
-            if !push(&path, &value?) {
+            if !push(&path, &value?, None) {
                 break;
             }
         }
@@ -423,21 +466,32 @@ pub async fn list_files(
         };
         trees
     };
-    let names: Vec<RepoPathComponentBuf> = all_merged_tree_entries(&trees)
-        .map(|(name, _)| name.to_owned())
-        .collect();
-    for name in names {
-        let path = dir.join(&name);
-        if options
-            .after
-            .as_deref()
-            .is_some_and(|after| *path <= *after)
-        {
+    // A conflicted tree has no id to recompute, so it reports no modes.
+    let reef = (options.include_directories && tree.tree_ids().is_resolved())
+        .then(|| tree.store().backend_impl::<ReefBackend>())
+        .flatten();
+    let after = options.after.as_deref();
+    let mut levels = vec![Level::new(dir.to_owned(), trees, reef).await?];
+    while let Some(level) = levels.last_mut() {
+        let Some(name) = level.names.next() else {
+            levels.pop();
             continue;
-        }
-        let value = trees.value(&name).cloned();
-        if !push(&path, &value) {
+        };
+        let path = level.dir.join(&name);
+        let value = level.trees.value(&name).cloned();
+        let listed = after.is_none_or(|after| *path > *after);
+        if listed && !push(&path, &value, level.git_modes.get(name.as_internal_str())) {
             break;
+        }
+        // A directory before the cursor that does not hold it holds nothing
+        // after it.
+        let done = !listed && !after.is_some_and(|after| after.starts_with(&path));
+        if options.recursive
+            && !done
+            && value.is_tree()
+            && let Some(trees) = level.trees.sub_tree(&name).await?
+        {
+            levels.push(Level::new(path, trees, reef).await?);
         }
     }
     Ok(page)
