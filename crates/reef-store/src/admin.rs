@@ -290,18 +290,22 @@ pub async fn rotate_key(
     let now = system_time(clock.now_ms());
     let tx = session.transaction().await.map_err(DbError::from)?;
     lock_keys(&tx).await?;
-    let mut kek_id = keks.first_id().to_owned();
-    if let Some(current) = db::keys::current(&tx).await? {
-        match keks.open(&current.key_id, &current.sealed) {
-            Ok(_) => kek_id = current.sealed.kek_id,
-            Err(error) if !lost_kek => return Err(StartError::CurrentKeyUnopened(error)),
-            Err(error) => tracing::warn!(
+    // The first key is `init`'s last step: without one it has not finished.
+    let current = db::keys::current(&tx)
+        .await?
+        .ok_or(StartError::NotInitialized)?;
+    let kek_id = match keks.open(&current.key_id, &current.sealed) {
+        Ok(_) => current.sealed.kek_id,
+        Err(error) if !lost_kek => return Err(StartError::CurrentKeyUnopened(error)),
+        Err(error) => {
+            tracing::warn!(
                 key_id = %current.key_id,
                 error = %error,
                 "retiring a signing key that no KEK here opens"
-            ),
+            );
+            keks.first_id().to_owned()
         }
-    }
+    };
     let key = new_signing_key(&keks, &kek_id)?;
     db::keys::retire_current(&tx, now).await?;
     db::keys::insert(&tx, &key, now).await?;

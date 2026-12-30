@@ -460,6 +460,38 @@ async fn init_run_again_finishes_what_is_missing() {
     assert_eq!(store.generation().await, 1);
 }
 
+/// Until the first signing key is made, `init` has not finished, and only it
+/// may make that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn rotate_waits_for_init_to_finish() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    // As `init` leaves the store when it stops before the record's PUT.
+    for key in ["meta/owner", "meta/epoch"] {
+        store.client().delete(&store.key(key)).await.unwrap();
+    }
+    store
+        .sql()
+        .await
+        .batch_execute("DELETE FROM signing_keys")
+        .await
+        .unwrap();
+
+    let refused = reef_store(&store, &["key", "rotate"]);
+
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("reef-store init"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(signing_keys(&store).await, []);
+    let finished = reef_store(&store, &["init"]);
+    assert!(finished.status.success(), "{}", stderr(&finished));
+}
+
 /// A listing that omits the newest key would let the sweeps delete what a
 /// write has just made.
 #[tokio::test(flavor = "multi_thread")]
