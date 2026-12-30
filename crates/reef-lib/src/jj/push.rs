@@ -1435,8 +1435,10 @@ pub fn redact(stderr: &str) -> String {
 /// batch mode and keep-alives. `env` reads the daemon's environment;
 /// `ssh_command` is the repository's `core.sshCommand`.
 ///
-/// `GIT_CURL_VERBOSE` turns curl's trace on by existing, so no value here
-/// overrides an inherited one: the daemon removes it when it starts.
+/// `GIT_CURL_VERBOSE` turns curl's trace on by existing, and git has more
+/// trace variables than the ones set here, so the daemon removes
+/// `GIT_CURL_VERBOSE` and every `GIT_TRACE*` from its own environment when
+/// it starts.
 pub fn push_environment(
     env: &dyn Fn(&str) -> Option<OsString>,
     ssh_command: Option<&str>,
