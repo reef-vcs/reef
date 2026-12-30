@@ -26,7 +26,7 @@ use crate::clock::Clock;
 use crate::config::{Config, ConfigError};
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
-use crate::db::{self, Database, DbError, Pool, Pooled, commit, meta, migrate};
+use crate::db::{self, Database, DbError, Pool, commit, meta, migrate};
 use crate::keys::{Keks, KeyError};
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::{DbIdentity, OwnerRecord, Row};
@@ -362,15 +362,18 @@ impl Store {
 
     /// `GetStoreInfo`.
     pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status> {
-        let client = self.replica.client().await?;
-        let found = self.replica.owner.read_row(&*client).await;
-        let signing = db::keys::current(&*client).await;
-        client.answered();
-        let found = found
-            .map_err(database)?
-            .ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
+        let replica = &*self.replica;
+        let read = replica.pool.in_time(async {
+            let client = replica.pool.get().await?;
+            let found = replica.owner.read_row(&*client).await;
+            let signing = db::keys::current(&*client).await;
+            client.answered();
+            Ok((found?, signing?))
+        });
+        let (found, signing) = read.await.map_err(database)?;
+        let found =
+            found.ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
         let signing = signing
-            .map_err(database)?
             .ok_or_else(|| database(DbError::Corrupt("no current signing key".to_owned())))?;
         let limit = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Ok(v1::GetStoreInfoResponse {
@@ -453,15 +456,14 @@ enum Attempt {
 }
 
 impl Replica {
-    async fn client(&self) -> Result<Pooled, Status> {
-        self.pool.get().await.map_err(database)
-    }
-
     async fn find(&self, text: &str) -> Result<Option<Repository>, Status> {
-        let client = self.client().await?;
-        let found = repos::named(&*client, text).await;
-        client.answered();
-        found.map_err(database)
+        let found = self.pool.in_time(async {
+            let client = self.pool.get().await?;
+            let found = repos::named(&*client, text).await;
+            client.answered();
+            found
+        });
+        found.await.map_err(database)
     }
 
     /// The repository as a response shows it, once the ledger holds its heads.

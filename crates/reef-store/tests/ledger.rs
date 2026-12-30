@@ -246,6 +246,73 @@ async fn a_replica_without_a_lease_blocks_nothing() {
     assert_eq!(blocked(&store, repo_id).await, Some(1));
 }
 
+/// A commit that waits, as for a standby that is gone, has no timeout of the
+/// server's. Neither the mark's nor the block's is waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_or_a_block_that_does_not_commit_is_not_waited_for() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (replica, faults) = owner(&store).await;
+    create(&replica, "behind").await.unwrap();
+    let (behind, _) = id_of(&store, "behind").await;
+    fail_ledger_put(&faults);
+    create(&replica, "forked").await.unwrap_err();
+    let (forked, hex) = id_of(&store, "forked").await;
+    store
+        .client()
+        .put(
+            &store.key(&key(&hex, 1)),
+            Bytes::from_static(&[7; 32]),
+            Condition::IfNoneMatch,
+        )
+        .await
+        .unwrap();
+    let sql = store.sql().await;
+    add_operations(&sql, behind, 2, 2, "kept").await;
+    // What changes a mark or blocks now commits only when the test lets it.
+    sql.batch_execute(
+        "CREATE FUNCTION wait_for_the_test() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN
+                 SET LOCAL lock_timeout = 0;
+                 PERFORM pg_advisory_xact_lock(7, 7);
+                 RETURN NULL;
+             END $$;
+         CREATE CONSTRAINT TRIGGER held AFTER UPDATE ON ledger_heads
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_the_test();
+         CREATE CONSTRAINT TRIGGER held AFTER UPDATE ON repositories
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_the_test();",
+    )
+    .await
+    .unwrap();
+    let held = store.hold("SELECT pg_advisory_xact_lock(7, 7)").await;
+
+    let (shown, refused) = timeout(Duration::from_secs(12), async {
+        tokio::join!(get(&replica, "behind"), get(&replica, "forked"))
+    })
+    .await
+    .expect("neither commit is waited for");
+
+    assert_eq!(shown.unwrap().head_sequence, 2);
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(blocked(&store, forked).await, None);
+    // Each write kept its connection, so both land once they can.
+    held.commit().await;
+    until("the block and the mark land", async || {
+        let mark = sql
+            .query_one(
+                "SELECT log_sequence FROM ledger_heads WHERE repo_id = $1",
+                &[&behind],
+            )
+            .await
+            .unwrap();
+        mark.get::<_, i64>(0) == 2 && blocked(&store, forked).await == Some(1)
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fast_path_rechecks_the_chain() {
     let Some(services) = TestServices::from_env() else {

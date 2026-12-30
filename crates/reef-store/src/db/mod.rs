@@ -21,6 +21,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Transaction};
 
 use crate::config::{DatabaseConfig, DatabaseTls};
+use crate::owner::STEP_LIMIT;
 use crate::secrets::{client_tls, read_secret};
 
 /// What every pooled connection sets.
@@ -301,6 +302,21 @@ impl Pool {
     /// Closes every connection that waits in the pool.
     pub(crate) fn drop_idle(&self) {
         drop(self.0.retain(|_, _| false));
+    }
+
+    /// What `work` answers, or an error after [`STEP_LIMIT`]: a server that
+    /// has stopped answering enforces no timeout of its own, and a commit has
+    /// none. A [`Pooled`] that `work` holds is closed with it, as the idle
+    /// connections are. A write's stays with its task.
+    pub(crate) async fn in_time<T>(
+        &self,
+        work: impl Future<Output = Result<T, DbError>>,
+    ) -> Result<T, DbError> {
+        if let Ok(done) = timeout(STEP_LIMIT, work).await {
+            return done;
+        }
+        self.drop_idle();
+        Err(DbError::Unreachable("no answer in time".to_owned()))
     }
 }
 

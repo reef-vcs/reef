@@ -24,7 +24,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use support::TestServices;
 use support::postgres::{OLD, Servers, session};
-use support::store::{BY_HAND, TestStore, caller, cause, create_request, until};
+use support::store::{BY_HAND, TestStore, add_operations, caller, cause, create_request, until};
 
 /// Loops that run often, with short limits on a turn and a poll.
 fn often() -> Knobs {
@@ -847,4 +847,101 @@ async fn the_database_is_reached_over_tls_and_only_by_its_certificate() {
             .to_string();
         assert!(error.contains(why), "{error}");
     }
+}
+
+/// `call`, on a replica whose database stops answering at the statement that
+/// holds `sent`. A server that does not answer enforces none of its own
+/// timeouts. With `lease` the replica may write, so it reads to key.
+async fn unanswered<T: std::fmt::Debug>(
+    store: &TestStore,
+    lease: bool,
+    sent: &'static [u8],
+    call: impl AsyncFnOnce(&Store) -> Result<T, tonic::Status>,
+) {
+    let peer = store.proxy(None).await;
+    let replica = Store::open_with(
+        &store.through(&peer),
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        BY_HAND,
+    )
+    .await
+    .unwrap();
+    if lease {
+        assert!(replica.hooks().poll().await);
+    }
+    peer.deafen_from(sent);
+    let asked = Instant::now();
+    let answered = timeout(Duration::from_secs(9), call(&replica)).await;
+    let status = answered.expect("the read is given up").unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(
+        asked.elapsed() >= Duration::from_secs(6),
+        "{} was answered",
+        String::from_utf8_lossy(sent)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_the_database_never_answers_is_given_up() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = store_reached_two_ways(&services).await;
+    let owner = store.owner().await;
+    for name in ["behind", "rewritten"] {
+        owner
+            .create_repository(&caller(), create_request(name))
+            .await
+            .unwrap();
+    }
+    let sql = store.sql().await;
+    let id = async |name: &str| {
+        sql.query_one("SELECT repo_id FROM repositories WHERE name = $1", &[&name])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    // A position past the mark, and a mark the database no longer agrees with.
+    add_operations(&sql, id("behind").await, 2, 2, "kept").await;
+    sql.execute(
+        "UPDATE operations SET id = repeat('ab', 32) WHERE repo_id = $1",
+        &[&id("rewritten").await],
+    )
+    .await
+    .unwrap();
+    let get = async |replica: &Store, name: &str| {
+        replica
+            .get_repository(v1::GetRepositoryRequest {
+                repository: name.to_owned(),
+            })
+            .await
+    };
+
+    tokio::join!(
+        unanswered(&store, false, b"FROM repositories", async |replica| {
+            get(replica, "behind").await
+        }),
+        unanswered(
+            &store,
+            false,
+            b"h.log_chain, r.blocked_at",
+            async |replica| { get(replica, "behind").await }
+        ),
+        unanswered(
+            &store,
+            false,
+            b"sequence <= $3 ORDER BY 1",
+            async |replica| { get(replica, "behind").await }
+        ),
+        unanswered(&store, true, b"FOR KEY SHARE", async |replica| {
+            get(replica, "behind").await
+        }),
+        unanswered(&store, false, b"ORDER BY 1 DESC LIMIT", async |replica| {
+            get(replica, "rewritten").await
+        }),
+        unanswered(&store, false, b"retired_at IS NULL", async |replica| {
+            replica.store_info().await
+        }),
+    );
 }

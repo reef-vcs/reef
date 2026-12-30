@@ -14,12 +14,11 @@ use std::time::SystemTime;
 use futures::{StreamExt as _, stream};
 use hyper::body::Bytes;
 use reef_store_core::names::RepoId;
-use tokio::time::timeout;
 
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned};
 use crate::db::ledger::{self, Kind, Mark};
 use crate::db::{DbError, Pool, commit};
-use crate::owner::{Held, Owner, STEP_LIMIT, Writes};
+use crate::owner::{Held, Owner, Writes};
 
 /// Positions read from the database at a time.
 const WINDOW: u64 = 1000;
@@ -101,11 +100,15 @@ impl Ledger {
         if position == 0 {
             return Ok(());
         }
-        let client = self.pool.get().await?;
-        let state = ledger::state(&*client, repo, kind).await;
-        client.answered();
-        let state =
-            state?.ok_or_else(|| DbError::Corrupt("a repository has no ledger row".to_owned()))?;
+        let state = self.pool.in_time(async {
+            let client = self.pool.get().await?;
+            let state = ledger::state(&*client, repo, kind).await;
+            client.answered();
+            state
+        });
+        let state = state
+            .await?
+            .ok_or_else(|| DbError::Corrupt("a repository has no ledger row".to_owned()))?;
         if state.blocked {
             return Err(LedgerError::Blocked);
         }
@@ -129,16 +132,19 @@ impl Ledger {
                 .await?
         };
         let (keyed, outcome) = ensure.key(from, position).await;
-        // Only the owner's database records what is keyed.
+        // Only the owner's database records what is keyed. The keys are in the
+        // bucket, and the mark only saves the next caller work, so a mark that
+        // is not set holds nothing back.
         if keyed != state.mark && ensure.may_write() {
             let mark = state.mark;
-            self.writes
-                .run(|client| async move {
-                    let marked = ledger::set_mark(&*client, repo, kind, mark, keyed).await;
-                    client.answered();
-                    marked
-                })
-                .await??;
+            let marked = self.writes.run(|client| async move {
+                let marked = ledger::set_mark(&*client, repo, kind, mark, keyed).await;
+                client.answered();
+                marked
+            });
+            if let Err(error) = self.pool.in_time(async { marked.await? }).await {
+                tracing::warn!(repository_id = %repo, error = %error, "the ledger mark was not set");
+            }
         }
         outcome?;
         // The database may have lost rows since the head was read, and a
@@ -242,7 +248,7 @@ impl Ensure<'_> {
             client.answered();
             blocked
         });
-        match blocked.await.and_then(|blocked| blocked) {
+        match self.ledger.pool.in_time(async { blocked.await? }).await {
             Ok(()) => LedgerError::Blocked,
             Err(error) => error.into(),
         }
@@ -253,10 +259,13 @@ impl Ensure<'_> {
     async fn agreeing_at_or_below(&self, through: u64) -> Result<Mark, LedgerError> {
         let mut through = through;
         while through > 0 {
-            let client = self.ledger.pool.get().await?;
-            let positions = ledger::below(&*client, self.repo, self.kind, through, BELOW).await;
-            client.answered();
-            let positions = positions?;
+            let positions = self.ledger.pool.in_time(async {
+                let client = self.ledger.pool.get().await?;
+                let positions = ledger::below(&*client, self.repo, self.kind, through, BELOW).await;
+                client.answered();
+                positions
+            });
+            let positions = positions.await?;
             let Some((lowest, _)) = positions.last().copied() else {
                 break;
             };
@@ -283,10 +292,13 @@ impl Ensure<'_> {
     async fn window(&self, after: u64, through: u64) -> Result<Vec<(u64, [u8; 32])>, LedgerError> {
         let (repo, kind) = (self.repo, self.kind);
         let Some(held) = self.held.clone() else {
-            let client = self.ledger.pool.get().await?;
-            let chains = ledger::chains(&*client, repo, kind, after, through).await;
-            client.answered();
-            return Ok(chains?);
+            let chains = self.ledger.pool.in_time(async {
+                let client = self.ledger.pool.get().await?;
+                let chains = ledger::chains(&*client, repo, kind, after, through).await;
+                client.answered();
+                chains
+            });
+            return Ok(chains.await?);
         };
         let owner = self.ledger.owner.clone();
         let read = self.ledger.writes.run(move |mut client| async move {
@@ -299,12 +311,8 @@ impl Ensure<'_> {
             }
             read
         });
-        // The commit has no timeout of the server's.
-        let Ok(read) = timeout(STEP_LIMIT, read).await else {
-            self.ledger.pool.drop_idle();
-            return Err(DbError::Unreachable("no answer in time".to_owned()).into());
-        };
-        read??.ok_or(LedgerError::NotOwner)
+        let read = self.ledger.pool.in_time(async { read.await? });
+        read.await?.ok_or(LedgerError::NotOwner)
     }
 
     /// Creates or verifies the key of every position after `from` up to
