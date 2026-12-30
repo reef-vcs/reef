@@ -24,7 +24,9 @@ use reef_api::v1::{
     edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
+use reef_daemon::model::WorkspaceId;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, test_settings};
+use reef_lib::jj::{OpKind, OpMeta, Repo};
 use reef_testing::synth::Preset;
 
 const ALICE: &str = "alice@host";
@@ -485,24 +487,71 @@ async fn a_status_whose_view_is_older_than_the_row_still_names_who_is_above() {
     assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
 }
 
-// #738: a failed read is an error, never "nobody is above you".
+// #738: a failed read is said, never answered as "nobody is above you", and
+// the rest of the answer stands.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_read_of_who_is_above_fails_the_request() {
+async fn a_failed_read_of_who_is_above_is_said_and_the_rest_answers() {
     let f = fixture().await;
     // An operation head that names no operation: the view cannot be loaded.
     let heads = f.repo.root.join(".jj/repo/op_heads/heads");
     std::fs::write(heads.join("0".repeat(127) + "1"), "").unwrap();
-    let answered = f
-        .daemon
-        .client
-        .get_workspace(GetWorkspaceRequest {
-            repo: f.repo.id.clone(),
-            workspace: f.w1.id.clone(),
-            skip_disk_usage: true,
-            ..GetWorkspaceRequest::default()
-        })
-        .await;
-    assert!(answered.is_err(), "{answered:#?}");
+    let row = f.row(&f.w1).await;
+    assert!(row.workspaces_above_unread, "{row:#?}");
+    assert!(row.workspaces_above.is_empty(), "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 0);
+    assert_eq!(row.path, f.w1.path);
+}
+
+/// Forgets `ws`'s jj workspace from outside the daemon, as
+/// `jj workspace forget` does.
+async fn forget_jj_workspace(root: &Path, ws: &Workspace) {
+    let root = root.to_owned();
+    let name = ws.id.parse::<WorkspaceId>().unwrap().jj_workspace_name();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(async {
+            let mut repo = Repo::open(&root, &test_settings()).await.unwrap();
+            let meta = OpMeta::new(OpKind::ReleaseWorkspace, "test: forget");
+            repo.forget_workspace(&name, &meta).await.unwrap();
+        });
+    })
+    .await
+    .unwrap();
+}
+
+// #738: the view has no working copy for a workspace jj forgot, on either
+// side of the comparison. Its row's commit stands for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_jj_forgot_is_compared_by_its_rows_commit() {
+    for upper in [true, false] {
+        let f = fixture().await;
+        forget_jj_workspace(&f.repo.root, if upper { &f.w2 } else { &f.w1 }).await;
+        let row = f.row(&f.w1).await;
+        assert!(!row.workspaces_above_unread, "upper {upper}: {row:#?}");
+        assert_eq!(row.workspaces_above_count, 1, "upper {upper}: {row:#?}");
+        assert_eq!(row.workspaces_above[0].workspace_id, f.w2.id);
+    }
+}
+
+// #738: a commit the view does not know is not above, which is no failed
+// read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_workspace_on_an_unknown_commit_is_not_above() {
+    let f = fixture().await;
+    forget_jj_workspace(&f.repo.root, &f.w2).await;
+    f.daemon
+        .handle
+        .state()
+        .db
+        .set_workspace_commit(
+            f.w2.id.parse().unwrap(),
+            &f.w2.change_id,
+            &"f".repeat(40),
+            None,
+        )
+        .unwrap();
+    let row = f.row(&f.w1).await;
+    assert!(!row.workspaces_above_unread, "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 0, "{row:#?}");
 }
 
 // 5

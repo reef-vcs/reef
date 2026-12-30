@@ -7,16 +7,14 @@
 //! `workspaces_above` costs one `index().is_ancestor` lookup per other
 //! active workspace of the repository, and never a revset over the graph.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use reef_api::v1;
-use reef_lib::jj::revset::RevisionError;
-use reef_lib::jj::{CommitIdHex, ReadonlyRepo, view_wc_commit};
-use tonic::Status;
+use reef_lib::jj::{CommitIdHex, ReadonlyRepo, revset, view_wc_commit};
 
 use crate::daemon::AppState;
 use crate::db::BaseMoveRow;
-use crate::error::status;
 use crate::model::{WorkspaceId, WorkspaceRecord, WorkspaceState};
 use crate::read::ReadError;
 use crate::service::convert::timestamp;
@@ -57,74 +55,78 @@ pub(crate) fn of_workspace(state: &AppState, workspace: WorkspaceId) -> Option<v
     }
 }
 
+/// Sets `workspace`'s `workspaces_above` and `workspaces_above_count` for
+/// `record`. When they cannot be read, logs why and sets
+/// `workspaces_above_unread`, so the rest of the answer stands and no
+/// caller takes the empty list for "none".
+pub(crate) async fn attach_above(
+    state: &Arc<AppState>,
+    record: &WorkspaceRecord,
+    loaded: Option<Arc<ReadonlyRepo>>,
+    workspace: &mut v1::Workspace,
+) {
+    match above(state, record, loaded).await {
+        Ok((above, count)) => {
+            workspace.workspaces_above = above;
+            workspace.workspaces_above_count = count;
+        }
+        Err(error) => {
+            tracing::warn!(workspace_id = %record.id, error = %reef_lib::error::ErrorChain(&*error), "cannot read who is built on a workspace's change");
+            workspace.workspaces_above_unread = true;
+        }
+    }
+}
+
 /// The repository's other active workspaces built on `record`'s change, at
 /// most [`ABOVE_LIMIT`] newest first, and how many in all: their
 /// working-copy commits descend from its own. Empty for a workspace that is
 /// not active.
-///
-/// Both commits come from the view's working copies, not the rows (#738). A
-/// row names the commit from before a rebase until its workspace follows,
-/// and `record` may be newer than `loaded`.
-///
-/// # Errors
-///
-/// A read that failed, so that no caller takes it for "none".
-pub(crate) async fn above(
+async fn above(
     state: &Arc<AppState>,
     record: &WorkspaceRecord,
     loaded: Option<Arc<ReadonlyRepo>>,
-) -> Result<(Vec<v1::WorkspaceAbove>, u32), Status> {
+) -> Result<(Vec<v1::WorkspaceAbove>, u32), Box<dyn Error + Send + Sync>> {
     if record.state != WorkspaceState::Active {
         return Ok((Vec::new(), 0));
     }
     let repo = record.repo_id;
     let others: Vec<WorkspaceRecord> = state
         .db
-        .workspaces(Some(repo), &[WorkspaceState::Active])
-        .map_err(status)?
+        .workspaces(Some(repo), &[WorkspaceState::Active])?
         .into_iter()
         .filter(|row| row.id != record.id && row.change_id != record.change_id)
         .collect();
     if others.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let handle = state.manager.handle(repo).map_err(status)?;
+    let handle = state.manager.handle(repo)?;
     let head = match loaded {
         Some(head) => head,
-        None => state.reads.current(&handle).await.map_err(status)?,
+        None => state.reads.current(&handle).await?,
     };
-    // A workspace the view has no working copy for has nothing built on it,
-    // and is built on nothing.
-    let Some(this) = view_wc_commit(&head, &record.id.jj_workspace_name()) else {
-        return Ok((Vec::new(), 0));
-    };
-    let commits: Vec<(WorkspaceRecord, CommitIdHex)> = others
-        .into_iter()
-        .filter_map(|row| {
-            let commit = view_wc_commit(&head, &row.id.jj_workspace_name())?;
-            Some((row, commit))
-        })
-        .collect();
+    let record = record.clone();
     let (stop, _guard) = state.reads.stop();
     let found = state
         .reads
         .run(&handle, move || async move {
             let mut descendants = Vec::new();
-            for (row, commit) in commits {
+            let Some(this) = working_copy(&head, &record).await? else {
+                return Ok(descendants);
+            };
+            for row in others {
                 if stop.requested() {
-                    return Err(status(ReadError::Cancelled));
+                    return Err(ReadError::Cancelled.into());
                 }
-                if reef_lib::jj::revset::is_ancestor(&head, &this, &commit)
-                    .await
-                    .map_err(|error| status(RevisionError::Other(error.into())))?
-                {
+                let Some(commit) = working_copy(&head, &row).await? else {
+                    continue;
+                };
+                if revset::is_ancestor(&head, &this, &commit).await? {
                     descendants.push(row);
                 }
             }
-            Ok(descendants)
+            Ok::<_, Box<dyn Error + Send + Sync>>(descendants)
         })
-        .await
-        .map_err(status)??;
+        .await??;
     let count = u32::try_from(found.len()).unwrap_or(u32::MAX);
     let mut rows = found;
     // Newest created first, ties by id descending, as the lists order.
@@ -139,6 +141,24 @@ pub(crate) async fn above(
         })
         .collect();
     Ok((above, count))
+}
+
+/// `row`'s working-copy commit: the view's, not the row's (#738). A row
+/// names the commit from before a rebase until its workspace follows, and
+/// may be newer than `head`. A workspace the view has no working copy for
+/// (`jj workspace forget`) has only its row's; `None` when `head` does not
+/// know that commit either.
+async fn working_copy(
+    head: &ReadonlyRepo,
+    row: &WorkspaceRecord,
+) -> Result<Option<CommitIdHex>, Box<dyn Error + Send + Sync>> {
+    if let Some(commit) = view_wc_commit(head, &row.id.jj_workspace_name()) {
+        return Ok(Some(commit));
+    }
+    let Ok(commit) = row.commit_id.parse::<CommitIdHex>() else {
+        return Ok(None);
+    };
+    Ok(revset::has_commit(head, &commit).await?.then_some(commit))
 }
 
 /// The workspaces a write moved, as its answer names them.
