@@ -1,25 +1,40 @@
-//! Where a Reef-backend repository keeps its operation store and operation heads (ADR 0128,
-//! amendment of 2026-12-29): jj's own stores, in other directories and under other store
-//! types.
+//! Where a Reef-backend repository keeps jj's other stores (ADR 0128, amendments of
+//! 2026-12-29): jj's own stores, in other directories and under other store types.
 //!
 //! Migration renames a Reef repository over `.jj/repo`, and undo renames git's back. A
 //! process that loaded the one that moved away still works by path. Its publish would add a
-//! head whose parent is not in the op store, and its `gc` would delete the operations it did
-//! not list as reachable. Neither finds its directory, so both fail instead.
+//! head whose parent is not in the op store, its `gc` would delete the operations it did
+//! not list as reachable, its index link for the root operation, which both repositories
+//! have, would stop the other from opening, and its write of the workspace map would replace
+//! the other's. In a directory of its own, none of this reaches the other repository. What a
+//! `jj` process can still write into a Reef repository is git's index directories and an
+//! empty `workspace_store/index`, neither of which Reef reads, and jj's store name over
+//! `workspace_store/type`, which `store_factories` answers with Reef's map. A Reef process
+//! that outlives an undo can still write a pack into the git repository (#742).
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use jj_lib::backend::BackendInitError;
+use jj_lib::backend::{BackendInitError, BackendLoadError};
+use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::file_util::IoResultExt as _;
+use jj_lib::index::{MutableIndex, ReadonlyIndex};
+use jj_lib::index_store::{IndexStore, IndexStoreResult};
 use jj_lib::object_id::{HexPrefix, PrefixResolution};
 use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
 use jj_lib::op_store::{
     OpStore, OpStoreResult, Operation, OperationId, RootOperationData, View, ViewId,
 };
+use jj_lib::operation::Operation as LoadedOperation;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
 use jj_lib::simple_op_store::SimpleOpStore;
+use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
+use jj_lib::store::Store;
+use jj_lib::workspace_store::{WorkspaceStore, WorkspaceStoreError};
 
 /// The operation store directory of the `.jj/repo` at `repo_path`, relative to it, as its
 /// `op_store/type` names it.
@@ -43,6 +58,28 @@ pub fn op_heads_dir(repo_path: &Path) -> io::Result<&'static str> {
         ReefOpHeadsStore::NAME => Some("op_heads/reef/heads"),
         _ => None,
     })
+}
+
+/// The index directory of the `.jj/repo` at `repo_path`, relative to it, as its
+/// `index/type` names it.
+///
+/// # Errors
+///
+/// The type file cannot be read, or names a store Reef does not know.
+pub fn index_dir(repo_path: &Path) -> io::Result<&'static str> {
+    of_type(repo_path, "index/type", |kind| match kind {
+        DefaultIndexStore::NAME => Some("index"),
+        ReefIndexStore::NAME => Some("index/reef"),
+        _ => None,
+    })
+}
+
+/// jj's index store behind `store`, whichever directory it is in.
+pub fn default_index_store(store: &dyn IndexStore) -> Option<&DefaultIndexStore> {
+    store
+        .downcast_ref::<ReefIndexStore>()
+        .map(|reef| &reef.0)
+        .or_else(|| store.downcast_ref::<DefaultIndexStore>())
 }
 
 /// The operation store directory of the store type `kind`, if Reef knows it.
@@ -183,5 +220,148 @@ impl OpHeadsStore for ReefOpHeadsStore {
 
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
         self.0.lock().await
+    }
+}
+
+/// jj's index store rooted at `index/reef/`.
+#[derive(Debug)]
+pub(crate) struct ReefIndexStore(DefaultIndexStore);
+
+impl ReefIndexStore {
+    /// The name in `.jj/repo/index/type`.
+    pub(crate) const NAME: &'static str = "reef_index_store";
+
+    /// The directory jj's store is rooted at, under `.jj/repo/index`.
+    fn dir(index_path: &Path) -> PathBuf {
+        index_path.join("reef")
+    }
+
+    pub(crate) fn init(index_path: &Path) -> Result<Self, BackendInitError> {
+        let dir = Self::dir(index_path);
+        std::fs::create_dir(&dir).map_err(BackendInitError::new)?;
+        let store = DefaultIndexStore::init(&dir).map_err(BackendInitError::new)?;
+        Ok(Self(store))
+    }
+
+    pub(crate) fn load(index_path: &Path) -> Result<Self, BackendLoadError> {
+        let dir = Self::dir(index_path);
+        // jj creates the directories inside this one, not this one, so an emptied index would
+        // not open. No parent is created: between undo's renames there is no `.jj/repo`, and
+        // making one would stop the second rename.
+        match std::fs::create_dir(&dir) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                Err(error).context(&dir).map_err(BackendLoadError::new)
+            }
+            _ => Ok(Self(DefaultIndexStore::load(&dir))),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl IndexStore for ReefIndexStore {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    async fn get_index_at_op(
+        &self,
+        op: &LoadedOperation,
+        store: &Arc<Store>,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        self.0.get_index_at_op(op, store).await
+    }
+
+    fn write_index(
+        &self,
+        index: Box<dyn MutableIndex>,
+        op: &LoadedOperation,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        self.0.write_index(index, op)
+    }
+}
+
+/// jj's workspace store rooted at `workspace_store/reef/`. It resolves a relative path
+/// against its directory's parent, so a path here is relative to
+/// `.jj/repo/workspace_store`, not to `.jj/repo`.
+#[derive(Debug)]
+pub(crate) struct ReefWorkspaceStore(SimpleWorkspaceStore);
+
+impl ReefWorkspaceStore {
+    /// The name in `.jj/repo/workspace_store/type`.
+    pub(crate) const NAME: &'static str = "reef_workspace_store";
+
+    /// The directory jj's store is rooted at, under `.jj/repo/workspace_store`.
+    fn dir(workspace_store_path: &Path) -> PathBuf {
+        workspace_store_path.join("reef")
+    }
+
+    /// Whether the `workspace_store` at `workspace_store_path` holds a Reef map. Only "not
+    /// found" says it does not: taking another failure for that would load an empty map.
+    pub(crate) fn is_in(workspace_store_path: &Path) -> Result<bool, BackendLoadError> {
+        let dir = Self::dir(workspace_store_path);
+        // Not following a link, so one that leads nowhere fails to load.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context(&dir).map_err(BackendLoadError::new),
+        }
+    }
+
+    pub(crate) fn init(workspace_store_path: &Path) -> Result<Self, BackendInitError> {
+        let dir = Self::dir(workspace_store_path);
+        std::fs::create_dir(&dir).map_err(BackendInitError::new)?;
+        Ok(Self(SimpleWorkspaceStore::init(&dir)?))
+    }
+
+    pub(crate) fn load(workspace_store_path: &Path) -> Result<Self, BackendLoadError> {
+        Ok(Self(SimpleWorkspaceStore::load(&Self::dir(
+            workspace_store_path,
+        ))?))
+    }
+}
+
+impl WorkspaceStore for ReefWorkspaceStore {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn add(&self, workspace_name: &WorkspaceName, path: &Path) -> Result<(), WorkspaceStoreError> {
+        self.0.add(workspace_name, path)
+    }
+
+    fn forget(&self, workspace_names: &[&WorkspaceName]) -> Result<(), WorkspaceStoreError> {
+        self.0.forget(workspace_names)
+    }
+
+    fn rename(
+        &self,
+        old_name: &WorkspaceName,
+        new_name: &WorkspaceName,
+    ) -> Result<(), WorkspaceStoreError> {
+        self.0.rename(old_name, new_name)
+    }
+
+    fn get_workspace_path(
+        &self,
+        workspace_name: &WorkspaceName,
+    ) -> Result<Option<PathBuf>, WorkspaceStoreError> {
+        self.0.get_workspace_path(workspace_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_the_index_store_creates_no_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("repo/index");
+        let error = ReefIndexStore::load(&index).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot access {}", index.join("reef").display())
+        );
+        assert!(!dir.path().join("repo").exists());
     }
 }

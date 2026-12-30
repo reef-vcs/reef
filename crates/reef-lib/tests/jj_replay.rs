@@ -75,7 +75,8 @@ fn write(root: &Path, path: &str, contents: &str) {
 /// Files under the repository's index directory `dir` (`op_links`,
 /// `segments`), by name.
 fn index_files(root: &Path, dir: &str) -> Vec<String> {
-    let dir = root.join(".jj/repo/index").join(dir);
+    let jj = root.join(".jj/repo");
+    let dir = jj.join(reef_lib::jj::index_dir(&jj).unwrap()).join(dir);
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|entries| {
             entries

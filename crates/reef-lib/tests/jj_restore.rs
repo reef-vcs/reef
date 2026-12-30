@@ -45,8 +45,9 @@ fn copy_repo(from: &Path, to: &Path) {
             if entry.file_name() == "index" {
                 std::fs::create_dir(&dst).unwrap();
                 std::fs::copy(src.join("type"), dst.join("type")).unwrap();
+                let index = to.join(reef_lib::jj::index_dir(from).unwrap());
                 for dir in ["op_links", "segments", "changed_paths"] {
-                    std::fs::create_dir(dst.join(dir)).unwrap();
+                    std::fs::create_dir_all(index.join(dir)).unwrap();
                 }
             } else {
                 copy_repo(&src, &dst);
