@@ -309,6 +309,26 @@ impl MemoryStore {
         self.arm(nth, Fault::Refuse);
     }
 
+    /// Never answers the `nth` unary call from now (1 is the next), running
+    /// it first when `run` is set. The receiver hears when the store has got
+    /// that far, so that a test can end the client there.
+    pub fn stall_call(&self, nth: usize, run: bool) -> oneshot::Receiver<()> {
+        let (reached, stalled) = oneshot::channel();
+        self.arm(nth, Fault::Stall { run, reached });
+        stalled
+    }
+
+    /// The method of every unary call so far, in the order they arrived.
+    pub fn calls(&self) -> Vec<String> {
+        self.inner
+            .shared
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .calls
+            .clone()
+    }
+
     fn arm(&self, nth: usize, fault: Fault) {
         self.inner
             .shared

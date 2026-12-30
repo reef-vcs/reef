@@ -310,10 +310,25 @@ pub trait PositionBook: Send + Sync {
 PR 10b adds the push, and PR 11 the fetches:
 
 ```rust
+/// `expected` is what the caller last saw, never a value just read from the store.
+pub struct Push { pub key: RefKey, pub expected: Option<ObjectId>, pub new: ObjectId, pub force: bool,
+    pub description: String, pub agent: String }
+/// `reached`: the unmarked objects `new` reaches; `epoch`: of the answer that showed the ref at `new`.
+pub struct Pushed { pub epoch: u64, pub reached: Vec<ObjectId> }
+/// One per ref of a remote.
+pub trait PushHost: Send + Sync {
+    fn staging_ids(&self) -> Result<Vec<PushId>, BoxError>;
+    fn save_staging_id(&self, id: PushId) -> Result<(), BoxError>;    // before its bookmark exists
+    fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError>;
+    fn clear_marks(&self) -> Result<(), BoxError>;                    // under the caller's marking lock
+    fn new_staging_id(&self) -> PushId;                               // random
+}
 impl Repository {
-    /// PR 10b: a children-first walk from `roots` to `on_store` rows (not `local_only`, whose ids are
-    /// in id order) → CheckObjects (stop at COMPLETE) → put_objects, staging on an unanchored quota.
-    pub async fn push_objects(&self, roots: &[ObjectId], cache: &ObjectCache) -> Result<PushStats, SyncError>;
+    /// PR 10b: `ObjectCache::upload_order` (children first, stopping at `on_store` rows; not
+    /// `local_only`, whose ids are in id order) → CheckObjects → put_objects, staging under
+    /// `reef/push/` on an unanchored quota → one UpdateRefs. It marks nothing.
+    pub async fn push(&self, cache: &ObjectCache, host: &dyn PushHost, push: &Push)
+        -> Result<Pushed, PushError>;
     /// PR 11. FetchCommits; resumes on its own; reassembles parts; stages the stream in a temporary file
     /// under .jj/repo/store/reef/, then inserts only commits reachable from `want` (0127 decision 6),
     /// with on_store 0; returns the wants the store lacks.

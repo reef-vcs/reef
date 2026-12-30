@@ -1106,3 +1106,10 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 ## Amendment, 2026-12-27 (R4.02 PR 1): the quota refuses at n
 
 Decision 1's `MemoryStoreBuilder::unreferenced_object_quota(n)` refuses `PutObjects` with `RESOURCE_EXHAUSTED`, `limit` `unanchored_objects`, while `n` or more stored objects are reached by no ref: the same at-or-over comparison as decision 10's `quota.unanchored_objects` and decision 7 step (b). Decision 1's own text above is unchanged; the two stores agree on the boundary.
+
+## Amendment, 2026-12-29 (R4.03 PR 10b): one staging bookmark per line of history
+
+Decision 10 has a push create or fast-forward one staging bookmark to the newest commit whose closure it has uploaded. A history with merges wedges it. The newest uploaded commit need not descend from the others, so another branch's commits stay unanchored and count against the quota, and once they fill it the push can upload nothing and has nothing newer to stage.
+
+So a push keeps one `reef/push/<id>` bookmark for each line of history it has uploaded, each with its own random id. Every uploaded head that is not yet anchored fast-forwards the bookmark of a line it descends from, or starts one. The last `UpdateRefs` moves the real bookmark and deletes them all; a push with more lines than one call takes deletes the rest in further calls. `staging_pushes` and expiry are per bookmark, and do not change.
+

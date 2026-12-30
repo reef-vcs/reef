@@ -70,6 +70,9 @@ pub struct Updated {
     /// lost. A later operation can then have moved a ref again, and another
     /// writer's identical update is indistinguishable from this one.
     pub operation: Option<v1::StoreOperation>,
+    /// The store's epoch in the answer, or in the log, that showed the
+    /// updates applied.
+    pub epoch: u64,
 }
 
 fn hex(id: Option<ObjectId>) -> String {
@@ -364,6 +367,7 @@ impl Repository {
                 Ok(Found::Applied(operation)) => {
                     return Ok(Updated {
                         operation: Some(*operation),
+                        epoch: start.epoch,
                     });
                 }
                 Ok(Found::Moved(refs)) => {
@@ -412,6 +416,7 @@ impl Repository {
         }
         Ok(Updated {
             operation: answer.operation,
+            epoch: got.epoch,
         })
     }
 
@@ -434,7 +439,10 @@ impl Repository {
             }
             Err(_) => None,
         };
-        Ok(Updated { operation })
+        Ok(Updated {
+            operation,
+            epoch: start.epoch,
+        })
     }
 
     /// What the log after `start` says about the call. Short of the head the
