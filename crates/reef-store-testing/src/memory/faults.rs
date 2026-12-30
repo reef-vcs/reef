@@ -1,5 +1,6 @@
 //! Faults a test arms on the store's unary calls: an answer lost after the
-//! call ran, the call refused before it ran, or an answer that never comes.
+//! call ran, the call refused before it ran, an answer that never comes, or a
+//! call that waits for the test before it runs.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -23,6 +24,11 @@ pub(crate) enum Fault {
     Stall {
         run: bool,
         reached: oneshot::Sender<()>,
+    },
+    /// Says when the call got here, and runs it once released.
+    Hold {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
     },
 }
 
@@ -113,6 +119,11 @@ where
                     }
                     let _ = reached.send(());
                     std::future::pending().await
+                }
+                Some(Fault::Hold { reached, release }) => {
+                    let _ = reached.send(());
+                    let _ = release.await;
+                    inner.call(request).await
                 }
                 None => inner.call(request).await,
             }

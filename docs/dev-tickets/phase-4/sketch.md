@@ -315,7 +315,7 @@ pub struct Push { pub key: RefKey, pub expected: Option<ObjectId>, pub new: Obje
     pub description: String, pub agent: String }
 /// `reached`: the unmarked objects `new` reaches; `epoch`: of the answer that showed the ref at `new`.
 pub struct Pushed { pub epoch: u64, pub reached: Vec<ObjectId> }
-/// One per ref of a remote.
+/// One per ref of a remote. An id is forgotten only once a bookmark has been seen under it.
 pub trait PushHost: Send + Sync {
     fn staging_ids(&self) -> Result<Vec<PushId>, BoxError>;
     fn save_staging_id(&self, id: PushId) -> Result<(), BoxError>;    // before its bookmark exists

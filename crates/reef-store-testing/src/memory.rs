@@ -318,6 +318,16 @@ impl MemoryStore {
         stalled
     }
 
+    /// Holds the `nth` unary call from now (1 is the next) before it runs.
+    /// The receiver hears when the store has got it, and it runs once the
+    /// sender is used or dropped: what a test does in between happens first.
+    pub fn hold_call(&self, nth: usize) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, held) = oneshot::channel();
+        let (go, release) = oneshot::channel();
+        self.arm(nth, Fault::Hold { reached, release });
+        (held, go)
+    }
+
     /// The method of every unary call so far, in the order they arrived.
     pub fn calls(&self) -> Vec<String> {
         self.inner

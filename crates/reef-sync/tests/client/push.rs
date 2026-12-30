@@ -350,8 +350,15 @@ async fn complete(repository: &Repository, ids: &[ObjectId]) -> bool {
     states.iter().all(|state| *state == ObjectState::Complete)
 }
 
-/// The state a push of `tip` to a new `main` leaves, however it got there.
+/// The state a push of `tip` to a new `main` leaves when nothing cut it off.
 async fn assert_pushed(fixture: &Fixture, local: &Local, host: &Host, tip: ObjectId) {
+    assert_landed(fixture, local, tip).await;
+    assert_eq!(host.saved(), []);
+}
+
+/// What the store holds after a push of `tip` to a new `main`, however it got
+/// there.
+async fn assert_landed(fixture: &Fixture, local: &Local, tip: ObjectId) {
     assert_eq!(
         bookmarks(&fixture.repository).await,
         [("main".to_owned(), tip)],
@@ -359,7 +366,6 @@ async fn assert_pushed(fixture: &Fixture, local: &Local, host: &Host, tip: Objec
     );
     assert_eq!(moves_of(&fixture.repository, "main").await, 1);
     assert!(complete(&fixture.repository, &local.reached(tip)).await);
-    assert_eq!(host.saved(), []);
 }
 
 fn quota(objects: usize, batch: usize) -> MemoryStoreBuilder {
@@ -404,7 +410,10 @@ async fn assert_interrupted_push_resumes(
                 .unwrap_or_else(|error| {
                     panic!("cut at {} {nth}, run {run}: {error}", calls[nth - 1])
                 });
-            assert_pushed(&fixture, local, &host, tip).await;
+            assert_landed(&fixture, local, tip).await;
+            // A create that never ran, or a bookmark deleted before its id
+            // was forgotten: the one line's id is kept.
+            assert!(host.saved().len() <= 1, "{:?}", host.saved());
             fixture.memory.shutdown().await;
         }
     }
@@ -528,7 +537,13 @@ async fn a_commit_larger_than_the_quota_is_refused_with_a_remedy() {
     );
     assert!(*bytes > 200, "{bytes}");
     let message = error.to_string();
-    for part in [tip.hex().as_str(), "202 objects", "reef-store quota set"] {
+    for part in [
+        tip.hex().as_str(),
+        "202 objects",
+        "other uploads that no ref reaches",
+        "reef-store quota set",
+        "wait a day without running the push again",
+    ] {
         assert!(message.contains(part), "{message}");
     }
     let at = bookmarks(&fixture.repository).await;
@@ -640,7 +655,9 @@ async fn a_crash_at_each_saved_id_leaves_nothing_unnamed() {
                 .await
                 .expect("resumed");
 
-            assert_pushed(&fixture, &local, &host, tip).await;
+            assert_landed(&fixture, &local, tip).await;
+            // The id saved as the run died, when its bookmark is not needed.
+            assert!(host.saved().len() <= 1, "{:?}", host.saved());
             fixture.memory.shutdown().await;
         }
     }
@@ -968,8 +985,8 @@ async fn a_wrong_mark_under_a_quota_does_not_wedge_the_push() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn every_marked_neighbour_is_asked_about_in_batches() {
-    let fixture = fixture_with(MemoryStore::builder().max_batch_entries(5)).await;
+async fn every_marked_neighbour_is_asked_about() {
+    let fixture = fixture().await;
     let mut local = Local::new();
     let file = |local: &Local, name: String, content: &str| {
         let id = local.insert(&Object::Blob(content.as_bytes()));
@@ -1001,8 +1018,8 @@ async fn every_marked_neighbour_is_asked_about_in_batches() {
         .await
         .expect("pushed");
     local.cache.mark_on_store(&held.reached).expect("marked");
-    // The store never had this one, and it is the last neighbour walked: with
-    // the parent and the 28 files kept, it falls in the sixth batch of five.
+    // The store never had this one, and it is the last neighbour walked, after
+    // the parent and the 28 files kept.
     let never_sent = file(&local, "z".to_owned(), "never sent");
     local
         .cache
@@ -1020,8 +1037,13 @@ async fn every_marked_neighbour_is_asked_about_in_batches() {
     let calls = calls_since(&fixture.memory, before);
     assert_eq!(
         count(&calls[..first_upload(&calls)], "CheckObjects"),
-        6 + 1,
-        "six batches of neighbours, then everything: {calls:?}"
+        1 + 1,
+        "the neighbours, then everything: {calls:?}"
+    );
+    assert_eq!(
+        count(&calls, "UpdateRefs"),
+        1,
+        "found before the ref was tried: {calls:?}"
     );
     assert_eq!(host.cleared.load(Ordering::SeqCst), 1);
     assert!(complete(&fixture.repository, &local.reached(tip)).await);
@@ -1267,4 +1289,611 @@ async fn a_staging_name_is_not_a_bookmark_to_push() {
 
     assert!(matches!(error, PushError::ReservedName(_)), "{error}");
     assert_eq!(calls_since(&fixture.memory, before), [""; 0]);
+}
+
+/// The calls one undisturbed push makes.
+async fn calls_of(store: MemoryStoreBuilder, local: &Local, request: &Push) -> Vec<String> {
+    let fixture = fixture_with(store).await;
+    let before = fixture.memory.calls().len();
+    push(&fixture, local, &Host::new(local), request)
+        .await
+        .expect("pushed");
+    let calls = calls_since(&fixture.memory, before);
+    fixture.memory.shutdown().await;
+    calls
+}
+
+/// The position, from 1, of each call of `method` among `calls`.
+fn positions(calls: &[String], method: &str) -> Vec<usize> {
+    (1..=calls.len())
+        .filter(|&nth| calls[nth - 1] == method)
+        .collect()
+}
+
+/// The staging bookmarks, and where they are.
+async fn staged(repository: &Repository) -> Vec<(String, ObjectId)> {
+    let mut all = bookmarks(repository).await;
+    all.retain(|(name, _)| name.starts_with("reef/push/"));
+    all
+}
+
+/// Forty commits in a line, which a quota of 100 objects stages more than
+/// once; the first and the last.
+fn forty_commits() -> (Local, ObjectId, ObjectId) {
+    let mut local = Local::new();
+    let first = local.commit(&[ROOT], 10);
+    let tip = local.line(first, 39, 10);
+    (local, first, tip)
+}
+
+/// A killed run saved an id and sent its create, which lands after this run
+/// has listed the bookmarks and before it uses the id.
+async fn assert_late_create_is_adopted(local: &Local, tip: ObjectId, at: ObjectId) {
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let late = another(&fixture).await;
+    let host = Host::new(local);
+    let id = PushId(3);
+    host.save_staging_id(id).expect("saved");
+    let (held, release) = fixture.memory.hold_call(positions(&calls, "UpdateRefs")[0]);
+    let running = start(&fixture, local, &host, &request);
+    held.await.expect("the create");
+    apply(&late, &[bookmark(&id.bookmark(), None, Some(at))]).await;
+    drop(release);
+
+    running.await.expect("joined").expect("pushed");
+
+    assert_pushed(&fixture, local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_create_at_the_same_commit_is_adopted() {
+    let (local, _, tip) = forty_commits();
+    let request = to("main", None, tip);
+    // Where an undisturbed push first stages.
+    let head = {
+        let fixture = fixture_with(quota(100, 10)).await;
+        push(&fixture, &local, &Host::new(&local), &request)
+            .await
+            .expect("pushed");
+        let created = changes(&fixture.repository).await;
+        let head = &created.first().expect("a staging step").2;
+        local
+            .reached(tip)
+            .into_iter()
+            .find(|id| id.hex() == *head)
+            .expect("a commit of the line")
+    };
+    assert_late_create_is_adopted(&local, tip, head).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_create_at_another_commit_is_adopted() {
+    let (local, first, tip) = forty_commits();
+    assert_late_create_is_adopted(&local, tip, first).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_that_lands_after_the_push_is_still_named() {
+    let fixture = fixture().await;
+    let mut local = Local::new();
+    let tip = local.line(ROOT, 3, 5);
+    let request = to("main", None, tip);
+    let host = Host::new(&local);
+    let id = PushId(3);
+    host.save_staging_id(id).expect("saved");
+
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("pushed");
+
+    assert_eq!(host.saved(), [id], "its create may still be on its way");
+    apply(
+        &fixture.repository,
+        &[bookmark(&id.bookmark(), None, Some(tip))],
+    )
+    .await;
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("cleaned");
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_root_commit_is_refused_before_any_call() {
+    let fixture = fixture().await;
+    let (local, first, tip) = on_a_marked_commit();
+    let host = Host::new(&local);
+    let before = fixture.memory.calls().len();
+
+    for expected in [None, Some(tip)] {
+        let error = push(&fixture, &local, &host, &to("main", expected, ROOT))
+            .await
+            .expect_err("no object to send");
+        assert!(matches!(error, PushError::RootCommit), "{error}");
+    }
+
+    assert_eq!(calls_since(&fixture.memory, before), [""; 0]);
+    assert_eq!(host.cleared.load(Ordering::SeqCst), 0);
+    assert!(
+        local
+            .cache
+            .stat(&first)
+            .expect("read")
+            .expect("held")
+            .on_store
+    );
+}
+
+/// A store that says it created the staging bookmark, never lists it and
+/// refuses every upload for the quota. It stops after twenty calls so that a
+/// client that does not give up ends too.
+#[tokio::test(start_paused = true)]
+async fn a_staging_bookmark_that_never_appears_ends_the_push() {
+    let mut local = Local::new();
+    let first = local.commit(&[ROOT], 1);
+    let tip = local.commit(&[first], 3);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let (listed, described, asked) = (
+        Arc::clone(&updates),
+        Arc::clone(&updates),
+        Arc::clone(&updates),
+    );
+    let sequence = |updates: &AtomicUsize| updates.load(Ordering::SeqCst).max(1) as u64;
+    let fake = Fake::start(Script {
+        get_repository: Box::new(move |_| ok(fake::repository(sequence(&described)))),
+        list_refs: Box::new(move |_| {
+            ok(v1::ListRefsResponse {
+                head_sequence: sequence(&listed),
+                epoch: 1,
+                ..v1::ListRefsResponse::default()
+            })
+        }),
+        check_objects: Box::new(move |request| {
+            let states = request.ids.iter().map(|id| {
+                if id[..] == first.as_bytes()[..] {
+                    v1::ObjectState::Complete.into()
+                } else {
+                    v1::ObjectState::Missing.into()
+                }
+            });
+            ok(v1::CheckObjectsResponse {
+                states: states.collect(),
+                retained_until: None,
+            })
+        }),
+        put_objects: Box::new(|_| {
+            fail(reef_store_core::errors::exhausted(
+                "unanchored_objects",
+                1000,
+            ))
+        }),
+        update_refs: Box::new(move |request| {
+            let sequence = asked.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            if sequence > 20 {
+                return fail(tonic::Status::permission_denied("enough"));
+            }
+            let ref_changes = request.updates.into_iter().map(|update| v1::RefChange {
+                r#ref: update.r#ref,
+                old_commit_id: update.expected_commit_id,
+                new_commit_id: update.new_commit_id,
+                visibility: v1::Visibility::Shared.into(),
+            });
+            ok(v1::UpdateRefsResponse {
+                operation: Some(v1::StoreOperation {
+                    sequence,
+                    repository_id: fake::REPOSITORY.to_owned(),
+                    kind: v1::StoreOperationKind::Refs.into(),
+                    ref_changes: ref_changes.collect(),
+                    ..v1::StoreOperation::default()
+                }),
+                head_sequence: sequence,
+                epoch: 1,
+            })
+        }),
+        ..Script::default()
+    })
+    .await;
+    crate::support::ticker();
+    let repository = connect(&fake.url, &fake.pin)
+        .await
+        .repository(fake::REPOSITORY, Arc::new(MemoryPositions::default()))
+        .await
+        .expect("opened");
+    let host = Host::new(&local);
+
+    let error = repository
+        .push(&local.cache, host.as_ref(), &to("main", None, tip))
+        .await
+        .expect_err("no progress");
+
+    assert!(
+        matches!(error, PushError::Store(SyncError::NoProgress(_))),
+        "{error}"
+    );
+    assert_eq!(
+        updates.load(Ordering::SeqCst),
+        2,
+        "created, then once again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_last_call_refused_twice_is_not_tried_again() {
+    let mut local = Local::new();
+    let tip = local.commit(&[ROOT], 3);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&updates);
+    let fake = Fake::start(Script {
+        list_refs: Box::new(|_| {
+            ok(v1::ListRefsResponse {
+                head_sequence: 1,
+                epoch: 1,
+                ..v1::ListRefsResponse::default()
+            })
+        }),
+        check_objects: Box::new(|request| {
+            ok(v1::CheckObjectsResponse {
+                states: vec![v1::ObjectState::Complete.into(); request.ids.len()],
+                retained_until: None,
+            })
+        }),
+        update_refs: Box::new(move |_| {
+            if asked.fetch_add(1, Ordering::SeqCst) >= 5 {
+                return fail(tonic::Status::permission_denied("enough"));
+            }
+            let main = RefKey::Bookmark("main".to_owned());
+            fail(reef_store_core::errors::ref_moved(&[(main, String::new())]))
+        }),
+        ..Script::default()
+    })
+    .await;
+    crate::support::ticker();
+    let repository = connect(&fake.url, &fake.pin)
+        .await
+        .repository(fake::REPOSITORY, Arc::new(MemoryPositions::default()))
+        .await
+        .expect("opened");
+    let host = Host::new(&local);
+
+    let error = repository
+        .push(&local.cache, host.as_ref(), &to("main", None, tip))
+        .await
+        .expect_err("refused");
+
+    assert!(
+        matches!(error, PushError::Store(SyncError::RefMoved { .. })),
+        "{error}"
+    );
+    assert_eq!(updates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_last_answer_still_tells_the_epoch() {
+    let mut local = Local::new();
+    let tip = local.line(ROOT, 3, 5);
+    let request = to("main", None, tip);
+    let calls = calls_of(MemoryStore::builder(), &local, &request).await;
+    let fixture = fixture().await;
+    let before = fixture.memory.calls().len();
+    fixture
+        .memory
+        .lose_answer(*positions(&calls, "UpdateRefs").last().expect("moved"));
+
+    let pushed = push(&fixture, &local, &Host::new(&local), &request)
+        .await
+        .expect("found in the log");
+
+    assert_eq!(pushed.epoch, 1);
+    let calls = calls_since(&fixture.memory, before);
+    assert_eq!(count(&calls, "UpdateRefs"), 1, "not sent again: {calls:?}");
+}
+
+/// The first request is not applied, the log is read, and the request arrives
+/// before the resend does: the resend has nothing left to do.
+#[tokio::test(start_paused = true)]
+async fn a_resend_with_nothing_left_to_do_still_tells_the_epoch() {
+    let mut local = Local::new();
+    let tip = local.line(ROOT, 3, 5);
+    let request = to("main", None, tip);
+    let calls = calls_of(MemoryStore::builder(), &local, &request).await;
+    let last = *positions(&calls, "UpdateRefs").last().expect("moved");
+    let resend = {
+        let fixture = fixture().await;
+        let before = fixture.memory.calls().len();
+        fixture.memory.refuse_call(last);
+        push(&fixture, &local, &Host::new(&local), &request)
+            .await
+            .expect("sent again");
+        positions(&calls_since(&fixture.memory, before), "UpdateRefs")[1]
+    };
+    let fixture = fixture().await;
+    let late = another(&fixture).await;
+    fixture.memory.refuse_call(last);
+    let (held, release) = fixture.memory.hold_call(resend);
+    let running = start(&fixture, &local, &Host::new(&local), &request);
+    held.await.expect("the resend");
+    apply(&late, &[bookmark("main", None, Some(tip))]).await;
+    drop(release);
+
+    let pushed = running.await.expect("joined").expect("applied");
+
+    assert_eq!(pushed.epoch, 1);
+    assert_eq!(moves_of(&fixture.repository, "main").await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_staging_bookmark_gone_before_the_last_call_is_left_out_of_the_next() {
+    let (local, _, tip) = forty_commits();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(&local);
+    let last = *positions(&calls, "UpdateRefs").last().expect("moved");
+    let (held, release) = fixture.memory.hold_call(last);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the last call");
+    let lines = staged(&collector).await;
+    let [(name, at)] = lines.as_slice() else {
+        panic!("{lines:?}");
+    };
+    apply(&collector, &[bookmark(name, Some(*at), None)]).await;
+    drop(release);
+
+    running.await.expect("joined").expect("pushed");
+
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_staging_bookmark_moved_under_the_push_is_named_as_such() {
+    let (local, _, tip) = forty_commits();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(&local);
+    // The second staging step moves the bookmark the first created.
+    let (held, release) = fixture.memory.hold_call(positions(&calls, "UpdateRefs")[1]);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the move");
+    let lines = staged(&collector).await;
+    let [(name, at)] = lines.as_slice() else {
+        panic!("{lines:?}");
+    };
+    apply(&collector, &[bookmark(name, Some(*at), None)]).await;
+    drop(release);
+
+    let error = running.await.expect("joined").expect_err("gone");
+
+    assert!(matches!(error, PushError::StagingMoved { .. }), "{error}");
+    assert!(error.to_string().contains(name.as_str()), "{error}");
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("run again");
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_last_call_refused_twice_for_staging_bookmarks_names_them() {
+    let (local, tip) = with_merges();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(&local);
+    let last = *positions(&calls, "UpdateRefs").last().expect("moved");
+    let (held, release) = fixture.memory.hold_call(last);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the last call");
+    let lines = staged(&collector).await;
+    assert!(lines.len() >= 2, "{lines:?}");
+    apply(&collector, &[bookmark(&lines[0].0, Some(lines[0].1), None)]).await;
+    // ListRefs and GetRepository come between the two tries.
+    let (held_again, release_again) = fixture.memory.hold_call(3);
+    drop(release);
+    held_again.await.expect("the second try");
+    apply(&collector, &[bookmark(&lines[1].0, Some(lines[1].1), None)]).await;
+    drop(release_again);
+
+    let error = running.await.expect("joined").expect_err("refused twice");
+
+    assert!(matches!(error, PushError::StagingMoved { .. }), "{error}");
+}
+
+/// `count` staging bookmarks of earlier runs, more than one call deletes.
+async fn crowded(fixture: &Fixture, local: &mut Local, host: &Host, count: u64) -> ObjectId {
+    let theirs = local.commit(&[ROOT], 1);
+    let encoding = local.cache.get(&theirs).expect("read").expect("held");
+    fixture
+        .repository
+        .put_objects(&[encoding.to_vec()])
+        .await
+        .expect("uploaded");
+    let ids: Vec<PushId> = (1..=count).map(PushId).collect();
+    for some in ids.chunks(1000) {
+        let creates: Vec<_> = some
+            .iter()
+            .map(|id| bookmark(&id.bookmark(), None, Some(theirs)))
+            .collect();
+        apply(&fixture.repository, &creates).await;
+    }
+    for id in ids {
+        host.save_staging_id(id).expect("saved");
+    }
+    theirs
+}
+
+#[tokio::test(start_paused = true)]
+async fn more_staging_bookmarks_than_one_call_takes_are_all_deleted() {
+    let fixture = fixture().await;
+    let mut local = Local::new();
+    let host = Host::new(&local);
+    crowded(&fixture, &mut local, &host, 1100).await;
+    let tip = local.commit(&[ROOT], 3);
+
+    push(&fixture, &local, &host, &to("main", None, tip))
+        .await
+        .expect("pushed");
+
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bookmark_past_one_call_that_moved_is_named_as_staging() {
+    let fixture = fixture().await;
+    let mut local = Local::new();
+    let host = Host::new(&local);
+    let theirs = crowded(&fixture, &mut local, &host, 1100).await;
+    let tip = local.commit(&[ROOT], 3);
+    let request = to("main", None, tip);
+    let other = another(&fixture).await;
+    // ListRefs twice for two pages, CheckObjects, PutObjects, GetRepository,
+    // UpdateRefs, GetRepository, then the rest.
+    let (held, release) = fixture.memory.hold_call(8);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the rest");
+    let last = PushId(1100).bookmark();
+    apply(&other, &[bookmark(&last, Some(theirs), None)]).await;
+    drop(release);
+
+    let error = running.await.expect("joined").expect_err("gone");
+
+    assert!(matches!(error, PushError::StagingMoved { .. }), "{error}");
+    assert_eq!(moves_of(&fixture.repository, "main").await, 1);
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("cleaned");
+    // The ids the first call deleted were not forgotten, and name nothing.
+    assert_landed(&fixture, &local, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_id_that_names_nothing_is_staged_under_next() {
+    let (local, _, tip) = forty_commits();
+    let fixture = fixture_with(quota(100, 10)).await;
+    let host = Host::new(&local);
+    host.save_staging_id(PushId(3)).expect("saved");
+
+    push(&fixture, &local, &host, &to("main", None, tip))
+        .await
+        .expect("pushed");
+
+    assert_eq!(host.saves.load(Ordering::SeqCst), 1, "no id was made");
+    assert!(
+        staging_names(&fixture.repository)
+            .await
+            .contains(&PushId(3).bookmark())
+    );
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_that_fails_keeps_its_id_for_the_repair() {
+    let (local, _, tip) = forty_commits();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let host = Host::new(&local);
+    let (held, release) = fixture.memory.hold_call(positions(&calls, "UpdateRefs")[0]);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the create");
+    // What it would anchor is collected first, so it is refused.
+    expire_uploads(&fixture.memory);
+    drop(release);
+
+    running.await.expect("joined").expect("sent again");
+
+    assert_eq!(host.cleared.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.saves.load(Ordering::SeqCst),
+        1,
+        "the id was used again"
+    );
+    assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+/// Pushes, deleting the one staging bookmark while each of the calls `at`,
+/// counted from the start of the push, is held; the calls made.
+async fn push_deleting_the_line(local: &Local, request: &Push, at: &[usize]) -> Vec<String> {
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(local);
+    let before = fixture.memory.calls().len();
+    let holds: Vec<_> = at
+        .iter()
+        .map(|&nth| fixture.memory.hold_call(nth))
+        .collect();
+    let running = start(&fixture, local, &host, request);
+    for (held, release) in holds {
+        held.await.expect("held");
+        let lines = staged(&collector).await;
+        let [(name, at)] = lines.as_slice() else {
+            panic!("{lines:?}");
+        };
+        apply(&collector, &[bookmark(name, Some(*at), None)]).await;
+        drop(release);
+    }
+    running.await.expect("joined").expect("pushed");
+    let calls = calls_since(&fixture.memory, before);
+    assert_pushed(&fixture, local, &host, request.new).await;
+    fixture.memory.shutdown().await;
+    calls
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_staging_bookmark_that_expires_again_after_more_uploads_is_recreated() {
+    let (local, _, tip) = forty_commits();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let once = positions(&calls, "UpdateRefs")[0] + 1;
+    let calls = push_deleting_the_line(&local, &request, &[once]).await;
+    // The last upload the quota refuses, well after the first expiry: the
+    // staging step it brings about finds the bookmark gone again.
+    let again = (once + 1..calls.len())
+        .rfind(|&nth| calls[nth - 1] == "PutObjects" && calls[nth] == "ListRefs")
+        .expect("a later staging step");
+
+    push_deleting_the_line(&local, &request, &[once, again]).await;
+}
+
+/// Two heads over two staging bookmarks, one above the other: the second head
+/// moves the lower bookmark, and no third one is made.
+#[tokio::test(start_paused = true)]
+async fn a_bookmark_further_down_is_moved_when_the_nearest_is_taken() {
+    let fixture = fixture_with(quota(10, 5)).await;
+    let mut local = Local::new();
+    let lower = local.commit(&[ROOT], 5);
+    let upper = local.commit(&[lower], 5);
+    let left = local.commit(&[upper], 5);
+    let right = local.commit(&[upper], 5);
+    let tip = local.commit(&[left, right], 5);
+    let held: Vec<Vec<u8>> = local
+        .reached(upper)
+        .iter()
+        .map(|id| local.cache.get(id).expect("read").expect("held").to_vec())
+        .collect();
+    fixture
+        .repository
+        .put_objects(&held)
+        .await
+        .expect("uploaded");
+    let host = Host::new(&local);
+    for (id, at) in [(PushId(1), lower), (PushId(2), upper)] {
+        apply(
+            &fixture.repository,
+            &[bookmark(&id.bookmark(), None, Some(at))],
+        )
+        .await;
+        host.save_staging_id(id).expect("saved");
+    }
+
+    push(&fixture, &local, &host, &to("main", None, tip))
+        .await
+        .expect("pushed");
+
+    assert_eq!(host.saves.load(Ordering::SeqCst), 2, "no id was made");
+    assert_pushed(&fixture, &local, &host, tip).await;
 }

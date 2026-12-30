@@ -9,7 +9,8 @@
 //! A push marks nothing `on_store`. A `COMPLETE` answer is promised for about
 //! a day only, so the marks are the caller's to set, from [`Pushed`].
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use reef_api::store::v1;
@@ -49,6 +50,11 @@ impl PushId {
 /// of that ref one at a time.
 pub trait PushHost: Send + Sync {
     /// The ids saved by pushes of this ref and not forgotten since.
+    ///
+    /// One can stay saved after a push succeeded: no run that could forget it
+    /// saw a bookmark under it, so its create may still be on its way. A
+    /// later push deletes the bookmark if it landed, and stages under the id
+    /// before it makes another.
     fn staging_ids(&self) -> Result<Vec<PushId>, BoxError>;
 
     /// Saves `id`, durably: the bookmark it names is created next, and a
@@ -98,18 +104,38 @@ pub struct Pushed {
     /// references. The store holds them all, as of that answer: the caller
     /// may mark them `on_store`, if it is still at `epoch`, under the lock
     /// that covers its clearing.
+    ///
+    /// One narrow case lists objects that are gone: the answer was lost, and
+    /// before the log was read another writer moved the ref away and the
+    /// store collected them.
     pub reached: Vec<ObjectId>,
 }
 
 /// Why a push failed. The ref may have moved all the same, when the answer
 /// was lost or saving the caller's state failed afterwards; running the same
-/// push again is safe, and finishes it.
+/// push again finishes it.
+///
+/// A known limit: if that run moved the ref and another writer has since put
+/// it back to [`Push::expected`], running the push again moves it again and
+/// undoes theirs. One run never does this; two runs cannot be told apart.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PushError {
     /// The bookmark is one a push stages under.
     #[error("{0:?} is under reef/push/, which a push uses to stage objects")]
     ReservedName(String),
+    /// [`Push::new`] is the root commit, which a store holds no object for.
+    #[error("cannot push the root commit: a ref on a store needs a commit of its own")]
+    RootCommit,
+    /// A staging bookmark of this push was changed by something else while the
+    /// push used it. The store did not refuse [`Push::key`] for this.
+    #[error(
+        "a staging bookmark under reef/push/ changed under the push, not the ref being pushed; run the push again: {moved}"
+    )]
+    StagingMoved {
+        /// The bookmarks, and where the store has them when it said so.
+        moved: String,
+    },
     /// The move is neither forward nor a rewrite of the same change, and was
     /// not forced.
     #[error(
@@ -141,10 +167,12 @@ pub enum PushError {
         /// How many ids are missing.
         missing_count: u64,
     },
-    /// A quota is full and no uploaded commit is left to stage: one commit
-    /// brings more than the quota holds.
+    /// A quota is full and no uploaded commit is left to stage: the commit
+    /// being sent brings more than the quota holds, alone or beside other
+    /// uploads that no ref reaches. Running the push again keeps those of
+    /// its own from expiring.
     #[error(
-        "the store's {limit} quota is full and nothing is left to stage: commit {} brings {objects} objects of {bytes} bytes; raise the repository's quota with `reef-store quota set`",
+        "the store's {limit} quota is full and nothing is left to stage: commit {} brings {objects} objects of {bytes} bytes, and other uploads that no ref reaches may fill the quota too; raise the repository's quota with `reef-store quota set`, or wait a day without running the push again",
         .commit.hex()
     )]
     Quota {
@@ -174,8 +202,11 @@ pub enum PushError {
 impl Classify for PushError {
     fn kind(&self) -> ErrorKind {
         match self {
-            PushError::ReservedName(_) | PushError::NotACommit(_) => ErrorKind::InvalidArgument,
-            PushError::NotFastForward { .. }
+            PushError::ReservedName(_) | PushError::RootCommit | PushError::NotACommit(_) => {
+                ErrorKind::InvalidArgument
+            }
+            PushError::StagingMoved { .. }
+            | PushError::NotFastForward { .. }
             | PushError::ObjectsMissing { .. }
             | PushError::NoStagingName => ErrorKind::Conflict,
             PushError::Quota { .. } => ErrorKind::Unavailable,
@@ -259,6 +290,8 @@ struct Pending {
     seen: HashSet<ObjectId>,
     /// Those not staged since, with their parents.
     parents: BTreeMap<ObjectId, Vec<ObjectId>>,
+    /// The keys of `parents`, each after its own parents.
+    order: Vec<ObjectId>,
 }
 
 impl Pending {
@@ -267,8 +300,15 @@ impl Pending {
             let encoding = read(cache, object.id, object.referrer)?;
             let parents = commit(object.id, &encoding)?.parents;
             self.parents.insert(object.id, parents);
+            self.order.push(object.id);
         }
         Ok(())
+    }
+
+    /// Everything added so far has been staged.
+    fn staged(&mut self) {
+        self.parents.clear();
+        self.order.clear();
     }
 
     /// The commits no other pending commit descends from.
@@ -281,26 +321,50 @@ impl Pending {
             .collect()
     }
 
-    /// A line whose bookmark `head` descends from, so that moving it to
-    /// `head` is a fast-forward.
-    fn line_below(
-        &self,
-        head: ObjectId,
-        lines: &BTreeMap<PushId, ObjectId>,
-    ) -> Option<(PushId, ObjectId)> {
-        let mut queue = VecDeque::from([head]);
-        let mut seen = HashSet::new();
-        while let Some(commit) = queue.pop_front() {
-            for parent in self.parents.get(&commit)? {
-                if let Some((&id, &at)) = lines.iter().find(|(_, at)| *at == parent) {
-                    return Some((id, at));
+    /// For each of `heads`, those of `lines` that it descends from through
+    /// pending commits, nearest first: moving a bookmark from one of them to
+    /// the head is a fast-forward. Nearest is by the number of steps, then by
+    /// the order of the parents on the way. One pass, however many the heads.
+    fn below(&self, heads: &[ObjectId], lines: &HashSet<ObjectId>) -> Vec<Vec<ObjectId>> {
+        // Each commit's list, and what to add to its distances: a commit whose
+        // one parent holds no line shares that parent's list.
+        type Nearest = (Rc<Vec<(usize, ObjectId)>>, usize);
+        let mut found: HashMap<ObjectId, Nearest> = HashMap::new();
+        for commit in &self.order {
+            let parents = &self.parents[commit];
+            let nearest = match parents.as_slice() {
+                [parent] if !lines.contains(parent) => found
+                    .get(parent)
+                    .map_or_else(Nearest::default, |(list, add)| (Rc::clone(list), add + 1)),
+                _ => {
+                    let mut all = Vec::new();
+                    for parent in parents {
+                        if lines.contains(parent) {
+                            all.push((1, *parent));
+                        }
+                        if let Some((list, add)) = found.get(parent) {
+                            all.extend(list.iter().map(|&(steps, line)| (steps + add + 1, line)));
+                        }
+                    }
+                    // Stable: among equals, the earlier parent stays first.
+                    all.sort_by_key(|&(steps, _)| steps);
+                    let mut listed = HashSet::new();
+                    all.retain(|&(_, line)| listed.insert(line));
+                    (Rc::new(all), 0)
                 }
-                if self.parents.contains_key(parent) && seen.insert(*parent) {
-                    queue.push_back(*parent);
-                }
-            }
+            };
+            found.insert(*commit, nearest);
         }
-        None
+        heads
+            .iter()
+            .map(|head| {
+                let list = found
+                    .get(head)
+                    .into_iter()
+                    .flat_map(|(list, _)| list.iter());
+                list.map(|&(_, line)| line).collect()
+            })
+            .collect()
     }
 }
 
@@ -357,6 +421,11 @@ struct Run<'a> {
     lines: BTreeMap<PushId, ObjectId>,
     /// Saved ids the store has no bookmark for.
     spare: Vec<PushId>,
+    /// Ids a bookmark has been under. Only these are forgotten when the push
+    /// ends: the create of any other may still be on its way.
+    seen: HashSet<PushId>,
+    /// Bookmarks created again since the last upload.
+    recreated: HashSet<PushId>,
 }
 
 impl Run<'_> {
@@ -386,7 +455,13 @@ impl Run<'_> {
         let gone = self.lines.keys().filter(|id| !lines.contains_key(id));
         self.spare.extend(gone.copied());
         self.spare.retain(|id| !lines.contains_key(id));
+        self.seen.extend(lines.keys());
         self.lines = lines;
+    }
+
+    fn set_line(&mut self, id: PushId, at: ObjectId) {
+        self.seen.insert(id);
+        self.lines.insert(id, at);
     }
 
     /// Reads the ref, and refuses one that is neither where the caller
@@ -430,15 +505,13 @@ impl Run<'_> {
     /// quota may be full of what the missing object keeps from being staged,
     /// and nothing could send it.
     async fn check_marks(&self, marked: &[ObjectId]) -> Result<(), SyncError> {
-        let mut missing = Vec::new();
-        for ids in marked.chunks(self.repository.limits().max_batch_entries) {
-            let states = self.repository.check_objects(ids).await?;
-            let lacked = ids
-                .iter()
-                .zip(states)
-                .filter(|(_, state)| *state != ObjectState::Complete);
-            missing.extend(lacked.map(|(&id, _)| id));
-        }
+        let states = self.repository.check_objects(marked).await?;
+        let missing: Vec<ObjectId> = marked
+            .iter()
+            .zip(states)
+            .filter(|(_, state)| *state != ObjectState::Complete)
+            .map(|(&id, _)| id)
+            .collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -478,6 +551,7 @@ impl Run<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             match self.repository.put_objects(&batch).await {
                 Ok(_) => {
+                    self.recreated.clear();
                     sent = end;
                     // Everything before the next object to send is stored.
                     let stored = todo.get(sent).copied().unwrap_or(order.len());
@@ -511,19 +585,33 @@ impl Run<'_> {
             .collect();
         self.keep(lines);
         for &(id, at) in &expired {
+            if !self.recreated.insert(id) {
+                return Err(SyncError::NoProgress(
+                    "a staging bookmark was gone again before anything more was uploaded"
+                        .to_owned(),
+                )
+                .into());
+            }
             self.spare.retain(|spare| *spare != id);
             self.move_line(id, None, at).await?;
         }
         let mut heads = pending.heads();
         heads.retain(|head| !self.lines.values().any(|at| at == head));
         let progressed = !expired.is_empty() || !heads.is_empty();
-        for head in heads {
-            match pending.line_below(head, &self.lines) {
+        let held: HashSet<ObjectId> = self.lines.values().copied().collect();
+        let below = pending.below(&heads, &held);
+        for (head, below) in heads.into_iter().zip(below) {
+            // The nearest line that no earlier head has moved.
+            let line = below
+                .iter()
+                .find_map(|at| self.lines.iter().find(|(_, line)| *line == at))
+                .map(|(&id, &at)| (id, at));
+            match line {
                 Some((id, at)) => self.move_line(id, Some(at), head).await?,
                 None => self.new_line(head).await?,
             }
         }
-        pending.parents.clear();
+        pending.staged();
         Ok(progressed)
     }
 
@@ -533,30 +621,39 @@ impl Run<'_> {
         from: Option<ObjectId>,
         to: ObjectId,
     ) -> Result<(), PushError> {
-        self.update(&[id.update(from, Some(to))]).await?;
-        self.lines.insert(id, to);
+        self.update(&[id.update(from, Some(to))])
+            .await
+            .map_err(of_staging)?;
+        self.set_line(id, to);
         Ok(())
     }
 
     /// Creates a staging bookmark at `head`, its id saved first.
     async fn new_line(&mut self, head: ObjectId) -> Result<(), PushError> {
         for _ in 0..NAME_ATTEMPTS {
-            let id = if let Some(id) = self.spare.pop() {
-                id
+            let (id, saved_before) = if let Some(id) = self.spare.pop() {
+                (id, true)
             } else {
                 let id = self.host.new_staging_id();
                 self.host.save_staging_id(id).map_err(PushError::Host)?;
-                id
+                (id, false)
             };
             match self.update(&[id.update(None, Some(head))]).await {
-                Ok(Updated {
-                    operation: Some(_), ..
-                }) => {
-                    self.lines.insert(id, head);
+                // With no operation the bookmark was at `head` already: an
+                // earlier create of this id, whose answer never came.
+                Ok(_) => {
+                    self.set_line(id, head);
                     return Ok(());
                 }
+                // An earlier create of this id has landed since the bookmarks
+                // were listed: it is a line like any other.
+                Err(SyncError::RefMoved { .. }) if saved_before => {
+                    self.spare.push(id);
+                    let (_, lines) = self.list().await?;
+                    self.keep(lines);
+                }
                 // Somebody else's bookmark has the name: it is left alone.
-                Ok(_) | Err(SyncError::RefMoved { .. }) => self
+                Err(SyncError::RefMoved { .. }) => self
                     .host
                     .forget_staging_ids(&[id])
                     .map_err(PushError::Host)?,
@@ -586,9 +683,9 @@ impl Run<'_> {
             match self.update(&updates).await {
                 Ok(answer) => {
                     for more in rest.chunks(MAX_REF_UPDATES) {
-                        self.update(more).await?;
+                        self.update(more).await.map_err(of_staging)?;
                     }
-                    let ids: Vec<PushId> = self.lines.keys().chain(&self.spare).copied().collect();
+                    let ids: Vec<PushId> = self.seen.iter().copied().collect();
                     self.host
                         .forget_staging_ids(&ids)
                         .map_err(PushError::Host)?;
@@ -599,9 +696,23 @@ impl Run<'_> {
                     raced = true;
                     self.read_refs().await?;
                 }
+                // Refused again. The ref is read first: if it is where it was,
+                // the refusal was for a staging bookmark.
+                Err(error @ SyncError::RefMoved { .. }) if !self.lines.is_empty() => {
+                    self.read_refs().await?;
+                    return Err(of_staging(error));
+                }
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+}
+
+/// A failure of a call whose refusal can only be about a staging bookmark.
+fn of_staging(error: SyncError) -> PushError {
+    match error {
+        SyncError::RefMoved { moved } => PushError::StagingMoved { moved },
+        error => error.into(),
     }
 }
 
@@ -618,6 +729,11 @@ impl Repository {
     /// for each line of history anchors what has been uploaded so far.
     ///
     /// Run again after any failure, a push resumes.
+    ///
+    /// The walk of the cache, the check that the move is forward and the reads
+    /// of objects are synchronous, and on a large history the first two run
+    /// for seconds. Give the push a thread of its own, as `spawn_blocking`
+    /// with `Handle::block_on` does, and not a worker that other tasks share.
     pub async fn push(
         &self,
         cache: &ObjectCache,
@@ -629,6 +745,9 @@ impl Repository {
         {
             return Err(PushError::ReservedName(name.clone()));
         }
+        if push.new == ObjectId::ROOT_COMMIT {
+            return Err(PushError::RootCommit);
+        }
         let mut run = Run {
             repository: self,
             cache,
@@ -637,6 +756,8 @@ impl Repository {
             holds: false,
             lines: BTreeMap::new(),
             spare: host.staging_ids().map_err(PushError::Host)?,
+            seen: HashSet::new(),
+            recreated: HashSet::new(),
         };
         run.read_refs().await?;
         if !run.holds && !push.force {
@@ -663,5 +784,39 @@ impl Repository {
                 outcome => return outcome,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lines_below_a_commit_are_listed_nearest_first() {
+        let id = |n: u8| ObjectId::of(&[n]);
+        let [a, b, c1, c2, c3, d, merge, both] = [1, 2, 3, 4, 5, 6, 7, 8].map(id);
+        let mut pending = Pending::default();
+        for (commit, parents) in [
+            (c1, vec![a]),
+            (c2, vec![c1]),
+            (c3, vec![c2]),
+            (d, vec![b]),
+            (merge, vec![c3, d]),
+            (both, vec![b, a]),
+        ] {
+            pending.parents.insert(commit, parents);
+            pending.order.push(commit);
+        }
+
+        assert_eq!(
+            pending.below(&[c3, merge, both], &HashSet::from([a, b])),
+            [vec![a], vec![b, a], vec![b, a]],
+            "fewest steps, then the earlier parent"
+        );
+        assert_eq!(
+            pending.below(&[c3], &HashSet::from([a, c1])),
+            [vec![c1, a]],
+            "the search goes on past a line, for when another head has it"
+        );
     }
 }
