@@ -123,7 +123,7 @@ The installer checks the tarball against the release's `SHA256SUMS` and never pr
 
 **From source**, with Rust 1.97.1 or later: `cargo install --locked --git https://github.com/reef-vcs/reef reef-vcs reef-daemon` installs `reef` and `reef-daemon`, the daemon it runs. It builds `main`, which can be ahead of the release. A build from source has no web UI unless you run `just web-build` (Node 24) first.
 
-**Upgrading.** A new release's daemon can migrate its database one way. From 0.5 or earlier, follow [Upgrading from 0.5](CHANGELOG.md#upgrading-from-05) before you replace the binaries: the old `reef backup` can delete files. From 0.4, also follow [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04). From an older release, also follow the upgrade section of each release in between in the [CHANGELOG](CHANGELOG.md).
+**Upgrading.** A new release's daemon can migrate its database one way. From 0.5 or earlier, follow [Upgrading from 0.5](CHANGELOG.md#upgrading-from-05) before you replace the binaries: the old `reef backup` can delete files. From 0.4 or earlier, it says which steps of [Upgrading from 0.4](CHANGELOG.md#upgrading-from-04) to add. From an older release, also follow the upgrade section of each release in between in the [CHANGELOG](CHANGELOG.md).
 
 Once installed, in a git or jj repository, `reef ws run -- <your agent command>` runs an agent in a fresh workspace. `reef` alone prints the [agent guide](docs/agent-guide.md), `reef here` says which workspace you are in and what to do next, and `reef --help` lists the rest. Output is brief JSON when stdout is not a terminal (`-o json` for every field), and an error with a known fix carries it as `hint` and `next`, a command to run.
 

@@ -6,31 +6,42 @@ All notable changes to Reef. The format follows [Keep a Changelog](https://keepa
 
 Two urgent fixes, for bugs in 0.5.1 and earlier. **Before you replace the binaries, read [Upgrading from 0.5](#upgrading-from-05)**: the usual first step, `reef backup` with the old daemon, can delete your files.
 
-- **`reef backup` could delete a repository's files.** You are affected if `.git`, `.git/objects` or one of seven places under `.jj/repo` in a registered repository is a symbolic link; step 2 below checks. Every release through 0.5.1 has this bug, and their `reef restore` of a backup taken that way can delete files too (#761).
+- **`reef backup` could delete a repository's files.** You are affected if `.git`, `.git/objects` or one of seven places under `.jj/repo` in a registered repository is a symbolic link (for a second jj workspace, in the repository it belongs to); step 2 below checks. Every release through 0.5.1 has this bug, and their `reef restore` of a backup taken that way can delete files too (#761).
 - **A failed push or fetch over HTTP or HTTPS could store your credential** in Reef's errors and database. You are affected if one failed on 0.5.0 or 0.5.1 and the remote's credential is in a custom header, is a token used as the user name, or is a cookie the server set (#759).
 
 Also in this release, a `reef-policy.toml` that names the `budget` evidence kind no longer loads, `reef land` takes a request id so that a retry returns the first landing, and there are fixes to the executor, to sign-off approvals from the web UI and to the inbox. The API moves from revision 78 to 82 and the daemon's database from schema 45 to 47, one way only. The store protocol (`reef.store.v1`), the Reef object backend and the `reef-sync` store client are being built, and nobody can use them yet.
 
 ### Upgrading from 0.5
 
-This is for 0.5.0 and 0.5.1. From 0.4 or earlier, also follow [Upgrading from 0.4](#upgrading-from-04), but replace its backup step with steps 2, 4 and 6 below: every earlier `reef backup` has the same bug.
+This is for 0.5.0 and 0.5.1. From 0.4 or earlier, follow these steps too, with your release in place of 0.5 and without steps 3 and 8, then steps 6 to 8 of [Upgrading from 0.4](#upgrading-from-04). Leave out steps 1 to 5 there: every earlier `reef backup` has the same bug.
 
 The first 0.6.0 daemon to open a 0.5 state directory migrates its database from schema 45 to 47: it adds what this release records (landing request ids, attestation witnesses, each evidence row's digest key and empty store tables) and empties every stored `git_stderr`. A 0.5 daemon then refuses that database, and 0.5's `reef restore` refuses a backup that 0.6.0 took, so the only way back is a copy made before the upgrade.
 
 If a failed push or fetch may have stored your credential (above), revoke that credential now, where it was issued. Give git the new one only at step 9: a 0.5 daemon that pushes or fetches with it can record it the same way.
 
+**If you have already replaced the binaries**, stop your agents and quit the desktop app, then run `reef daemon status` before any other `reef` command.
+
+- It says `version: 0.5.0` or `0.5.1`: follow the steps, but in step 4 do not back up, and make step 6's copies whatever step 2 printed.
+- It says the daemon is not running: most other `reef` commands would start 0.6.0, which migrates the database. `reef config show` does not, and names the state directory. List the repositories with `sqlite3 "<state_dir>/reef.sqlite3" 'SELECT root FROM repositories;'`, run step 2's check in each, make step 6's copies whatever it printed, and go on from step 7. If `sqlite3 "<state_dir>/reef.sqlite3" 'PRAGMA user_version;'` prints 47, 0.6.0 has already migrated the database, and these copies are no way back.
+- It says `version: 0.6.0`: the database is already migrated, and only a backup or copy made before that is a way back. Go on from step 7; `reef backup` is safe now.
+
 1. Stop your agents and quit the desktop app. Wait until `reef daemon status` shows `active_workspaces: 0`.
 2. Check for symbolic links. `reef repo list` names every registered repository. In the root of each one, run:
 
    ```sh
-   find .git .git/objects .jj/repo/op_heads .jj/repo/op_store .jj/repo/store/extra .jj/repo/store/git .jj/repo/store/git/objects .jj/repo/submodule_store .jj/repo/workspace_store -maxdepth 0 -type l 2>/dev/null
+   sh -c '
+     repo=.jj/repo
+     if [ -f "$repo" ]; then repo=$(cd .jj && cd "$(cat repo)" && pwd); fi
+     if [ -d "$repo/op_store" ]; then echo "checked $repo"; else echo "NOT CHECKED: $PWD"; fi
+     find .git .git/objects "$repo/op_heads" "$repo/op_store" "$repo/store/extra" "$repo/store/git" "$repo/store/git/objects" "$repo/submodule_store" "$repo/workspace_store" -maxdepth 0 -type l 2>/dev/null
+   '
    ```
 
-   It prints only links. If it prints nothing, this repository is safe to back up.
+   A repository is safe to back up only if this prints one line and it starts with `checked`. Every line after that is a link. If `checked` names a path outside this root, the root is a second jj workspace, and its repository's data is at that path. That path ends in `.jj/repo`, and the main workspace is the directory above `.jj`; if it has a `.git`, the repository is colocated, and `reef backup`, old or new, of the second workspace does not hold its git objects, though it says complete: copy the main workspace too, as step 6 says (#773). If a root no longer exists, or you see `NOT CHECKED`, do not run `reef backup` until step 10: make step 6's copies instead.
 3. If a destination's `reef-policy.toml` names `budget` as an evidence kind, rename it and land that now (see below).
-4. **Only if step 2 printed nothing in every repository**, back up with the 0.5 daemon still running: `reef backup <dir>`, into a new or empty directory. If it printed anything, do not run `reef backup` until step 10. If you have already replaced the binaries, `reef backup` refuses the 0.5 daemon, and a backup taken after stopping it is no way back: make step 6's copies instead, whatever step 2 printed.
-5. Run `reef daemon status` and note `state_dir`, then run `reef daemon stop`. Run no other `reef` command until step 7 is done, since most of them start a daemon again.
-6. If step 2 printed anything, copy these by hand while the daemon is stopped, with `cp -a`, to a place outside all of them: the state directory, every registered repository, and every directory that a printed link leads to (`ls -ld <path>` shows it). The copy of a repository holds a link as a link, not what is behind it.
+4. **Only if step 2 printed a single `checked` line in every repository**, back up with the 0.5 daemon still running: `reef backup <dir>`, into a new or empty directory. Otherwise do not run `reef backup` until step 10.
+5. Run `reef daemon status` and note `state_dir`, then run `reef daemon stop`. Until step 9, run no other `reef` command but `reef --version`, and keep your agents and the desktop app closed: most of them start a daemon again.
+6. Copy by hand while the daemon is stopped, with `cp -a`, each into its own new directory outside all of them. For every second jj workspace of a colocated repository (step 2), copy its main workspace's directory, **whether or not you backed up in step 4** (and, if that directory's `.git` or `.git/objects` is a link, the directory it leads to). If you did not back up in step 4, also copy: the state directory; every registered repository; for any other second jj workspace, the main workspace's directory, which holds the path that `checked` names; and every directory that a printed link leads to (`(cd <link> && pwd -P)` prints it). The copy of a repository holds a link as a link, not what is behind it.
 7. Replace every `reef` and `reef-daemon` you have, the desktop app's included: rerun the installer, `brew upgrade reef-vcs/tap/reef`, or `cargo binstall`. `reef restore` does not go through the running daemon, so an old `reef` and `reef-daemon` left on your `PATH` can still delete files. `reef --version` and `reef-daemon --version` say 0.6.0.
 8. Only if a credential may be stored: remove the copies in the database, with the daemon still stopped:
 
@@ -40,7 +51,7 @@ If a failed push or fetch may have stored your credential (above), revoke that c
 
    The new daemon empties that column too, but the text stays in the database file's freed pages until a `VACUUM`.
 9. Start the daemon with `reef daemon start`, and check that `reef daemon status` says `version: 0.6.0`. Now give git the new credential. A push that is waiting to retry goes at once with `reef landing push`, run in its repository.
-10. Back up with 0.6.0: `reef backup <dir>`, into another new or empty directory.
+10. Back up with 0.6.0: `reef backup <dir>`, into another new or empty directory. For a second jj workspace of a colocated repository it still does not hold the git objects: keep a copy of the main workspace too (#773).
 11. When you no longer need a way back, delete step 4's backup and step 6's copies. If a credential was stored, they can hold it, and so can the other places listed under Security.
 
 **Going back to 0.5** brings both bugs back. Stop the daemon with `reef daemon stop` and reinstall 0.5. With step 4's backup, run `reef restore <dir> --force && reef daemon start`. With step 6's copies, move each current directory aside, put its copy in its place, then start the daemon. Everything recorded since the upgrade is lost. Never run 0.5's `reef restore` on a backup taken while a repository had one of step 2's links: it can delete files behind the link.
@@ -78,6 +89,10 @@ If a failed push or fetch may have stored your credential (above), revoke that c
 - A file listing whose pages make no progress is now an error. Before, an executor's job followed it for ever, and `reef file list` ended at its 30 s timeout (#765).
 - A Sigstore bundle with a key repeated in one object, or nested more than 32 levels deep, is now refused, since two readers could take different certificates from it. A stored bundle like that now reads as invalid (#747).
 
+### Known problems
+
+- `reef backup`, old or new, of a repository registered from a second jj workspace of a colocated repository says complete but does not hold the git objects, so it cannot be restored into an empty place: keep a copy of the main workspace too (#773).
+
 ## [0.5.1] - 2026-12-24
 
 A patch release of fixes found after 0.5.0, with the API revision (78) and the database schema (45) unchanged. A workspace's file watch that could not be attached now retries in the background and clears its inbox item on its own, a conflict resolved through MCP's `edit` tool keeps its resolver, `reef revert` no longer reverts a bookmark or tag named like a prefix of another change's id, and `reef history` dates fetched commits by their commit time. `reef here` and `reef ws run` warn about a cargo target directory shared across workspaces, and the web UI shows when a workspace's change moved onto a new parent.
@@ -109,6 +124,8 @@ Phase 3: evidence, proposals, landing, conflicts, and a triage inbox on the desk
 ### Upgrading from 0.4
 
 The first 0.5.0 daemon to open a 0.4 state directory migrates its database from schema 6 to schema 45, and a 0.4 daemon then refuses that database. A backup taken before the upgrade is the only way back. To upgrade:
+
+**This backup can delete files.** `reef backup` in 0.5.1 and earlier deletes files of a repository with certain symbolic links. Follow [Upgrading from 0.5](#upgrading-from-05) first; it replaces steps 1 to 5 here.
 
 1. Wait until `reef ws list` shows no active workspaces.
 2. Back up with the 0.4 daemon still running: `reef backup <dir>`, into a new or empty directory.
