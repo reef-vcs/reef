@@ -439,9 +439,11 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
 /// Reef repository at [`STAGING_DIR`], and returns once that reads back as its source. It
 /// writes nowhere else: not to the repository, nor to git, nor to a working copy.
 ///
-/// A run after an interrupted, cancelled or refused one continues in the same directory.
-/// The caller keeps the repository still while this runs if the result is to be swapped
-/// in, and has imported git's refs and HEAD: the new view has what jj's view had.
+/// A run after an interrupted, cancelled or refused one continues in the same directory. Two
+/// runs on one repository must not overlap, since each clears what the other writes: the
+/// caller holds a lock that keeps them apart. The caller also keeps the repository still
+/// while this runs if the result is to be swapped in, and has imported git's refs and HEAD:
+/// the new view has what jj's view had.
 ///
 /// # Errors
 ///
@@ -479,6 +481,10 @@ pub async fn migrate(
     Ok(migrated)
 }
 
+/// What of `.jj/repo` is copied as it is. `jj config --repo` finds the repository's settings
+/// by the id, or in the file or link jj used before that.
+const SETTINGS: [&str; 2] = ["config-id", "config.toml"];
+
 /// Makes `staging` a directory holding what an earlier run converted and nothing else of it:
 /// all but the object store is written again on every run.
 fn prepare(staging: &Path) -> Result<()> {
@@ -510,6 +516,15 @@ fn prepare(staging: &Path) -> Result<()> {
             Err(error) => return Err(io_at(&dir)(error)),
         }
         std::fs::create_dir(&dir).map_err(io_at(&dir))?;
+    }
+    // A link among these is removed, so the copy never writes through it.
+    for name in SETTINGS {
+        let file = staging.join(name);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_at(&file)(error)),
+        }
     }
     let store = staging.join("store");
     std::fs::create_dir_all(&store).map_err(io_at(&store))
@@ -600,14 +615,7 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
             Some(
                 "store" | "op_store" | "op_heads" | "index" | "workspace_store" | "submodule_store",
             ) => {}
-            // `jj config --repo` finds the repository's settings by the id, or in the
-            // file or link jj used before that.
-            Some("config-id" | "config.toml") => {
-                match std::fs::remove_file(&to) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(io_at(&to)(error)),
-                }
+            Some(name) if SETTINGS.contains(&name) => {
                 let link = entry.file_type().map_err(io_at(&from))?.is_symlink();
                 if link {
                     let target = std::fs::read_link(&from).map_err(io_at(&from))?;

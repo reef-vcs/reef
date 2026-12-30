@@ -846,6 +846,28 @@ async fn change_ids_survive_and_their_commits_pair() {
     }
 }
 
+// The staging directory outlives a run, and must not keep a setting the source has dropped.
+#[tokio::test]
+async fn a_rerun_drops_a_setting_the_source_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    write(root, ".jj/repo/config.toml", "[ui]\n");
+    write(root, ".jj/repo/other", "not one of jj's\n");
+    let migrated = run(root).await.unwrap();
+    assert_eq!(migrated.not_carried, ["other"]);
+    assert_eq!(
+        std::fs::read(staging(root).join("config.toml")).unwrap(),
+        b"[ui]\n"
+    );
+    std::fs::remove_file(root.join(".jj/repo/config.toml")).unwrap();
+
+    run(root).await.unwrap();
+
+    assert!(!staging(root).join("config.toml").exists());
+}
+
 // A commit git signed over SSH keeps a signature that verifies against what it signed.
 #[tokio::test]
 async fn a_signed_commit_still_verifies() {
