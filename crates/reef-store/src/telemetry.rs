@@ -31,6 +31,10 @@ pub mod fields {
     pub const MIGRATION: &str = "migration";
     /// A signing key, by its id.
     pub const KEY_ID: &str = "key_id";
+    /// A database's oid.
+    pub const DATABASE_OID: &str = "database_oid";
+    /// A database cluster's system identifier.
+    pub const SYSTEM_IDENTIFIER: &str = "system_identifier";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -46,6 +50,8 @@ pub mod fields {
         KIND,
         MIGRATION,
         KEY_ID,
+        DATABASE_OID,
+        SYSTEM_IDENTIFIER,
     ];
 }
 
