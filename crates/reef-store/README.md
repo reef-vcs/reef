@@ -57,6 +57,12 @@ act as the owner for some seconds, and the ledger can then hold a position the
 new primary never had. Stop the old primary first, before you promote the
 standby.
 
+**Never cancel a store's waiting `COMMIT`.** With synchronous replication a
+commit waits until the standby has it. `pg_cancel_backend` ends that wait and
+Postgres reports success, so the store would act on a write the standby may not
+hold. To free such a session, end it with `pg_terminate_backend`, which leaves
+the commit unanswered.
+
 ADR 0129's amendment, "What the fence assumes about the database", says what
 the store checks itself.
 
