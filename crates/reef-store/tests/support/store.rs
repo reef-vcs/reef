@@ -40,16 +40,16 @@ fn random_hex() -> String {
     format!("{:016x}", u64::from_be_bytes(random))
 }
 
-/// A writer's token.
+/// An administrator's token, which `CreateRepository` needs.
 pub(crate) fn caller() -> Caller {
     Caller {
         token_id: "00000000000000a1".to_owned(),
         identity_id: None,
-        scope: Scope::Write,
+        scope: Scope::Admin,
     }
 }
 
-/// The writer, where a request's future borrows its caller.
+/// [`caller`], where a request's future borrows it.
 pub(crate) static CALLER: LazyLock<Caller> = LazyLock::new(caller);
 
 pub(crate) fn create_request(name: &str) -> v1::CreateRepositoryRequest {
