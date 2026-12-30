@@ -1017,7 +1017,8 @@ async fn the_positions_to_key_are_read_before_the_commit() {
             let found = sql
                 .query_opt(
                     "SELECT state FROM pg_stat_activity
-                     WHERE query LIKE '%sequence <= $3 ORDER BY 1' AND state <> 'active'",
+                     WHERE datname = current_database()
+                       AND query LIKE '%sequence <= $3 ORDER BY 1' AND state <> 'active'",
                     &[],
                 )
                 .await
