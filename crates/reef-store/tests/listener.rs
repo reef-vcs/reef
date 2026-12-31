@@ -17,15 +17,18 @@ use std::time::Duration;
 
 use reef_api::store::auth::{AuthError, Authorizer, Caller, Resource, Role, Scope};
 use reef_api::v1::Access;
+use reef_client::remote::{RemoteUrl, tls_connect};
 use reef_store::clock::SystemClock;
 use reef_store::config::{Config, ListenConfig};
 use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle, StartError};
 use reef_store_core::errors::repository_not_found;
 use reef_store_core::repository::name_taken;
+use reef_store_testing::conformance::Control as _;
 use support::TestServices;
 use support::balancer::{self, Balancer};
 use support::client;
+use support::control::ServerControl;
 use support::store::{BY_HAND, TestStore, until};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -846,6 +849,19 @@ async fn a_busy_pool_is_not_read_over_once_the_record_stands_still() {
     );
 }
 
+/// A connection with TLS done and nothing sent over it.
+type Quiet = Box<dyn AsyncRead + Unpin + Send>;
+
+/// Connects to `address`, a server or a balancer before it, and says nothing.
+async fn quiet(address: SocketAddr, pin: &str) -> std::io::Result<Quiet> {
+    let url = RemoteUrl::parse(&format!("https://{address}")).expect("a URL");
+    match tls_connect(&url, Some(pin)).await {
+        Ok(stream) => Ok(Box::new(stream)),
+        Err(Ok(failure)) => Err(std::io::Error::other(failure)),
+        Err(Err(error)) => Err(error),
+    }
+}
+
 /// Whether the other end ends `connection` within `within`.
 async fn ends(connection: &mut (impl AsyncRead + Unpin), within: Duration) -> bool {
     let mut read = Vec::new();
@@ -855,9 +871,13 @@ async fn ends(connection: &mut (impl AsyncRead + Unpin), within: Duration) -> bo
 }
 
 const AT_ONCE: Duration = Duration::from_secs(5);
-
 /// Long enough to say a connection was left open.
 const A_WHILE: Duration = Duration::from_millis(500);
+
+/// A server that trusts this machine to say who its clients are.
+fn behind_a_proxy(store: &mut TestStore) {
+    store.config.listen.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
+}
 
 /// Whether a call reaches the store from `address`.
 async fn answers(address: SocketAddr, pin: &str, token: &str) -> bool {
@@ -926,11 +946,7 @@ async fn a_header_from_an_untrusted_peer_is_not_believed() {
     let server = serve(&store.config, Seams::default()).await;
     server_reads_the_token_through(&server, &token).await;
 
-    let through = Balancer::sending(
-        server.api_addr(),
-        balancer::header("203.0.113.7".parse().unwrap()),
-    )
-    .await;
+    let through = Balancer::of(server.api_addr(), "203.0.113.7").await;
 
     client::connect(through.address, &server.pin())
         .await
@@ -938,14 +954,253 @@ async fn a_header_from_an_untrusted_peer_is_not_believed() {
     server.shutdown().await;
 }
 
-/// Waits until `server` knows `token`, asked directly or, where it trusts this
-/// machine to be a balancer, through one.
-async fn server_reads_the_token_through(server: &ServerHandle, token: &str) {
-    let through = Balancer::sending(
-        server.api_addr(),
-        balancer::header("198.51.100.1".parse().unwrap()),
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_address_comes_from_the_proxy_header() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    store.config.listen.max_connections_per_address = 1;
+    let server = serve(&store.config, Seams::default()).await;
+    let pin = server.pin();
+    let of = async |client| Balancer::of(server.api_addr(), client).await;
+    let mut held = Vec::new();
+
+    for (first, same, other) in [
+        ("203.0.113.7", "::ffff:203.0.113.7", "203.0.113.8"),
+        // One /64, and the next.
+        (
+            "2001:db8::1",
+            "2001:db8::ffff:ffff:ffff:2",
+            "2001:db8:0:1::1",
+        ),
+    ] {
+        let (first, same, other) = (of(first).await, of(same).await, of(other).await);
+        held.push(quiet(first.address, &pin).await.unwrap());
+        quiet(same.address, &pin)
+            .await
+            .map(drop)
+            .expect_err("that address holds its connection");
+        held.push(quiet(other.address, &pin).await.unwrap());
+    }
+    server.shutdown().await;
+}
+
+/// One address that opens connections and sends nothing takes its own share
+/// of the handshakes, and the rest are another's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_never_handshakes_leaves_the_others_theirs() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(&store.config, Seams::default()).await;
+    let flooding = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    let mut silent = Vec::new();
+    for _ in 0..300 {
+        silent.push(TcpStream::connect(flooding.address).await.unwrap());
+    }
+    // Over its share, a connection is closed at once, not left to wait.
+    let mut over = TcpStream::connect(flooding.address).await.unwrap();
+    assert!(ends(&mut over, AT_ONCE).await, "it was left waiting");
+
+    let another = Balancer::of(server.api_addr(), "203.0.113.8").await;
+
+    timeout(
+        AT_ONCE,
+        server_reads_the_token_at(another.address, &server.pin(), &token),
     )
+    .await
+    .expect("another address does not wait for the flood");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_holds_no_more_than_its_connections() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let server = serve(&store.config, Seams::default()).await;
+    let (address, pin) = (server.api_addr(), server.pin());
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        held.push(quiet(address, &pin).await.unwrap());
+    }
+
+    let mut over = TcpStream::connect(address).await.unwrap();
+
+    assert!(
+        ends(&mut over, AT_ONCE).await,
+        "the 257th connection from one address was not closed"
+    );
+    held.pop();
+    until("its place is free again", async || {
+        quiet(address, &pin).await.is_ok()
+    })
     .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unauthenticated_connection_is_closed_after_30_s() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let control = ServerControl {
+        clock: clock.clone(),
+    };
+    let mut seams = Seams::default().with_timings(Timings {
+        // Past the clock's jump: this is not about the tokens' age.
+        token_age_limit: Duration::from_hours(1),
+        ..Timings::default()
+    });
+    seams.clock = clock;
+    let server = serve(&store.config, seams).await;
+    let mut silent = quiet(server.api_addr(), &server.pin()).await.unwrap();
+    let shown = Balancer::sending(server.api_addr(), Vec::new()).await;
+    let channel = client::connect(shown.address, &server.pin()).await.unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+
+    assert!(!ends(&mut silent, A_WHILE).await, "closed at once");
+    assert!(control.advance_clock(Duration::from_secs(31)));
+
+    assert!(
+        ends(&mut silent, AT_ONCE).await,
+        "a connection that showed no token is still open after 30 s"
+    );
+    client::store_info(&channel, &token)
+        .await
+        .expect("one that showed a token stays");
+    server.shutdown().await;
+}
+
+/// A revoked token keeps nothing: not a call, on a connection it opened while
+/// it was live, and not the connection for long, however full the table is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_table_does_not_keep_a_revoked_token() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.listen.max_connections = 1;
+    let token = client::token(&store.config, Scope::Read).await;
+    let next = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: Duration::from_hours(1),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let (address, pin) = (server.api_addr(), server.pin());
+    let held = Balancer::sending(address, Vec::new()).await;
+    let channel = client::connect(held.address, &pin).await.unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    client::connect(address, &pin)
+        .await
+        .expect_err("the table is full");
+
+    revoke(&store.config, &token).await;
+
+    until("the token is refused on its own connection", async || {
+        refused_as_revoked(&channel, &token).await
+    })
+    .await;
+    // It no longer counts as shown, and the connection has 30 s to show another.
+    sleep(Duration::from_secs(2)).await;
+    clock.advance(Duration::from_secs(31));
+    until("the place is free", async || {
+        answers(address, &pin, &next).await
+    })
+    .await;
+    server.shutdown().await;
+}
+
+fn refused_at(result: Result<impl std::fmt::Debug, tonic::Status>, limit: &str) {
+    let status = result.expect_err(limit);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    let detail = reef_api::error::detail(&status).expect("a detail");
+    assert_eq!(detail.reason, "");
+    assert_eq!(detail.metadata["limit"], limit);
+    assert!(detail.metadata.contains_key("retry_after_ms"), "{detail:?}");
+}
+
+/// Each bound on calls in flight refuses the one over it, and no one else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_and_a_repository_have_only_so_many_calls_in_flight() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    for (timings, limit) in [
+        (
+            Timings {
+                calls_per_token: 1,
+                ..Timings::default()
+            },
+            "calls_per_token",
+        ),
+        (
+            Timings {
+                writes_per_repository: 1,
+                ..Timings::default()
+            },
+            "writes_per_repository",
+        ),
+    ] {
+        let store = TestStore::start(&services).await;
+        let one = client::token(&store.config, Scope::Admin).await;
+        let other = client::token(&store.config, Scope::Admin).await;
+        let server = serve(&store.config, Seams::default().with_timings(timings)).await;
+        server_reads_the_token_through(&server, &one).await;
+        server_reads_the_token_through(&server, &other).await;
+        let channel = client::connect(server.api_addr(), &server.pin())
+            .await
+            .unwrap();
+        let held = store.hold_creations().await;
+        let name = format!("held-{}", limit.replace('_', "-"));
+        let first = tokio::spawn({
+            let (channel, one, name) = (channel.clone(), one.clone(), name.clone());
+            async move { client::create(&channel, &one, &name).await.map(drop) }
+        });
+        store.until_blocked(1).await;
+
+        if limit == "calls_per_token" {
+            refused_at(client::store_info(&channel, &one).await, limit);
+        } else {
+            refused_at(client::create(&channel, &other, &name).await, limit);
+        }
+        client::store_info(&channel, &other)
+            .await
+            .expect("another token, and another repository");
+
+        held.commit().await;
+        first.await.unwrap().expect("the held call");
+        client::store_info(&channel, &one)
+            .await
+            .expect("its place is free again");
+        server.shutdown().await;
+    }
+}
+
+/// Waits until a new server knows `token`, over a connection of its own.
+async fn server_reads_the_token_at(address: SocketAddr, pin: &str, token: &str) {
+    until("the replica reads the token", async || {
+        answers(address, pin, token).await
+    })
+    .await;
+}
+
+/// [`server_reads_the_token_at`] for a server, through a balancer where it
+/// trusts this machine to be one.
+async fn server_reads_the_token_through(server: &ServerHandle, token: &str) {
+    let through = Balancer::of(server.api_addr(), "198.51.100.1").await;
     let pin = server.pin();
     until("the replica reads the token", async || {
         answers(server.api_addr(), &pin, token).await || answers(through.address, &pin, token).await

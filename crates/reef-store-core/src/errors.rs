@@ -208,6 +208,21 @@ pub fn exhausted(limit: &str, retry_after_ms: u64) -> Status {
     )
 }
 
+/// `RESOURCE_EXHAUSTED` for a call over a bound on calls in flight, with
+/// `limit` naming the bound and `retry_after_ms`.
+pub fn busy(limit: &str, retry_after_ms: u64) -> Status {
+    failure(
+        tonic::Code::ResourceExhausted,
+        ErrorKind::Unavailable,
+        "",
+        format!("the store has as many of these calls in flight as it takes ({limit})"),
+        BTreeMap::from([
+            ("limit".to_owned(), limit.to_owned()),
+            ("retry_after_ms".to_owned(), retry_after_ms.to_string()),
+        ]),
+    )
+}
+
 /// `UNAVAILABLE` with metadata `retry_after_ms`.
 pub fn unavailable(retry_after_ms: u64) -> Status {
     failure(

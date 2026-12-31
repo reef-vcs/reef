@@ -40,6 +40,11 @@ impl Balancer {
             accept: accept.abort_handle(),
         }
     }
+
+    /// Forwards to `server` as the balancer of a client at `client`.
+    pub(crate) async fn of(server: SocketAddr, client: &str) -> Self {
+        Self::sending(server, header(client.parse().unwrap())).await
+    }
 }
 
 /// A PROXY protocol v2 header naming `client`.

@@ -18,7 +18,15 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
-    ("listen", &["address", "trusted_proxies"]),
+    (
+        "listen",
+        &[
+            "address",
+            "trusted_proxies",
+            "max_connections",
+            "max_connections_per_address",
+        ],
+    ),
     ("tls", &["cert_file", "key_file", "generated_names"]),
     (
         "database",
@@ -84,6 +92,10 @@ pub struct ListenConfig {
     /// The load balancers that send a PROXY protocol v2 header, by exact
     /// address. Any of them can claim any client address.
     pub trusted_proxies: Vec<IpAddr>,
+    /// The most connections a replica holds.
+    pub max_connections: usize,
+    /// The most of them one client address holds; IPv6 counts by /64.
+    pub max_connections_per_address: usize,
 }
 
 impl Default for ListenConfig {
@@ -91,6 +103,8 @@ impl Default for ListenConfig {
         Self {
             address: "0.0.0.0:7470".to_owned(),
             trusted_proxies: Vec::new(),
+            max_connections: 4096,
+            max_connections_per_address: 256,
         }
     }
 }
@@ -364,6 +378,17 @@ impl Config {
         let port = self.listen.address.rsplit_once(':').map(|(_, port)| port);
         if port.is_none_or(|port| port.parse::<u16>().is_err()) {
             return Err(invalid("listen.address", "needs the form host:port"));
+        }
+        for (key, limit) in [
+            ("listen.max_connections", self.listen.max_connections),
+            (
+                "listen.max_connections_per_address",
+                self.listen.max_connections_per_address,
+            ),
+        ] {
+            if limit == 0 {
+                return Err(invalid(key, "is at least 1"));
+            }
         }
         self.tls.validate()?;
         self.database.validate()?;

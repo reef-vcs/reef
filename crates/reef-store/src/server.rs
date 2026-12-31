@@ -19,8 +19,9 @@ use crate::bucket::{Bucket, S3Bucket};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, DatabaseTls, ShutdownConfig};
 use crate::db;
+use crate::limits::{Admission, Slots};
 use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES, PROXY_HEADER_TIMEOUT};
-use crate::service::{self, Age, Bounds, DEADLINE, Recent};
+use crate::service::{self, Age, Bounds, DEADLINE, Guard, Recent, Served};
 use crate::store::{Knobs, LoopEnded, Replica, StartError, Store, system_time};
 use crate::subscribe::feed::{self, Notices, Reload};
 use crate::tls::{self, Certificate};
@@ -73,6 +74,12 @@ pub struct Timings {
     pub resolved: Option<Vec<SocketAddr>>,
     /// The longest a trusted proxy's header may take.
     pub proxy_header: Duration,
+    /// Between two looks for connections that show no live token.
+    pub sweep: Duration,
+    /// The most calls one token has in flight.
+    pub calls_per_token: usize,
+    /// The most write calls one repository has in flight.
+    pub writes_per_repository: usize,
 }
 
 impl Default for Timings {
@@ -87,6 +94,9 @@ impl Default for Timings {
             certificate_check: Duration::from_secs(60),
             resolved: None,
             proxy_header: PROXY_HEADER_TIMEOUT,
+            sweep: Duration::from_secs(1),
+            calls_per_token: 32,
+            writes_per_repository: 32,
         }
     }
 }
@@ -116,6 +126,7 @@ impl Server {
         // Before anything is opened.
         let resolved = timings.resolved.clone();
         let addresses = listener::loopback(&config.listen.address, resolved).await?;
+        let caps = listener::caps(&config.listen, config.database.max_connections)?;
         warn_of_plaintext(config);
         let bucket = match bucket {
             Some(bucket) => bucket,
@@ -135,9 +146,10 @@ impl Server {
         let tls = tls::server_config(certificate.clone())?;
         let tokens = read_tokens(&replica, &*clock).await?;
         // Only the store's own tokens are judged by what was last read.
-        let recent = Recent(authenticator.is_none().then(|| {
+        let own = authenticator.is_none().then(|| tokens.clone());
+        let recent = Recent(own.clone().map(|tokens| {
             Arc::new(Age {
-                tokens: tokens.clone(),
+                tokens,
                 clock: clock.clone(),
                 limit: timings.token_age_limit,
             })
@@ -161,13 +173,21 @@ impl Server {
         let calls = CancellationToken::new();
         let cut = CancellationToken::new();
         let (connections, incoming) = mpsc::channel(MAX_HANDSHAKES);
+        keep_current(
+            &mut store,
+            certificate.clone(),
+            tokens,
+            clock.clone(),
+            &timings,
+        );
+        let admission = Admission::new(clock.clone(), caps);
+        store.run_loop(sweep(admission.clone(), own.clone(), clock, timings.sweep));
         let trusted: Vec<IpAddr> = config
             .listen
             .trusted_proxies
             .iter()
             .map(IpAddr::to_canonical)
             .collect();
-        keep_current(&mut store, certificate.clone(), tokens, clock, &timings);
         accept_on(
             &mut store,
             listeners,
@@ -177,6 +197,7 @@ impl Server {
                 handshake_timeout: timings.handshake,
                 proxy_header_timeout: timings.proxy_header,
                 trusted_proxies: trusted.into(),
+                admission,
                 closing: closing.clone(),
                 cut: cut.clone(),
                 connections,
@@ -188,7 +209,21 @@ impl Server {
             deadline: timings.deadline,
             ended: calls.clone(),
         };
-        let router = service::router(recent, authenticator, authorizer, store.clone(), bounds);
+        let guard = Guard {
+            authenticator: authenticator.clone(),
+            calls: Slots::new(timings.calls_per_token),
+        };
+        let served_by = Served {
+            store: store.clone(),
+            writes: Slots::new(timings.writes_per_repository),
+        };
+        let router = service::router(
+            recent,
+            guard,
+            (authenticator, authorizer),
+            bounds,
+            served_by,
+        );
         let served = CancellationToken::new();
         let task = tokio::spawn({
             let done = served.clone().drop_guard();
@@ -263,6 +298,30 @@ fn keep_current(
         clock,
         timings.certificate_check,
     ));
+}
+
+/// Closes the connections that show no live token. `tokens` is what says
+/// whether one still is; without it any that once was stays.
+async fn sweep(
+    admission: Arc<Admission>,
+    tokens: Option<Arc<Tokens>>,
+    clock: Arc<dyn Clock>,
+    every: Duration,
+) {
+    let mut ticks = interval(every);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let now = system_time(clock.now_ms());
+        let closed =
+            admission.sweep(|id| tokens.as_ref().is_none_or(|tokens| tokens.live(id, now)));
+        if closed > 0 {
+            tracing::debug!(
+                closed_count = closed,
+                "closed connections with no live token"
+            );
+        }
+    }
 }
 
 /// Gives each listener a loop of its own over one `intake`.
@@ -352,8 +411,7 @@ impl ServerHandle {
         }
     }
 
-    /// Goes on accepting for `shutdown.drain`, then stops, and gives the
-    /// calls in flight `shutdown.grace`.
+    /// Goes on accepting for `shutdown.drain`, then stops, and gives the calls in flight `shutdown.grace`.
     pub async fn shutdown(self) {
         sleep(self.limits.drain).await;
         self.close().await;

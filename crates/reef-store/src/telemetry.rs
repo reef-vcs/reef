@@ -39,6 +39,8 @@ pub mod fields {
     pub const ADDRESS: &str = "address";
     /// The SPKI pin of a listener's certificate.
     pub const PIN: &str = "pin";
+    /// A bound that refused, by its name in `reef_store_resource_refusals_total`.
+    pub const LIMIT: &str = "limit";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -58,6 +60,7 @@ pub mod fields {
         SYSTEM_IDENTIFIER,
         ADDRESS,
         PIN,
+        LIMIT,
     ];
 }
 

@@ -2,7 +2,8 @@
 //! an S3-compatible bucket.
 //!
 //! [`Server`] listens over TLS and answers `RepositoryService` over a
-//! [`Store`], a replica that owns its bucket through the ownership fence.
+//! [`Store`], a replica that owns its bucket through the ownership fence. It
+//! bounds what a connection, an address, a token and a repository may hold.
 //! Beside it are the [`bucket`] client, the [`config`] both are built from,
 //! the [`clock`]s their timing rules read, and the operator's commands
 //! ([`init`], [`migrate`], [`rotate_key`], [`rewrap_keys`], [`create_token`],
@@ -16,6 +17,7 @@ pub mod config;
 mod db;
 mod keys;
 mod ledger;
+mod limits;
 mod listener;
 mod locks;
 mod owner;
