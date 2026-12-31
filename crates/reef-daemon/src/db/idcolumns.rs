@@ -174,6 +174,14 @@ const ID_COLUMNS: &[IdColumn] = &[
     column("destination_pushes", "remote_commit", One(Commit), Keep),
     column("destination_pushes", "remote_head", Json(&[Commit]), Keep),
     column("destination_pushes", "operation_id", One(Operation), Map),
+    // A push not yet recorded: it does not outlive the migration.
+    column("push_attempts", "commit_id", One(Commit), AtMigration::Drop),
+    column(
+        "push_attempts",
+        "record",
+        Json(&[Commit]),
+        AtMigration::Drop,
+    ),
     // Signed rows must equal their payloads (ADR 0055 decision 7, ADR 0058
     // decision 8). Evidence about a git tree counts through the alias rule.
     // A behavioral diff's `baseTree` is compared with the current base
@@ -543,6 +551,10 @@ const NON_ID_COLUMNS: &[(&str, &[&str])] = &[
             "operation_collected",
             "updated_at",
         ],
+    ),
+    (
+        "push_attempts",
+        &["repo_id", "git_remote", "branch", "started_at"],
     ),
     (
         "evidence",
