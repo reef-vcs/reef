@@ -481,10 +481,6 @@ pub mod error {
     pub const REVISION_REQUIRED: &str = "REVISION_REQUIRED";
     /// A revision that names no commit. Metadata: `revision`.
     pub const REVISION_NOT_FOUND: &str = "REVISION_NOT_FOUND";
-    /// Checking whether a git commit id from before the repository moved to
-    /// the Reef backend is a commit stopped at what one call may hash (ADR
-    /// 0128 decision 15). The same call again goes on. Metadata: `revision`.
-    pub const OLD_ID_CHECK_UNFINISHED: &str = "OLD_ID_CHECK_UNFINISHED";
     /// A commit or change id prefix shared by several. Metadata: `prefix`.
     pub const AMBIGUOUS_ID_PREFIX: &str = "AMBIGUOUS_ID_PREFIX";
     /// A revision that names several commits where one is required: a

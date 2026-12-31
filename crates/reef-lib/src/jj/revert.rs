@@ -93,8 +93,8 @@ pub enum RevertError {
     /// Committing the operation failed.
     #[error("failed to commit the operation")]
     Commit(#[from] TransactionCommitError),
-    /// A git commit id could not be looked up.
-    #[error("cannot find a commit named")]
+    /// A git commit id names no commit here, or could not be looked up.
+    #[error(transparent)]
     Revision(#[from] RevisionError),
 }
 
@@ -195,7 +195,7 @@ pub async fn plan(
     wanted: &[String],
     change_id: Option<&ChangeIdHex>,
 ) -> Result<RevertPlan, RevertError> {
-    // Before any is looked up: an old id can cost a check.
+    // Before any is looked up, so a long list costs nothing.
     if wanted.len() > MAX_COMMITS {
         return Err(RevertError::TooMany(wanted.len()));
     }

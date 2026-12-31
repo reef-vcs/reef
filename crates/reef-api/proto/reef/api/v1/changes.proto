@@ -14,11 +14,10 @@
 // `::(immutable_heads() | root())`; and `mutable()` is `~immutable()`.
 // On a repository moved from git to the Reef backend (ADR 0128 decision 15),
 // a `revision` that is a whole git commit id and names nothing else resolves
-// to the commit checked to be that git commit, and the response carries the
-// metadata `reef-resolved-from: git`. Part of a git id never resolves, and
-// inside a larger revset a git id is NOT_FOUND, with the current id. A
-// check that would hash more than one call may is UNAVAILABLE with reason
-// OLD_ID_CHECK_UNFINISHED (metadata `revision`); the same call again goes on.
+// to the commit the migration checked to be that git commit, and the response
+// carries the metadata `reef-resolved-from: git`. Part of a git id never
+// resolves, and inside a larger revset a git id is NOT_FOUND, with the
+// current id.
 // Writes also refuse what landed on a landing destination (a bookmark a
 // landing landed on, or is queued to land on), as on `trunk()`, though
 // `immutable()` leaves it out: IMMUTABLE_REVISION with metadata `head`.

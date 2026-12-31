@@ -20,9 +20,9 @@ use reef_api::v1::{
     self, AbandonChangeRequest, AddEvidenceRequest, CreateCommentRequest, CreateIdentityRequest,
     CreateWorkspaceRequest, DescribeChangeRequest, EditFilesRequest, EvaluatePolicyRequest,
     FileEdit, IdentityKind as Kind, LandChangeRequest, LandingOutcome, LifecycleState as State,
-    ListChangesRequest, ListEvidenceRequest, MoveWorkspaceRequest, PolicyDecision,
-    RebaseChangeRequest, RevertChangeRequest, SignedEvidence, TransitionChangeRequest,
-    create_workspace_request, edit_files_request, file_edit, move_workspace_request,
+    ListEvidenceRequest, MoveWorkspaceRequest, PolicyDecision, RebaseChangeRequest,
+    RevertChangeRequest, SignedEvidence, TransitionChangeRequest, create_workspace_request,
+    edit_files_request, file_edit, move_workspace_request,
 };
 use reef_daemon::client::Client;
 use reef_daemon::maintenance::restore::{RestoreOptions, restore};
@@ -32,6 +32,7 @@ use reef_daemon::testing::{
 use reef_evidence::session::Actor;
 use reef_evidence::{Behavior, Claim, Outcome as Verdict, SigningKey, TreeDigest};
 use reef_lib::jj::migrate::{MigrateOptions, STAGING_DIR, migrate};
+use reef_objects::git::{self, GitHash};
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Tree, decode};
 use reef_pack::{Converted, MapKind, MigrationRecord, ObjectCache};
 use reef_testing::git::{blob, commit_tree, raw_tree};
@@ -612,32 +613,36 @@ fn import_tree(cache: &ObjectCache, git: &gix::Repository, id: gix::ObjectId) ->
     }))
 }
 
-/// Adds, as a visible head, what a peer could send for the conflicted git commit `old`: its
-/// origin on an unconflicted commit of the tree git shows.
-fn add_shown_copy(root: &Path, old: &str) {
+/// The Reef commit the migrator converted the git commit `git` to.
+fn converted(store: &Path, git: &str) -> ObjectId {
+    let git = gix::ObjectId::from_hex(git.as_bytes()).unwrap();
+    MigrationRecord::open(store)
+        .unwrap()
+        .get(MapKind::Commit, git.as_bytes())
+        .unwrap()
+        .expect("converted")
+        .reef_id
+}
+
+/// Adds what a peer could send: the commit `of` with `edit` applied, and with `origin` in
+/// place of its `git_origin` where given, as a visible head. Its origin makes it a claim.
+fn add_peer_commit(
+    root: &Path,
+    of: ObjectId,
+    origin: Option<&[u8]>,
+    edit: impl FnOnce(&mut Commit<'_>),
+) -> ObjectId {
     use jj_lib::repo::Repo as _;
 
-    let store = root.join(".jj/repo/store/reef");
-    let cache = ObjectCache::open(&store).unwrap();
-    let git = gix::open(root).unwrap();
-    let old = gix::ObjectId::from_hex(old.as_bytes()).unwrap();
-    let converted = MigrationRecord::open(&store)
-        .unwrap()
-        .get(MapKind::Commit, old.as_bytes())
-        .unwrap()
-        .expect("converted");
-    let shown = git.find_commit(old).unwrap().tree_id().unwrap().detach();
-    let shown = import_tree(&cache, &git, shown);
-    let bytes = cache.get(&converted.reef_id).unwrap().unwrap();
+    let cache = ObjectCache::open(&root.join(".jj/repo/store/reef")).unwrap();
+    let bytes = cache.get(&of).unwrap().unwrap();
     let Ok(Object::Commit(mut commit)) = decode(&bytes) else {
         panic!("no commit");
     };
-    assert!(commit.trees.len() > 1, "the converted commit is conflicted");
-    commit.trees = vec![shown];
-    commit.labels.clear();
-    let copy: &Commit<'_> = &commit;
+    edit(&mut commit);
+    commit.git_origin = origin.unwrap_or(commit.git_origin);
     let mut encoding = Vec::new();
-    Object::Commit(copy.clone()).encode(&mut encoding);
+    Object::Commit(commit).encode(&mut encoding);
     let id = cache.insert(&encoding, false).unwrap();
     cache.flush().unwrap();
 
@@ -656,6 +661,170 @@ fn add_shown_copy(root: &Path, old: &str) {
     let mut tx = repo.start_transaction();
     pollster::block_on(tx.repo_mut().add_head(&commit)).unwrap();
     pollster::block_on(tx.commit("a peer's commit")).unwrap();
+    id
+}
+
+/// The Reef tree of what git shows for the commit `git`, stored as a peer would send it.
+fn shown_tree(root: &Path, git: &str) -> ObjectId {
+    let cache = ObjectCache::open(&root.join(".jj/repo/store/reef")).unwrap();
+    let repo = gix::open(root).unwrap();
+    let git = gix::ObjectId::from_hex(git.as_bytes()).unwrap();
+    let tree = repo.find_commit(git).unwrap().tree_id().unwrap().detach();
+    let tree = import_tree(&cache, &repo, tree);
+    cache.flush().unwrap();
+    tree
+}
+
+/// `origin` without jj's conflict headers, as a commit jj made before March 2024 has it.
+fn without_conflict_headers(origin: &[u8]) -> Vec<u8> {
+    let mut left = Vec::new();
+    let mut dropped = false;
+    let mut in_message = false;
+    for line in origin.split_inclusive(|byte| *byte == b'\n') {
+        in_message |= line == b"\n";
+        if !in_message {
+            let continued = dropped && line.starts_with(b" ");
+            dropped = continued || line.starts_with(b"jj:");
+        }
+        if in_message || !dropped {
+            left.extend_from_slice(line);
+        }
+    }
+    left
+}
+
+/// Leaves the repository as a machine that has the objects and checked none of them has it,
+/// as a clone would: no migrator's record and nothing in `git_map`.
+fn only_claims(store: &Path) {
+    std::fs::remove_file(store.join("migration.sqlite3")).unwrap();
+    rusqlite::Connection::open(store.join("index.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM git_map", [])
+        .unwrap();
+}
+
+/// A merge of the commits `parents`, on the bookmark `merged`.
+async fn merge(root: &Path, parents: [&str; 2]) -> String {
+    let parents = parents.map(|id| jj_lib::backend::CommitId::try_from_hex(id).unwrap());
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use jj_lib::default_backend_factories::{
+            default_backend_factories, default_working_copy_factories,
+        };
+        use jj_lib::object_id::ObjectId as _;
+        use jj_lib::repo::Repo as _;
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&root)
+            .unwrap()
+            .load(
+                &test_settings(),
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .unwrap();
+        let repo = pollster::block_on(workspace.repo_loader().load_at_head(None)).unwrap();
+        let mut tx = repo.start_transaction();
+        let commits: Vec<_> = parents
+            .iter()
+            .map(|id| pollster::block_on(repo.store().get_commit_async(id)).unwrap())
+            .collect();
+        let tree =
+            pollster::block_on(jj_lib::rewrite::merge_commit_trees(tx.repo(), &commits)).unwrap();
+        let commit = pollster::block_on(
+            tx.repo_mut()
+                .new_commit(parents.to_vec(), tree)
+                .set_description("merge\n")
+                .write(),
+        )
+        .unwrap();
+        tx.repo_mut().set_local_bookmark_target(
+            jj_lib::ref_name::RefName::new("merged"),
+            jj_lib::op_store::RefTarget::normal(commit.id().clone()),
+        );
+        pollster::block_on(tx.commit("a merge")).unwrap();
+        commit.id().hex()
+    })
+    .await
+    .unwrap()
+}
+
+/// What a peer sends so that the old id `old` could name its commit `copy`.
+struct Attack {
+    what: &'static str,
+    old: String,
+    copy: ObjectId,
+}
+
+/// Each of these once passed a check of the claim: the child of a conflicted commit on a
+/// parent flattened, a merge on parents moved to another base, and a conflicted commit whose
+/// origin does not say that it is one.
+fn attacks(root: &Path, [conflicted, child, a, b, base, merged]: &[String; 6]) -> Vec<Attack> {
+    let store = root.join(".jj/repo/store/reef");
+    let [
+        conflicted_now,
+        child_now,
+        a_now,
+        b_now,
+        base_now,
+        merged_now,
+    ] = [conflicted, child, a, b, base, merged].map(|git| converted(&store, git));
+    let shown = shown_tree(root, conflicted);
+    let flatten = |commit: &mut Commit<'_>| {
+        assert!(commit.trees.len() > 1, "the converted commit is conflicted");
+        commit.trees = vec![shown];
+        commit.labels.clear();
+    };
+
+    let flat = add_peer_commit(root, conflicted_now, None, flatten);
+    let of_child = add_peer_commit(root, child_now, None, |commit| commit.parents = vec![flat]);
+
+    let moved = [a_now, b_now].map(|parent| {
+        add_peer_commit(root, parent, None, |commit| commit.parents = vec![base_now])
+    });
+    let of_merge = add_peer_commit(root, merged_now, None, |commit| {
+        commit.parents = moved.to_vec();
+    });
+
+    let cache = ObjectCache::open(&store).unwrap();
+    let bytes = cache.get(&conflicted_now).unwrap().unwrap();
+    let Ok(Object::Commit(real)) = decode(&bytes) else {
+        panic!("no commit");
+    };
+    let headerless = without_conflict_headers(real.git_origin);
+    assert_ne!(headerless, real.git_origin);
+    let old = git::commit_id(GitHash::Sha1, &headerless).unwrap();
+    let old = gix::ObjectId::try_from(old.as_slice()).unwrap().to_string();
+    drop(cache);
+    let unmarked = add_peer_commit(root, conflicted_now, Some(&headerless), flatten);
+
+    only_claims(&store);
+    let attacks = vec![
+        Attack {
+            what: "the child of a flattened conflict",
+            old: child.clone(),
+            copy: of_child,
+        },
+        Attack {
+            what: "a merge on another base",
+            old: merged.clone(),
+            copy: of_merge,
+        },
+        Attack {
+            what: "a conflict without the header",
+            old,
+            copy: unmarked,
+        },
+    ];
+    let cache = ObjectCache::open(&store).unwrap();
+    for attack in &attacks {
+        let git = gix::ObjectId::from_hex(attack.old.as_bytes()).unwrap();
+        let claims = cache
+            .git_map()
+            .claims(MapKind::Commit, git.as_bytes())
+            .unwrap();
+        assert!(claims.contains(&attack.copy), "{}: {claims:?}", attack.what);
+    }
+    attacks
 }
 
 async fn land(client: &Client, repo: &str, revision: &str) -> Result<v1::Landing, String> {
@@ -702,12 +871,16 @@ async fn try_get(client: &Client, repo: &str, revision: &str) -> Result<v1::Chan
 mod peer {
     use super::*;
 
-    /// A conflicted commit's old id names no commit, whatever a peer sends: not to read, to
-    /// sign off or to land, also once the real commit is abandoned.
+    /// On a machine that only has claims, no old id names a commit: not to read, to sign
+    /// off, to propose or to land, and the refusal does not say what claims to be it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_conflicted_commits_old_id_is_never_a_peers_commit() {
+    async fn no_peers_commit_takes_an_old_id() {
         let fixture = fixture(CHECKS, Trees::Padded).await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let base = commit_on(client, repo, &fixture.main, &[("base.txt", "base\n")]).await;
+        let a = commit_on(client, repo, &fixture.main, &[("a.txt", "a\n")]).await;
+        let b = commit_on(client, repo, &fixture.main, &[("b.txt", "b\n")]).await;
+        let merged = merge(&fixture.root, [&a.commit_id, &b.commit_id]).await;
         let ours = commit_on(client, repo, &fixture.main, &[("c.txt", "ours\n")]).await;
         let theirs = commit_on(client, repo, &fixture.main, &[("c.txt", "theirs\n")]).await;
         bookmark(&fixture.root, "main", &ours.commit_id).await;
@@ -724,80 +897,53 @@ mod peer {
             .change
             .unwrap();
         assert!(conflicted.conflict, "{conflicted:?}");
-        let old = conflicted.commit_id.clone();
-        let refused = propose(client, repo, &old).await.unwrap_err();
-        assert!(refused.contains("has conflicts"), "{refused}");
+        let child = commit_on(client, repo, &conflicted.commit_id, &[("c.txt", "both\n")]).await;
+        assert!(!child.conflict, "{child:?}");
+        let olds = [
+            conflicted.commit_id,
+            child.commit_id,
+            a.commit_id,
+            b.commit_id,
+            base.commit_id,
+            merged,
+        ];
 
         let fixture = migrate_stopped(fixture).await;
-        let landed = land(&fixture.daemon.client, &fixture.repo, &old).await;
-        assert!(landed.is_err(), "{landed:#?}");
-        let old_id = old.clone();
-        let peer = offline(fixture, move |root, _| add_shown_copy(root, &old_id));
-        let fixture = Box::pin(peer).await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sent);
+        let fixture = Box::pin(offline(fixture, move |root, _| {
+            *kept.lock().unwrap() = attacks(root, &olds);
+        }))
+        .await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
-        let found = try_get(client, repo, &old).await;
-        assert!(found.is_err(), "{found:#?}");
-        let listed = client
-            .list_changes_limited(
-                ListChangesRequest {
-                    repo: repo.to_owned(),
-                    revset: "all()".to_owned(),
-                    skip_snapshot: true,
-                    ..ListChangesRequest::default()
-                },
-                10,
-            )
-            .await
-            .unwrap()
-            .items;
-        let ours_now: Vec<&v1::Change> = listed
-            .iter()
-            .filter_map(|entry| entry.change.as_ref())
-            .filter(|change| change.change_id == conflicted.change_id)
-            .collect();
-        let real = ours_now
-            .iter()
-            .find(|change| change.conflict)
-            .expect("the converted commit");
-        let copy = ours_now
-            .iter()
-            .find(|change| !change.conflict)
-            .expect("the peer's commit");
-        // Alice signs off the tree git showed them, naming the old id.
+        let main = get_change(client, repo, "main").await.commit_id;
         let key = client
             .issue_session_key("alice", Actor::Human, None, "")
             .await
             .unwrap()
             .signing_key;
-        let digest = TreeDigest::reef(&copy.tree_id).unwrap();
-        let signoff = signed("signoff", &digest, &key);
-        let added = client
-            .add_evidence(AddEvidenceRequest {
-                repo: repo.to_owned(),
-                workspace: String::new(),
-                envelope: signoff.envelope,
-                public_key: signoff.public_key,
-                revision: old.clone(),
-            })
-            .await;
-        assert!(added.is_err(), "{added:#?}");
-        let proposed = propose(client, repo, &old).await;
-        assert!(proposed.is_err(), "{proposed:#?}");
-        client
-            .abandon_change(AbandonChangeRequest {
-                repo: repo.to_owned(),
-                revision: real.commit_id.clone(),
-                ..AbandonChangeRequest::default()
-            })
-            .await
-            .unwrap();
-        let found = try_get(client, repo, &old).await;
-        assert!(found.is_err(), "{found:#?}");
-        let proposed = propose(client, repo, &old).await;
-        assert!(proposed.is_err(), "{proposed:#?}");
-        let main = get_change(client, repo, "main").await.commit_id;
-        let landed = land(client, repo, &old).await;
-        assert!(landed.is_err(), "{landed:#?}");
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        for Attack { what, old, copy } in sent {
+            let refused = try_get(client, repo, &old).await.expect_err(what);
+            assert!(refused.contains("change id"), "{what}: {refused}");
+            assert!(!refused.contains(&copy.hex()), "{what}: {refused}");
+            let tree = get_change(client, repo, &copy.hex()).await.tree_id;
+            let signoff = signed("signoff", &TreeDigest::reef(&tree).unwrap(), &key);
+            let added = client
+                .add_evidence(AddEvidenceRequest {
+                    repo: repo.to_owned(),
+                    workspace: String::new(),
+                    envelope: signoff.envelope,
+                    public_key: signoff.public_key,
+                    revision: old.clone(),
+                })
+                .await;
+            assert!(added.is_err(), "{what}: {added:#?}");
+            let proposed = propose(client, repo, &old).await;
+            assert!(proposed.is_err(), "{what}: {proposed:#?}");
+            let landed = land(client, repo, &old).await;
+            assert!(landed.is_err(), "{what}: {landed:#?}");
+        }
         assert_eq!(get_change(client, repo, "main").await.commit_id, main);
         fixture.daemon.stop().await;
     }

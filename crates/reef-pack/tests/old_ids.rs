@@ -81,3 +81,26 @@ mod migrate {
         assert!(error.to_string().contains("git_mode"), "{error}");
     }
 }
+
+mod rebuild {
+    use super::*;
+
+    /// Packs give back no commit pair, so a rebuild that could not read them from the old
+    /// index says so.
+    #[test]
+    fn says_when_commit_pairs_were_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        ObjectCache::init(dir.path()).unwrap();
+        assert!(
+            !ObjectCache::rebuild_index(dir.path())
+                .unwrap()
+                .commit_pairs_lost
+        );
+        std::fs::remove_file(dir.path().join("index.sqlite3")).unwrap();
+        assert!(
+            ObjectCache::rebuild_index(dir.path())
+                .unwrap()
+                .commit_pairs_lost
+        );
+    }
+}

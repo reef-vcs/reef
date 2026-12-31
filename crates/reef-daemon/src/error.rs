@@ -255,10 +255,6 @@ fn revision_reason(error: &RevisionError) -> Option<(&'static str, BTreeMap<Stri
             reason::REVISION_NOT_FOUND,
             meta(&[("revision", revision.clone())]),
         ),
-        RevisionError::CheckLimit { revision } => (
-            reason::OLD_ID_CHECK_UNFINISHED,
-            meta(&[("revision", revision.clone())]),
-        ),
         RevisionError::AmbiguousPrefix { prefix, .. } => (
             reason::AMBIGUOUS_ID_PREFIX,
             meta(&[("prefix", prefix.clone())]),
@@ -1074,8 +1070,11 @@ fn revision_advice(error: &RevisionError) -> Option<Advice> {
             "Use {} in place of the old id.",
             now.as_str()
         ))),
-        RevisionError::CheckLimit { .. } => Some(Advice::hint(
-            "Run the same command again: what was checked is kept, and the next run goes on from there.",
+        RevisionError::NotFound {
+            old: Some(OldId::Unpaired),
+            ..
+        } => Some(Advice::hint(
+            "Name the change by its change id, which `reef log` shows.",
         )),
         RevisionError::NotFound { candidates, .. } if !candidates.is_empty() => Some(Advice::hint(
             format!("Did you mean {}?", candidates.join(", ")),

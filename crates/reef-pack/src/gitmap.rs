@@ -179,37 +179,6 @@ impl<'a> GitMap<'a> {
         Ok(claims)
     }
 
-    /// Remembers that git cannot encode the tree `reef` where its ids are `id_len` bytes. The
-    /// content of the tree decides that, so the row stays true and nothing removes it.
-    pub fn remember_unencodable(&self, reef: &ObjectId, id_len: usize) -> Result<(), CacheError> {
-        self.cache.index.conn().execute(
-            "INSERT OR IGNORE INTO git_unencodable (reef_id, id_len) VALUES (?1, ?2)",
-            params![
-                reef.as_bytes().as_slice(),
-                i64::try_from(id_len).unwrap_or(i64::MAX)
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Whether [`GitMap::remember_unencodable`] recorded the tree `reef`.
-    pub fn is_unencodable(&self, reef: &ObjectId, id_len: usize) -> Result<bool, CacheError> {
-        let found: Option<i64> = self
-            .cache
-            .index
-            .conn()
-            .query_row(
-                "SELECT 1 FROM git_unencodable WHERE reef_id = ?1 AND id_len = ?2",
-                params![
-                    reef.as_bytes().as_slice(),
-                    i64::try_from(id_len).unwrap_or(i64::MAX)
-                ],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
-    }
-
     /// The checked git ids for a Reef object and kind, ordered by git id.
     pub fn to_git(&self, kind: MapKind, reef: &ObjectId) -> Result<Vec<Vec<u8>>, CacheError> {
         self.cache.flush_pairings()?;

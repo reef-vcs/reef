@@ -143,6 +143,11 @@ mod tests {
 
     /// A task has its request's mark only through [`super::spawn`], so a module that resolves
     /// revisions must not call tokio's: the response would not say an id was old.
+    ///
+    /// It reads for `tokio::spawn(` and `task::spawn(` in modules whose text calls
+    /// `resolve_revision(`. It does not see `JoinSet::spawn`, `Handle::spawn`, a turbofish, an
+    /// imported alias, or a module that resolves only through another. The writes themselves
+    /// are held by `mark::every_write_says_the_id_was_old`.
     #[test]
     fn modules_that_resolve_spawn_through_here() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
