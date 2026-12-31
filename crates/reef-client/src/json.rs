@@ -579,15 +579,16 @@ pub struct Workspace {
     pub base_move: Option<BaseMove>,
     /// The other active workspaces built on this workspace's change (#424),
     /// at most 10, newest first: what editing or abandoning it moves.
-    /// Absent when there are none.
+    /// Absent when there are none. A list of workspaces never carries it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workspaces_above: Vec<WorkspaceAbove>,
-    /// Such workspaces, in all; absent when none.
+    /// Such workspaces, in all; absent when none. A list of workspaces
+    /// never carries it.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub workspaces_above_count: u32,
     /// Who is built on its change could not be read (#738):
     /// `workspaces_above` is then absent, which does not mean none. Absent
-    /// when false.
+    /// when false. A list of workspaces never carries it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub workspaces_above_unread: bool,
     /// With attention `store-missing`: the stores its commit's `reef.toml`

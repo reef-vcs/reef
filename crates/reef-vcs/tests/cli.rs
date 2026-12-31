@@ -5178,6 +5178,13 @@ async fn here_prints_who_is_built_on_the_change() {
     let status = stdout(&run(reef_at(&daemon, &w1), &["-o", "text", "status"]).await);
     assert!(status.contains("Built on by: "), "{status}");
     assert!(status.contains(&w2_id), "{status}");
+    // #771: and so does the brief one, which a pipe gets.
+    let status = json(&run(reef_at(&daemon, &w1), &["status"]).await);
+    let row = &status["workspace_status"]["workspace"];
+    assert_eq!(row["workspaces_above"][0]["id"], w2_id.as_str(), "{status}");
+    assert_eq!(row["workspaces_above"][0]["owner"], "bob@host", "{status}");
+    assert_eq!(row["workspaces_above_count"], 1, "{status}");
+    assert_eq!(here["workspaces_above_count"], 1, "{here}");
 }
 
 /// #738: in a repository whose operation heads are damaged, what a person
