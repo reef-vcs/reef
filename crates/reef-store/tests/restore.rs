@@ -11,6 +11,7 @@
 use std::io::{Read as _, Write};
 use std::ops::Range;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -373,6 +374,7 @@ struct Gate {
     /// Only those for a key that ends so; empty for every one.
     only: String,
     pass: watch::Receiver<Pass>,
+    refusals: AtomicUsize,
 }
 
 impl Gate {
@@ -392,6 +394,7 @@ impl Gate {
             of,
             only: only.to_owned(),
             pass,
+            refusals: AtomicUsize::new(0),
         };
         (says, Arc::new(gate))
     }
@@ -403,7 +406,10 @@ impl Gate {
         let mut pass = self.pass.clone();
         let now = *pass.wait_for(|pass| *pass != Pass::Held).await.unwrap();
         match now {
-            Pass::Refused => Err(BucketError::Transport("refused by the test".to_owned())),
+            Pass::Refused => {
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+                Err(BucketError::Transport("refused by the test".to_owned()))
+            }
             Pass::Held | Pass::Taken => Ok(()),
         }
     }
@@ -545,6 +551,55 @@ async fn a_replica_serves_while_it_writes_the_notes_it_lacks() {
     assert!(!noted.contains(&format!("token/{expired}")), "{noted:?}");
 }
 
+/// Revoked tokens with no notes, `count` of them, the first the oldest.
+async fn revocations_without_notes(store: &TestStore, count: u32) {
+    store
+        .as_the_store()
+        .await
+        .batch_execute(&format!(
+            "INSERT INTO tokens (token_id, secret_digest, scope, label, created_at, revoked_at)
+             SELECT lpad(to_hex(n), 16, '0'), sha256(int4send(n)), 'read', 'old',
+                    now() + make_interval(secs => n), now()
+             FROM generate_series(1, {count}) n"
+        ))
+        .await
+        .unwrap();
+}
+
+/// A bucket that takes no note is sent a few in each try, not all of them,
+/// and no line is logged for each.
+#[tokio::test]
+async fn a_bucket_that_takes_no_note_is_not_sent_them_all() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    revocations_without_notes(&store, 200).await;
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (_bucket_takes, gate) = Gate::new(&store, Request::Put, Pass::Refused);
+    let mut seams = Seams::default();
+    seams.bucket = Some(gate.clone());
+    let _server = Server::start(&store.config, seams).await.unwrap();
+
+    until("the third try has failed", async || {
+        log.says("trying again in 4 s")
+    })
+    .await;
+
+    // A try ends at its 16th failure, with at most 15 more on the way.
+    let sent = gate.refusals.load(Ordering::Relaxed);
+    assert!(
+        (48..=3 * 31).contains(&sent),
+        "{sent} requests in three tries"
+    );
+    assert!(log.says("revocations still have no note token_count=200"));
+    assert!(
+        !log.says("bucket request failed"),
+        "a line for each attempt"
+    );
+}
+
 /// A note that the bucket refuses for good holds up no other: not the later
 /// tokens', and not the signing key's.
 #[tokio::test]
@@ -554,17 +609,7 @@ async fn one_refused_note_holds_up_no_other() {
     };
     let store = TestStore::start(&services).await;
     // More than are written at once, the refused one the oldest.
-    store
-        .as_the_store()
-        .await
-        .batch_execute(
-            "INSERT INTO tokens (token_id, secret_digest, scope, label, created_at, revoked_at)
-             SELECT lpad(to_hex(n), 16, '0'), sha256(int4send(n)), 'read', 'old',
-                    now() + make_interval(secs => n), now()
-             FROM generate_series(1, 40) n",
-        )
-        .await
-        .unwrap();
+    revocations_without_notes(&store, 40).await;
     let oldest = format!("{:016x}", 1);
     let log = Log::default();
     let _collecting = log.collect();

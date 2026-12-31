@@ -249,25 +249,43 @@ impl Kept {
         }
     }
 
+    /// The key and body of the note of a revoked token.
+    fn token_note(
+        &self,
+        token_id: &str,
+        revoked_at: SystemTime,
+    ) -> Result<(Key, Bytes), BucketError> {
+        let note = TokenNote {
+            revoked_at_ms: millis(revoked_at),
+        };
+        let body = Bytes::from(serde_json::to_vec(&note).unwrap_or_default());
+        Ok((self.key(&format!("token/{token_id}"))?, body))
+    }
+
     /// Writes the note of a revoked token, unless it has one.
     pub(crate) async fn note_token(
         &self,
         token_id: &str,
         revoked_at: SystemTime,
     ) -> Result<(), BucketError> {
-        let note = TokenNote {
-            revoked_at_ms: millis(revoked_at),
-        };
-        let body = Bytes::from(serde_json::to_vec(&note).unwrap_or_default());
+        let (at, body) = self.token_note(token_id, revoked_at)?;
         // A refusal says that there is one.
-        self.bucket
-            .put(
-                &self.key(&format!("token/{token_id}"))?,
-                body,
-                Condition::IfNoneMatch,
-            )
-            .await
-            .map(drop)
+        let put = self.bucket.put(&at, body, Condition::IfNoneMatch).await;
+        put.map(drop)
+    }
+
+    /// [`Kept::note_token`] in one attempt at the bucket.
+    async fn note_token_once(
+        &self,
+        token_id: &str,
+        revoked_at: SystemTime,
+    ) -> Result<(), BucketError> {
+        let (at, body) = self.token_note(token_id, revoked_at)?;
+        let put = self
+            .bucket
+            .put_once(&at, body, Condition::IfNoneMatch)
+            .await;
+        put.map(drop)
     }
 
     /// The note of the signing key `key_id`, with its `ETag`; the note is
@@ -478,7 +496,9 @@ impl CatchUp {
     }
 
     /// Notes the revocations of `missing`, [`AT_ONCE`] at a time, and answers
-    /// the first failure once each has been tried.
+    /// the first failure. A note the bucket refuses holds up no other, but
+    /// after [`AT_ONCE`] failures with none written between them the rest
+    /// are left for the next try.
     async fn note_tokens(
         &self,
         missing: Vec<(String, SystemTime)>,
@@ -488,19 +508,28 @@ impl CatchUp {
         let writes = missing.into_iter().map(|(token_id, revoked_at)| {
             let kept = self.kept.clone();
             async move {
-                let noted = kept.note_token(&token_id, revoked_at).await;
+                let noted = kept.note_token_once(&token_id, revoked_at).await;
                 noted.map(|()| token_id)
             }
         });
         let mut writes = stream::iter(writes).buffer_unordered(AT_ONCE);
         let mut refused = Ok(());
+        let mut in_a_row = 0;
         while let Some(noted) = writes.next().await {
             match noted {
                 Ok(token_id) => {
                     written.insert(token_id);
                     left -= 1;
+                    in_a_row = 0;
                 }
-                Err(error) => refused = refused.and(Err(error)),
+                Err(error) => {
+                    refused = refused.and(Err(error));
+                    in_a_row += 1;
+                    // A bucket that takes none is not sent all of them.
+                    if in_a_row == AT_ONCE {
+                        break;
+                    }
+                }
             }
         }
         if refused.is_err() {

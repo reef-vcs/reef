@@ -64,9 +64,9 @@ A database put back to an earlier moment has forgotten what was done after it. S
 | --- | --- |
 | `revocations in the database have no note in the bucket yet` | the gap is open, with how many in `token_count` |
 | `revocations still have no note` | a try failed, with how many are left; the replica tries again, also after it has lost the bucket and got it back |
-| `every revocation made before` a time `has its note` | closed, for the revocations made before that time |
+| `every revocation made before` a time `has its note` | closed, for the revocations the database held at that time |
 
-A revocation made while the notes are written is written by its own `token revoke`. Where that exits 1 and it was made after the time in the last line, the replica notes it at its next start.
+A revocation made while the notes are written is written by its own `token revoke`. Where `token revoke` exits 1, run it again. A replica also writes the note at its next start.
 
 After `key rewrap`, keep the old KEK listed until the command has succeeded.
 
