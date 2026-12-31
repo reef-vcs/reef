@@ -12,6 +12,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reef_api::store::auth::ScopeAuthorizer;
 use reef_api::store::v1;
 use reef_store::Store;
 use reef_store::clock::SystemClock;
@@ -51,9 +52,12 @@ async fn writes_and_takes_the_lock_again(store: &TestStore) {
         .await
         .unwrap();
     replica
-        .get_repository(v1::GetRepositoryRequest {
-            repository: "made".to_owned(),
-        })
+        .get_repository(
+            &caller(),
+            v1::GetRepositoryRequest {
+                repository: "made".to_owned(),
+            },
+        )
         .await
         .unwrap();
 
@@ -92,7 +96,13 @@ async fn a_role_that_may_not_read_the_system_identifier_is_told_it() {
         .await
         .unwrap();
 
-    let opened = Store::open(&store.config, store.s3.clone(), Arc::new(SystemClock)).await;
+    let opened = Store::open(
+        &store.config,
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        Arc::new(ScopeAuthorizer),
+    )
+    .await;
     assert!(opened.is_err(), "a replica opened without the identifier");
 
     store.config.ownership.system_identifier = Some(identifier.cast_unsigned());

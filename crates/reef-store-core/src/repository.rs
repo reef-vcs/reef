@@ -50,15 +50,12 @@ pub fn decide_create(
 ) -> Result<Create, Status> {
     match existing {
         Some(format) if format == request.object_format => Ok(Create::Existing),
-        Some(format) => Err(failure(
-            tonic::Code::AlreadyExists,
-            reef_api::v1::ErrorKind::AlreadyExists,
-            reef_api::error::REPOSITORY_EXISTS,
+        Some(format) => Err(exists(
+            &request.name,
             format!(
                 "repository {} already exists with object format {format}",
                 request.name
             ),
-            BTreeMap::from([("name".to_owned(), request.name.clone())]),
         )),
         None if request.object_format != 1 => Err(failure(
             tonic::Code::Unimplemented,
@@ -72,6 +69,22 @@ pub fn decide_create(
         )),
         None => Ok(Create::New),
     }
+}
+
+/// `REPOSITORY_EXISTS` for a name whose repository the caller may not know
+/// of: it says that the name is taken and nothing else (R4.02, ADR 0129).
+pub fn name_taken(name: &str) -> Status {
+    exists(name, format!("repository {name} already exists"))
+}
+
+fn exists(name: &str, message: String) -> Status {
+    failure(
+        tonic::Code::AlreadyExists,
+        reef_api::v1::ErrorKind::AlreadyExists,
+        reef_api::error::REPOSITORY_EXISTS,
+        message,
+        BTreeMap::from([("name".to_owned(), name.to_owned())]),
+    )
 }
 
 /// A new repository's operation at sequence 1, its id set, and the log's

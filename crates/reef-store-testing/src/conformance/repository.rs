@@ -80,7 +80,7 @@ async fn references(store: &dyn Repositories, name: &str) -> Result<(), CaseErro
 }
 
 /// The request that makes `path` answer, with `repo` existing.
-async fn invoke(
+pub(crate) async fn invoke(
     suite: &Suite,
     token: &str,
     repo: &v1::Repository,

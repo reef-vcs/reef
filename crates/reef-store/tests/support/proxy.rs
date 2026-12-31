@@ -31,6 +31,8 @@ enum Cut {
     Answers,
     /// Answers, from the first request that holds these bytes.
     AnswersFrom(&'static [u8]),
+    /// [`Cut::AnswersFrom`], for the connections made later too.
+    AnswersFromOnEvery(&'static [u8]),
 }
 
 pub(crate) struct Proxy {
@@ -69,12 +71,11 @@ impl Proxy {
                         });
                         continue;
                     }
-                    tokio::spawn(serve(
-                        client,
-                        upstream.clone(),
-                        tls.clone(),
-                        cut.subscribe(),
-                    ));
+                    let mut deaf_from = cut.subscribe();
+                    if matches!(*deaf_from.borrow(), Cut::AnswersFromOnEvery(_)) {
+                        deaf_from.mark_changed();
+                    }
+                    tokio::spawn(serve(client, upstream.clone(), tls.clone(), deaf_from));
                 }
             }
         })
@@ -102,6 +103,12 @@ impl Proxy {
     /// hold `sent`: the server gets them, and nothing comes back from then on.
     pub(crate) fn deafen_from(&self, sent: &'static [u8]) {
         self.cut.send_replace(Cut::AnswersFrom(sent));
+    }
+
+    /// As [`Proxy::deafen_from`], for every connection made from now on as
+    /// well as the open ones.
+    pub(crate) fn deafen_every_from(&self, sent: &'static [u8]) {
+        self.cut.send_replace(Cut::AnswersFromOnEvery(sent));
     }
 
     /// Every open connection goes silent, and new ones are accepted and never
@@ -166,7 +173,7 @@ async fn relay(mut client: impl Duplex, upstream: Upstream, mut cut: watch::Rece
             drop(tokio::io::copy(&mut from_client, &mut to_server).await);
             std::future::pending::<()>().await;
         }
-        Cut::AnswersFrom(sent) => {
+        Cut::AnswersFrom(sent) | Cut::AnswersFromOnEvery(sent) => {
             let (mut from_client, mut to_client) = tokio::io::split(client);
             let (mut from_server, mut to_server) = tokio::io::split(server);
             let (mut request, mut answer) = ([0_u8; 8192], [0_u8; 8192]);

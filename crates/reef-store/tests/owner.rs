@@ -732,9 +732,12 @@ async fn a_copy_of_the_database_never_becomes_owner() {
     assert_eq!(store.record().await["generation"], generation);
     // It still serves what production showed.
     let shown = restored
-        .get_repository(reef_api::store::v1::GetRepositoryRequest {
-            repository: "a".to_owned(),
-        })
+        .get_repository(
+            &caller(),
+            reef_api::store::v1::GetRepositoryRequest {
+                repository: "a".to_owned(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(shown.repository.unwrap().head_sequence, 1);
@@ -970,7 +973,16 @@ async fn a_beat_that_ends_in_not_owner_releases_the_lock() {
 
     assert_eq!(replica.hooks().beat().await, "not_owner");
 
-    assert_eq!(holders(&store).await, Vec::<i32>::new());
+    // Postgres ends a closed session in its own time. Well inside the 20 s
+    // after which it would end an idle one by itself.
+    timeout(
+        Duration::from_secs(5),
+        until("the lock is released", async || {
+            holders(&store).await.is_empty()
+        }),
+    )
+    .await
+    .expect("the lock's session is closed");
 }
 
 /// A stopped replica that took the lock to find out would keep it from one

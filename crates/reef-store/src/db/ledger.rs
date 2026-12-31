@@ -33,8 +33,8 @@ impl Kind {
     }
 }
 
-/// The highest position this database has seen keyed, and the chain it had
-/// there.
+/// A position this database has seen keyed, and the chain it had there: the
+/// last one set, which may be below an earlier one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Mark {
     pub(crate) sequence: u64,

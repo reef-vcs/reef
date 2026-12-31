@@ -2,11 +2,11 @@
 //! bucket holds, under the repository's epoch, the chain at it and at every
 //! position below it.
 //!
-//! `ledger_heads` marks the highest position this database has seen keyed,
-//! and the chain it had there. A chain at the mark that no longer matches
-//! says the database's history moved under the mark, and then nothing below
-//! the mark is taken on trust: the keys are read back down to the last one
-//! that agrees.
+//! `ledger_heads` marks a position this database has seen keyed, and the chain
+//! it had there. It is the last one an ensure set, not the highest: it moves
+//! down after a rollback. A chain at the mark that no longer matches says the
+//! database's history moved under the mark, and then nothing below the mark is
+//! taken on trust: the keys are read back down to the last one that agrees.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -119,6 +119,7 @@ impl Ledger {
             kind,
             epoch,
             now,
+            saved: state.mark,
         };
         let agrees = state.mark.chain == state.chain_at_mark;
         if agrees && state.mark.sequence >= position {
@@ -132,20 +133,8 @@ impl Ledger {
                 .await?
         };
         let (keyed, outcome) = ensure.key(from, position).await;
-        // Only the owner's database records what is keyed. The keys are in the
-        // bucket, and the mark only saves the next caller work, so a mark that
-        // is not set holds nothing back.
-        if keyed != state.mark && ensure.may_write() {
-            let mark = state.mark;
-            let marked = self.writes.run(|client| async move {
-                let marked = ledger::set_mark(&*client, repo, kind, mark, keyed).await;
-                client.answered();
-                marked
-            });
-            if let Err(error) = self.pool.in_time(async { marked.await? }).await {
-                tracing::warn!(repository_id = %repo, error = %error, "the ledger mark was not set");
-            }
-        }
+        // What the last window keyed before it stopped.
+        ensure.save(keyed).await;
         outcome?;
         // The database may have lost rows since the head was read, and a
         // position is shown only once it is keyed.
@@ -215,6 +204,8 @@ struct Ensure<'a> {
     kind: Kind,
     epoch: u64,
     now: SystemTime,
+    /// The mark as the database had it, or as this call last set it.
+    saved: Mark,
 }
 
 impl Ensure<'_> {
@@ -222,6 +213,30 @@ impl Ensure<'_> {
         self.held
             .as_ref()
             .is_some_and(|held| self.ledger.owner.still(held))
+    }
+
+    /// Records that everything up to `keyed` is keyed, so that a call that
+    /// stops after this does not leave the next one to start over. The keys
+    /// are in the bucket and the mark only saves work, so a mark that is not
+    /// set holds nothing back.
+    ///
+    /// Only the owner's database records it: `keyed` was read from a row that
+    /// covered the record of the lease in `held`, which has to last still. The
+    /// mark moves only from the value this call last saw.
+    async fn save(&mut self, keyed: Mark) {
+        if keyed == self.saved || !self.may_write() {
+            return;
+        }
+        let (repo, kind, from) = (self.repo, self.kind, self.saved);
+        self.saved = keyed;
+        let marked = self.ledger.writes.run(move |client| async move {
+            let marked = ledger::set_mark(&*client, repo, kind, from, keyed).await;
+            client.answered();
+            marked
+        });
+        if let Err(error) = self.ledger.pool.in_time(async { marked.await? }).await {
+            tracing::warn!(repository_id = %repo, error = %error, "the ledger mark was not set");
+        }
     }
 
     fn key_at(&self, sequence: u64) -> Result<Key, BucketError> {
@@ -364,24 +379,27 @@ impl Ensure<'_> {
             let gap = (held as u64) < through - after;
             window.truncate(held);
             let this = &*self;
-            let mut puts = stream::iter(window)
-                .map(|(sequence, chain)| async move {
-                    (sequence, chain, this.put(sequence, chain).await)
-                })
-                .buffered(IN_FLIGHT);
-            while let Some((sequence, chain, put)) = puts.next().await {
-                match put {
-                    Ok(true) => {
-                        keyed = Mark {
-                            sequence,
-                            chain: Some(chain),
-                        };
+            {
+                let mut puts = stream::iter(window)
+                    .map(|(sequence, chain)| async move {
+                        (sequence, chain, this.put(sequence, chain).await)
+                    })
+                    .buffered(IN_FLIGHT);
+                while let Some((sequence, chain, put)) = puts.next().await {
+                    match put {
+                        Ok(true) => {
+                            keyed = Mark {
+                                sequence,
+                                chain: Some(chain),
+                            };
+                        }
+                        Ok(false) => return (keyed, Err(self.conflict(sequence).await)),
+                        Err(BucketError::Withheld) => return (keyed, Err(LedgerError::NotOwner)),
+                        Err(error) => return (keyed, Err(error.into())),
                     }
-                    Ok(false) => return (keyed, Err(self.conflict(sequence).await)),
-                    Err(BucketError::Withheld) => return (keyed, Err(LedgerError::NotOwner)),
-                    Err(error) => return (keyed, Err(error.into())),
                 }
             }
+            self.save(keyed).await;
             if gap {
                 break;
             }
