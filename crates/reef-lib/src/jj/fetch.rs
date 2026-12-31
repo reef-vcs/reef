@@ -410,6 +410,12 @@ pub fn fetch_own(
         branches: plan.branches.clone(),
         response: response.to_owned(),
     };
+    let objects = jj_lib::git::get_git_repo(repo.store())
+        .map_err(|_| PushError::NoGitBackend)?
+        .objects
+        .store_ref()
+        .path()
+        .to_owned();
     let request = serde_json::to_string(&request).map_err(|error| FetchError::Git {
         failure: GitFailure::Other,
         stderr: format!("fatal: the repository's path: {error}"),
@@ -428,6 +434,9 @@ pub fn fetch_own(
         .ok()
         .and_then(|text| serde_json::from_slice::<git_wire::Response>(&text).ok());
     let _ = std::fs::remove_file(response);
+    if answered.is_none() {
+        git_wire::sweep(&objects);
+    }
     let failed = |stderr: &str| FetchError::Git {
         failure: push::classify_stderr(stderr),
         stderr: push::redact(stderr),

@@ -47,7 +47,8 @@ impl<'a> Helpers<'a> {
     }
 
     /// Answers gitoxide's request for credentials, or for their keeping.
-    pub(super) fn act(&mut self, action: Action) -> gix::Result<Option<Outcome>> {
+    /// `sent` is whether the server that last refused was sent them.
+    pub(super) fn act(&mut self, action: Action, sent: bool) -> gix::Result<Option<Outcome>> {
         match action {
             Action::Get(context) => match self.fill(context) {
                 Ok(outcome) => Ok(Some(outcome)),
@@ -60,13 +61,15 @@ impl<'a> Helpers<'a> {
                 self.tell("store", &payload);
                 Ok(None)
             }
-            // Only a password the remote refused is erased.
             Action::Erase(payload) => {
                 self.failure = Some(Failure::git(format!(
                     "fatal: Authentication failed for '{}'",
                     self.url
                 )));
-                self.tell("erase", &payload);
+                // Only a password a server saw and refused is erased.
+                if sent {
+                    self.tell("erase", &payload);
+                }
                 Ok(None)
             }
         }

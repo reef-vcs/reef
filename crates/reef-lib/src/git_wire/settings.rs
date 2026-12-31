@@ -5,11 +5,13 @@
 //! Only what applies counts: `http.*` and `credential.*` for an HTTP remote,
 //! `ssh.*` and `core.sshCommand` for an SSH one, `remote.<name>.*` for the
 //! remote fetched, and a setting scoped to a URL for the URLs it matches,
-//! chosen as git chooses (the most specific match wins).
+//! chosen as git chooses: of `http.*` the most specific match wins, and of
+//! `credential.*` every match counts, in order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gix::url::Scheme;
 
@@ -82,6 +84,12 @@ const TABLE: &[(&str, &str, Rule)] = &[
     ("url", "pushinsteadof", Rule::Harmless),
     ("ssh", "variant", Rule::OneOf(&["auto", "ssh", "simple"])),
     ("core", "sshcommand", Rule::Followed),
+    // A fetch leaves the modes of what it writes to the umask.
+    (
+        "core",
+        "sharedrepository",
+        Rule::OneOf(&["", "false", "no", "off", "umask", "0"]),
+    ),
     ("protocol", "allow", Rule::Followed),
     ("protocol", "version", Rule::OneOf(&["0", "1", "2"])),
     ("transfer", "credentialsinurl", Rule::Followed),
@@ -104,6 +112,21 @@ const GUARDED: [&str; 7] = [
     "protocol",
     "transfer",
 ];
+
+/// The variables [`Config::check_url`] reads.
+const URL_VARIABLES: [&str; 8] = [
+    "HOME",
+    "http_proxy",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+/// [`Config::check_url`] for one fetch, asked where the connection runs.
+pub(super) type CheckUrl = Box<dyn Fn(&gix::Url) -> Result<(), Unsupported> + Send + Sync>;
 
 /// The settings that list values, where an empty one starts the list again.
 const LISTS: [(&str, &str); 2] = [("http", "extraheader"), ("credential", "helper")];
@@ -286,7 +309,8 @@ impl Config {
 
     /// The settings of `section` that apply to `url`, as git's `urlmatch`
     /// picks them: of a name, an entry is taken when it is at least as
-    /// specific as the one before.
+    /// specific as the one before. git takes every `credential` entry that
+    /// matches, in order, however specific.
     fn for_url<'a>(&'a self, section: &'a str, url: &gix::Url) -> Effective<'a> {
         let mut best: BTreeMap<String, Specificity> = BTreeMap::new();
         let mut effective = Effective::new();
@@ -299,10 +323,12 @@ impl Config {
                 },
             };
             let name = entry.name.to_ascii_lowercase();
-            if best.get(&name).is_some_and(|before| specificity < *before) {
-                continue;
+            if section != "credential" {
+                if best.get(&name).is_some_and(|before| specificity < *before) {
+                    continue;
+                }
+                best.insert(name.clone(), specificity);
             }
-            best.insert(name.clone(), specificity);
             let values = effective.entry(name.clone()).or_default();
             let list = LISTS.contains(&(section, name.as_str()));
             if !list || entry.value.as_deref() == Some("") {
@@ -336,7 +362,7 @@ impl Config {
                 return Err(Unsupported(entry.key()));
             }
         }
-        for entry in &self.entries {
+        for (at, entry) in self.entries.iter().enumerate() {
             // Settings scoped to a URL are checked below.
             let applies = match entry.section.as_str() {
                 "http" | "credential" => false,
@@ -347,17 +373,12 @@ impl Config {
                     .is_none_or(|name| name == remote),
                 _ => true,
             };
-            if applies {
+            if applies && !self.overridden(at) {
                 check_one(entry)?;
             }
         }
         if !target.is_http() {
             return Ok(());
-        }
-        for section in ["http", "credential"] {
-            for entry in self.for_url(section, &target.url).values().flatten() {
-                check_one(entry)?;
-            }
         }
         for name in [
             "GIT_SSL_NO_VERIFY",
@@ -369,24 +390,54 @@ impl Config {
             "GIT_PROXY_SSL_CERT",
             "GIT_PROXY_SSL_CAINFO",
             "GIT_HTTP_PROXY_AUTHMETHOD",
-            "GIT_ASKPASS",
         ] {
             // git takes some of these by being there, empty or not.
             if env(name).is_some() {
                 return refuse(name);
             }
         }
-        if let Some(entry) = self
-            .section("core")
-            .find(|entry| entry.name.eq_ignore_ascii_case("askpass"))
-        {
-            return Err(Unsupported(entry.key()));
+        self.check_url(remote, &target.url, env)
+    }
+
+    /// Refuses what applies to a connection to `url` and cannot be honoured.
+    /// Asked of the remote's URL, and again of each URL a redirect moves it
+    /// to.
+    fn check_url(&self, remote: &str, url: &gix::Url, env: Env<'_>) -> Result<(), Unsupported> {
+        for section in ["http", "credential"] {
+            for entry in self.for_url(section, url).values().flatten() {
+                check_one(entry)?;
+            }
         }
-        self.proxy(remote, &target.url, env)?;
-        if target.url.password().is_none() && netrc_names(&target.url, env) {
-            return refuse("~/.netrc");
+        self.proxy(remote, url, env)?;
+        if url.password().is_none() && netrc_names(url, env) {
+            return Err(Unsupported("~/.netrc".to_owned()));
         }
         Ok(())
+    }
+
+    /// [`Config::check_url`], with the variables it reads as they are now.
+    pub(super) fn url_check(self: &Arc<Self>, remote: &str, env: Env<'_>) -> CheckUrl {
+        let read: HashMap<&str, OsString> = URL_VARIABLES
+            .iter()
+            .filter_map(|&name| Some((name, env(name)?)))
+            .collect();
+        let (config, remote) = (Arc::clone(self), remote.to_owned());
+        Box::new(move |url| config.check_url(&remote, url, &|name| read.get(name).cloned()))
+    }
+
+    /// Whether git takes another setting in place of the one at `at`.
+    fn overridden(&self, at: usize) -> bool {
+        let entry = &self.entries[at];
+        let written_again = self.entries[at + 1..].iter().any(|later| {
+            later.section == entry.section
+                && later.subsection == entry.subsection
+                && later.name.eq_ignore_ascii_case(&entry.name)
+        });
+        // `fetch.fsckObjects` decides for a fetch wherever it is set.
+        written_again
+            || (entry.section == "transfer"
+                && entry.name.eq_ignore_ascii_case("fsckobjects")
+                && self.last("fetch", "fsckobjects").is_some())
     }
 
     /// Refuses any proxy that applies: the configuration's, else the

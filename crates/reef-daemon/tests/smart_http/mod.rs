@@ -58,6 +58,9 @@ pub enum Mode {
     EndlessRead,
     /// A fetch is answered with progress that never ends, and no pack.
     EndlessSaying,
+    /// A fetch is answered with the pack of [`SmartHttp::send_pack`], and the
+    /// answer never ends.
+    StallAfterPack,
     /// Everything is dropped.
     Down,
     /// This many reads are dropped, then everything is served.
@@ -245,6 +248,14 @@ impl SmartHttp {
                 endless_saying(out, request);
                 return close(stream);
             }
+            Mode::StallAfterPack if fetching => {
+                let mut answer = before_the_pack(request);
+                answer.extend(sideband(pack.as_deref().unwrap_or_default()));
+                if out.write_all(&answer).is_ok() {
+                    hang(out);
+                }
+                return close(stream);
+            }
             Mode::CutThenApply if update => {
                 close(stream);
                 request.backend(&self.root, false);
@@ -390,11 +401,16 @@ fn before_the_pack(request: &Request) -> Vec<u8> {
     answer
 }
 
+/// `pack` on the sideband's first channel.
+fn sideband(pack: &[u8]) -> Vec<u8> {
+    pack.chunks(8000)
+        .flat_map(|chunk| packet(&[&[1], chunk].concat()))
+        .collect()
+}
+
 fn answer_with_pack(mut stream: TcpStream, request: &Request, pack: &[u8]) {
     let mut answer = before_the_pack(request);
-    for chunk in pack.chunks(8000) {
-        answer.extend(packet(&[&[1], chunk].concat()));
-    }
+    answer.extend(sideband(pack));
     answer.extend_from_slice(b"0000");
     let _ = stream.write_all(&answer);
 }

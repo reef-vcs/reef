@@ -11,13 +11,14 @@
 mod connected;
 mod credentials;
 mod http;
+mod quarantine;
 mod settings;
 mod ssh;
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use gix::ObjectId;
@@ -30,7 +31,10 @@ use gix::remote::fetch::Status;
 use gix::url::Scheme;
 use serde::{Deserialize, Serialize};
 
+use quarantine::Quarantine;
 use settings::{Config, Env, Target, Unsupported};
+
+pub(crate) use quarantine::sweep;
 
 /// The variable that makes a process run one fetch. Its value is a
 /// [`Request`].
@@ -178,7 +182,7 @@ fn run(request: &Request, env: Env<'_>) -> Response {
             "clone.rejectShallow=true",
         ]);
     let repo = gix::open_opts(&request.git_dir, options).map_err(fatal)?;
-    let config = Config::of(&repo);
+    let config = Arc::new(Config::of(&repo));
     if repo.is_shallow().map_err(fatal)? {
         return Err(Failure::Required(Requirement::Shallow));
     }
@@ -242,7 +246,7 @@ fn target(config: &Config, remote: &str) -> Result<Target, Failure> {
 
 fn over_http(
     repo: &gix::Repository,
-    config: &Config,
+    config: &Arc<Config>,
     request: &Request,
     target: &Target,
     version: Protocol,
@@ -263,7 +267,12 @@ fn over_http(
         .map(str::to_owned)
         .collect();
     secrets.extend(target.url.password().map(str::to_owned));
-    let client = http::Client::new(&target.text, settings, http::LowSpeed::default())?;
+    let client = http::Client::new(
+        &target.text,
+        settings,
+        config.url_check(&request.remote, env),
+        http::LowSpeed::default(),
+    )?;
     let failed = client.failure();
     // The URL a helper is asked about is the one the remote moved to, and
     // its settings are that URL's.
@@ -284,7 +293,7 @@ fn over_http(
             ));
         }
         match &mut helpers {
-            Some(helpers) => helpers.act(action),
+            Some(helpers) => helpers.act(action, !failed.kept_back()),
             None => Ok(None),
         }
     };
@@ -333,17 +342,15 @@ fn over_ssh(
     }
 }
 
-/// The setting that would have git ask a program for a password.
+/// The setting that would have git ask a program for a password. git takes
+/// `GIT_ASKPASS`, empty or not, before `core.askPass`.
 fn askpass(config: &Config, env: Env<'_>) -> Option<&'static str> {
-    if env("GIT_ASKPASS").is_some_and(|value| !value.is_empty()) {
-        Some("GIT_ASKPASS")
-    } else if config
-        .last("core", "askpass")
-        .is_some_and(|value| !value.is_empty())
-    {
-        Some("core.askPass")
-    } else {
-        None
+    match env("GIT_ASKPASS") {
+        Some(value) => (!value.is_empty()).then_some("GIT_ASKPASS"),
+        None => config
+            .last("core", "askpass")
+            .filter(|value| !value.is_empty())
+            .map(|_| "core.askPass"),
     }
 }
 
@@ -429,7 +436,9 @@ fn fetch<T: Transport>(
         .iter()
         .map(|branch| format!("refs/heads/{branch}"))
         .collect();
-    let remote = repo
+    let quarantine = Quarantine::new(repo).map_err(chain)?;
+    let incoming = quarantine.repository(repo).map_err(chain)?;
+    let remote = incoming
         .remote_at_without_url_rewrite(target.url.clone())
         .map_err(chain)?
         .with_fetch_tags(gix::remote::fetch::Tags::None)
@@ -462,14 +471,6 @@ fn fetch<T: Transport>(
         })
         .collect();
     let tips: Vec<ObjectId> = advertised.iter().flatten().copied().collect();
-    let packs = repo.objects.store_ref().path().join("pack");
-    // A pack is named by what it holds, so a server can send one that is
-    // here already, and another fetch can be writing the same: one of Reef's
-    // own writes at a time, and removes only what was not here before it.
-    std::fs::create_dir_all(&packs).map_err(chain)?;
-    let writing = std::fs::File::open(&packs).map_err(chain)?;
-    writing.lock().map_err(chain)?;
-    let before = files(&packs).map_err(chain)?;
     let mut pack = None;
     if !tips.is_empty() {
         let outcome = prepare
@@ -482,32 +483,17 @@ fn fetch<T: Transport>(
             pack = Some(write_pack_bundle);
         }
     }
-    let moved = connected::check(repo, &tips)
-        .map_err(|why| format!("the remote did not send all necessary objects: {why}"))
-        .and_then(|()| update_refs(repo, request, &advertised));
-    if let Some(pack) = pack {
-        let new = |path: &PathBuf| path.file_name().is_some_and(|name| !before.contains(name));
-        // The pack of a fetch that moved no ref goes, or a later one would
-        // find its commits here, ask for nothing and never get the rest.
-        if moved.is_err() {
-            for path in [pack.data_path, pack.index_path].into_iter().flatten() {
-                if new(&path) {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        if let Some(keep) = pack.keep_path.filter(new) {
-            let _ = std::fs::remove_file(keep);
-        }
+    connected::check(&incoming, &tips)
+        .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
+    let keep = match pack {
+        Some(pack) => quarantine.admit(pack).map_err(chain)?,
+        None => None,
+    };
+    let moved = update_refs(repo, request, &advertised);
+    if let Some(keep) = keep {
+        let _ = std::fs::remove_file(keep);
     }
     moved
-}
-
-/// The names in `dir`.
-fn files(dir: &Path) -> std::io::Result<HashSet<OsString>> {
-    std::fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect()
 }
 
 fn chain(error: impl std::error::Error + 'static) -> String {

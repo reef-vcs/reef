@@ -6,8 +6,9 @@
 //! being written, and a writer whose connection has gone gets an error.
 //!
 //! Redirects follow `http.followRedirects`, never from `https` to `http`,
-//! and one to another host is sent neither credentials nor the configured
-//! headers.
+//! and only to a URL the settings allow. A request redirected to another
+//! origin leaves its credentials behind, and the configured headers go to
+//! the remote's own origin alone.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Read, Write};
@@ -34,7 +35,7 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use super::Failure;
-use super::settings::{self, Redirects};
+use super::settings::{self, CheckUrl, Redirects, Unsupported};
 
 /// The most redirects one request follows, as curl does for git.
 const MOST_REDIRECTS: usize = 20;
@@ -67,6 +68,8 @@ pub(super) struct Client {
 /// What a request's thread reads and reports.
 pub(super) struct Shared {
     settings: settings::Http,
+    /// Asked of each URL a redirect moves the remote to.
+    check_url: CheckUrl,
     low_speed: LowSpeed,
     /// The origin the remote's URL names: only it gets the configured
     /// headers.
@@ -82,6 +85,9 @@ struct State {
     failure: Option<Failure>,
     /// The credentials sent, for no error to repeat.
     sent: Vec<String>,
+    /// Whether the server that last refused a request got it without the
+    /// request's credentials, a redirect having led to another origin.
+    kept_back: bool,
 }
 
 /// Scheme, host and port: what credentials belong to.
@@ -208,6 +214,8 @@ impl hyper::body::Body for Upload {
 enum Failed {
     /// 401, with what `WWW-Authenticate` said.
     Unauthorized(Vec<BString>),
+    /// A redirect to a URL a setting that cannot be honoured applies to.
+    Unsupported(Unsupported),
     With(String),
 }
 
@@ -227,6 +235,7 @@ impl Client {
     pub(super) fn new(
         url: &str,
         settings: settings::Http,
+        check_url: CheckUrl,
         low_speed: LowSpeed,
     ) -> Result<Client, Failure> {
         let url = Url::parse(url)
@@ -240,6 +249,7 @@ impl Client {
         Ok(Client {
             shared: Arc::new(Shared {
                 settings,
+                check_url,
                 low_speed,
                 origin: url.origin,
                 state: Mutex::default(),
@@ -309,6 +319,11 @@ pub(super) struct FailureSlot(Arc<Shared>);
 impl FailureSlot {
     pub(super) fn take(&self) -> Option<Failure> {
         self.0.lock().failure.take()
+    }
+
+    /// Whether the server that last refused never got the credentials.
+    pub(super) fn kept_back(&self) -> bool {
+        self.0.lock().kept_back
     }
 
     /// The `Authorization` values sent, without their scheme.
@@ -479,6 +494,13 @@ impl BufRead for Head {
                         io::ErrorKind::PermissionDenied,
                         AuthenticationRequired { www_authenticate },
                     ));
+                }
+                Some(Err(Failed::Unsupported(unsupported))) => {
+                    self.shared
+                        .lock()
+                        .failure
+                        .get_or_insert_with(|| unsupported.into());
+                    return Err(io::Error::other("a redirect the settings do not allow"));
                 }
                 Some(Err(Failed::With(why))) => return Err(self.shared.failed(why)),
                 None => {
@@ -671,6 +693,7 @@ impl Shared {
             };
             match (status, location) {
                 (401, _) => {
+                    self.lock().kept_back = url.origin != exchange.url.origin;
                     return Err(Failed::Unauthorized(
                         response
                             .headers()
@@ -720,12 +743,15 @@ impl Shared {
             let tail = from.strip_prefix(&base.text())?;
             to.strip_suffix(tail).map(str::to_owned)
         };
-        let base = moved().ok_or_else(|| {
+        let unable = || {
             Failed::With(format!(
                 "fatal: unable to update url base from redirection to '{}'",
                 base_shown(next)
             ))
-        })?;
+        };
+        let base = moved().ok_or_else(unable)?;
+        let parsed = gix::url::parse(base.as_str()).map_err(|_| unable())?;
+        (self.check_url)(&parsed).map_err(Failed::Unsupported)?;
         self.lock().redirected = Some(base);
         Ok(())
     }
@@ -741,7 +767,6 @@ impl Shared {
         let unable =
             |why: String| Failed::With(format!("fatal: unable to access '{shown}': {why}"));
         let Origin { https, host, port } = &url.origin;
-        let same_origin = url.origin == self.origin;
         let mut headers = hyper::HeaderMap::new();
         let mut set = |name: &str, value: &str| {
             let name = header::HeaderName::from_bytes(name.as_bytes()).ok()?;
@@ -761,7 +786,8 @@ impl Shared {
         for (name, value) in &exchange.headers {
             let own = name.eq_ignore_ascii_case("user-agent");
             let secret = name.eq_ignore_ascii_case("authorization");
-            if own || (secret && !same_origin) {
+            // gitoxide made this one for the URL the request began at.
+            if own || (secret && url.origin != exchange.url.origin) {
                 continue;
             }
             if secret && let Some((_, token)) = value.split_once(' ') {
@@ -778,7 +804,7 @@ impl Shared {
                 headers.append(name, value);
             }
         }
-        if same_origin {
+        if url.origin == self.origin {
             for line in &self.settings.extra_headers {
                 let parts = line.split_once(':').and_then(|(name, value)| {
                     Some((
@@ -906,7 +932,8 @@ mod tests {
     }
 
     fn client(url: &str, low_speed: LowSpeed) -> Client {
-        Client::new(url, settings::Http::default(), low_speed).unwrap()
+        let settings = settings::Http::default();
+        Client::new(url, settings, Box::new(|_| Ok(())), low_speed).unwrap()
     }
 
     #[test]
