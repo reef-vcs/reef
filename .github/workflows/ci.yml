@@ -708,7 +708,7 @@ jobs:
           just-version: "1"
       - name: Sync
         working-directory: sdk/python
-        run: uv sync --frozen --python ${{ matrix.python }}
+        run: uv sync --locked --python ${{ matrix.python }}
       - name: Check
         run: just python-check
       - name: Build the daemon
