@@ -1269,3 +1269,19 @@ What remains is a neighbor that floods on purpose. It takes every place a second
 
 **The notice connection is tried again within a second (decisions 9 and 14).** Readiness waits for it, and its wait doubled to 30 s, so a replica stayed unready for up to that long after its database was back. It now doubles to 1 s, and each wait is cut by up to half at random.
 
+## Amendment, 2026-12-31 (R4.02 PR 3a): the upload paths
+
+What building `CheckObjects` and `PutObjects` settled or changed.
+
+**What is extended (decision 7).** A call extends only rows that are not anchored. An anchored row is never collected, so writing it would only make dead tuples. Such a row still counts as held. R4.08, which un-anchors, has to keep what left a ref for one window.
+
+**What a put of a held object does.** A part of an object the store already holds extends it, since the answer reports it. After its parts, `PutObjects` walks the incomplete objects it answers for, as `CheckObjects` does, so that putting a parent again after its closure arrived answers `COMPLETE`, as `MemoryStore` does.
+
+**A walk answers for each root (decision 6).** The core's `ClosureWalk::whole` lists every object whose closure the walk found whole, whatever holes other roots have, and the flags of all of them are set.
+
+**What bounds a walk.** Besides the 10,000 objects, one walk reads at most 32 MiB of encodings, because it holds their edges while it walks, and a replica runs at most 4 walks at once. What a walk does not reach answers `PRESENT`.
+
+**The completing part (decision 5).** The parts are read and the object verified before the pending segment row is inserted, so an object that does not verify leaves no row. The row is still committed before the PUT.
+
+**Not set yet.** `objects.generation` stays `NULL`: the fetch planner computes generations from parents.
+

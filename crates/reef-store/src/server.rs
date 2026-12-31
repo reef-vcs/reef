@@ -148,7 +148,7 @@ impl Server {
             &mut registry,
         )
         .await?;
-        let metrics = Metrics::register(registry);
+        let metrics = Metrics::register(registry, &store.replica.metrics);
         let replica = store.replica.clone();
         let now = system_time(clock.now_ms());
         let certificate = Arc::new(Certificate::load(&config.tls, &replica, now).await?);

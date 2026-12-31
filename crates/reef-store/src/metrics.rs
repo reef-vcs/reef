@@ -28,13 +28,18 @@ use crate::limits::address_of;
 /// Between two warnings that one bound is refusing.
 const WARN_EVERY: Duration = Duration::from_secs(10);
 /// Every `limit` and `state` a refusal is counted under.
-const LIMITS: [&str; 6] = [
+const LIMITS: [&str; 11] = [
     "connections",
     "connections_per_address",
     "handshakes_per_address",
     "backoff",
     "calls_per_token",
     "writes_per_repository",
+    "assemblies",
+    "unanchored_objects",
+    "unanchored_bytes",
+    "unanchored_edge_bytes",
+    "partial_bytes",
 ];
 const STATES: [TokenState; 3] = [
     TokenState::Unknown,
@@ -61,6 +66,78 @@ struct StateLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct LimitLabels {
     limit: &'static str,
+}
+
+/// What the replica itself counts, below the listener: its writes, its objects
+/// and the refusals it makes.
+#[derive(Clone)]
+pub(crate) struct StoreMetrics {
+    pub(crate) objects_stored: Counter,
+    pub(crate) object_bytes_stored: Counter,
+    pub(crate) bucket_corrupt: Counter,
+    pub(crate) transaction_seconds: Histogram,
+    pub(crate) db_errors: Counter,
+    resource_refusals: Family<LimitLabels, Counter>,
+}
+
+impl StoreMetrics {
+    pub(crate) fn register(r: &mut Registry) -> Self {
+        let [
+            objects_stored,
+            object_bytes_stored,
+            bucket_corrupt,
+            db_errors,
+        ]: [Counter; 4] = Default::default();
+        let transaction_seconds = Histogram::new([
+            0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+        ]);
+        let resource_refusals = Family::<LimitLabels, Counter>::default();
+        r.register(
+            "reef_store_objects_stored",
+            "Objects stored",
+            objects_stored.clone(),
+        );
+        r.register(
+            "reef_store_object_bytes_stored",
+            "Bytes of the objects stored",
+            object_bytes_stored.clone(),
+        );
+        r.register(
+            "reef_store_bucket_corrupt",
+            "Objects whose bytes in the bucket are gone or are not theirs",
+            bucket_corrupt.clone(),
+        );
+        r.register(
+            "reef_store_db_transaction_seconds",
+            "How long a write transaction took",
+            transaction_seconds.clone(),
+        );
+        r.register(
+            "reef_store_db_errors",
+            "Requests that failed on the database",
+            db_errors.clone(),
+        );
+        r.register(
+            "reef_store_resource_refusals",
+            "Connections and calls refused at a bound",
+            resource_refusals.clone(),
+        );
+        Self {
+            objects_stored,
+            object_bytes_stored,
+            bucket_corrupt,
+            transaction_seconds,
+            db_errors,
+            resource_refusals,
+        }
+    }
+
+    /// Counts a call refused at the bound named `limit`.
+    pub(crate) fn refused(&self, limit: &'static str) {
+        self.resource_refusals
+            .get_or_create(&LimitLabels { limit })
+            .inc();
+    }
 }
 
 /// The values read when the metrics are asked for.
@@ -94,12 +171,13 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    /// The server's metrics beside those already in `registry`.
+    /// The server's metrics beside those already in `registry`, `store`'s
+    /// among them.
     #[allow(
         clippy::too_many_lines,
         reason = "one registration after another, each with its help text"
     )]
-    pub(crate) fn register(mut registry: Registry) -> Arc<Self> {
+    pub(crate) fn register(mut registry: Registry, store: &StoreMetrics) -> Arc<Self> {
         let requests = Family::<CallLabels, Counter>::default();
         let seconds = Family::<MethodLabels, Histogram>::new_with_constructor(|| {
             Histogram::new([
@@ -108,7 +186,7 @@ impl Metrics {
         });
         let in_flight = Family::<MethodLabels, Gauge>::default();
         let auth_refusals = Family::<StateLabels, Counter>::default();
-        let resource_refusals = Family::<LimitLabels, Counter>::default();
+        let resource_refusals = store.resource_refusals.clone();
         let [handshake_failures, proxy_refusals, feed_connections]: [Counter; 3] =
             Default::default();
         let [
@@ -153,11 +231,6 @@ impl Metrics {
             "reef_store_auth_refusals",
             "Calls refused for their token",
             auth_refusals.clone(),
-        );
-        r.register(
-            "reef_store_resource_refusals",
-            "Connections and calls refused at a bound",
-            resource_refusals.clone(),
         );
         r.register(
             "reef_store_tls_handshake_failures",

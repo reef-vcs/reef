@@ -30,6 +30,8 @@ testing = []
 
 [dependencies]
 reef-error.workspace = true
+# The object encodings: their ids, kinds and edges.
+reef-objects.workspace = true
 # The create rules, the log's chain and the store's error envelope.
 reef-api.workspace = true
 reef-store-core.workspace = true
@@ -46,7 +48,8 @@ deadpool-postgres.workspace = true
 futures.workspace = true
 prost.workspace = true
 prost-types.workspace = true
-tonic.workspace = true
+# `ObjectService` offers zstd (ADR 0127).
+tonic = { workspace = true, features = ["zstd"] }
 async-trait.workspace = true
 # The S3 client is five operations of Reef's own over `hyper-util`'s pooled client and
 # `tokio-rustls`, signed with `ring`; responses are read by `quick-xml` (ADR 0129 decision 1).
@@ -86,6 +89,9 @@ zeroize.workspace = true
 # Path only, with no version, so `cargo package` strips it.
 reef-store = { path = ".", features = ["testing"] }
 reef-store-testing = { path = "../reef-store-testing" }
+# Seeded generators of object graphs.
+rand.workspace = true
+rand_chacha.workspace = true
 # A raw call, by a method's path.
 tonic-prost.workspace = true
 tower = { workspace = true, features = ["util"] }

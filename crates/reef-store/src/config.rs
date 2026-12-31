@@ -58,6 +58,15 @@ pub const KEYS: &[(&str, &[&str])] = &[
     ("signing", &["kek_files"]),
     ("ownership", &["instance", "system_identifier"]),
     ("shutdown", &["drain", "grace"]),
+    (
+        "quota",
+        &[
+            "unanchored_objects",
+            "unanchored_bytes",
+            "unanchored_edge_bytes",
+            "partial_bytes",
+        ],
+    ),
 ];
 
 /// The whole file.
@@ -80,6 +89,35 @@ pub struct Config {
     pub ownership: OwnershipConfig,
     /// `[shutdown]`.
     pub shutdown: ShutdownConfig,
+    /// `[quota]`.
+    pub quota: QuotaConfig,
+}
+
+/// `[quota]`: what a repository may hold that no ref reaches (ADR 0129
+/// decision 10). A repository's own `quota_*` columns stand in for the first
+/// three. `PutObjects` is refused while a repository is at or over any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuotaConfig {
+    /// Objects no ref reaches.
+    pub unanchored_objects: u64,
+    /// The bytes of their encodings.
+    pub unanchored_bytes: u64,
+    /// The bytes of the ids they name, 32 each.
+    pub unanchored_edge_bytes: u64,
+    /// Bytes of partial uploads.
+    pub partial_bytes: u64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            unanchored_objects: 4_000_000,
+            unanchored_bytes: 16 << 30,
+            unanchored_edge_bytes: 256 << 20,
+            partial_bytes: 1 << 30,
+        }
+    }
 }
 
 /// `[listen]`: the API listener, and what bounds its connections.
@@ -589,6 +627,7 @@ mod tests {
             signing: SigningConfig::default(),
             ownership: OwnershipConfig::default(),
             shutdown: ShutdownConfig::default(),
+            quota: QuotaConfig::default(),
         }
     }
 

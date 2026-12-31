@@ -5,10 +5,12 @@ pub(crate) mod keys;
 pub(crate) mod ledger;
 pub(crate) mod meta;
 pub(crate) mod migrate;
+pub(crate) mod objects;
 mod pgtls;
 pub(crate) mod repos;
 pub(crate) mod tls;
 pub(crate) mod tokens;
+pub(crate) mod usage;
 
 use std::future::poll_fn;
 use std::ops::{Deref, DerefMut};

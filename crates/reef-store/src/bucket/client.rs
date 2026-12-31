@@ -201,6 +201,18 @@ impl Client {
             .await
     }
 
+    /// [`Client::put`] under `attempts`.
+    pub async fn put_under(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+        attempts: Attempts<'_>,
+    ) -> Result<Put, BucketError> {
+        let until = Instant::now() + OPERATION;
+        self.put_with(key, bytes, condition, attempts, until).await
+    }
+
     async fn put_with(
         &self,
         key: &Key,

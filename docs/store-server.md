@@ -2,7 +2,7 @@
 
 `reef-store` serves the store protocol ([store-protocol.md](store-protocol.md)) over one TLS port, with Postgres for its metadata and an S3-compatible bucket. The decisions behind it are [ADR 0129](adr/0129-store-server.md).
 
-It is built in parts. Today it answers `GetStoreInfo`, `CreateRepository` and `GetRepository`. The other four services of the protocol answer `UNIMPLEMENTED`.
+It is built in parts. Today it answers `GetStoreInfo`, `CreateRepository`, `GetRepository`, `CheckObjects` and `PutObjects`. `FetchObjects`, `FetchCommits` and the other three services of the protocol answer `UNIMPLEMENTED`, so a store takes objects and gives none back yet.
 
 This page is for the person who runs it: how to start it, what it limits, what to watch and how to stop it. The [crate's README](../crates/reef-store/README.md) has every command, every configuration key, what the database role needs, and how to fail over.
 
@@ -72,13 +72,28 @@ Each replica applies these on its own.
 | **30 s to show a live token** | Any connection | Nothing | The connection closes |
 | **8 requests and 32 KiB read with no live token** | Any connection | Nothing | A live token among what was read, at once: the rest is then read. With none, the connection closes within about 2 s. |
 | **32 calls in flight per token** | Whoever holds the token | Other tokens are not affected. That token's next call is refused. | A call ends, within 30 s |
-| **32 writes in flight per repository**. Today the one write is `CreateRepository`, counted by the name asked for. | Tokens that may write | Writes to other repositories go on. The next write to that one is refused. | A call ends, within 30 s |
+| **32 writes in flight per repository**: `CheckObjects` and `PutObjects`, and `CreateRepository`, counted by the name asked for. | Tokens that may write | Writes to other repositories go on. The next write to that one is refused. | A call ends, within 30 s |
 | **16 writes committing at once**, half of `database.max_connections`, 2 s to get a place | Calls that write, from any tokens | Reads go on. A write that waits 2 s is answered `UNAVAILABLE` with `cause` `writes_waiting`, as when a synchronous standby has stopped answering. | A commit is answered |
 | **32 database connections** (`database.max_connections`), 2 s to get one | Calls from any tokens. One token can have as many calls in flight as there are connections. | Calls wait their turn, first come first served. One that waits 2 s is answered `UNAVAILABLE`. | A call ends |
 | **64 bucket requests** | Calls from any tokens | Calls wait their turn | A request ends, within 25 s |
+| **16 large objects assembled at once** | Calls that send the last part of an object over 1 MiB | The next one is refused, `limit` `assemblies` | An assembly ends |
+| **4 completeness walks at once**, each reading at most 10,000 objects and 32 MiB | Calls that ask about objects stored before what they reference | Such calls wait their turn. What a walk does not reach is answered `PRESENT`. | A walk ends |
 | **30 s per call**, 1,100 streams per connection | | | |
 
 A call refused at a limit is `RESOURCE_EXHAUSTED` with metadata `limit` and `retry_after_ms`.
+
+### Quotas
+
+A repository may hold only so much that no ref reaches. `PutObjects` is refused, `limit` naming the quota, while the repository is at or over one:
+
+| `[quota]` key | Default | Counts |
+| --- | --- | --- |
+| `unanchored_objects` | 4,000,000 | objects no ref reaches |
+| `unanchored_bytes` | 16 GiB | the bytes of their encodings |
+| `unanchored_edge_bytes` | 256 MiB | the ids they reference, 32 bytes each |
+| `partial_bytes` | 1 GiB | received parts of objects over 1 MiB |
+
+The count is read before a call stores anything, so the calls in flight together can pass a quota by what they carry. `UpdateRefs` and the collector are not served yet, so nothing is anchored or collected, and a repository's counts only grow. A repository's own limits are the `quota_unanchored_objects`, `quota_unanchored_bytes` and `quota_unanchored_edge_bytes` columns of its `repositories` row; no command sets them yet.
 
 **Before a token.** A connection is read only so far until it shows a live token, because the memory it can make the server hold grows with its requests more than with its bytes. A client with a good token notices nothing, however much it sends as it connects, unless its first 8 calls are all to methods this server does not know: that connection is closed. A client with a dead one is answered for its first 8 calls on a connection, and later ones fail as the connection closes. A new connection fares the same while the tokens are too old to judge one. Measured on macOS, 4,096 connections with no token, sending what cost the most, held under 1 GiB of the server's memory. That leaves out the kernel's socket buffers: what a connection sends past its allowance waits there until it is closed, about 2 MiB each on macOS, and the store does not set how much. A connection that has shown a live token has no such allowance. Whoever holds a token can make each of theirs cost about 22 MiB, so hand tokens out with that in mind.
 
@@ -154,6 +169,11 @@ No label names a repository, a token or an address.
 | `reef_store_bucket_requests_total` | attempts at the bucket, by `op` and `outcome` |
 | `reef_store_bucket_seconds` | how long an attempt took, by `op` |
 | `reef_store_feed_connections_total` | connections made to listen for notices |
+| `reef_store_objects_stored_total` | objects stored |
+| `reef_store_object_bytes_stored_total` | the bytes of their encodings |
+| `reef_store_bucket_corrupt_total` | reads of an object whose bytes in the bucket are gone or are not its own |
+| `reef_store_db_transaction_seconds` | how long a write transaction took |
+| `reef_store_db_errors_total` | requests that failed on the database |
 
 ## What to alert on
 
@@ -162,6 +182,7 @@ No label names a repository, a token or an address.
 | `/readyz` fails, or the scrape does | the replica cannot serve; the body names the check |
 | `sum(reef_store_owner_valid) == 0` | no replica may write: check the database, the bucket and the log |
 | `reef_store_blocked_repositories > 0` | the bucket holds another history of a repository, as after a restore nobody announced |
+| `reef_store_bucket_corrupt_total` rises | the bucket lost or altered stored bytes; the log names the repository and the object |
 | a rate of `reef_store_rpc_requests_total{code="Unavailable"}` or `{code="DeadlineExceeded"}` | the database or the bucket is failing or slow |
 | `reef_store_resource_refusals_total{limit="connections"}` rises | the replica is full: add a replica, or find who holds the connections |
 | `reef_store_resource_refusals_total` rises for another `limit` | one token, repository or address is at its limit |
