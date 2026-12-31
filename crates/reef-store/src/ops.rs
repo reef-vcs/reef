@@ -175,7 +175,7 @@ impl Ops {
             blocked_repositories: self.health.blocked.load(Ordering::Relaxed),
             pool_in_use: pool.in_use,
             pool_idle: pool.idle,
-            pool_waiting: pool.waiting,
+            pool_waiting: pool.waiting + self.replica.writes.waiting(),
         })
     }
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use reef_api::store::auth::{AuthError, Authenticator, TokenState, bearer_of};
-use reef_store_core::errors::busy;
+use reef_store_core::errors::exhausted;
 use tonic::body::Body;
 use tonic::codegen::{Service, http};
 
@@ -85,7 +85,7 @@ where
                     let Some(permit) = self.guard.calls.take(&caller.token_id) else {
                         self.guard.metrics.refused("calls_per_token", None);
                         return Box::pin(async {
-                            Ok(busy("calls_per_token", RETRY_AFTER_MS).into_http())
+                            Ok(exhausted("calls_per_token", RETRY_AFTER_MS).into_http())
                         });
                     };
                     held = Some(permit);

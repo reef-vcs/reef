@@ -33,7 +33,7 @@ generated_names = ["store.example.com"]  # or cert_file and key_file
 
 ```sh
 reef-store --config store.toml init --create-kek
-reef-store --config store.toml serve
+reef-store --config store.toml serve &   # or under your supervisor
 reef-store --config store.toml token create --scope admin --label first
 reef-store --config store.toml pin
 reef-store --config store.toml health
@@ -72,6 +72,7 @@ Each replica applies these on its own.
 | **30 s to show a live token** | Any connection | Nothing | The connection closes |
 | **32 calls in flight per token** | Whoever holds the token | Other tokens are not affected. That token's next call is refused. | A call ends, within 30 s |
 | **32 writes in flight per repository**. Today the one write is `CreateRepository`, counted by the name asked for. | Tokens that may write | Writes to other repositories go on. The next write to that one is refused. | A call ends, within 30 s |
+| **16 writes committing at once**, half of `database.max_connections`, 2 s to get a place | Calls that write, from any tokens | Reads go on. A write that waits 2 s is answered `UNAVAILABLE` with `cause` `writes_waiting`, as when a synchronous standby has stopped answering. | A commit is answered |
 | **32 database connections** (`database.max_connections`), 2 s to get one | Calls from any tokens. One token can have as many calls in flight as there are connections. | Calls wait their turn, first come first served. One that waits 2 s is answered `UNAVAILABLE`. | A call ends |
 | **64 bucket requests** | Calls from any tokens | Calls wait their turn | A request ends, within 25 s |
 | **30 s per call**, 1,100 streams per connection | | | |
@@ -107,6 +108,8 @@ The ops port serves `GET /healthz`, `GET /readyz` and `GET /metrics`, and no rep
 address = "0.0.0.0:9464"
 tls = true      # required off loopback; it presents the API's certificate
 ```
+
+Each replica on one machine needs its own `ops.address`: a second one on the same address does not start.
 
 With `tls = true`, scrape with `scheme: https` and the store's certificate as the CA. In Kubernetes, give the probes `scheme: HTTPS`. The port holds 64 connections, 8 per address, each for 10 s at most.
 
@@ -144,8 +147,9 @@ No label names a repository, a token or an address.
 | `reef_store_proxy_refusals_total` | connections from a balancer without a usable header |
 | `reef_store_owner_valid` | 1 while this replica may write |
 | `reef_store_blocked_repositories` | repositories blocked by a ledger conflict |
-| `reef_store_db_pool_connections` | by `state`: `in_use`, `idle`, and requests `waiting` |
-| `reef_store_bucket_requests_total`, `reef_store_bucket_seconds` | attempts at the bucket, by `op` and `outcome` |
+| `reef_store_db_pool_connections` | by `state`: `in_use`, `idle`, and requests `waiting`, writes that wait for their half included |
+| `reef_store_bucket_requests_total` | attempts at the bucket, by `op` and `outcome` |
+| `reef_store_bucket_seconds` | how long an attempt took, by `op` |
 | `reef_store_feed_connections_total` | connections made to listen for notices |
 
 ## What to alert on
@@ -159,7 +163,7 @@ No label names a repository, a token or an address.
 | `reef_store_resource_refusals_total{limit="connections"}` rises | the replica is full: add a replica, or find who holds the connections |
 | `reef_store_resource_refusals_total` rises for another `limit` | one token, repository or address is at its limit |
 | `reef_store_backoff_addresses > 0` for long, or `reef_store_auth_refusals_total` rises | a client has a bad or expired token, or somebody is trying tokens |
-| `reef_store_proxy_refusals_total` rises | a balancer is not sending version 2, or a listed address is not a balancer |
+| `reef_store_proxy_refusals_total` rises | a balancer is not sending version 2, or a listed address is not a balancer; the log names the address |
 | `reef_store_db_pool_connections{state="waiting"} > 0` for long | the database is slow, or the pool is too small |
 | `rate(reef_store_feed_connections_total)` stays above zero | the notice connection keeps dropping |
 
@@ -168,7 +172,7 @@ No label names a repository, a token or an address.
 Send `SIGTERM` or `SIGINT`. Then:
 
 1. `/readyz` answers 503 at once.
-2. For `shutdown.drain` (5 s) the server goes on accepting, so a balancer can stop sending.
+2. For `shutdown.drain` (5 s) the server goes on accepting, so a balancer can stop sending. Set it above the balancer's check interval times the number of failed checks it waits for.
 3. It stops accepting. Calls in flight have `shutdown.grace` (20 s), and are then ended.
 4. It exits 0.
 

@@ -82,8 +82,7 @@ pub struct Config {
     pub shutdown: ShutdownConfig,
 }
 
-/// `[listen]`: the API listener. Until it has PROXY protocol, backoff and a
-/// limit on connections with no token, it serves a loopback address only.
+/// `[listen]`: the API listener, and what bounds its connections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ListenConfig {

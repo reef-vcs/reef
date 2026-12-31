@@ -96,6 +96,11 @@ impl Served {
         log.iter().filter(|event| wanted(event)).cloned().collect()
     }
 
+    /// Where the API listens.
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub(crate) async fn connect(&self) -> Result<Channel, tonic::transport::Error> {
         client::connect(self.address, &self.pin).await
     }

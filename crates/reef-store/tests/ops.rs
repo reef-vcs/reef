@@ -20,7 +20,7 @@ use support::client;
 use support::store::{BY_HAND, TestStore, until};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 async fn serve(store: &TestStore, seams: Seams) -> ServerHandle {
     Server::start(&store.config, seams).await.unwrap()
@@ -271,5 +271,132 @@ async fn one_address_holds_few_ops_connections_and_not_for_long() {
         .expect("a silent one is closed");
     assert_eq!(read.unwrap_or(0), 0);
     assert_eq!(get(ops, "/healthz").await.0, 200);
+    server.shutdown().await;
+}
+
+/// Every replica loses its notice connection with the database, so what comes
+/// back with it must not wait out a long retry: readiness waits for it. The
+/// retry has no setting, so this takes the outage's real time.
+#[tokio::test(flavor = "multi_thread")]
+async fn readiness_returns_soon_after_a_long_outage() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let server = serve(&store, Seams::default()).await;
+    let ops = server.ops_addr();
+    until_ready(ops, true).await;
+    let admin = store.admin().await;
+    let database = store.name();
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .await
+        .unwrap();
+    until_ready(ops, false).await;
+
+    // Past the sixth doubling, so that the next is 12 s off.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    admin
+        .batch_execute(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true"))
+        .await
+        .unwrap();
+    let back = Instant::now();
+    until_ready(ops, true).await;
+
+    let took = back.elapsed();
+    assert!(took < Duration::from_secs(6), "ready only after {took:?}");
+    server.shutdown().await;
+}
+
+/// The value of the series `name` as the port gives it, labels included.
+async fn series(ops: SocketAddr, name: &str) -> Option<String> {
+    let (_, metrics) = get(ops, "/metrics").await;
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .map(str::to_owned)
+}
+
+/// A rate over a series does not count its first value, so each is there from
+/// the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_refusal_series_exists_before_the_first_refusal() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let server = serve(&store, Seams::default()).await;
+    let ops = server.ops_addr();
+    let limits = [
+        "connections",
+        "connections_per_address",
+        "handshakes_per_address",
+        "backoff",
+        "calls_per_token",
+        "writes_per_repository",
+    ]
+    .map(|limit| format!("reef_store_resource_refusals_total{{limit=\"{limit}\"}}"));
+    let states = ["unknown", "expired", "revoked"]
+        .map(|state| format!("reef_store_auth_refusals_total{{state=\"{state}\"}}"));
+
+    for name in limits.iter().chain(&states) {
+        assert_eq!(series(ops, name).await.as_deref(), Some("0"), "{name}");
+    }
+    server.shutdown().await;
+}
+
+/// Writes may hold half the pool and wait for that half before they ask it, so
+/// those count as waiting too.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_that_wait_for_a_connection_are_counted() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.database.max_connections = 4;
+    let token = client::token(&store.config, Scope::Admin).await;
+    let server = serve(&store, Seams::default()).await;
+    let ops = server.ops_addr();
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    until("a repository is created", async || {
+        client::create(&channel, &token, "first").await.is_ok()
+    })
+    .await;
+    let held = store.hold_creations().await;
+
+    // Two hold the half; three wait for it.
+    let calls: Vec<_> = (0..5)
+        .map(|n| {
+            let (channel, token) = (channel.clone(), token.clone());
+            tokio::spawn(async move {
+                let _ = client::create(&channel, &token, &format!("held-{n}")).await;
+            })
+        })
+        .collect();
+    store.until_blocked(2).await;
+
+    let waiting = "reef_store_db_pool_connections{state=\"waiting\"}";
+    timeout(Duration::from_millis(1500), async {
+        while series(ops, waiting).await.as_deref() != Some("3") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the three that wait are counted");
+    held.commit().await;
+    for call in calls {
+        call.await.unwrap();
+    }
     server.shutdown().await;
 }

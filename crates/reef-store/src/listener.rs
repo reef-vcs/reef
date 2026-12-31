@@ -323,13 +323,12 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
                 let client = match header {
                     Ok(Ok(client)) => client.unwrap_or_else(|| peer.ip()),
                     Ok(Err(error)) => {
-                        intake.metrics.proxy_refusals.inc();
-                        tracing::debug!(error = %error, "a trusted proxy's connection was refused");
+                        intake.metrics.proxy_refused(peer.ip(), &error.to_string());
                         return;
                     }
                     Err(_) => {
-                        intake.metrics.proxy_refusals.inc();
-                        tracing::debug!("a trusted proxy's header did not arrive in time");
+                        let late = "its header did not arrive in time";
+                        intake.metrics.proxy_refused(peer.ip(), late);
                         return;
                     }
                 };

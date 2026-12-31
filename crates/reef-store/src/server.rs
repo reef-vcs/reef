@@ -80,8 +80,6 @@ pub struct Timings {
     pub resolved: Option<Vec<SocketAddr>>,
     /// The longest a trusted proxy's header may take.
     pub proxy_header: Duration,
-    /// Between two looks for connections that show no live token.
-    pub sweep: Duration,
     /// The most calls one token has in flight.
     pub calls_per_token: usize,
     /// The most write calls one repository has in flight.
@@ -100,12 +98,14 @@ impl Default for Timings {
             certificate_check: Duration::from_secs(60),
             resolved: None,
             proxy_header: PROXY_HEADER_TIMEOUT,
-            sweep: Duration::from_secs(1),
             calls_per_token: 32,
             writes_per_repository: 32,
         }
     }
 }
+
+/// Between two looks for connections that show no live token.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// How long an ended call's answer has to leave before its connection is cut.
 const ANSWERING: Duration = Duration::from_millis(500);
@@ -194,12 +194,7 @@ impl Server {
             (notices.clone(), metrics.feed_connections.clone()),
         );
         let admission = Admission::new(clock.clone(), caps);
-        store.run_loop(sweep(
-            admission.clone(),
-            own.clone(),
-            clock.clone(),
-            timings.sweep,
-        ));
+        store.run_loop(sweep(admission.clone(), own.clone(), clock.clone()));
         let replica = store.replica.clone();
         let health = serve_ops(
             &mut store,
@@ -341,13 +336,8 @@ fn keep_current(
 
 /// Closes the connections that show no live token. `tokens` is what says
 /// whether one still is; without it any that once was stays.
-async fn sweep(
-    admission: Arc<Admission>,
-    tokens: Option<Arc<Tokens>>,
-    clock: Arc<dyn Clock>,
-    every: Duration,
-) {
-    let mut ticks = interval(every);
+async fn sweep(admission: Arc<Admission>, tokens: Option<Arc<Tokens>>, clock: Arc<dyn Clock>) {
+    let mut ticks = interval(SWEEP_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;

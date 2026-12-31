@@ -153,7 +153,7 @@ pub(crate) struct Replica {
     pub(crate) pool: Pool,
     pub(crate) owner: Arc<Owner>,
     ledger: Ledger,
-    writes: Arc<Writes>,
+    pub(crate) writes: Arc<Writes>,
     pub(crate) clock: Arc<dyn Clock>,
     authorizer: Arc<dyn Authorizer>,
     pub(crate) bucket: Arc<Client>,

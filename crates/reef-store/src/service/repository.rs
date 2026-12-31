@@ -5,7 +5,7 @@ use std::sync::Arc;
 use reef_api::store::auth::Caller;
 use reef_api::store::v1;
 use reef_api::store::v1::repository_service_server::RepositoryService;
-use reef_store_core::errors::busy;
+use reef_store_core::errors::exhausted;
 use reef_store_core::names::MAX_REPOSITORY_NAME_BYTES;
 use tonic::{Request, Response, Status};
 
@@ -51,7 +51,7 @@ impl RepositoryService for Served {
         let _write = if name.len() <= MAX_REPOSITORY_NAME_BYTES {
             let Some(permit) = self.writes.take(name) else {
                 self.metrics.refused("writes_per_repository", None);
-                return Err(busy("writes_per_repository", RETRY_AFTER_MS));
+                return Err(exhausted("writes_per_repository", RETRY_AFTER_MS));
             };
             Some(permit)
         } else {

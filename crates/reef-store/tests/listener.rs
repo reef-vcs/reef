@@ -29,6 +29,7 @@ use support::TestServices;
 use support::balancer::{self, Balancer};
 use support::client;
 use support::control::ServerControl;
+use support::serve::Served;
 use support::store::{BY_HAND, TestStore, until};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -1389,4 +1390,44 @@ async fn it_serves_an_address_that_is_not_loopback() {
     let address = SocketAddr::from(([127, 0, 0, 1], server.api_addr().port()));
     assert!(answers(address, &server.pin(), &token).await);
     server.shutdown().await;
+}
+
+/// Each refusal an operator acts on is in the log at the default level, with
+/// the address as the limits count it: IPv6 by its /64.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_logged_with_the_address_as_it_is_counted() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    "[::1]:0".clone_into(&mut store.config.listen.address);
+    store.config.listen.trusted_proxies = vec!["::1".parse().unwrap()];
+    store.config.listen.max_connections_per_address = 1;
+    let server = Served::start(&store).await;
+    let refused = async |address: &str| {
+        server
+            .logs(address, |event| {
+                event["level"] == "WARN" && event["address"] == address
+            })
+            .await
+    };
+
+    // No header from a listed address.
+    let mut bare = TcpStream::connect(server.address()).await.unwrap();
+    bare.write_all(b"not a proxy header").await.unwrap();
+    let said = refused("::").await;
+    assert_eq!(said["message"], "a trusted proxy's connection was refused");
+
+    // Two from one /64, where an address holds one.
+    let mut held = Vec::new();
+    for client in ["2001:db8::1", "2001:db8::2"] {
+        let mut stream = TcpStream::connect(server.address()).await.unwrap();
+        stream
+            .write_all(&balancer::header(client.parse().unwrap()))
+            .await
+            .unwrap();
+        held.push(stream);
+    }
+    let said = refused("2001:db8::").await;
+    assert_eq!(said["limit"], "connections_per_address");
 }

@@ -194,28 +194,15 @@ pub fn unavailable_cause(cause: &str, retry_after_ms: u64) -> Status {
     )
 }
 
-/// `RESOURCE_EXHAUSTED`, empty reason, metadata `limit` and `retry_after_ms`.
+/// `RESOURCE_EXHAUSTED` for a quota or a bound on calls in flight: empty
+/// reason, metadata `limit` naming it and `retry_after_ms`. The message does
+/// not name the limit, which a client prints from the metadata.
 pub fn exhausted(limit: &str, retry_after_ms: u64) -> Status {
     failure(
         tonic::Code::ResourceExhausted,
         ErrorKind::Unavailable,
         "",
-        format!("the repository is over its {limit} quota"),
-        BTreeMap::from([
-            ("limit".to_owned(), limit.to_owned()),
-            ("retry_after_ms".to_owned(), retry_after_ms.to_string()),
-        ]),
-    )
-}
-
-/// `RESOURCE_EXHAUSTED` for a call over a bound on calls in flight, with
-/// `limit` naming the bound and `retry_after_ms`.
-pub fn busy(limit: &str, retry_after_ms: u64) -> Status {
-    failure(
-        tonic::Code::ResourceExhausted,
-        ErrorKind::Unavailable,
-        "",
-        format!("the store has as many of these calls in flight as it takes ({limit})"),
+        "the store is at a limit",
         BTreeMap::from([
             ("limit".to_owned(), limit.to_owned()),
             ("retry_after_ms".to_owned(), retry_after_ms.to_string()),

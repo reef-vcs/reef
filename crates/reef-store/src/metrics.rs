@@ -18,12 +18,29 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
+use reef_api::store::auth::TokenState;
 use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codegen::{Service, http};
 
+use crate::limits::address_of;
+
 /// Between two warnings that one bound is refusing.
 const WARN_EVERY: Duration = Duration::from_secs(10);
+/// Every `limit` and `state` a refusal is counted under.
+const LIMITS: [&str; 6] = [
+    "connections",
+    "connections_per_address",
+    "handshakes_per_address",
+    "backoff",
+    "calls_per_token",
+    "writes_per_repository",
+];
+const STATES: [TokenState; 3] = [
+    TokenState::Unknown,
+    TokenState::Expired,
+    TokenState::Revoked,
+];
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct MethodLabels {
@@ -66,7 +83,7 @@ pub(crate) struct Metrics {
     auth_refusals: Family<StateLabels, Counter>,
     resource_refusals: Family<LimitLabels, Counter>,
     pub(crate) handshake_failures: Counter,
-    pub(crate) proxy_refusals: Counter,
+    proxy_refusals: Counter,
     pub(crate) feed_connections: Counter,
     connections: Gauge,
     backoff_addresses: Gauge,
@@ -101,6 +118,14 @@ impl Metrics {
             blocked_repositories,
         ]: [Gauge; 4] = Default::default();
         let pool = Family::<StateLabels, Gauge>::default();
+        // A rate over a series does not count its first value.
+        for limit in LIMITS {
+            drop(resource_refusals.get_or_create(&LimitLabels { limit }));
+        }
+        for state in STATES {
+            let state = state.as_str();
+            drop(auth_refusals.get_or_create(&StateLabels { state }));
+        }
         let build = Info::new([
             ("version", env!("CARGO_PKG_VERSION").to_owned()),
             ("store_revision", reef_api::STORE_REVISION.to_string()),
@@ -205,16 +230,36 @@ impl Metrics {
         self.resource_refusals
             .get_or_create(&LimitLabels { limit })
             .inc();
-        let now = Instant::now();
-        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        if warned
-            .get(limit)
-            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY)
-        {
-            warned.insert(limit, now);
-            let address = address.map(tracing::field::display);
+        if self.due(limit) {
+            let address = address.map(|ip| tracing::field::display(address_of(ip)));
             tracing::warn!(limit, address, "refusing at a bound");
         }
+    }
+
+    /// Counts a connection from the trusted proxy at `peer` that had no usable
+    /// header, and says so now and then.
+    pub(crate) fn proxy_refused(&self, peer: IpAddr, why: &str) {
+        self.proxy_refusals.inc();
+        if self.due("proxy_header") {
+            tracing::warn!(
+                address = %address_of(peer),
+                error = why,
+                "a trusted proxy's connection was refused"
+            );
+        }
+    }
+
+    /// Whether the warning named `of` has not been said for [`WARN_EVERY`].
+    fn due(&self, of: &'static str) -> bool {
+        let now = Instant::now();
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = warned
+            .get(of)
+            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY);
+        if due {
+            warned.insert(of, now);
+        }
+        due
     }
 
     /// The text `GET /metrics` answers.
