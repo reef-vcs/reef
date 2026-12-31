@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub(crate) use beat::renamed;
 pub(crate) use driver::{Home, Limits, Owner, Tick, identity, parse_record, record_body};
-pub(crate) use lease::Held;
+pub(crate) use lease::{Held, LEASE};
 pub(crate) use writes::Writes;
 
 /// How often the holder of the lock advances the generation.
@@ -38,9 +38,8 @@ pub(crate) const POLL_LIMIT: Duration = Duration::from_secs(5);
 const _: () = assert!(RETRY.as_secs() > POLL.as_secs());
 const _: () = assert!(STEP_LIMIT.as_secs() < TURN_LIMIT.as_secs());
 // A renewal that waits out its limits is followed by one that renews in time.
-const _: () = assert!(
-    POLL.as_secs() + POLL_LIMIT.as_secs() + RECORD_LIMIT.as_secs() < lease::LEASE.as_secs()
-);
+const _: () =
+    assert!(POLL.as_secs() + POLL_LIMIT.as_secs() + RECORD_LIMIT.as_secs() < LEASE.as_secs());
 
 #[cfg(test)]
 mod tests {

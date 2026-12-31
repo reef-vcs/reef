@@ -14,13 +14,19 @@ use prometheus_client::registry::Registry;
 use reef_error::{Classify, ErrorKind};
 use ring::rand::SecureRandom as _;
 use tokio::sync::Semaphore;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::sigv4::hex;
 use super::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 
 /// How long one attempt may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest one operation may take, its retries and, for a conditional
+/// write, its read back included: inside the 30 s a call has, so that the
+/// caller learns that the bucket did not answer.
+const OPERATION: Duration = Duration::from_secs(25);
+/// What of [`OPERATION`] a conditional write leaves for its read back.
+const READ_BACK: Duration = Duration::from_secs(8);
 /// The waits before the second and third attempts.
 const BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(400)];
 /// How many times [`Client::put_own`] writes a key that is refused and then
@@ -159,8 +165,8 @@ impl Classify for ProbeError {
 }
 
 /// A [`Bucket`] with a 10 s timeout per attempt, two retries of a transient
-/// failure (and of a 409 to a conditional write), at most 64 requests in
-/// flight and two of the fence's, and metrics.
+/// failure (and of a 409 to a conditional write), 25 s for an operation in all,
+/// at most 64 requests in flight and two of the fence's, and metrics.
 pub struct Client {
     bucket: Arc<dyn Bucket>,
     in_flight: Semaphore,
@@ -190,7 +196,8 @@ impl Client {
         bytes: Bytes,
         condition: Condition,
     ) -> Result<Put, BucketError> {
-        self.put_with(key, bytes, condition, Attempts::default())
+        let until = Instant::now() + OPERATION;
+        self.put_with(key, bytes, condition, Attempts::default(), until)
             .await
     }
 
@@ -200,12 +207,14 @@ impl Client {
         bytes: Bytes,
         condition: Condition,
         attempts: Attempts<'_>,
+        until: Instant,
     ) -> Result<Put, BucketError> {
         let conditional = condition != Condition::None;
         self.request(
             "put",
             conditional,
             attempts,
+            until,
             attempts.may_write,
             || self.bucket.put(key, bytes.clone(), condition.clone()),
             |answer| match answer {
@@ -225,10 +234,9 @@ impl Client {
     /// An error is returned when that GET cannot settle what happened, and then
     /// the write may have been applied, or may yet be.
     ///
-    /// With the bucket down this takes about 61 s, the PUT's three attempts of
-    /// 10 s and then the GET's, besides any wait for one of the 64 requests in
-    /// flight. A caller with a deadline drops the future, which leaves the
-    /// write unknown.
+    /// With the bucket down this takes 25 s: the PUT's attempts, then the
+    /// GET's in what they leave. A caller with a shorter deadline drops the
+    /// future, which leaves the write unknown.
     pub async fn put_own(
         &self,
         key: &Key,
@@ -249,15 +257,22 @@ impl Client {
         is_mine: impl Fn(&[u8]) -> bool + Send,
         attempts: Attempts<'_>,
     ) -> Result<Owned, BucketError> {
+        let until = Instant::now() + OPERATION;
         // A key deleted between the refusal and the GET is written again.
         for _ in 0..PUT_OWN_ROUNDS {
             match self
-                .put_with(key, bytes.clone(), condition.clone(), attempts)
+                .put_with(
+                    key,
+                    bytes.clone(),
+                    condition.clone(),
+                    attempts,
+                    until - READ_BACK,
+                )
                 .await
             {
                 Ok(Put::Created { etag }) => return Ok(Owned::Landed { etag }),
                 Ok(Put::PreconditionFailed) => {
-                    if let Some((body, etag)) = self.get_with(key, None, attempts).await? {
+                    if let Some((body, etag)) = self.get_until(key, None, attempts, until).await? {
                         return Ok(if is_mine(&body) {
                             Owned::Landed { etag }
                         } else {
@@ -269,7 +284,7 @@ impl Client {
                 // landed. With nothing there, the object to be replaced still
                 // there, or no answer, the write may yet land.
                 Err(error) => {
-                    return match self.get_with(key, None, attempts).await {
+                    return match self.get_until(key, None, attempts, until).await {
                         Ok(Some((body, etag))) if is_mine(&body) => Ok(Owned::Landed { etag }),
                         Ok(Some((body, etag))) if condition.rules_out(&etag) => {
                             Ok(Owned::Lost { body, etag })
@@ -298,10 +313,22 @@ impl Client {
         range: Option<Range<u64>>,
         attempts: Attempts<'_>,
     ) -> Result<Option<(Bytes, String)>, BucketError> {
+        let until = Instant::now() + OPERATION;
+        self.get_until(key, range, attempts, until).await
+    }
+
+    async fn get_until(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+        attempts: Attempts<'_>,
+        until: Instant,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
         self.request(
             "get",
             false,
             attempts,
+            until,
             &|| true,
             || self.bucket.get(key, range.clone()),
             |_| "ok",
@@ -315,6 +342,7 @@ impl Client {
             "head",
             false,
             Attempts::default(),
+            Instant::now() + OPERATION,
             &|| true,
             || self.bucket.head(key),
             |_| "ok",
@@ -328,6 +356,7 @@ impl Client {
             "delete",
             false,
             Attempts::default(),
+            Instant::now() + OPERATION,
             &|| true,
             || self.bucket.delete(key),
             |()| "ok",
@@ -341,6 +370,7 @@ impl Client {
             "list",
             false,
             Attempts::default(),
+            Instant::now() + OPERATION,
             &|| true,
             || self.bucket.list(request),
             |_| "ok",
@@ -348,11 +378,16 @@ impl Client {
         .await
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is one part of what one operation's request is"
+    )]
     async fn request<T, F>(
         &self,
         op: &'static str,
         conditional: bool,
         attempts: Attempts<'_>,
+        until: Instant,
         may_send: &(dyn Fn() -> bool + Send + Sync),
         attempt: impl Fn() -> F,
         outcome_of: fn(&T) -> &'static str,
@@ -368,15 +403,18 @@ impl Client {
                     Slot::Shared => &self.in_flight,
                     Slot::Fence => &self.fence,
                 };
-                let _permit = slots.acquire().await;
+                let Ok(_permit) = timeout_at(until, slots.acquire()).await else {
+                    return Err(BucketError::Timeout(OPERATION));
+                };
                 // Asked with the permit held: the wait for one can be long.
                 if !may_send() {
                     return Err(BucketError::Withheld);
                 }
                 let started = Instant::now();
-                let result = timeout(attempts.timeout, attempt())
+                let limit = attempts.timeout.min(until.duration_since(started));
+                let result = timeout(limit, attempt())
                     .await
-                    .unwrap_or(Err(BucketError::Timeout(attempts.timeout)));
+                    .unwrap_or(Err(BucketError::Timeout(limit)));
                 let outcome = match &result {
                     Ok(answer) => outcome_of(answer),
                     Err(BucketError::Conflict) => "conflict",
@@ -400,7 +438,7 @@ impl Client {
             let retry =
                 error.is_transient() || (conditional && matches!(error, BucketError::Conflict));
             match waits.next() {
-                Some(wait) if retry => {
+                Some(wait) if retry && Instant::now() + *wait < until => {
                     tracing::warn!(method = op, error = %error, "bucket request failed; retrying");
                     sleep(*wait).await;
                 }
@@ -511,6 +549,7 @@ mod tests {
     use crate::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
     use crate::bucket::fs::FsBucket;
     use crate::bucket::s3::tests::{FakeS3, Reply};
+    use crate::service::DEADLINE;
 
     struct Rig {
         client: Client,
@@ -544,6 +583,58 @@ mod tests {
 
     fn body(text: &'static str) -> Bytes {
         Bytes::from_static(text.as_bytes())
+    }
+
+    /// Never answers.
+    struct Silent;
+
+    #[async_trait::async_trait]
+    impl Bucket for Silent {
+        async fn put(&self, _: &Key, _: Bytes, _: Condition) -> Result<Put, BucketError> {
+            std::future::pending().await
+        }
+
+        async fn get(
+            &self,
+            _: &Key,
+            _: Option<Range<u64>>,
+        ) -> Result<Option<(Bytes, String)>, BucketError> {
+            std::future::pending().await
+        }
+
+        async fn head(&self, _: &Key) -> Result<Option<u64>, BucketError> {
+            std::future::pending().await
+        }
+
+        async fn delete(&self, _: &Key) -> Result<(), BucketError> {
+            std::future::pending().await
+        }
+
+        async fn list(&self, _: &List<'_>) -> Result<ListPage, BucketError> {
+            std::future::pending().await
+        }
+    }
+
+    /// A stopped bucket is given up while the call that asked can still say
+    /// so: a read, and a conditional write with its read back.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_bucket_is_given_up_inside_a_call() {
+        let mut registry = Registry::default();
+        let client = Client::new(Arc::new(Silent), BucketMetrics::register(&mut registry));
+        let key = Key::new("k").unwrap();
+
+        let started = Instant::now();
+        client.get(&key, None).await.unwrap_err();
+        let read = started.elapsed();
+        let started = Instant::now();
+        client
+            .put_own(&key, body("x"), Condition::IfNoneMatch, |_| true)
+            .await
+            .unwrap_err();
+        let write = started.elapsed();
+
+        assert!(read < DEADLINE, "a read takes {read:?}");
+        assert!(write < DEADLINE, "a write takes {write:?}");
     }
 
     #[tokio::test]

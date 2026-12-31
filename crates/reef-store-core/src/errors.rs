@@ -31,13 +31,23 @@ pub fn failure(
 
 /// `REPOSITORY_NOT_FOUND`.
 pub fn repository_not_found(reference: &str) -> Status {
+    let reference = &reef_api::error::echo(reference);
     failure(
         tonic::Code::NotFound,
         ErrorKind::NotFound,
         reef_api::error::REPOSITORY_NOT_FOUND,
-        format!("no repository {reference:?}"),
+        format!("no repository \"{reference}\""),
         BTreeMap::from([("repository".to_owned(), reference.to_owned())]),
     )
+}
+
+/// Refuses a repository reference longer than any id or name, before anything
+/// is made of it.
+pub fn check_reference(reference: &str) -> Result<(), Status> {
+    if reference.len() > crate::names::MAX_REPOSITORY_NAME_BYTES {
+        return Err(repository_not_found(reference));
+    }
+    Ok(())
 }
 
 /// An `INVALID_ARGUMENT` with `reason` and `metadata`.

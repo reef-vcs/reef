@@ -65,6 +65,24 @@ pub(crate) async fn until(mut ready: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// A store ends a call after 30 s with an answer of its own, which the client
+/// waits long enough to read.
+#[tokio::test(start_paused = true)]
+async fn a_call_waits_longer_than_the_store_takes_to_give_up() {
+    let wired = wired().await;
+    let (held, release) = wired.memory.hold_call(1);
+    let before = wired.memory.calls().len();
+    let repository = wired.direct.clone();
+    let call = tokio::spawn(async move { repository.info().await });
+    held.await.expect("the store has the call");
+
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    release.send(()).ok();
+
+    call.await.unwrap().expect("the one call is answered");
+    assert_eq!(wired.memory.calls().len(), before + 1, "it was sent again");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_call_whose_connection_drops_is_sent_again() {
     let wired = wired().await;

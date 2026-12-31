@@ -5,10 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use reef_api::store::auth::ScopeAuthorizer;
+
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
+use crate::db::Pooled;
 use crate::owner::Tick;
+use crate::server::Seams;
+pub use crate::server::Timings;
 pub use crate::store::Knobs;
 use crate::store::{StartError, Store};
 
@@ -49,12 +54,33 @@ impl Store {
         clock: Arc<dyn Clock>,
         knobs: Knobs,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, knobs).await
+        Self::start(config, bucket, clock, Arc::new(ScopeAuthorizer), knobs).await
     }
 
     /// The hooks into this replica.
     pub fn hooks(&self) -> Hooks<'_> {
         Hooks(self)
+    }
+}
+
+impl Seams {
+    /// Sets the server's intervals and limits.
+    #[must_use]
+    pub fn with_timings(mut self, timings: Timings) -> Self {
+        self.timings = timings;
+        self
+    }
+}
+
+/// Every pooled connection of one replica.
+#[must_use]
+pub struct TakenPool(Vec<Pooled>);
+
+impl TakenPool {
+    /// Returns them to the pool, as requests that are answered do. Dropped
+    /// instead, they are closed.
+    pub fn give_back(self) {
+        self.0.into_iter().for_each(Pooled::answered);
     }
 }
 
@@ -78,6 +104,17 @@ impl Hooks<'_> {
     /// the row were read.
     pub async fn poll(&self) -> bool {
         self.0.replica.owner.renew_and_log().await
+    }
+
+    /// Takes every pooled connection, as requests that do not answer do, and
+    /// holds them until the answer is dropped.
+    pub async fn take_the_pool(&self) -> TakenPool {
+        let mut taken = Vec::new();
+        // The last try waits out the acquire timeout with the pool empty.
+        while let Ok(connection) = self.0.replica.pool.get().await {
+            taken.push(connection);
+        }
+        TakenPool(taken)
     }
 
     /// Whether this replica may write now.

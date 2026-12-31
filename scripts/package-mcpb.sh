@@ -3,7 +3,7 @@
 # <out>/reef-<version>-<target>.mcpb, a zip of manifest.json (from
 # packaging/mcpb/manifest.json, with this target's platform), `reef`,
 # `reef-daemon`, LICENSE and README.md. The bundle runs its own `reef mcp`,
-# which finds `reef-daemon` beside it. Needs node for the pinned mcpb CLI.
+# which finds `reef-daemon` beside it. Needs node for the pinned mcpb CLI, jq and python3.
 #
 #   scripts/package-mcpb.sh <bin-dir> <version> <target> <out-dir>
 #
@@ -36,7 +36,9 @@ if [[ "$(jq -r .version "$manifest")" != "$version" ]]; then
 fi
 jq --arg platform "$platform" '.compatibility.platforms = [$platform]' "$manifest" >"$stage/$name/manifest.json"
 cp "$bin_dir/reef" "$bin_dir/reef-daemon" "$root/LICENSE" "$root/README.md" "$stage/$name/"
-npx --yes "$mcpb" validate "$stage/$name/manifest.json" >&2
-npx --yes "$mcpb" pack "$stage/$name" "$stage/$name.mcpb" >&2
+# `pack` validates the manifest first. It has stayed running after writing the bundle (#779), so
+# it has a limit: 300 s, as the first `npx` of a job downloads the CLI, which once took 150 s.
+python3 -I "$root/scripts/limit.py" 300 "npx $mcpb pack" \
+    npx --yes "$mcpb" pack "$stage/$name" "$stage/$name.mcpb" >&2
 mv "$stage/$name.mcpb" "$out/"
 echo "$out/$name.mcpb"

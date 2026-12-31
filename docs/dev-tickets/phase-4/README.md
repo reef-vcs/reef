@@ -70,14 +70,15 @@ Twelve foundation pull requests, numbered as in the design record so the arena r
 | 12 | R4.03 | `reef repo migrate --store`, `reef fsck`, the end-to-end test | 9, 11 |
 | R4.02 PR 2a | R4.02 | `reef-store`, library only: the bucket client, the configuration it reads and the clocks; `scripts/store-services.sh` and the `store` CI job | R4.02 PR 1 |
 | R4.02 PR 2b | R4.02 | Migration `0001_store.sql` whole, the signing key, the ownership fence and the ledger, `CreateRepository`'s rules in the core; `migrate`, `init` and `key` | R4.02 PR 2a |
-| R4.02 PR 2c | R4.02 | `serve`: tokens, TLS and PROXY protocol, the listener, the ops port, the feed's notices and `RepositoryService` | R4.02 PR 2b |
-| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c |
+| R4.02 PR 2c-1 | R4.02 | `serve` on a loopback address: tokens, TLS, the listener, the feed's notices and `RepositoryService` | R4.02 PR 2b |
+| R4.02 PR 2c-2 | R4.02 | PROXY protocol, the listener's limits and backoff, and the ops port, which lift the loopback rule | R4.02 PR 2c-1 |
+| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c-2 |
 | R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3 |
 | R4.02 PR 5 | R4.02 | Attestations | R4.02 PR 4 |
 | R4.02 PR 6 | R4.02 | Collection and retention; conformance 13 of 13; the differential test against `MemoryStore` | R4.02 PR 5 |
 | R4.02 PR 7 | R4.02 | The image, the release and the reference deployment | R4.02 PR 6 |
 
-So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → R4.02 PR 1 → 10 → 11, meeting at 12. R4.02 PR 1 also waits for PR 4, and PR 10 waits for it because the client's push in steps is tested against `MemoryStore`'s `unreferenced_object_quota`. R4.02 PR 2a to R4.02 PR 7 follow R4.02 PR 1 in a line, and no foundation PR waits for them. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. R4.02 changes no `reef.api.v1` message and no `reef.store.v1` message, field, RPC or reason, so it takes no API revision and `STORE_REVISION` stays 1. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
+So two chains run side by side: 4 → 5 → 6 → 7 → 8 → 9, and 1 → 2 → 3 → R4.02 PR 1 → 10 → 11, meeting at 12. R4.02 PR 1 also waits for PR 4, and PR 10 waits for it because the client's push in steps is tested against `MemoryStore`'s `unreferenced_object_quota`. R4.02 PR 2a to R4.02 PR 7 follow R4.02 PR 1 in a line, and no foundation PR waits for them. PR 3 waits for PR 4 because the reference server hashes and decodes every object it stores, which needs `reef-objects`. R4.02 changes no `reef.api.v1` message and no `reef.store.v1` message, field or RPC, so it takes no API revision and no store revision. PR 2c-1 adds one reason, `ROLE_REQUIRED`, which nothing sends until R4.09. API revisions are taken in merge order: PR 1 takes 79 and each later PR that changes `reef.api.v1` (7, 8, 9, 11, 12) takes the next.
 
 ## Departures from dev-phases.md
 
@@ -131,6 +132,6 @@ ADR 0129 was accepted on 2026-12-27. It amends four accepted records, each of wh
 | ADR | Amended by | What |
 | --- | --- | --- |
 | [0009](../../adr/0009-error-and-logging-conventions.md) | 0129 | the store binary installs its own subscriber over `reef_client::logging::stderr_layer`, with field names from `reef_store::telemetry::fields`, because it links neither `reef-lib` nor `reef-daemon` |
-| [0049](../../adr/0049-remote-listener.md) | 0129 | for the store's listener only: 256 handshakes at once (decision 3); a revoked token's streams end with the revocation's notice, or within 30 s (decision 5); the 16-stream cap per token counts fetch streams only (decision 8); 4,096 connections per replica and 256 per address, counted after PROXY protocol, and no backoff for an address that showed a live token within 10 minutes (decision 11) |
+| [0049](../../adr/0049-remote-listener.md) | 0129 | for the store's listener only: 256 handshakes at once (decision 3); a revoked token's streams end with the revocation's notice, or within 30 s, about 53 s after a failover that leaves the old primary up with no new connection possible (decision 5); the 16-stream cap per token counts fetch streams only (decision 8); 4,096 connections per replica and 256 per address, counted after PROXY protocol, and no backoff for an address that showed a live token within 10 minutes (decision 11) |
 | [0056](../../adr/0056-evidence-artifact-store-and-retention.md) | 0129 | decision 2's "R4.02's blob storage" is the store's bucket, with the prefix `r/<repo>/a/` reserved for R4.07's `ArtifactBytes` |
 | [0127](../../adr/0127-store-protocol.md) | 0129 | decision 13: the epoch a response, frame or `Repository` carries is its repository's, `reef-store repo-reset` raises one repository's epoch, `GetStoreInfo` reports the store's floor, and a store-wide raise happens at `restore-finish --takeover`; decision 15: the subscription limit is per serving process, `TOO_MANY_SUBSCRIPTIONS` gains `bound` metadata and `UNAVAILABLE` gains `cause`; decision 10: an operation id is the hex of the log's hash chain at that operation |

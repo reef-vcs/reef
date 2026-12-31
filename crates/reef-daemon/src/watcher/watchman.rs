@@ -571,9 +571,14 @@ impl Task {
     /// Delivers the subscription's batches as debounced events until it
     /// ends. Each new subscription asks for one snapshot at once, since
     /// changes made before it (or while Watchman was not watching) were
-    /// seen by nobody; a fresh-instance result, which Watchman sends after
-    /// it restarts or recrawls, asks for another. jj's own clock decides how
-    /// much each scans.
+    /// seen by nobody; a later fresh-instance result, which Watchman sends
+    /// after it recrawls, asks for another and says events were lost. jj's
+    /// own clock decides how much each scans.
+    ///
+    /// Neither the new subscription's request nor its fresh-instance first
+    /// result says that: the journal is already `not-watched`, so a scan
+    /// that ran once the subscription was up, before they were handled, has
+    /// covered that gap, and `events-lost` would walk for it again (#783).
     ///
     /// The snapshot is asked for here rather than left to the
     /// subscription's first result: with Watchman 4.9.0 (Ubuntu 24.04's
@@ -586,7 +591,7 @@ impl Task {
         let mut pending = Some(Pending {
             at: Instant::now(),
             paths: Vec::new(),
-            rescan: true,
+            rescan: false,
         });
         let mut deadline = tokio::time::Instant::now() + self.shared.debounce;
         loop {
@@ -623,13 +628,14 @@ impl Task {
                         rescan: false,
                     };
                     if result.is_fresh_instance {
+                        let batch = pending.get_or_insert_with(new_batch);
                         if !initial {
                             tracing::info!(
                                 workspace_id = %self.workspace,
                                 "watchman restarted or recrawled the workspace; snapshotting it"
                             );
+                            batch.rescan = true;
                         }
-                        pending.get_or_insert_with(new_batch).rescan = true;
                     } else {
                         let paths: Vec<PathBuf> = result
                             .files

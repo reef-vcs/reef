@@ -70,6 +70,10 @@ fn why_of(invalid: &Invalid) -> &'static str {
     }
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "callers build the message they hand over"
+)]
 fn attestation_invalid(index: usize, witness: Option<usize>, why: &str, message: String) -> Status {
     let mut metadata = BTreeMap::from([
         ("index".to_owned(), index.to_string()),
@@ -78,6 +82,9 @@ fn attestation_invalid(index: usize, witness: Option<usize>, why: &str, message:
     if let Some(witness) = witness {
         metadata.insert("witness".to_owned(), witness.to_string());
     }
+    // The message is often a library's own words, which may quote the
+    // envelope.
+    let message = reef_api::error::echo(&message);
     crate::errors::invalid_argument(reef_api::error::ATTESTATION_INVALID, message, metadata)
 }
 
