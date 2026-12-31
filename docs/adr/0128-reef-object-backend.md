@@ -325,9 +325,15 @@ Steps 1 and 2 of decision 14 are `reef_lib::jj::migrate`. Where this differs fro
 - **Refusals**, beside decision 14's: a shallow clone; a git object that does not hash to its id; a tree entry whose name is not UTF-8 or that a Reef tree does not allow; a symlink target that is not UTF-8 or is over 65,535 bytes; a workspace with no recorded directory or an unreadable `tree_state`; a `.jj/repo` that is a symlink; an existing `.jj/repo.git-backend`; a link or a file at `.jj/repo.migrating`.
 - **Success means read back.** The staging repository is opened afresh, every object the rewritten operations reach is read, git's id is recomputed for every commit, tree and file and compared with the source, `git_map` must pair exactly those that match, the record must hold a row for each commit and tree read and no other, and every view and operation must equal its source under the id map. The read-back takes entry types from git's raw modes, and finds each commit's predecessors and each working copy's trees in the source again. It shares jj's reading of git with the converter. Then `PRAGMA integrity_check` must pass on the object index and the record, and every file is synced.
 
+## Amendment, 2026-12-30 (R4.04 PR 1): what may be evicted
+
+This replaces decision 13's rule that only a row with `on_store` 1 may be evicted. It takes effect with R4.04's PR 4, and until then nothing is evicted.
+
+A mark is true when it is set, and nobody tells the daemon when it stops being true. So what allows removal is not the mark but the store's answer at the time: what was downloaded is kept in packs of its own, removed whole, and only after [`ConfirmObjects`](0127-store-protocol.md) has answered `ANCHORED` for every object in them. What was written on this machine is never removed to make room. There is no `accessed` table. See [R4.04's brief](../dev-tickets/phase-4/R4.04-lazy-fetch-cache.md).
+
 ## Amendment, 2026-12-30 (R4.03 PR 10c-1): only an accepted ref marks `on_store`
 
-Decision 13 also marked every object `CheckObjects` or `PutObjects` reports `COMPLETE`. That is withdrawn. Until a ref reaches such an object, the store holds it only until its `retained_until`, so a mark from that answer can outlive the object. A push resumed after the store collected would skip it, and a partial GC or R4.04's eviction could remove the only copy.
+Decision 13 also marked every object `CheckObjects` or `PutObjects` reports `COMPLETE`. That is withdrawn. Until a ref reaches such an object, the store holds it only until its `retained_until`, so a mark from that answer can outlive the object. A push resumed after the store collected would skip it, and a partial GC could remove the only copy.
 
 A push marks only what the commit of an accepted `UpdateRefs` reaches, never for a bookmark under `reef/push/`, and only while the saved epoch is still that answer's and the remote is not stopped.
 

@@ -7,6 +7,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
+mod confirm;
 mod fake;
 mod hostile;
 mod limits;
