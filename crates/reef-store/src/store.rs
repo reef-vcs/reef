@@ -4,6 +4,7 @@
 mod access;
 mod error;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,9 +32,10 @@ use crate::config::Config;
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
 use crate::db::{self, Database, DbError, Pool, commit, meta, migrate};
+use crate::kept::{self, Kept};
 use crate::keys::Keks;
 use crate::ledger::{Ledger, LedgerError};
-use crate::owner::record::{DbIdentity, OwnerRecord, Row};
+use crate::owner::record::{DbIdentity, Here, OwnerRecord, Row};
 use crate::owner::{
     self, BEAT, Home, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
 };
@@ -110,6 +112,18 @@ pub(crate) async fn read_record(
         .ok_or_else(|| StartError::Record("meta/owner is not an ownership record".to_owned()))
 }
 
+/// Refuses where `record` calls its bucket by another name than `home`: the
+/// files are reached by another address, or are a copy.
+pub(crate) fn check_home(record: &OwnerRecord, home: &str) -> Result<(), StartError> {
+    match &record.home {
+        Some(recorded) if recorded != home => Err(StartError::OtherHome {
+            recorded: recorded.clone(),
+            configured: home.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses where `record` names this database but for `ownership.instance`.
 pub(crate) fn check_instance(
     record: &OwnerRecord,
@@ -125,6 +139,90 @@ pub(crate) fn check_instance(
         system_identifier: identity.system_identifier,
         database_oid: identity.database_oid,
     })
+}
+
+/// The ownership record in the bucket, and what it has to name for this
+/// replica to act under it. A record of another store is refused, and one
+/// that calls the bucket by another name.
+async fn whose_bucket(
+    bucket: &Client,
+    config: &Config,
+    database: &Database,
+    row: Row,
+) -> Result<(Option<OwnerRecord>, Here), StartError> {
+    let record = read_record(bucket, &config.bucket.prefix).await?;
+    if let Some(record) = &record
+        && record.store_id != row.store_id
+    {
+        return Err(StartError::OtherStore(format!("store {}", record.store_id)));
+    }
+    let here = Here {
+        identity: owner::identity(row, database, &config.ownership),
+        home: config.bucket.home(),
+    };
+    if let Some(record) = &record {
+        check_home(record, &here.home)?;
+    }
+    Ok((record, here))
+}
+
+/// At start, before anything is served: the ids of the tokens the bucket
+/// holds revocations of, where a list that cannot be read starts nothing. Then
+/// writes the notes the database calls for and the bucket lacks.
+async fn read_notes(
+    pool: &Pool,
+    kept: &Kept,
+    record: Option<&OwnerRecord>,
+    here: &Here,
+    keks: &Keks,
+    config: &Config,
+) -> Result<Arc<HashSet<String>>, BucketError> {
+    let noted = kept.revoked_tokens().await?;
+    write_missing_notes(pool, kept, record, here, &noted, keks, config).await;
+    Ok(Arc::new(noted))
+}
+
+/// Writes the notes that this database's revocations and keys call for and the
+/// bucket lacks, where the database owns the bucket. A command may
+/// have failed to write one, and an older build writes none. What fails here
+/// is tried again at the next start.
+async fn write_missing_notes(
+    pool: &Pool,
+    kept: &Kept,
+    record: Option<&OwnerRecord>,
+    here: &Here,
+    noted: &HashSet<String>,
+    keks: &Keks,
+    config: &Config,
+) {
+    let read = pool.read(async |client| {
+        let history = db::keys::history(client).await?;
+        let tokens = db::tokens::all(client).await?;
+        // Read after `record`, so a beat between the two is no lag.
+        let found = meta::read(client, config.ownership.system_identifier)
+            .await?
+            .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?;
+        Ok((history, tokens, kept::owns(record, &found.row, here)))
+    });
+    let (history, tokens, owns) = match read.await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!(error = %error, "no note was written: the database could not be read");
+            return;
+        }
+    };
+    kept.warn_of_a_retired_key(&history).await;
+    if let Err(why) = owns {
+        tracing::info!("no note is written: {why}");
+        return;
+    }
+    if let Err(error) = kept.catch_up(&tokens, noted, &history, keks).await {
+        tracing::warn!(
+            error = %error,
+            "a note of a revocation or a key could not be written; restoring the database to \
+             before it would undo it. The next start tries again"
+        );
+    }
 }
 
 /// A replica's loop ended, which none does by itself.
@@ -163,6 +261,9 @@ pub(crate) struct Replica {
     pub(crate) keks: Arc<Keks>,
     /// What a listener needs of the database outside the pool.
     pub(crate) database: Database,
+    /// The tokens the bucket held notes of at start, which are refused
+    /// whatever the database says of them.
+    pub(crate) noted: Arc<HashSet<String>>,
 }
 
 /// One replica of the store. Dropping it stops its loops.
@@ -193,6 +294,10 @@ impl Store {
         .await
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one replica's checks and parts, in the order they have to pass and exist"
+    )]
     pub(crate) async fn start(
         config: &Config,
         bucket: Arc<dyn Bucket>,
@@ -236,15 +341,9 @@ impl Store {
         let prefix = config.bucket.prefix.clone();
         let bucket = bucket_client(bucket, registry);
         bucket.probe_conditional_writes(&prefix).await?;
-        let record = read_record(&bucket, &prefix).await?;
-        if let Some(record) = &record
-            && record.store_id != found.row.store_id
-        {
-            return Err(StartError::OtherStore(format!("store {}", record.store_id)));
-        }
-        let identity = owner::identity(found.row, &database, &config.ownership);
+        let (record, here) = whose_bucket(&bucket, config, &database, found.row).await?;
         let renamed = record.as_ref().map_or(Ok(()), |record| {
-            check_instance(record, found.row, &identity)
+            check_instance(record, found.row, &here.identity)
         });
         if signing.is_none() {
             // `init` did not finish. It refuses another instance, so sending
@@ -262,7 +361,7 @@ impl Store {
             bucket.clone(),
             record_key(&prefix)?,
             Home {
-                identity,
+                here: here.clone(),
                 system_identifier: config.ownership.system_identifier,
             },
             clock.clone(),
@@ -277,6 +376,15 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
+        let noted = read_notes(
+            &pool,
+            &Kept::new(bucket.clone(), prefix.clone()),
+            record.as_ref(),
+            &here,
+            &keks,
+            config,
+        )
+        .await?;
         let record_key = record_key(&prefix)?;
         let ledger = Ledger::new(
             pool.clone(),
@@ -302,6 +410,7 @@ impl Store {
                 record_key,
                 keks: Arc::new(keks),
                 database,
+                noted,
             }),
             loops: Mutex::new(loops),
         })

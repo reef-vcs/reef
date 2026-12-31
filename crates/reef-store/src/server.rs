@@ -288,13 +288,22 @@ impl Server {
 
 /// The tokens as the database holds them now.
 async fn read_tokens(replica: &Replica, clock: &dyn Clock) -> Result<Arc<Tokens>, StartError> {
-    let tokens = Arc::new(Tokens::default());
+    let tokens = Arc::new(Tokens::noted(replica.noted.clone()));
     let began = clock.boot_now();
     let rows = replica
         .pool
         .read(async |client| db::tokens::all(client).await)
         .await?;
     tokens.replace(rows, began);
+    let forgotten = tokens.refused_by_note(system_time(clock.now_ms()));
+    if !forgotten.is_empty() {
+        tracing::warn!(
+            token_count = forgotten.len(),
+            "refusing tokens that the bucket says were revoked and the database holds as live, \
+             as after a restore: {}",
+            forgotten.join(", ")
+        );
+    }
     Ok(tokens)
 }
 

@@ -47,6 +47,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
             "region",
             "name",
             "prefix",
+            "instance",
             "path_style",
             "access_key_id_file",
             "secret_access_key_file",
@@ -223,6 +224,10 @@ pub struct BucketConfig {
     pub name: String,
     /// Prepended to every key, so one bucket can hold several stores.
     pub prefix: String,
+    /// The name the ownership record holds for this bucket and prefix, in
+    /// place of the endpoint's `host:port/name/prefix`. Set it where replicas
+    /// reach one bucket by different addresses.
+    pub instance: Option<String>,
     /// `endpoint/name/key` when true, `name.endpoint/key` when false.
     pub path_style: bool,
     /// A file holding the access key id.
@@ -242,6 +247,7 @@ impl Default for BucketConfig {
             region: "us-east-1".to_owned(),
             name: String::new(),
             prefix: String::new(),
+            instance: None,
             path_style: true,
             access_key_id_file: PathBuf::new(),
             secret_access_key_file: PathBuf::new(),
@@ -499,6 +505,18 @@ impl Endpoint {
 }
 
 impl BucketConfig {
+    /// What the ownership record calls the place this configuration names, by
+    /// which a copy of the store's files is told from them.
+    pub(crate) fn home(&self) -> String {
+        self.instance.clone().unwrap_or_else(|| {
+            let address = Uri::from_str(&self.endpoint)
+                .ok()
+                .and_then(|uri| uri.authority().map(|a| a.as_str().to_ascii_lowercase()))
+                .unwrap_or_else(|| self.endpoint.clone());
+            format!("{address}/{}/{}", self.name, self.prefix)
+        })
+    }
+
     pub(crate) fn validate(&self) -> Result<Endpoint, ConfigError> {
         let uri = Uri::from_str(&self.endpoint)
             .map_err(|error| invalid("bucket.endpoint", error.to_string()))?;
@@ -542,6 +560,9 @@ impl BucketConfig {
                 "http:// to another host needs bucket.plaintext_ok = true; with path_style = \
                  false the host is the bucket's name followed by the endpoint's",
             ));
+        }
+        if self.instance.as_deref() == Some("") {
+            return Err(invalid("bucket.instance", "is a name, or left out"));
         }
         if is_rewritable(&self.prefix) {
             return Err(invalid(
@@ -604,6 +625,7 @@ mod tests {
     fn keys_match_the_struct() {
         let mut full = valid();
         full.bucket.ca_file = Some("/ca.pem".into());
+        full.bucket.instance = Some("production".to_owned());
         full.database.ca_file = Some("/ca.pem".into());
         full.database.password_file = Some("/run/secrets/pg".into());
         full.tls.cert_file = Some("/cert.pem".into());

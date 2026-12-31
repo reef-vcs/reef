@@ -157,8 +157,8 @@ async fn the_grants_the_readme_names_are_enough_and_each_is_needed() {
         .await
         .unwrap();
     writes_and_takes_the_lock_again(&store).await;
-    reef_store::rotate_key(&store.config, &SystemClock, false)
+    reef_store::rotate_key(&store.config, None, &SystemClock, false)
         .await
         .unwrap();
-    reef_store::rewrap_keys(&store.config).await.unwrap();
+    reef_store::rewrap_keys(&store.config, None).await.unwrap();
 }

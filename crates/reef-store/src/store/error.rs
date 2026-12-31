@@ -5,6 +5,7 @@ use reef_error::{Classify, ErrorKind};
 use crate::bucket::{BucketError, ProbeError};
 use crate::config::ConfigError;
 use crate::db::{DbError, migrate};
+use crate::kept::Unnoted;
 use crate::keys::KeyError;
 use crate::tls::TlsError;
 
@@ -110,6 +111,36 @@ pub enum StartError {
         /// The record's and this database's.
         database_oid: u32,
     },
+    /// The record calls its bucket by another name than the configuration
+    /// does.
+    #[error(
+        "the ownership record says the store's files are at {recorded:?}, and this configuration \
+         reaches them as {configured:?}. If both name one bucket, set bucket.instance = \
+         {recorded:?}. If this is a copy of the files, do not serve from it: the store's own \
+         database would write the copy, and the files it was made from would lack what the \
+         database names"
+    )]
+    OtherHome {
+        /// The record's `home`.
+        recorded: String,
+        /// This configuration's `bucket.instance`, or its default.
+        configured: String,
+    },
+    /// A command did its work in the database and left no note of it in the
+    /// bucket.
+    #[error(
+        "{done}, but no note of it is in the bucket, so restoring the database to before now \
+         would undo it: {why}. {then}"
+    )]
+    Unnoted {
+        /// What the command did.
+        done: String,
+        /// Why there is no note.
+        #[source]
+        why: Unnoted,
+        /// What gets the note written.
+        then: String,
+    },
     /// The bucket prefix belongs to another store.
     #[error("the bucket prefix holds another store's ownership record: {0}")]
     OtherStore(String),
@@ -139,6 +170,7 @@ impl StartError {
             | Self::CurrentKeyUnopened(_)
             | Self::RetiredKeysLeft { .. }
             | Self::OtherInstance { .. }
+            | Self::OtherHome { .. }
             | Self::OtherStore(_)
             | Self::Probe(
                 ProbeError::NoConditionalWrites | ProbeError::StaleRead | ProbeError::StaleListing,
@@ -160,12 +192,14 @@ impl Classify for StartError {
             }
             Self::RetiredKeysLeft { .. }
             | Self::OtherInstance { .. }
+            | Self::OtherHome { .. }
             | Self::Listen(_)
             | Self::Token(_) => ErrorKind::InvalidArgument,
             Self::Db(error) => error.kind(),
             Self::Migrate(error) => error.kind(),
             Self::Bucket(error) => error.kind(),
             Self::Probe(error) => error.kind(),
+            Self::Unnoted { why, .. } => why.kind(),
             Self::NotInitialized | Self::NoSigningKey | Self::Record(_) | Self::Locked => {
                 ErrorKind::Conflict
             }
@@ -201,6 +235,13 @@ mod tests {
             (StartError::NoSigningKey, 2),
             (StartError::Listen("off loopback".to_owned()), 2),
             (StartError::OtherStore("another".to_owned()), 2),
+            (
+                StartError::OtherHome {
+                    recorded: "a".to_owned(),
+                    configured: "b".to_owned(),
+                },
+                2,
+            ),
             (StartError::Probe(ProbeError::NoConditionalWrites), 2),
             (StartError::Tls(TlsError::Unopenable(key())), 2),
             (

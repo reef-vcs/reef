@@ -1,7 +1,7 @@
 //! Store tokens, `reef_<16 hex>_<secret>`, and the [`Authenticator`] over the
 //! `tokens` table held in memory (ADR 0129 decision 12).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -78,32 +78,66 @@ const _: () = assert!(
 /// The `tokens` table as last read, by id, and when that read began on the
 /// store's clock. Before the first read they are as old as can be.
 #[derive(Default)]
-pub(crate) struct Tokens(RwLock<(Arc<HashMap<String, TokenRow>>, Duration)>);
+pub(crate) struct Tokens {
+    read: RwLock<(Arc<HashMap<String, TokenRow>>, Duration)>,
+    /// The ids the bucket holds a revocation of, whatever the table says: a
+    /// restored database has forgotten those made after its point.
+    noted: Arc<HashSet<String>>,
+}
 
 impl Tokens {
+    pub(crate) fn noted(noted: Arc<HashSet<String>>) -> Self {
+        Self {
+            noted,
+            ..Self::default()
+        }
+    }
+
+    /// Why the token of `row` does not work at `now`, if it does not.
+    fn ended(&self, row: &TokenRow, now: SystemTime) -> Option<TokenState> {
+        if self.noted.contains(&row.token_id) {
+            Some(TokenState::Revoked)
+        } else {
+            state_of(row, now)
+        }
+    }
+
+    /// The ids of the tokens refused for their note alone: the table holds
+    /// them as ones that still work at `now`.
+    pub(crate) fn refused_by_note(&self, now: SystemTime) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .rows()
+            .values()
+            .filter(|row| self.noted.contains(&row.token_id) && state_of(row, now).is_none())
+            .map(|row| row.token_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// Takes what a read that began at `began` answered.
     pub(crate) fn replace(&self, rows: Vec<TokenRow>, began: Duration) {
         let rows = rows
             .into_iter()
             .map(|row| (row.token_id.clone(), row))
             .collect();
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = (Arc::new(rows), began);
+        *self.read.write().unwrap_or_else(PoisonError::into_inner) = (Arc::new(rows), began);
     }
 
-    fn read(&self) -> Arc<HashMap<String, TokenRow>> {
-        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner).0)
+    fn rows(&self) -> Arc<HashMap<String, TokenRow>> {
+        Arc::clone(&self.read.read().unwrap_or_else(PoisonError::into_inner).0)
     }
 
     /// Whether the token `id` was, when last read, one that works at `now`.
     pub(crate) fn live(&self, id: &str, now: SystemTime) -> bool {
-        self.read()
+        self.rows()
             .get(id)
-            .is_some_and(|row| state_of(row, now).is_none())
+            .is_some_and(|row| self.ended(row, now).is_none())
     }
 
     /// When the read that gave these began.
     pub(crate) fn began(&self) -> Duration {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).1
+        self.read.read().unwrap_or_else(PoisonError::into_inner).1
     }
 
     /// Whether, at `now`, these are too old to judge a token by.
@@ -149,7 +183,7 @@ impl Authenticator for TokenAuthenticator {
             .and_then(|rest| rest.split_once('_'))
             .ok_or_else(|| refused(TokenState::Unknown))?;
         let digest = blake3::hash(secret.as_bytes());
-        let tokens = self.tokens.read();
+        let tokens = self.tokens.rows();
         let row = tokens.get(id);
         // `blake3::Hash`'s equality takes the same time wherever two differ.
         let matches = *row.map_or(&self.dummy, |row| &row.digest) == digest;
@@ -157,7 +191,7 @@ impl Authenticator for TokenAuthenticator {
             .filter(|_| matches)
             .ok_or_else(|| refused(TokenState::Unknown))?;
         // Only the token's own secret learns that it has ended.
-        if let Some(state) = state_of(row, system_time(self.clock.now_ms())) {
+        if let Some(state) = self.tokens.ended(row, system_time(self.clock.now_ms())) {
             return Err(refused(state));
         }
         Ok(Caller {

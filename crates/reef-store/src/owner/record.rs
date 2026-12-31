@@ -81,8 +81,40 @@ pub(crate) struct OwnerRecord {
     pub(crate) write_id: Id,
     /// The owning database.
     pub(crate) identity: DbIdentity,
+    /// What the owner calls the bucket and prefix this record is in, so that a
+    /// copy of the store's files is told from them. `None` in a record an
+    /// older build wrote, until the owner's next beat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) home: Option<String>,
     /// Informational.
     pub(crate) heartbeat_ms: i64,
+}
+
+/// What a record has to name for a replica to act under it: its database, and
+/// its bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Here {
+    pub(crate) identity: DbIdentity,
+    /// [`BucketConfig::home`](crate::config::BucketConfig)'s.
+    pub(crate) home: String,
+}
+
+impl OwnerRecord {
+    /// Whether it names the database and the bucket of `here`.
+    pub(crate) fn names(&self, here: &Here) -> bool {
+        self.identity == here.identity && self.home.as_ref().is_none_or(|home| *home == here.home)
+    }
+
+    /// Whether `row` came from the database the record names, and holds the
+    /// commit that came before the record's PUT. A row that does not is an old
+    /// server's, a rewound database's or another owner's.
+    pub(crate) fn covered_by(&self, row: &Row) -> bool {
+        row.is_of(&self.identity)
+            && self.store_id == row.store_id
+            && self.owner_id == row.owner_id
+            && (row.generation > self.generation
+                || (row.generation == self.generation && row.write_id == self.write_id))
+    }
 }
 
 /// The ownership fields of `store_meta`, read in one statement with what the

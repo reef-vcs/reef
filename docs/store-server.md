@@ -43,6 +43,36 @@ A client sends the token as `authorization: Bearer` and trusts the server by the
 
 `token create` prints a token once. `token revoke <id>` ends one: every replica refuses it within 30 s, and in one failover case about 53 s ([ADR 0129](adr/0129-store-server.md)'s amendments). Its connections are then closed about 30 s later, unless they show another token.
 
+## What a restore cannot take back
+
+A database put back to an earlier moment has forgotten what was done after it. So the store also keeps two things in the bucket, under `meta/kept/`: a note of every revoked token, and a note of every signing key and when it was retired. `serve` refuses a token that has a note, whatever its database says, and says so in its log. Nothing deletes a note, and a bucket lifecycle rule must not either.
+
+`token revoke`, `key rotate` and `key rewrap` write the database first and the note after. **They exit 0 only once the note is written**, so they need the bucket and its credential, not just the database. When one exits 1 saying there is no note:
+
+| What it says | What is so | What to do |
+| --- | --- | --- |
+| `the bucket could not be used` | The change is in the database: a revoked token is already refused. A restore to before now would undo it. | Run `token revoke` or `key rewrap` again once the bucket answers. A replica also writes the missing notes when it starts. After `key rotate`, do not run it again: restart a replica. |
+| `this database does not own the bucket` | You are on a copy of the store's database, a restored one or an old primary. Nothing reached the store. | Run the command on the store's own database. The message says which setting to change if this is that database reached by another address. |
+
+After `key rewrap`, keep the old KEK listed until the command has succeeded.
+
+Whoever holds the bucket's credential can write a note and so revoke a token. Delete the note and restart the replicas. No note makes a token work again.
+
+## One bucket, one name
+
+The ownership record names the bucket it is in, so that a copy of the store's files cannot be served as the store: a replica whose configuration names another bucket or prefix writes nothing, and `serve` exits 2. The name is `bucket.instance`, by default the endpoint's `host:port/name/prefix`.
+
+Where replicas, or the hosts you run commands on, reach one bucket by different addresses, give them all one name:
+
+```toml
+[bucket]
+instance = "store-files"
+```
+
+Set it on every replica before changing an address. A record that already holds the default name takes no other: set `instance` to the name the error message shows.
+
+To move a store to another bucket on purpose, stop every replica first, copy every object, and set `bucket.instance` to the old name. Never do this while a replica still uses the old bucket: the two would be written as one.
+
 Each connection needs an open file. The server raises its own limit up to the hard limit. If that is still under `listen.max_connections` plus `database.max_connections` plus 256, it serves fewer connections, lets no address hold more than a quarter of them, and says so in a warning. It refuses to start where the limit leaves room for fewer than 16.
 
 ## Behind a load balancer
@@ -161,6 +191,7 @@ No label names a repository, a token or an address.
 | --- | --- |
 | `/readyz` fails, or the scrape does | the replica cannot serve; the body names the check |
 | `sum(reef_store_owner_valid) == 0` | no replica may write: check the database, the bucket and the log |
+| a log line `refusing tokens that the bucket says were revoked`, or `was retired` | the database is older than the bucket: it was restored or rewound |
 | `reef_store_blocked_repositories > 0` | the bucket holds another history of a repository, as after a restore nobody announced |
 | a rate of `reef_store_rpc_requests_total{code="Unavailable"}` or `{code="DeadlineExceeded"}` | the database or the bucket is failing or slow |
 | `reef_store_resource_refusals_total{limit="connections"}` rises | the replica is full: add a replica, or find who holds the connections |
