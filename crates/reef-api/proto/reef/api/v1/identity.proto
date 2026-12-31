@@ -1293,7 +1293,9 @@ message Approval {
   bytes statement = 19;
   // Who asked: `socket` or `web`.
   string requested_through = 20;
-  // The asking request's `reef-agent`; empty for none.
+  // The `reef-agent` of a request on the socket; empty for none, and for a
+  // page's request (the web UI's or a paired device's), whose `reef-agent`
+  // is not recorded.
   string requested_by_agent = 21;
   // The workspace the request named; empty for none.
   string requested_workspace = 22;
