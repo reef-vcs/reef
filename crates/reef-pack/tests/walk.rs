@@ -109,7 +109,9 @@ fn a_marked_object_ends_the_walk_unless_marks_are_ignored() {
     for (_, encoding) in &objects {
         cache.insert_local(encoding, false).unwrap();
     }
-    cache.mark_on_store(&marked).unwrap();
+    cache
+        .mark_on_store(&marked, cache.clear_count().unwrap())
+        .unwrap();
     // The ids walked, and those the walk ended at.
     let walk = |marks| -> (Vec<ObjectId>, Vec<ObjectId>) {
         let walk = cache.upload_order(&[tip.0], marks).unwrap();

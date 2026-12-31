@@ -54,6 +54,8 @@ pub enum HookPoint {
     /// After a locally written object (a file, tree, symlink or commit) was
     /// buffered by `ObjectCache::insert_local`.
     AfterLocalInsert,
+    /// After one batch of `mark_on_store` committed.
+    MarkBatchCommitted,
 }
 
 impl HookPoint {
@@ -82,6 +84,7 @@ impl HookPoint {
             HookPoint::GcBeforeDelete => "GcBeforeDelete",
             HookPoint::BackupAfterIndexCopy => "BackupAfterIndexCopy",
             HookPoint::AfterLocalInsert => "AfterLocalInsert",
+            HookPoint::MarkBatchCommitted => "MarkBatchCommitted",
         }
     }
 }

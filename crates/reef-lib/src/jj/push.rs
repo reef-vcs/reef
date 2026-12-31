@@ -305,6 +305,9 @@ pub enum PushError {
         /// The cap.
         max: usize,
     },
+    /// A commit the push names is not in this repository.
+    #[error("commit {0} is not held here")]
+    NotHeld(String),
     /// The repository has no git backend.
     #[error("the repository has no git backend")]
     NoGitBackend,
@@ -421,9 +424,9 @@ impl Classify for PushError {
             PushError::Rewrite(error) => error.kind(),
             PushError::Revision(error) => error.kind(),
             PushError::InvalidRemote(_) | PushError::InvalidBranch(_) => ErrorKind::InvalidArgument,
-            PushError::RemoteNotFound { .. } | PushError::DestinationNotFound(_) => {
-                ErrorKind::NotFound
-            }
+            PushError::RemoteNotFound { .. }
+            | PushError::DestinationNotFound(_)
+            | PushError::NotHeld(_) => ErrorKind::NotFound,
             PushError::RemoteNotAllowed(_)
             | PushError::Git {
                 failure: GitFailure::Auth,
@@ -915,10 +918,28 @@ pub(super) async fn branch_update(
         return Err(PushError::BranchConflicted(at.branch.to_owned()));
     }
     let previous = remote_ref.target.as_normal().cloned();
-    let update = match &previous {
+    let update = move_from(repo, describer, at, previous.as_ref(), changes).await?;
+    Ok((previous, update))
+}
+
+/// [`branch_update`]'s judgement of the move from `previous`, which the caller read. A
+/// `previous` the index lacks is no ancestor of anything.
+pub(super) async fn move_from(
+    repo: &ReadonlyRepo,
+    describer: &Describer<'_>,
+    at: &BranchRef<'_>,
+    previous: Option<&CommitId>,
+    changes: &HashSet<ChangeIdHex>,
+) -> Result<PushUpdate, PushError> {
+    Ok(match previous {
         None => PushUpdate::Created,
         Some(id) if id == at.commit => PushUpdate::UpToDate,
-        Some(id) if repo.index().is_ancestor(id, at.commit).await? => PushUpdate::FastForward,
+        Some(id)
+            if repo.index().has_id(id).await?
+                && repo.index().is_ancestor(id, at.commit).await? =>
+        {
+            PushUpdate::FastForward
+        }
         Some(id) => {
             let held = repo.store().get_commit_async(id).await?;
             if changes.contains(&ChangeIdHex::of(held.change_id())) {
@@ -932,8 +953,7 @@ pub(super) async fn branch_update(
                 });
             }
         }
-    };
-    Ok((previous, update))
+    })
 }
 
 /// Refuses, without `force`, a local bookmark of the branch's name at a

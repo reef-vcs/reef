@@ -313,4 +313,8 @@ Decision 13 also marked every object `CheckObjects` or `PutObjects` reports `COM
 
 A push marks only what the commit of an accepted `UpdateRefs` reaches, never for a bookmark under `reef/push/`, and only while the saved epoch is still that answer's and the remote is not stopped.
 
+A mark must also not outlive a clear that its answer predates, whoever cleared: another push, a reset, or a second daemon on the same repository. So the index counts its clears, in one row of a table `mark_clears`, raised in the transaction that clears. A push reads the count before its first request, and `mark_on_store` takes it and marks nothing once it moved. It marks in batches of 10,000, each in a transaction that checks the count, so a large first push does not hold the index for seconds. The table is added when an index is opened and `user_version` stays 1: a build without it ignores it and pushes nothing.
+
+Every mark is cleared when the store no longer vouches for what it held (restored, rolled back, another repository, or no such repository), when a `store_remotes` row is made, and, for every repository of the database, when the daemon's state is restored.
+
 Decision 12's `store_remotes` has no column for the URL and pin a remote was made for. The daemon keeps them in `meta` when it makes the row, and a push sends nothing anywhere else, since `remote.toml` is in the repository and two stores can hand out one repository id.

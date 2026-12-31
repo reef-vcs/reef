@@ -99,6 +99,11 @@ These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, ac
 
 Not scope changes, but fixed by the foundation, so each later brief starts from them: R4.02 implements five services and chooses nothing about the wire (ADR 0127, Consequences), though ADR 0129 changes what the epoch, operation ids and two refusals' metadata mean; R4.08's ephemeral journal starts from opaque per-daemon operation blobs that the restoring client verifies itself (0127 decision 17); R4.09 replaces `ScopeAuthorizer` behind `reef_api::store::auth` and decides who may add a witness later; R4.12 is a store acting as a client of another with the same RPCs; R4.14's import is the migrator's converter fed by gitoxide, R4.15 fixes the rule for an imported commit's change id ([ADR 0130](../../adr/0130-change-ids-on-git-import.md)), and R4.16 exports `git_origin` verbatim only for a pairing in `git_map` (0128 decision 17). Each ADR's "Open questions" names the ticket that owns it.
 
+Requirements the foundation's reviews set for rows not yet briefed, which each brief takes up:
+
+- **R4.04 and R4.08: ask before removing a marked object.** `on_store` says the store held the object and its closure when it was marked. A store that un-anchors (R4.08) can collect it later, and a forced push or a rewrite leaves the old commit's marks set. So whatever removes a marked object, R4.03's partial GC included, asks the store with `CheckObjects` first.
+- **R4.07: a divergent change cannot be pushed** (ADR 0127 decision 9). R4.03's push moves a change ref to any commit of the change, so both sides of a divergent change can be pushed one after the other without `force`; R4.07, the first caller, refuses a divergent change before it pushes.
+
 ## Amended records
 
 ADR 0127 and ADR 0128 amend thirteen accepted records, 0055 by both. Each amended record names its amendment in an `Amended by` line in its header and in the [ADR index](../../adr/README.md), as for 0029 and 0090:

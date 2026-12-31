@@ -470,6 +470,9 @@ pub enum DbError {
     /// A statement failed, or a stored value could not be read back.
     #[error("sqlite")]
     Sqlite(#[from] rusqlite::Error),
+    /// The store marks of a repository's object cache could not be cleared.
+    #[error("clear the repository's store marks")]
+    Marks(#[from] reef_pack::CacheError),
 }
 
 impl Classify for DbError {
@@ -486,6 +489,7 @@ impl Classify for DbError {
             Self::Open { source, .. } | Self::Migrate { source, .. } | Self::Sqlite(source) => {
                 classify_sqlite(source)
             }
+            Self::Marks(source) => source.kind(),
         }
     }
 }

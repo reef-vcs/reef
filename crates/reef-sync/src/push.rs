@@ -65,6 +65,11 @@ pub trait PushHost: Send + Sync {
     /// crash must leave no bookmark that nothing names.
     fn save_staging_id(&self, id: PushId) -> Result<(), BoxError>;
 
+    /// A bookmark is about to be created or moved under `id`, which is saved
+    /// already: what ages ids by when they were saved starts `id`'s age again,
+    /// since the store ages the bookmark by when it last moved.
+    fn staging_under(&self, id: PushId) -> Result<(), BoxError>;
+
     /// The store has no bookmark of this push's under these ids any more.
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError>;
 
@@ -153,6 +158,20 @@ pub enum PushError {
         /// Where it was to go.
         new: ObjectId,
     },
+    /// The ref is at a commit the cache does not hold, and the move is no
+    /// fast-forward through what it does hold, so whether it rewrites the
+    /// same change cannot be told.
+    #[error(
+        "the ref is at {}, which is not held here, so whether moving it to {} rewrites the same change cannot be told; fetch it, or force the push",
+        .expected.hex(),
+        .new.hex()
+    )]
+    ExpectedNotHeld {
+        /// Where the ref is.
+        expected: ObjectId,
+        /// Where it was to go.
+        new: ObjectId,
+    },
     /// The id of a commit names another kind of object.
     #[error("{} is not a commit", .0.hex())]
     NotACommit(ObjectId),
@@ -211,6 +230,7 @@ impl Classify for PushError {
             }
             PushError::StagingMoved { .. }
             | PushError::NotFastForward { .. }
+            | PushError::ExpectedNotHeld { .. }
             | PushError::ObjectsMissing { .. }
             | PushError::NoStagingName => ErrorKind::Conflict,
             PushError::Quota { .. } => ErrorKind::Unavailable,
@@ -265,9 +285,10 @@ fn may_move(
     if expected == new || expected == ObjectId::ROOT_COMMIT {
         return Ok(());
     }
-    if let Some(old) = cache.get(&expected)? {
+    let old = cache.get(&expected)?;
+    if let Some(old) = &old {
         let tip = read(cache, new, None)?;
-        if commit(expected, &old)?.change_id == commit(new, &tip)?.change_id {
+        if commit(expected, old)?.change_id == commit(new, &tip)?.change_id {
             return Ok(());
         }
     }
@@ -284,7 +305,10 @@ fn may_move(
         let parents = commit(id, &encoding)?.parents;
         queue.extend(parents.into_iter().map(|parent| (parent, Some(id))));
     }
-    Err(PushError::NotFastForward { expected, new })
+    Err(match old {
+        Some(_) => PushError::NotFastForward { expected, new },
+        None => PushError::ExpectedNotHeld { expected, new },
+    })
 }
 
 /// The commits on the store that this run has not staged.
@@ -631,6 +655,7 @@ impl Run<'_> {
         from: Option<ObjectId>,
         to: ObjectId,
     ) -> Result<(), PushError> {
+        self.host.staging_under(id).map_err(PushError::Host)?;
         self.update(&[id.update(from, Some(to))])
             .await
             .map_err(of_staging)?;
@@ -642,6 +667,7 @@ impl Run<'_> {
     async fn new_line(&mut self, head: ObjectId) -> Result<(), PushError> {
         for _ in 0..NAME_ATTEMPTS {
             let (id, saved_before) = if let Some(id) = self.spare.pop() {
+                self.host.staging_under(id).map_err(PushError::Host)?;
                 (id, true)
             } else {
                 let id = self.host.new_staging_id();

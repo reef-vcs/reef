@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reef_error::ErrorChain;
 use reef_lib::error::{Classify, ErrorKind, classify_by_source};
 use reef_lib::jj::{BackendKind, OperationIdHex, RecreateWorkingCopyError, Repo, UserSettings};
 use time::OffsetDateTime;
@@ -143,7 +144,8 @@ pub struct RestoreReport {
     pub replaced: Vec<PathBuf>,
     /// Where the backup has a link: the live files and directories kept in
     /// its place, and the links restored although the backup does not hold
-    /// what they lead to.
+    /// what they lead to. And each repository not restored whose store marks
+    /// could not be cleared.
     pub warnings: Vec<String>,
 }
 
@@ -428,7 +430,8 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     }
 
     // 5.
-    let (workspaces_kept, leases_extended) = finish_db(src, &manifest, &targets, &paths, opts)?;
+    let (workspaces_kept, leases_extended) =
+        finish_db(src, &manifest, &targets, &paths, opts, &mut warnings)?;
     tracing::debug!(
         src = %src.display(),
         into = %paths.state_dir.display(),
@@ -475,6 +478,7 @@ fn finish_db(
     targets: &[Target<'_>],
     paths: &StateFiles,
     opts: &RestoreOptions,
+    warnings: &mut Vec<String>,
 ) -> Result<(usize, usize), RestoreError> {
     let db = Arc::new(Db::open(&paths.db)?);
     if opts.root.is_some() {
@@ -541,9 +545,40 @@ fn finish_db(
     let retired = db.retire_authorities(Timestamp::now())?;
     tracing::debug!(authority_count = retired, "retired the restored authority");
     db.set_meta(META_REMATERIALIZE_PENDING, "1")?;
-    // The original may still push: the copy must not stage under its ids.
-    db.clear_staging_ids()?;
+    // The original may still push: the copy must not take its pushes for its own.
+    db.clear_push_records()?;
+    warnings.extend(clear_other_marks(&db, targets)?);
     Ok((workspaces_kept, leases_extended))
+}
+
+/// Clears the store marks of each Reef-backend repository of the restored database that this
+/// restore did not copy; those it did had theirs cleared as they were staged. The restored
+/// database knows less of every store than the daemon did when the marks were made. Names
+/// each one it could not do.
+fn clear_other_marks(db: &Db, targets: &[Target<'_>]) -> Result<Vec<String>, RestoreError> {
+    let mut warnings = Vec::new();
+    for repo in db.repositories()? {
+        if targets.iter().any(|target| target.id == repo.id) {
+            continue;
+        }
+        let failure = match crate::repo::read_store_type(&repo.jj_repo_path) {
+            Some(BackendKind::Reef) => {
+                Repo::clear_reef_on_store(&repo.jj_repo_path.join("store/reef"))
+                    .err()
+                    .map(|error| ErrorChain(&error).to_string())
+            }
+            Some(_) => None,
+            None => Some("its store/type cannot be read".to_owned()),
+        };
+        if let Some(failure) = failure {
+            warnings.push(format!(
+                "the store marks of repository {} at {} were not cleared: {failure}",
+                repo.id,
+                repo.jj_repo_path.display()
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 /// The repositories to restore, checked against step 2's refusal rule.

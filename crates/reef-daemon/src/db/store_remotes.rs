@@ -1,8 +1,10 @@
 //! The daemon's record of a store remote (`store_remotes`, ADR 0128 decision 12). The URL and
-//! pin it was made for, and the ids of the staging bookmarks its pushes made (R4.03), live in
-//! `meta`.
+//! pin it was made for, the ids of the staging bookmarks its pushes made, and the commits its
+//! pushes sent and have not recorded (R4.03), live in `meta`.
 
 use reef_client::remote::RemoteUrl;
+use reef_objects::ObjectId;
+use reef_pack::ObjectCache;
 use reef_sync::{Position, PushId, RefKey, StoreRemote};
 use rusqlite::{OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,12 @@ const STAGING_PREFIX: &str = "push_staging:";
 /// The `meta` key of a remote's endpoint is this, the repository, `:` and the remote's name.
 const ENDPOINT_PREFIX: &str = "store_endpoint:";
 
+/// The `meta` key of a ref's sent commits is this, the repository, `:` and the remote and ref
+/// as a JSON pair.
+const SENT_PREFIX: &str = "push_sent:";
+/// The most commits remembered per ref.
+const SENT_LIMIT: usize = 16;
+
 /// Why nothing more is pushed to a remote (ADR 0127 decision 13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreStop {
@@ -22,6 +30,8 @@ pub enum StoreStop {
     RolledBack,
     /// The store is at a newer epoch: it was restored from a backup.
     Restored,
+    /// The store answered for another repository than the one asked for.
+    WrongRepository,
 }
 
 impl StoreStop {
@@ -30,6 +40,7 @@ impl StoreStop {
         match self {
             StoreStop::RolledBack => "STORE_ROLLED_BACK",
             StoreStop::Restored => "STORE_RESTORED",
+            StoreStop::WrongRepository => "WRONG_REPOSITORY",
         }
     }
 }
@@ -39,6 +50,9 @@ impl std::fmt::Display for StoreStop {
         f.write_str(match self {
             StoreStop::RolledBack => "the store went back to an earlier state (STORE_ROLLED_BACK)",
             StoreStop::Restored => "the store was restored from a backup (STORE_RESTORED)",
+            StoreStop::WrongRepository => {
+                "the store answered for another repository (WRONG_REPOSITORY)"
+            }
         })
     }
 }
@@ -71,6 +85,37 @@ struct Staged {
     made_at: i64,
 }
 
+/// A commit a push sent, and where the view then had the remote's ref, as ids' bytes.
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    commit: Vec<u8>,
+    from: Option<Vec<u8>>,
+}
+
+fn sent_prefix(repo: RepoId) -> String {
+    format!("{SENT_PREFIX}{}:", repo.as_hex())
+}
+
+fn sent_key(repo: RepoId, remote: &str, key: &RefKey) -> String {
+    format!(
+        "{}{}",
+        sent_prefix(repo),
+        serde_json::json!([remote, key.label()])
+    )
+}
+
+/// The commits saved under `key`, oldest first.
+fn sent_in(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Vec<Sent>> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(value
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
+
 fn repo_prefix(repo: RepoId) -> String {
     format!("{STAGING_PREFIX}{}:", repo.as_hex())
 }
@@ -98,6 +143,7 @@ pub(super) fn delete_store_meta_of(
     repo: RepoId,
 ) -> rusqlite::Result<()> {
     delete_prefix(conn, &repo_prefix(repo))?;
+    delete_prefix(conn, &sent_prefix(repo))?;
     delete_prefix(conn, &endpoint_prefix(repo))
 }
 
@@ -144,8 +190,13 @@ fn signed(value: u64) -> rusqlite::Result<i64> {
 impl Db {
     /// Records the store remote `name` of `repo`: the URL and pin it was made for, the store's
     /// id of the repository, and the position the store answered.
+    ///
+    /// It first clears every mark in `cache`, the repository's: they speak of a store that
+    /// held the objects under another row, or under none, and nothing would check them
+    /// against this one. A crash in between leaves cleared marks and no row.
     pub fn insert_store_remote(
         &self,
+        cache: &ObjectCache,
         repo: RepoId,
         name: &str,
         endpoint: &StoreRemote,
@@ -156,6 +207,7 @@ impl Db {
             url: endpoint.url.origin(),
             pin: endpoint.pin.clone(),
         });
+        cache.clear_on_store()?;
         self.in_transaction(|tx| {
             tx.execute(
                 "INSERT INTO store_remotes(repo_id, name, store_repository_id, epoch,
@@ -211,11 +263,10 @@ impl Db {
                         },
                         // Any reason this daemon does not know still stops.
                         stopped: stopped.map(|why| {
-                            if why == StoreStop::Restored.as_str() {
-                                StoreStop::Restored
-                            } else {
-                                StoreStop::RolledBack
-                            }
+                            [StoreStop::Restored, StoreStop::WrongRepository]
+                                .into_iter()
+                                .find(|known| why == known.as_str())
+                                .unwrap_or(StoreStop::RolledBack)
                         }),
                     })
                 },
@@ -262,6 +313,65 @@ impl Db {
                 params![repo, name, why.as_str()],
             )
             .map(drop)
+        })
+    }
+
+    /// The commits pushes of `key` of `remote` sent while the view had the remote's ref at
+    /// `from`, oldest first. A recorded push moves the view, so these are the ones the store
+    /// may have under the ref without this repository knowing.
+    pub fn sent_commits(
+        &self,
+        repo: RepoId,
+        remote: &str,
+        key: &RefKey,
+        from: Option<ObjectId>,
+    ) -> Result<Vec<ObjectId>, DbError> {
+        let key = sent_key(repo, remote, key);
+        let sent = self.with(|conn| sent_in(conn, &key))?;
+        let from = from.map(|id| id.as_bytes().to_vec());
+        Ok(sent
+            .into_iter()
+            .filter(|sent| sent.from == from)
+            .filter_map(|sent| ObjectId::from_bytes(&sent.commit).ok())
+            .collect())
+    }
+
+    /// Saves `commit` as sent for `key` of `remote`, the newest of at most 16.
+    pub fn save_sent_commit(
+        &self,
+        repo: RepoId,
+        remote: &str,
+        key: &RefKey,
+        from: Option<ObjectId>,
+        commit: ObjectId,
+    ) -> Result<(), DbError> {
+        let key = sent_key(repo, remote, key);
+        let commit = commit.as_bytes().to_vec();
+        let from = from.map(|id| id.as_bytes().to_vec());
+        self.in_transaction(|tx| {
+            let mut sent = sent_in(tx, &key)?;
+            sent.retain(|sent| sent.commit != commit);
+            sent.push(Sent { commit, from });
+            sent.drain(..sent.len().saturating_sub(SENT_LIMIT));
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![key, serde_json::json!(sent).to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forgets the commits sent for `key` of `remote`: one is recorded.
+    pub(crate) fn forget_sent_commits(
+        &self,
+        repo: RepoId,
+        remote: &str,
+        key: &RefKey,
+    ) -> Result<(), DbError> {
+        let key = sent_key(repo, remote, key);
+        self.with(|conn| {
+            conn.execute("DELETE FROM meta WHERE key = ?1", [key])
+                .map(drop)
         })
     }
 
@@ -319,9 +429,13 @@ impl Db {
         })
     }
 
-    /// Removes every repository's staging ids: a restored state directory must not share them
-    /// with the one it was copied from.
-    pub(crate) fn clear_staging_ids(&self) -> Result<(), DbError> {
-        self.with(|conn| delete_prefix(conn, STAGING_PREFIX))
+    /// Removes every repository's staging ids and sent commits: a restored state directory
+    /// must not stage under the ids of the one it was copied from, or move a ref from a
+    /// commit that one sent.
+    pub(crate) fn clear_push_records(&self) -> Result<(), DbError> {
+        self.with(|conn| {
+            delete_prefix(conn, STAGING_PREFIX)?;
+            delete_prefix(conn, SENT_PREFIX)
+        })
     }
 }

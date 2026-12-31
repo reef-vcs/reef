@@ -2,8 +2,9 @@
 //!
 //! An object marked `on_store` may later be removed here, so a mark must never say more than
 //! the store holds. Only the objects a successful push reached are marked, only while the
-//! saved epoch is still the answer's and the remote is not stopped, and under the lock that a
-//! stop clears the marks under.
+//! saved epoch is still the answer's and the remote is not stopped, and only if no one has
+//! cleared the cache's marks since before the push's first request (`ClearCount`), in this
+//! daemon or in another.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,10 +17,10 @@ use reef_lib::jj::remote_view::{
 };
 use reef_lib::jj::{BackendKind, OpenError, OperationIdHex};
 use reef_objects::ObjectId;
-use reef_pack::{CacheError, ObjectCache};
+use reef_pack::{CacheError, ClearCount, ObjectCache};
 use reef_sync::{
-    BoxError, Credential, Position, PositionBook, Push, PushHost, PushId, Pushed, RefKey, Store,
-    SyncError,
+    BoxError, Credential, Position, PositionBook, Push, PushHost, PushId, Pushed, RefKey,
+    Repository, Store, SyncError,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,11 @@ pub enum StorePushError {
         /// What the store did.
         why: StoreStop,
     },
+    /// The daemon's record of the URL and pin the remote was made for is gone or unreadable.
+    #[error(
+        "nothing was sent: the URL and pin {0:?} was made for are missing or damaged in the daemon's database"
+    )]
+    NoEndpoint(String),
     /// The token is for another URL or pin than the remote was made for.
     #[error("nothing was sent: the store URL and pin given are not the ones {0:?} was made for")]
     OtherEndpoint(String),
@@ -121,10 +127,10 @@ pub enum StorePushError {
         #[source]
         source: reef_sync::PushError,
     },
-    /// The store showed less than it had, or was restored. Every mark is cleared and the
-    /// remote is stopped.
+    /// The store showed less than it had, was restored, or answered for another repository.
+    /// Every mark is cleared and the remote is stopped.
     #[error("pushes to {remote:?} are now stopped, since {why}; no command clears this yet")]
-    WentBack {
+    NowStopped {
         /// The remote.
         remote: String,
         /// What the store did.
@@ -133,16 +139,19 @@ pub enum StorePushError {
         #[source]
         source: reef_sync::PushError,
     },
-    /// The store went back, and the marks could not be cleared, so the remote is not stopped:
-    /// the next answer finds it again.
-    #[error("{why}, and this repository's store marks could not be cleared")]
+    /// The store no longer vouches for what it held, and the marks could not be cleared, so
+    /// the remote is not stopped: the next answer finds it again.
+    #[error("this repository's store marks could not be cleared after: {store}")]
     Marks {
-        /// What the store did.
-        why: StoreStop,
+        /// What the store answered.
+        store: Box<reef_sync::PushError>,
         /// The failure.
         #[source]
         source: CacheError,
     },
+    /// The object cache failed.
+    #[error("read the object cache")]
+    Cache(#[source] CacheError),
     /// The store has the push, and this repository did not record it.
     #[error("the store took the push, but this repository did not record it; push again")]
     Unrecorded(#[source] Box<StorePushError>),
@@ -172,17 +181,17 @@ impl Classify for StorePushError {
             Self::NotReef => ErrorKind::Unsupported,
             Self::NoRemote(_) => ErrorKind::NotFound,
             Self::OtherEndpoint(_) => ErrorKind::InvalidArgument,
-            Self::Stopped { .. } | Self::WentBack { .. } => ErrorKind::Conflict,
+            Self::Stopped { .. } | Self::NowStopped { .. } => ErrorKind::Conflict,
             Self::Bookmark(error) => error.kind(),
             Self::Unrecorded(error) => error.kind(),
             Self::Stopping => ErrorKind::Unavailable,
             Self::Push { source, .. } => source.kind(),
-            Self::Marks { source, .. } => source.kind(),
+            Self::Marks { source, .. } | Self::Cache(source) => source.kind(),
             Self::Db(error) => error.kind(),
             Self::Repo(error) => error.kind(),
             Self::Manager(error) => error.kind(),
             Self::Load(error) => error.kind(),
-            Self::Thread(_) | Self::Panicked => ErrorKind::Internal,
+            Self::NoEndpoint(_) | Self::Thread(_) | Self::Panicked => ErrorKind::Internal,
         }
     }
 }
@@ -198,8 +207,7 @@ pub enum PushPoint {
     Answered,
     /// The view has recorded it; nothing is marked.
     Recorded,
-    /// The saved epoch and `stopped` allow the mark, which is not made yet. The repository's
-    /// marks lock is held.
+    /// The saved epoch and `stopped` allow the mark, which is not made yet.
     Checked,
     /// The store went back and every mark is cleared; the remote is not yet stopped.
     Cleared,
@@ -209,16 +217,14 @@ pub enum PushPoint {
 #[cfg(feature = "testing")]
 type Hook = Arc<dyn Fn(PushPoint) -> bool + Send + Sync>;
 
-/// One lock per key, made on first use.
-type Locks<K, L> = Mutex<BTreeMap<K, Arc<L>>>;
+/// One per ref of a remote, made on first use.
+type Turns = Mutex<BTreeMap<(RepoId, String, RefKey), Arc<tokio::sync::Mutex<()>>>>;
 
 /// What the pushes of one daemon share.
 #[derive(Default)]
 pub struct StorePushes {
     /// Held for the whole of a push: two pushes of one ref take turns (B13).
-    turns: Locks<(RepoId, String, RefKey), tokio::sync::Mutex<()>>,
-    /// Held to check the epoch and mark, and to clear the marks and stop.
-    marks: Locks<RepoId, Mutex<()>>,
+    turns: Turns,
     #[cfg(feature = "testing")]
     hook: Mutex<Option<Hook>>,
 }
@@ -239,10 +245,6 @@ impl StorePushes {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn lock_of<K: Ord, L: Default>(locks: &Locks<K, L>, key: K) -> Arc<L> {
-    Arc::clone(lock(locks).entry(key).or_default())
 }
 
 /// Pushes one ref of a Reef-backend repository to a store remote, with every object it
@@ -281,9 +283,10 @@ pub async fn push(
         }
     };
     let pushes = &state.store_pushes;
-    let turn = lock_of(
-        &pushes.turns,
-        (request.repo, request.remote.clone(), key.clone()),
+    let turn = Arc::clone(
+        lock(&pushes.turns)
+            .entry((request.repo, request.remote.clone(), key.clone()))
+            .or_default(),
     );
     let shutdown = state.shutdown.clone();
     let turn = tokio::select! {
@@ -294,7 +297,6 @@ pub async fn push(
         db: Arc::clone(&state.db),
         handle,
         create_lock: state.manager.repo_lock(request.repo),
-        marks: lock_of(&pushes.marks, request.repo),
         #[cfg(feature = "testing")]
         hook: lock(&pushes.hook).clone(),
         key,
@@ -345,7 +347,6 @@ struct Job {
     db: Arc<Db>,
     handle: RepoHandle,
     create_lock: Arc<tokio::sync::RwLock<()>>,
-    marks: Arc<Mutex<()>>,
     #[cfg(feature = "testing")]
     hook: Option<Hook>,
     key: RefKey,
@@ -371,36 +372,45 @@ impl Job {
                 why,
             });
         }
-        if row.endpoint.as_ref() != Some(&credential.remote) {
+        let Some(endpoint) = &row.endpoint else {
+            tracing::error!(
+                store_remote = %remote,
+                "the URL and pin the store remote was made for are missing or damaged"
+            );
+            return Err(StorePushError::NoEndpoint(remote.clone()));
+        };
+        if *endpoint != credential.remote {
             return Err(StorePushError::OtherEndpoint(remote.clone()));
         }
-        let (plan, cache) = self.plan().await?;
+        let (plan, cache) = self.plan(None).await?;
         let before = Timestamp(Timestamp::now().0.saturating_sub(STAGING_ID_MILLIS));
         self.db
             .drop_staging_ids_before(repo, remote, &self.key, before)?;
+        // Read before the first request: after a clear from here on, what the store answers
+        // may be too old to mark from.
+        let since = cache.clear_count().map_err(StorePushError::Cache)?;
         let host = Host {
             db: Arc::clone(&self.db),
             repo,
             remote: remote.clone(),
             key: self.key.clone(),
             cache: Arc::clone(&cache),
-            marks: Arc::clone(&self.marks),
+            since: Mutex::new(since),
         };
-        let pushed = match self
+        let pushed = self
             .send(&row.store_repository_id, &cache, &host, &plan)
-            .await
-        {
-            Ok(pushed) => pushed,
-            Err(error) => return Err(self.failed(&cache, error)?),
-        };
+            .await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
         let recorded = self
             .record(&plan)
             .await
             .map_err(|error| StorePushError::Unrecorded(Box::new(error)))?;
+        if let Err(error) = self.db.forget_sent_commits(repo, remote, &self.key) {
+            tracing::warn!(error = %ErrorChain(&error), "cannot forget the commits sent");
+        }
         self.reached(PushPoint::Recorded)?;
-        self.mark(&cache, &pushed);
+        self.mark(&cache, &pushed, *lock(&host.since));
         tracing::info!(
             store_remote = %remote,
             r#ref = %self.key.label(),
@@ -415,7 +425,12 @@ impl Job {
     }
 
     /// What to push, read from the repository as it is now, and the cache to read it from.
-    async fn plan(&self) -> Result<(BookmarkPush, Arc<ObjectCache>), StorePushError> {
+    /// `sent` is a commit the store has under the ref, to move it from in place of where the
+    /// view or the caller last saw it.
+    async fn plan(
+        &self,
+        sent: Option<ObjectId>,
+    ) -> Result<(BookmarkPush, Arc<ObjectCache>), StorePushError> {
         let remote = self.request.remote.clone();
         let target = self.request.target.clone();
         self.handle
@@ -425,7 +440,7 @@ impl Job {
                     let cache = head.repo.reef_cache().ok_or(StorePushError::NotReef)?;
                     let plan = match target {
                         StorePushTarget::Bookmark { name, force } => {
-                            plan_bookmark_push(&repo, &remote, &name, force)
+                            plan_bookmark_push(&repo, &remote, &name, force, sent)
                                 .await
                                 .map_err(StorePushError::Bookmark)?
                         }
@@ -435,7 +450,7 @@ impl Job {
                             force,
                         } => BookmarkPush {
                             new: commit,
-                            expected,
+                            expected: sent.or(expected),
                             rewrites: force,
                         },
                     };
@@ -446,24 +461,31 @@ impl Job {
             .await?
     }
 
+    /// Sends `plan` and moves the ref.
+    ///
+    /// A push whose answer was lost, or that ended before it was recorded, leaves the ref at a
+    /// commit the view does not name, and the next one is refused as moved. So the commit is
+    /// saved before it is sent, and a refused push is sent once more from the saved commit the
+    /// ref is at. The store still compares and sets: a ref another writer moved is at no
+    /// commit sent from here.
     async fn send(
         &self,
         store_repository_id: &str,
         cache: &ObjectCache,
         host: &Host,
         plan: &BookmarkPush,
-    ) -> Result<Pushed, reef_sync::PushError> {
-        let credential = &self.request.credential;
-        let positions = Arc::new(Positions {
-            db: Arc::clone(&self.db),
-            repo: self.request.repo,
-            remote: self.request.remote.clone(),
-        });
-        let repository = Store::connect(&credential.remote, credential)
-            .await?
-            .repository(store_repository_id, positions)
-            .await?;
-        let push = Push {
+    ) -> Result<Pushed, StorePushError> {
+        let repo = self.request.repo;
+        let remote = &self.request.remote;
+        let repository = self
+            .connect(store_repository_id)
+            .await
+            .map_err(|error| self.failed(cache, error.into()))?;
+        let from = plan.expected;
+        let sent = self.db.sent_commits(repo, remote, &self.key, from)?;
+        self.db
+            .save_sent_commit(repo, remote, &self.key, from, plan.new)?;
+        let update = |plan: &BookmarkPush| Push {
             key: self.key.clone(),
             expected: plan.expected,
             new: plan.new,
@@ -471,41 +493,95 @@ impl Job {
             description: format!("push {}", self.key.label()),
             agent: self.request.agent.clone(),
         };
-        repository.push(cache, host, &push).await
+        let mut outcome = repository.push(cache, host, &update(plan)).await;
+        if !sent.is_empty()
+            && matches!(
+                outcome,
+                Err(reef_sync::PushError::Store(SyncError::RefMoved { .. }))
+            )
+        {
+            let at = self
+                .ref_on_store(&repository)
+                .await
+                .map_err(|error| self.failed(cache, error.into()))?;
+            if let Some(at) = at.filter(|at| sent.contains(at)) {
+                // Saved again, as the newest: the limit must not drop what the store has.
+                self.db
+                    .save_sent_commit(repo, remote, &self.key, from, at)?;
+                let (again, _) = self.plan(Some(at)).await?;
+                // The local bookmark may have moved since `plan`.
+                if again.new == plan.new {
+                    outcome = repository.push(cache, host, &update(&again)).await;
+                }
+            }
+        }
+        outcome.map_err(|error| self.failed(cache, error))
     }
 
-    /// The error of a failed push, after stopping the remote if the failure says the store
-    /// went back. Clears the marks first: a crash before the stop is saved leaves a remote
-    /// that the next answer stops again.
-    fn failed(
-        &self,
-        cache: &ObjectCache,
-        source: reef_sync::PushError,
-    ) -> Result<StorePushError, StorePushError> {
+    async fn connect(&self, store_repository_id: &str) -> Result<Repository, SyncError> {
+        let credential = &self.request.credential;
+        let positions = Arc::new(Positions {
+            db: Arc::clone(&self.db),
+            repo: self.request.repo,
+            remote: self.request.remote.clone(),
+        });
+        Store::connect(&credential.remote, credential)
+            .await?
+            .repository(store_repository_id, positions)
+            .await
+    }
+
+    /// The commit the pushed ref names on the store.
+    async fn ref_on_store(&self, repository: &Repository) -> Result<Option<ObjectId>, SyncError> {
+        let (bookmarks, changes) = match &self.key {
+            RefKey::Bookmark(name) => (vec![name.clone()], Vec::new()),
+            RefKey::ChangeId(change) => (Vec::new(), vec![change.clone()]),
+        };
+        let listed = repository.list_refs(&bookmarks, &changes).await?;
+        Ok(listed
+            .refs
+            .into_iter()
+            .find(|found| found.key == self.key)
+            .map(|found| found.commit))
+    }
+
+    /// The error of a failed push. When the failure says the store no longer vouches for what
+    /// it held, every mark is cleared first, and then the remote is stopped if the store went
+    /// back: a crash between the two leaves a remote that the next answer stops again.
+    fn failed(&self, cache: &ObjectCache, source: reef_sync::PushError) -> StorePushError {
         let remote = self.request.remote.clone();
-        let why = match &source {
-            reef_sync::PushError::Store(error) => went_back(error),
+        let doubt = match &source {
+            reef_sync::PushError::Store(error) => doubt(error),
             _ => None,
         };
-        let Some(why) = why else {
-            return Ok(StorePushError::Push { remote, source });
+        let Some(doubt) = doubt else {
+            return StorePushError::Push { remote, source };
         };
         tracing::warn!(
             store_remote = %remote,
             error = %ErrorChain(&source),
-            "the store went back; clearing every store mark and stopping the remote"
+            "the store no longer vouches for what it held; clearing every store mark"
         );
-        let _held = lock(&self.marks);
-        cache
-            .clear_on_store()
-            .map_err(|source| StorePushError::Marks { why, source })?;
-        self.reached(PushPoint::Cleared)?;
-        self.db.stop_store_remote(self.request.repo, &remote, why)?;
-        Ok(StorePushError::WentBack {
-            remote,
-            why,
-            source,
-        })
+        if let Err(error) = cache.clear_on_store() {
+            return StorePushError::Marks {
+                store: Box::new(source),
+                source: error,
+            };
+        }
+        let Doubt::Stop(why) = doubt else {
+            return StorePushError::Push { remote, source };
+        };
+        if let Err(crash) = self.reached(PushPoint::Cleared) {
+            return crash;
+        }
+        match self.db.stop_store_remote(self.request.repo, &remote, why) {
+            Ok(()) => StorePushError::NowStopped {
+                remote,
+                why,
+                source,
+            },
+            Err(error) => error.into(),
+        }
     }
 
     /// Records the remote bookmark at what was pushed. A change ref has no place in the view.
@@ -533,10 +609,10 @@ impl Job {
             .await?
     }
 
-    /// Marks what the push reached, if the answer is still from the store's epoch. A failure
-    /// only leaves objects unmarked, which costs a later push the asking.
-    fn mark(&self, cache: &ObjectCache, pushed: &Pushed) {
-        let _held = lock(&self.marks);
+    /// Marks what the push reached, if the answer is still from the store's epoch and no one
+    /// cleared the marks since `since`. A failure only leaves objects unmarked, which costs a
+    /// later push the asking.
+    fn mark(&self, cache: &ObjectCache, pushed: &Pushed, since: ClearCount) {
         let row = self
             .db
             .store_remote(self.request.repo, &self.request.remote);
@@ -545,8 +621,12 @@ impl Job {
                 if self.reached(PushPoint::Checked).is_err() {
                     return;
                 }
-                if let Err(error) = cache.mark_on_store(&pushed.reached) {
-                    tracing::warn!(error = %ErrorChain(&error), "cannot mark what was pushed");
+                match cache.mark_on_store(&pushed.reached, since) {
+                    Ok(true) => {}
+                    Ok(false) => tracing::info!("nothing marked: the marks were cleared meanwhile"),
+                    Err(error) => {
+                        tracing::warn!(error = %ErrorChain(&error), "cannot mark what was pushed");
+                    }
                 }
             }
             Ok(_) => tracing::info!("nothing marked: the remote changed since the store answered"),
@@ -575,12 +655,24 @@ impl Job {
     }
 }
 
-/// How `error` shows that the store went back, if it does.
-fn went_back(error: &SyncError) -> Option<StoreStop> {
+/// What a failed call says of what the store holds.
+enum Doubt {
+    /// The repository is not there for this token. It may be a permission or a typing error,
+    /// so the remote is not stopped: a stop needs a person.
+    Gone,
+    /// The store went back, or is not the one it was.
+    Stop(StoreStop),
+}
+
+fn doubt(error: &SyncError) -> Option<Doubt> {
     match error {
-        SyncError::StoreRestored { .. } => Some(StoreStop::Restored),
-        SyncError::StoreRolledBack { .. } => Some(StoreStop::RolledBack),
-        SyncError::OutcomeUnknown { cause } => went_back(cause),
+        SyncError::StoreRestored { .. } => Some(Doubt::Stop(StoreStop::Restored)),
+        SyncError::StoreRolledBack { .. } => Some(Doubt::Stop(StoreStop::RolledBack)),
+        SyncError::WrongRepository { .. } => Some(Doubt::Stop(StoreStop::WrongRepository)),
+        SyncError::Refused(refusal) if refusal.reason == reef_api::error::REPOSITORY_NOT_FOUND => {
+            Some(Doubt::Gone)
+        }
+        SyncError::OutcomeUnknown { cause } => doubt(cause),
         _ => None,
     }
 }
@@ -622,7 +714,8 @@ struct Host {
     remote: String,
     key: RefKey,
     cache: Arc<ObjectCache>,
-    marks: Arc<Mutex<()>>,
+    /// The count of clears the push's marks are made against: its own clear raises it.
+    since: Mutex<ClearCount>,
 }
 
 impl PushHost for Host {
@@ -637,12 +730,16 @@ impl PushHost for Host {
         Ok(())
     }
 
+    fn staging_under(&self, id: PushId) -> Result<(), BoxError> {
+        self.save_staging_id(id)
+    }
+
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError> {
         Ok(self.db.forget_staging_ids(self.repo, ids)?)
     }
 
     fn clear_marks(&self) -> Result<(), BoxError> {
-        let _held = lock(&self.marks);
-        Ok(self.cache.clear_on_store()?)
+        *lock(&self.since) = self.cache.clear_on_store()?;
+        Ok(())
     }
 }

@@ -5,7 +5,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use jj_lib::backend::CommitId;
+use jj_lib::backend::{BackendError, CommitId};
+use jj_lib::commit::Commit;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::ref_name::{RefName, RemoteName};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
@@ -13,7 +15,7 @@ use reef_objects::ObjectId;
 
 use super::log::Describer;
 use super::oplog::{OpMeta, STORE_PUSH_PREFIX};
-use super::push::{BranchRef, PushError, PushUpdate, branch_update, range};
+use super::push::{BranchRef, PushError, PushUpdate, branch_update, move_from, range};
 use super::reef_backend::convert;
 use super::repo::{ChangeIdHex, OperationIdHex, Repo};
 use super::revset::RevsetScope;
@@ -40,18 +42,28 @@ pub fn store_push_description(bookmark: &str, remote: &str) -> String {
     format!("{STORE_PUSH_PREFIX}{bookmark} to {remote}")
 }
 
+async fn held(repo: &ReadonlyRepo, commit: &CommitId) -> Result<Commit, PushError> {
+    match repo.store().get_commit_async(commit).await {
+        Err(BackendError::ObjectNotFound { .. }) => Err(PushError::NotHeld(commit.hex())),
+        found => Ok(found?),
+    }
+}
+
 /// What a push of the local bookmark `bookmark` to the store `remote` would do. The move is
-/// judged by the git push's rule.
+/// judged by the git push's rule, from where the view has the remote's bookmark, or from
+/// `sent`: a commit the store holds under the ref though the view has not recorded it.
 ///
 /// # Errors
 ///
-/// The bookmark is absent or conflicted, the remote's is conflicted, or the move is neither a
-/// fast-forward nor a rewrite of the same change and `force` is not set.
+/// The bookmark is absent or conflicted, the remote's is conflicted, `sent` is not held here,
+/// or the move is neither a fast-forward nor a rewrite of the same change and `force` is not
+/// set.
 pub async fn plan_bookmark_push(
     repo: &ReadonlyRepo,
     remote: &str,
     bookmark: &str,
     force: bool,
+    sent: Option<ObjectId>,
 ) -> Result<BookmarkPush, PushError> {
     let name = RefName::new(bookmark);
     let local = repo.view().get_local_bookmark(name);
@@ -61,16 +73,20 @@ pub async fn plan_bookmark_push(
     let Some(commit) = local.as_normal().cloned() else {
         return Err(PushError::DestinationConflicted(bookmark.to_owned()));
     };
-    let held = repo.store().get_commit_async(&commit).await?;
-    let change = ChangeIdHex::of(held.change_id());
+    let change = ChangeIdHex::of(held(repo, &commit).await?.change_id());
     let mut changes = HashSet::from([change.clone()]);
     // The range is long on a large history, and the rule reads it only for a move that is not a
     // fast-forward.
     let remote_ref = repo
         .view()
         .get_remote_bookmark(name.to_remote_symbol(RemoteName::new(remote)));
-    if let Some(previous) = remote_ref.target.as_normal()
-        && !repo.index().is_ancestor(previous, &commit).await?
+    let sent = sent.map(commit_id);
+    if let Some(sent) = &sent {
+        held(repo, sent).await?;
+    }
+    if let Some(previous) = sent.as_ref().or(remote_ref.target.as_normal())
+        && !(repo.index().has_id(previous).await?
+            && repo.index().is_ancestor(previous, &commit).await?)
     {
         let range = range(repo, remote, &commit, usize::MAX).await?;
         changes.extend(range.into_iter().map(|commit| commit.change));
@@ -88,7 +104,13 @@ pub async fn plan_bookmark_push(
         change: &change,
         force,
     };
-    let (previous, update) = branch_update(repo, &describer, &at, &changes).await?;
+    let (previous, update) = match sent {
+        Some(sent) => {
+            let update = move_from(repo, &describer, &at, Some(&sent), &changes).await?;
+            (Some(sent), update)
+        }
+        None => branch_update(repo, &describer, &at, &changes).await?,
+    };
     Ok(BookmarkPush {
         new: convert::commit_id(&commit)?,
         expected: previous.as_ref().map(convert::commit_id).transpose()?,
@@ -102,7 +124,7 @@ pub async fn plan_bookmark_push(
 ///
 /// The repository does not hold the commit.
 pub async fn change_of(repo: &ReadonlyRepo, commit: ObjectId) -> Result<ChangeIdHex, PushError> {
-    let held = repo.store().get_commit_async(&commit_id(commit)).await?;
+    let held = held(repo, &commit_id(commit)).await?;
     Ok(ChangeIdHex::of(held.change_id()))
 }
 
