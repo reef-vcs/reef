@@ -108,7 +108,7 @@ impl PushAttention {
 
     fn text(&self) -> String {
         format!(
-            "{} is not pushed to {}/{}: {} ({}); `reef landing pushes`",
+            "{} is not confirmed on {}/{}: {} ({}); `reef landing pushes`",
             self.destination, self.git_remote, self.destination, self.state, self.reason
         )
     }
@@ -2191,7 +2191,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("push:          main is not pushed to origin/main: diverged"),
+            text.contains("push:          main is not confirmed on origin/main: diverged"),
             "{text}"
         );
         assert!(

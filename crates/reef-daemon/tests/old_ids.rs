@@ -732,7 +732,8 @@ mod peer {
         let landed = land(&fixture.daemon.client, &fixture.repo, &old).await;
         assert!(landed.is_err(), "{landed:#?}");
         let old_id = old.clone();
-        let fixture = offline(fixture, move |root, _| add_shown_copy(root, &old_id)).await;
+        let peer = offline(fixture, move |root, _| add_shown_copy(root, &old_id));
+        let fixture = Box::pin(peer).await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
         let found = try_get(client, repo, &old).await;
         assert!(found.is_err(), "{found:#?}");

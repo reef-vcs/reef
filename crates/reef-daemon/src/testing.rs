@@ -594,6 +594,17 @@ pub struct TestDaemon {
     pub config: Config,
 }
 
+/// The guard git runs under in tests: this crate's test binary, or `reef`
+/// where a test run built that instead, both beside the test's own.
+pub fn test_git_guard() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let target = exe.parent()?.parent()?;
+    ["reef-test-git-guard", "reef"]
+        .iter()
+        .map(|name| target.join(name))
+        .find(|path| path.is_file())
+}
+
 impl TestDaemon {
     /// Starts a daemon on a fresh state directory. Needs a multi-threaded
     /// runtime (`#[tokio::test(flavor = "multi_thread")]`).
@@ -625,6 +636,7 @@ impl TestDaemon {
         // runner's refuse its creates.
         config.file.disk.floor = crate::config::DiskAmount::Bytes(crate::config::ByteSize(0));
         config.file.disk.budget = crate::config::DiskAmount::Bytes(crate::config::ByteSize(0));
+        config.git_guard = test_git_guard();
         configure(&mut config);
         let handle = Daemon::start(config.clone())
             .await

@@ -25,6 +25,7 @@ pub mod error;
 pub(crate) mod evidence;
 pub mod executor;
 pub mod fetch;
+pub mod git;
 pub mod history;
 pub mod identity;
 pub(crate) mod inbox;

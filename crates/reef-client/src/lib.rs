@@ -13,7 +13,8 @@
 //! Schemas (R2.24). [`paths`] finds the
 //! daemon's socket as the daemon does, [`error`] reads the API's error
 //! details, [`logging`] sets up stderr logging from `REEF_LOG*`, and
-//! [`backup`] reads a backup's manifest.
+//! [`backup`] reads a backup's manifest. `git_guard` is the mode `reef`
+//! runs git in for a daemon's fetches and pushes (R4.14).
 //!
 //! A daemon of another version answers some calls with `UNIMPLEMENTED`. The
 //! client never returns that as is: it asks the daemon what it is
@@ -24,6 +25,7 @@ pub mod backup;
 pub mod brief;
 pub mod build;
 pub mod error;
+pub mod git_guard;
 pub mod http;
 pub mod inbox;
 pub mod json;
