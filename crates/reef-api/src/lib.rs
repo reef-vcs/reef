@@ -1363,9 +1363,9 @@ pub mod error {
     /// Another publish of the same branch is still pushing (#258).
     pub const PUBLISH_IN_PROGRESS: &str = "PUBLISH_IN_PROGRESS";
     /// Git did not say what became of a push, and the branch does not show
-    /// it: the server may still be applying it (R4.14). On a landing push's
-    /// row, also that the remote took the push and Reef could not record it.
-    /// Metadata:
+    /// it: the server may still be applying it (R4.14). Also that the remote
+    /// took the push and Reef could not record it, with `git_remote` and
+    /// `branch` alone. Metadata:
     /// `git_remote`, `branch`, `commit_id`, `remote_commit_id` when the
     /// branch could be read and is there, and `git_stderr` or `remote_reason` when there
     /// is one.

@@ -23,10 +23,10 @@
 
 pub mod hosts;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -110,10 +110,12 @@ pub enum PublishError {
     },
     /// The remote took the push, and writing that down failed. The push
     /// stays in `push_attempts`, and a later push or fetch records it.
-    #[error("{at} took the push, and recording it failed")]
+    #[error("{remote}/{branch} took the push, and recording it failed")]
     Unrecorded {
-        /// `<remote>/<branch>`.
-        at: String,
+        /// The remote.
+        remote: String,
+        /// The branch.
+        branch: String,
         /// Why.
         #[source]
         cause: Box<PublishError>,
@@ -336,7 +338,9 @@ fn describe(error: &PublishError, context: &Context) -> Option<Described> {
             meta(&[("git_remote", remote.clone()), ("branch", branch.clone())]),
             hint("An earlier publish of this branch is still pushing; publish again when it ends.".to_owned()),
         ),
-        PublishError::Unrecorded { cause, .. } => return describe(cause, context),
+        PublishError::Unrecorded { remote, branch, .. } => {
+            describe_unrecorded(remote, branch, context)
+        }
         PublishError::Push(cause) | PublishError::Unchecked { cause, .. } => {
             let (reason, metadata, mut advice) = describe_push(cause, context)?;
             advice.hint.push_str(error.unchecked_note());
@@ -344,6 +348,31 @@ fn describe(error: &PublishError, context: &Context) -> Option<Described> {
         }
         _ => return None,
     })
+}
+
+/// A publish the remote took and Reef could not record.
+fn describe_unrecorded(remote: &str, branch: &str, context: &Context) -> Described {
+    (
+        reef_api::error::PUSH_OUTCOME_UNKNOWN,
+        meta(&[
+            ("git_remote", remote.to_owned()),
+            ("branch", branch.to_owned()),
+        ]),
+        Advice {
+            hint: format!(
+                "{remote}/{branch} took the push, but Reef could not record it; publishing again records it."
+            ),
+            next: argv(&[
+                "reef",
+                "publish",
+                context.revision.trim(),
+                "--git-remote",
+                remote,
+                "--branch",
+                branch,
+            ]),
+        },
+    )
 }
 
 #[expect(
@@ -959,7 +988,8 @@ pub(crate) async fn push_and_record(
             record(&state, &target, &plan)
                 .await
                 .map_err(|cause| PublishError::Unrecorded {
-                    at: format!("{}/{}", plan.remote, plan.branch),
+                    remote: plan.remote.clone(),
+                    branch: plan.branch.clone(),
                     cause: Box::new(cause),
                 })?;
         Ok((pushed, recorded, rows))
@@ -1023,9 +1053,11 @@ fn push_guarded(
         outcome => outcome,
     };
     let (outcome, checked) = check_refusal(state, readonly, plan, &targets, outcome, open);
-    // A push that changed nothing leaves nothing to look for, unless it or an
-    // earlier one of the same commit may have.
-    if matches!(outcome, PushOutcome::NotDone(_)) && checked && !open {
+    // A push that changed nothing leaves nothing to look for, unless an
+    // earlier one of the same commit may have. The server's refusal is kept:
+    // the first copy of a push sent twice may land after it.
+    let forget = matches!(&outcome, PushOutcome::NotDone(cause) if !push::refused_by_server(cause));
+    if forget && !open {
         state
             .db
             .delete_push_attempt(repo, &plan.remote, &plan.branch, &commit)?;
@@ -1177,6 +1209,30 @@ pub(crate) async fn record_fetched(
     record_attempts(state, target, (remote, branch), held).await
 }
 
+/// The plan `attempt` keeps. One that cannot be read is a push this daemon
+/// never records, so it is warned of, once for each row.
+fn kept_plan(attempt: &PushAttempt) -> Option<PushPlan> {
+    static WARNED: LazyLock<Mutex<HashSet<(LockKey, String)>>> = LazyLock::new(Mutex::default);
+    let error = match serde_json::from_str(&attempt.record) {
+        Ok(plan) => return Some(plan),
+        Err(error) => error,
+    };
+    let branch = (
+        attempt.repo_id,
+        attempt.git_remote.clone(),
+        attempt.branch.clone(),
+    );
+    let row = (branch, attempt.commit_id.clone());
+    let new = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(row);
+    if new {
+        tracing::warn!(git_remote = %attempt.git_remote, branch = %attempt.branch, commit_id = %attempt.commit_id, %error, "cannot read a push written down, so it is not recorded");
+    }
+    None
+}
+
 /// Records the push written down for `branch` whose commit `held` shows on
 /// the remote, as if it had reported.
 async fn record_attempts(
@@ -1188,7 +1244,7 @@ async fn record_attempts(
     let attempts = state.db.push_attempts(target.repo, remote, branch)?;
     let Some(plan) = attempts
         .iter()
-        .filter_map(|attempt| serde_json::from_str::<PushPlan>(&attempt.record).ok())
+        .filter_map(kept_plan)
         .find(|plan| held.is(&plan.commit))
     else {
         return Ok(());

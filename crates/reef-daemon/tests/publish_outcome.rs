@@ -574,12 +574,13 @@ async fn a_refused_ref_is_the_remotes_refusal() {
     assert_eq!(fx.pushed(), []);
     assert_eq!(fx.publishes().await, 0);
     fx.assert_nothing_left();
-    // Read once, and the branch is not there: nothing to look for.
+    // Read once, and the branch is not there. The push is kept, so the next
+    // publish reads once more before it pushes.
     assert_eq!(fx.server.reads(), 1);
     std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
     fx.server.reset_counts();
     fx.publish(&ws, "").await.unwrap();
-    assert_eq!(fx.server.reads(), 0);
+    assert_eq!(fx.server.reads(), 1);
 }
 
 /// One URL's refusal says nothing of what the other did.
@@ -1333,17 +1334,17 @@ async fn a_report_that_is_gone_leaves_the_push_unknown() {
 /// failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_landing_push_that_cannot_be_recorded_is_not_called_failed() {
-    use std::os::unix::fs::PermissionsExt as _;
     if !has_git() {
         return;
     }
     let fx = landing_fixture().await;
-    let operations = fx.repo.root.join(".jj/repo/op_store/operations");
     // The remote takes the push, and the repository stops taking writes.
-    pre_receive(&fx.remote, &format!("chmod 555 '{}'", operations.display()));
+    let (operations, hook) = stop_recording(&fx);
+    pre_receive(&fx.remote, &hook);
     land(&fx, "a.txt", &fx.base).await;
     let row = fx.push_row(PushState::Retrying).await;
-    std::fs::set_permissions(&operations, std::fs::Permissions::from_mode(0o755)).unwrap();
+    resume_recording(&operations);
+    std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
     assert_eq!(row.reason, "PUSH_OUTCOME_UNKNOWN", "{row:#?}");
     assert!(row.hint.contains("took the push"), "{row:#?}");
     fx.client()
@@ -1356,6 +1357,128 @@ async fn a_landing_push_that_cannot_be_recorded_is_not_called_failed() {
         .unwrap();
     fx.push_row(PushState::Pushed).await;
     assert_eq!(fx.publishes().await, 1);
+}
+
+/// The first copy of a push is still being applied when the remote refuses the
+/// second: the person reads "refused", and the next publish records the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_copy_of_a_slow_push_is_recorded_later() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    fx.server.keep_alive();
+    let ws = fx.workspace("a.txt").await;
+    let (running, gate) = (fx.tmp.join("running"), fx.tmp.join("gate"));
+    pre_receive(
+        &fx.remote,
+        &format!(
+            "mkdir '{running}' 2>/dev/null || {{ echo 'another push is running' >&2; exit 1; }}\nn=0\nwhile [ ! -e '{gate}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\nrmdir '{running}'",
+            running = running.display(),
+            gate = gate.display()
+        ),
+    );
+    fx.server.set(Mode::LoseOneAnswerEarly(running));
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "REMOTE_REJECTED", "{error:?}");
+    assert_eq!(fx.server.updates(), 2, "not sent again");
+    assert_eq!(fx.pushed(), []);
+    open(&gate);
+    fx.applied().await;
+    write(&ws, "a.txt", "two\n");
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.publishes().await, 2);
+    fx.assert_nothing_left();
+}
+
+/// The server is believed when it says it has no repository at the push URL's
+/// path, and the push is kept all the same: the words are its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_answered_with_no_repository_is_recorded_later_if_it_landed() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let ws = fx.workspace("a.txt").await;
+    let spoken = format!(
+        "case \"$command\" in git-receive-pack*) printf \"fatal: '{}' does not appear to be a git repository\\n\" >&2;; esac",
+        fx.remote.display()
+    );
+    fx.over_ssh(&fx.remote, &spoken);
+    reference_transaction(&fx.remote, "committed", "kill -9 $PPID");
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "GIT_PUSH_FAILED", "{error:?}");
+    fx.branch();
+    std::fs::remove_file(fx.remote.join("hooks/reference-transaction")).unwrap();
+    fx.over_ssh(&fx.remote, "");
+    write(&ws, "a.txt", "two\n");
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.publishes().await, 2);
+}
+
+/// Where the repository keeps its operations. A file in its place stops every
+/// write of one, for root too.
+fn stop_recording(fx: &Fixture) -> (PathBuf, String) {
+    let operations = fx.repo.root.join(".jj/repo/op_store/operations");
+    let path = operations.display();
+    let hook = format!("mv '{path}' '{path}.away' && : > '{path}'");
+    (operations, hook)
+}
+
+fn resume_recording(operations: &Path) {
+    std::fs::remove_file(operations).unwrap();
+    std::fs::rename(operations.with_extension("away"), operations).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_that_cannot_be_recorded_says_that_publishing_again_records_it() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let ws = fx.workspace("a.txt").await;
+    let (operations, hook) = stop_recording(&fx);
+    pre_receive(&fx.remote, &hook);
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    resume_recording(&operations);
+    std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    let hint = hint(&error);
+    assert!(hint.contains("publishing again records it"), "{hint}");
+    fx.publish(&ws, "").await.unwrap();
+    assert_eq!(fx.publishes().await, 1);
+}
+
+/// A row no daemon can read is a push that is never recorded, so it is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_written_down_that_cannot_be_read_is_warned_of_once() {
+    if !has_git() {
+        return;
+    }
+    let mut installed = Installed::new();
+    let client = installed.start().await;
+    let fx = Fixture::over(installed.tmp.path().to_owned(), client, None, &[], true).await;
+    let ws = fx.workspace("a.txt").await;
+    fx.server.set(Mode::CutAfterUpdateThenDown);
+    let error = fx.publish(&ws, "Add a").await.unwrap_err();
+    assert_eq!(reason(&error), "PUSH_OUTCOME_UNKNOWN", "{error:?}");
+    fx.server.set(Mode::Serve);
+    let state = installed.tmp.path().join("state");
+    let db = rusqlite::Connection::open(state.join("reef.sqlite3")).unwrap();
+    let changed = db
+        .execute("UPDATE push_attempts SET record = '{}'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let (branch, _) = fx.branch();
+    fx.fetch(&branch).await.unwrap();
+    fx.fetch(&branch).await.unwrap();
+    installed.signal(nix::sys::signal::Signal::SIGTERM);
+    let logged: String = std::fs::read_dir(state.join("logs"))
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    let warned = logged.matches("cannot read a push written down").count();
+    assert_eq!(warned, 1, "{logged}");
 }
 
 /// A repository whose `main` pushes what lands on it.

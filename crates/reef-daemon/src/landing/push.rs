@@ -1014,8 +1014,8 @@ fn failed(
 /// The hint of a push nothing could be written down about.
 fn unrecorded_hint(error: &PublishError, row: &DestinationPushRow) -> String {
     let what = match error {
-        PublishError::Unrecorded { at, .. } => {
-            format!("{at} took the push, but Reef could not record it")
+        PublishError::Unrecorded { remote, branch, .. } => {
+            format!("{remote}/{branch} took the push, but Reef could not record it")
         }
         _ => format!(
             "{}/{} may or may not have the push",

@@ -1359,11 +1359,26 @@ fn word_of(
     }
 }
 
+/// How jj reports that git found no repository.
+const NO_REPOSITORY: &str = "Could not find repository at '";
+
+/// Whether the server turned the push away in its own words: it rejected the
+/// ref, or has no repository at the path. That can answer a copy of the push
+/// sent again while the server still applies the first, so it is no proof
+/// that the push changed nothing for good.
+pub fn refused_by_server(error: &PushError) -> bool {
+    match error {
+        PushError::RemoteRejected { .. } => true,
+        PushError::Git { stderr, .. } => stderr.contains(NO_REPOSITORY),
+        _ => false,
+    }
+}
+
 /// Whether jj's `message` is that there is no repository where `url` points.
 /// jj reads that from git's first line and drops the rest. The line is the
 /// server's, so one about another path, say a mirror's, says nothing.
 fn no_repository(message: &str, url: &str) -> bool {
-    message == format!("Could not find repository at '{}'", repository_path(url))
+    message == format!("{NO_REPOSITORY}{}'", repository_path(url))
 }
 
 /// The path git asks the server at the push URL `url` for, which the server

@@ -32,6 +32,9 @@ pub enum Mode {
     /// [`Mode::CutAfterUpdate`] once, and everything after is served. On a
     /// kept connection, curl then sends the push again by itself.
     LoseOneAnswer,
+    /// [`Mode::LoseOneAnswer`], with the connection closed while git still
+    /// applies the update: as soon as this path exists.
+    LoseOneAnswerEarly(PathBuf),
     /// [`Mode::CutAfterUpdate`], and nothing is answered after.
     CutAfterUpdateThenDown,
     /// [`Mode::CutAfterUpdate`], and the branch then moves to this commit.
@@ -197,6 +200,18 @@ impl SmartHttp {
             Mode::CutThenApply if update => {
                 close(stream);
                 request.backend(&self.root, false);
+                return false;
+            }
+            Mode::LoseOneAnswerEarly(applying) if update => {
+                self.set(Mode::Serve);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| request.backend(&self.root, false));
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !applying.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    close(stream);
+                });
                 return false;
             }
             Mode::ReportWithoutTheRef if update => {
