@@ -43,11 +43,12 @@ jobs:
           scripts/store-services.sh up
           cat target/store-services.env >>"$GITHUB_ENV"
           echo "REEF_STORE_TESTS_REQUIRE_SERVICES=1" >>"$GITHUB_ENV"
-      # A release build for the model searches, of millions of states each. One test at a time:
-      # the pair tests are bound by time, and each search holds its states in memory, up to
-      # 12 GB. No retries, so a race shows.
+      # A release build for the model searches, of millions of states each. One test at a time, in
+      # a process of its own: the pair tests are bound by time, and a search holds its states in
+      # memory. The two largest of these take about 13 GB each of the runner's 16, so neither may
+      # run beside another. No retries, so a race shows.
       #
-      # Left out: the lease search with two sessions beating takes 24 GB, and this runner has 16.
+      # Left out: the lease search with two sessions beating takes 24 GB.
       # On a machine that has it: cargo nextest run --release -p reef-store --run-ignored only
       # -E 'test(a_lease_ends_30_s_after_a_takeovers_put_with_two_beating)'
       - name: Ignored store tests
