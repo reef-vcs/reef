@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::objs::Write as _;
-use jj_lib::backend::CommitId;
+use jj_lib::backend::{BackendError, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{Repo as _, RepoLoader};
 use reef_lib::jj::git_check::{checked_commit, checked_tree, tree_git_ids};
@@ -189,15 +189,14 @@ impl Migrated {
         commit.trees[0]
     }
 
-    /// Stores a tree git cannot encode here: a submodule named by a SHA-256 id in a SHA-1
-    /// repository.
-    fn unencodable_tree(&self) -> ObjectId {
+    /// Stores a tree whose one entry, `name`, is `value`.
+    fn tree_with(&self, name: &str, value: EntryValue<'_>) -> ObjectId {
         let cache = self.cache();
         let mut encoding = Vec::new();
         Object::Tree(Tree {
             entries: vec![Entry {
-                name: "sub",
-                value: EntryValue::GitSubmodule(&[3; 32]),
+                name,
+                value,
                 git_mode: None,
             }],
         })
@@ -334,12 +333,36 @@ mod resolve {
     #[tokio::test]
     async fn a_tree_git_cannot_encode_has_no_git_id() {
         let repo = migrated().await;
-        let bad = repo.unencodable_tree();
+        // A submodule named by a SHA-256 id in a SHA-1 repository.
+        let bad = repo.tree_with("sub", EntryValue::GitSubmodule(&[3; 32]));
         let head = repo.head().await;
         let ids = tree_git_ids(&head, &bad.hex(), &["0f".repeat(20)])
             .await
             .unwrap();
         assert_eq!(ids, Vec::<String>::new());
+    }
+
+    /// A tree with a missing object may be the one evidence names, so it is not passed over.
+    #[tokio::test]
+    async fn a_tree_with_a_missing_object_is_an_error() {
+        let repo = migrated().await;
+        let missing = ObjectId::from_bytes(&[7; 32]).unwrap();
+        let tree = repo.tree_with(
+            "gone",
+            EntryValue::File {
+                id: missing,
+                executable: false,
+                size: 1,
+            },
+        );
+        let head = repo.head().await;
+        let found = tree_git_ids(&head, &tree.hex(), &["0f".repeat(20)]).await;
+        let error = found.unwrap_err();
+        assert!(
+            matches!(&error, BackendError::ObjectNotFound { hash, .. } if *hash == missing.hex()),
+            "{error:?}"
+        );
+        assert_eq!(repo.git_ids_of_tree(tree), 0);
     }
 
     /// Two Reef trees can have one git id, as when one gives a file another size (S-441).
