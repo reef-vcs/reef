@@ -11,8 +11,9 @@ use reef_store_core::limits::MAX_BATCH_BYTES;
 use reef_store_core::tokens::{Cursor, fingerprint, make, parse};
 use tonic::Status;
 
+use crate::memory::access::Granted;
 use crate::memory::objects::{now_ms, ts};
-use crate::memory::{Shared, StoredAtt, resolved_repo};
+use crate::memory::{Shared, StoredAtt};
 
 /// One stored attestation as a response carries it, with at most four
 /// witnesses: `preferred` key ids first, then the earliest stored.
@@ -55,11 +56,12 @@ fn key_ids(stored: &StoredAtt) -> Vec<String> {
 /// `PutAttestations` (ADR 0127 decision 11).
 pub(crate) fn put_attestations(
     shared: &Shared,
+    granted: &Granted,
     request: v1::PutAttestationsRequest,
 ) -> Result<v1::PutAttestationsResponse, Status> {
     let validated = validate_put(&request, &shared.trusted_root)?;
     let mut data = shared.lock();
-    let repo_id = resolved_repo(&data, &request.repository)?;
+    let repo_id = granted.id().to_owned();
     let now = now_ms(data.clock_offset);
     let Some(mut repo) = data.repos.get(&repo_id).cloned() else {
         return Err(repository_not_found(&request.repository));
@@ -137,12 +139,15 @@ pub(crate) fn put_attestations(
 /// `ListAttestations` (ADR 0127 decision 11), paged by keyset cursor.
 pub(crate) fn list_attestations(
     shared: &Shared,
+    granted: &Granted,
     request: v1::ListAttestationsRequest,
 ) -> Result<v1::ListAttestationsResponse, Status> {
     let limit = validate_list(&request)?.limit;
     let data = shared.lock();
-    let repo_id = resolved_repo(&data, &request.repository)?;
-    let repo = &data.repos[&repo_id];
+    let repo_id = granted.id();
+    let Some(repo) = data.repos.get(repo_id) else {
+        return Err(repository_not_found(&request.repository));
+    };
     let mut parts: Vec<Vec<u8>> = vec![
         b"list_attestations".to_vec(),
         repo_id.as_bytes().to_vec(),

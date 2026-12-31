@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use reef_api::store::v1;
+use reef_store_core::errors::repository_not_found;
 use reef_store_core::errors::{Bound, invalid_page_token, too_many_subscriptions};
 use reef_store_core::limits::{KEEPALIVE_MS, MAX_BATCH_BYTES};
 use reef_store_core::log::{LogFramer, Start, check_live, op_weight, subscribe_start};
@@ -16,18 +17,22 @@ use tonic::Status;
 use tonic::codegen::BoxStream;
 use tonic::codegen::tokio_stream::Stream;
 
-use crate::memory::{Shared, resolved_repo};
+use crate::memory::Shared;
+use crate::memory::access::Granted;
 
 /// `ListStoreOperations` (ADR 0127 decision 10), paged by keyset cursor and
 /// cut by the operations' encoded bytes, as a message has a size limit.
 pub(crate) fn list_store_operations(
     shared: &Shared,
+    granted: &Granted,
     request: v1::ListStoreOperationsRequest,
 ) -> Result<v1::ListStoreOperationsResponse, Status> {
     let limit = page_size(request.page_size)?;
     let data = shared.lock();
-    let repo_id = resolved_repo(&data, &request.repository)?;
-    let repo = &data.repos[&repo_id];
+    let repo_id = granted.id();
+    let Some(repo) = data.repos.get(repo_id) else {
+        return Err(repository_not_found(&request.repository));
+    };
     let parts: Vec<Vec<u8>> = vec![
         b"list_store_operations".to_vec(),
         repo_id.as_bytes().to_vec(),
@@ -190,11 +195,14 @@ fn keepalive_frame(
 /// `SubscribeStoreOperations` (ADR 0127 decision 13).
 pub(crate) fn subscribe_store_operations(
     shared: Arc<Shared>,
+    granted: &Granted,
     request: v1::SubscribeStoreOperationsRequest,
 ) -> Result<BoxStream<v1::SubscribeStoreOperationsResponse>, Status> {
     let data = shared.lock();
-    let repo_id = resolved_repo(&data, &request.repository)?;
-    let repo = &data.repos[&repo_id];
+    let repo_id = granted.id().to_owned();
+    let Some(repo) = data.repos.get(&repo_id) else {
+        return Err(repository_not_found(&request.repository));
+    };
     let head = repo.head_sequence;
     let Start {
         cursor: cursor_start,

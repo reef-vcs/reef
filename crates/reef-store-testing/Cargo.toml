@@ -42,3 +42,5 @@ tower.workspace = true
 
 [dev-dependencies]
 reef-testing.workspace = true
+# A request built field by field, for every field the descriptors name.
+prost-reflect.workspace = true

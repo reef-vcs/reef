@@ -31,7 +31,11 @@ service MaintenanceService {
   // directory, while agents keep writing; each repository's thread is
   // paused only while its operation files are copied. Progress as it goes; the last message has
   // BACKUP_STEP_DONE and the manifest's path. UNAVAILABLE while another
-  // maintenance task runs; ALREADY_EXISTS if `dest` is not empty.
+  // maintenance task runs; ALREADY_EXISTS if `dest` is not empty. A
+  // repository that cannot be read is left out: the rest is written, the
+  // manifest lists it in `missing`, and instead of BACKUP_STEP_DONE the
+  // stream ends with an error, reason BACKUP_PARTIAL (metadata
+  // `manifest_path`).
   rpc Backup(BackupRequest) returns (stream BackupResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
   }

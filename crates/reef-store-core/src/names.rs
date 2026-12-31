@@ -120,6 +120,9 @@ pub fn repository_ref(text: &str) -> RepositoryRef<'_> {
     }
 }
 
+/// The longest repository name: four segments of 63 bytes and their slashes.
+pub const MAX_REPOSITORY_NAME_BYTES: usize = 4 * 63 + 3;
+
 /// Whether `name` is a repository name: one to four segments joined by `/`,
 /// each matching `[a-z0-9][a-z0-9._-]{0,62}`.
 pub fn is_repository_name(name: &str) -> bool {

@@ -1,29 +1,41 @@
 //! The Reef store server (R4.02, ADR 0129): `reef.store.v1` over Postgres and
 //! an S3-compatible bucket.
 //!
-//! This part is the store without its listener: the [`bucket`] client, the
-//! [`config`] it is built from, the [`clock`]s its timing rules read, the
-//! operator's commands ([`init`], [`migrate`], [`rotate_key`] and
-//! [`rewrap_keys`]), and [`Store`], a replica that owns its bucket through
-//! the ownership fence and answers `RepositoryService`.
+//! [`Server`] listens over TLS and answers `RepositoryService` over a
+//! [`Store`], a replica that owns its bucket through the ownership fence.
+//! Beside it are the [`bucket`] client, the [`config`] both are built from,
+//! the [`clock`]s their timing rules read, and the operator's commands
+//! ([`init`], [`migrate`], [`rotate_key`], [`rewrap_keys`], [`create_token`],
+//! [`revoke_token`], [`list_tokens`] and [`pin`]).
 
 mod admin;
+mod auth;
 pub mod bucket;
 pub mod clock;
 pub mod config;
 mod db;
 mod keys;
 mod ledger;
+mod listener;
 mod locks;
 mod owner;
 mod secrets;
+mod server;
+mod service;
 mod store;
+mod subscribe;
 pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod tls;
 
-pub use admin::{Initialized, init, migrate, rewrap_keys, rotate_key};
+pub use admin::{
+    Initialized, NewToken, Rotated, TokenInfo, create_token, init, list_tokens, migrate, pin,
+    revoke_token, rewrap_keys, rotate_key,
+};
 pub use db::DbError;
 pub use db::migrate::MigrateError;
 pub use keys::KeyError;
+pub use server::{Seams, Server, ServerHandle};
 pub use store::{LoopEnded, StartError, Store};
+pub use tls::TlsError;

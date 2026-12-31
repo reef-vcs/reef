@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use reef_lib::error::ErrorChain;
+use reef_lib::jj::watchman_client::pdu::QueryResult;
 use reef_lib::jj::watchman_client::prelude::{
     CanonicalPath, Client, Connector, DirNameTerm, Expr, NameOnly, NameTerm, SubscribeRequest,
 };
@@ -571,9 +572,14 @@ impl Task {
     /// Delivers the subscription's batches as debounced events until it
     /// ends. Each new subscription asks for one snapshot at once, since
     /// changes made before it (or while Watchman was not watching) were
-    /// seen by nobody; a fresh-instance result, which Watchman sends after
-    /// it restarts or recrawls, asks for another. jj's own clock decides how
-    /// much each scans.
+    /// seen by nobody; a later fresh-instance result, which Watchman sends
+    /// after it recrawls, asks for another and says events were lost. jj's
+    /// own clock decides how much each scans.
+    ///
+    /// Neither the new subscription's request nor its fresh-instance first
+    /// result says that: the journal is already `not-watched`, so a scan
+    /// that ran once the subscription was up, before they were handled, has
+    /// covered that gap, and `events-lost` would walk for it again (#783).
     ///
     /// The snapshot is asked for here rather than left to the
     /// subscription's first result: with Watchman 4.9.0 (Ubuntu 24.04's
@@ -586,7 +592,7 @@ impl Task {
         let mut pending = Some(Pending {
             at: Instant::now(),
             paths: Vec::new(),
-            rescan: true,
+            rescan: false,
         });
         let mut deadline = tokio::time::Instant::now() + self.shared.debounce;
         loop {
@@ -617,34 +623,15 @@ impl Task {
                         }
                     };
                     let initial = std::mem::replace(&mut first, false);
-                    let new_batch = || Pending {
-                        at: Instant::now(),
-                        paths: Vec::new(),
-                        rescan: false,
-                    };
-                    if result.is_fresh_instance {
-                        if !initial {
-                            tracing::info!(
-                                workspace_id = %self.workspace,
-                                "watchman restarted or recrawled the workspace; snapshotting it"
-                            );
-                        }
-                        pending.get_or_insert_with(new_batch).rescan = true;
-                    } else {
-                        let paths: Vec<PathBuf> = result
-                            .files
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|file| self.root.join(file.name.into_inner()))
-                            .filter(|path| !self.skip.iter().any(|prefix| path.starts_with(prefix)))
-                            .collect();
-                        if paths.is_empty() {
-                            // Everything was under a skipped prefix.
-                            continue;
-                        }
-                        pending.get_or_insert_with(new_batch).paths.extend(paths);
+                    if result.is_fresh_instance && !initial {
+                        tracing::info!(
+                            workspace_id = %self.workspace,
+                            "watchman restarted or recrawled the workspace; snapshotting it"
+                        );
                     }
-                    deadline = tokio::time::Instant::now() + self.shared.debounce;
+                    if absorb(&mut pending, result, initial, &self.root, &self.skip) {
+                        deadline = tokio::time::Instant::now() + self.shared.debounce;
+                    }
                 }
             }
         }
@@ -679,6 +666,40 @@ struct Pending {
     paths: Vec<PathBuf>,
     /// Watchman restarted or recrawled: anything may have changed.
     rescan: bool,
+}
+
+/// Adds a subscription's `result` to the batch waiting in `pending`; `false`
+/// when it has nothing to add. `initial` marks the subscription's first
+/// result, whose fresh instance is not a loss (#783).
+fn absorb(
+    pending: &mut Option<Pending>,
+    result: QueryResult<NameOnly>,
+    initial: bool,
+    root: &Path,
+    skip: &[PathBuf],
+) -> bool {
+    let new_batch = || Pending {
+        at: Instant::now(),
+        paths: Vec::new(),
+        rescan: false,
+    };
+    if result.is_fresh_instance {
+        pending.get_or_insert_with(new_batch).rescan |= !initial;
+        return true;
+    }
+    let paths: Vec<PathBuf> = result
+        .files
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| root.join(file.name.into_inner()))
+        .filter(|path| !skip.iter().any(|prefix| path.starts_with(prefix)))
+        .collect();
+    // Empty when everything was under a skipped prefix.
+    if paths.is_empty() {
+        return false;
+    }
+    pending.get_or_insert_with(new_batch).paths.extend(paths);
+    true
 }
 
 /// The subscription's expression: everything but the skipped prefixes
@@ -727,6 +748,25 @@ mod tests {
         let delays: Vec<u64> = (0..8).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(backoff(u32::MAX), BACKOFF_MAX);
+    }
+
+    // No live Watchman sends one on demand: a forced recrawl reports nothing
+    // under `empty_on_fresh_instance`.
+    #[test]
+    fn a_fresh_instance_after_the_first_result_says_events_were_lost() {
+        let rescans = |initial| {
+            let fresh = serde_json::from_value(serde_json::json!({
+                "version": "",
+                "clock": "c:0:1",
+                "is_fresh_instance": true,
+            }))
+            .unwrap();
+            let mut pending = None;
+            assert!(absorb(&mut pending, fresh, initial, Path::new("/w"), &[]));
+            pending.unwrap().rescan
+        };
+        assert!(!rescans(true));
+        assert!(rescans(false));
     }
 
     #[test]

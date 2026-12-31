@@ -52,8 +52,9 @@ fn is_zero(value: &u32) -> bool {
 /// `watcher`, `watch_state`, `local_snapshot_count`, `stores`; `ws inspect
 /// <id>` has them. `disk` only while the disk level is not `ok` (#272), as
 /// [`Disk`]. `overlaps` and `overlap_count` when there are any (#263), as
-/// [`Overlap`]. `workspaces_above_unread` when who is built on its change
-/// could not be read (#738).
+/// [`Overlap`]. `workspaces_above` and `workspaces_above_count` when
+/// another workspace is built on its change (#771), as [`WorkspaceAbove`],
+/// and `workspaces_above_unread` when that could not be read (#738).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(rename = "brief.Workspace")]
 pub struct Workspace<'a> {
@@ -75,8 +76,30 @@ pub struct Workspace<'a> {
     overlaps: Vec<Overlap<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     overlap_count: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspaces_above: Vec<WorkspaceAbove<'a>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    workspaces_above_count: u32,
     #[serde(skip_serializing_if = "is_false")]
     workspaces_above_unread: bool,
+}
+
+/// A workspace built on another's change (#424). Always `id` and `owner`.
+/// Dropped: `commit_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "brief.WorkspaceAbove")]
+pub struct WorkspaceAbove<'a> {
+    id: &'a str,
+    owner: &'a str,
+}
+
+impl<'a> From<&'a json::WorkspaceAbove> for WorkspaceAbove<'a> {
+    fn from(above: &'a json::WorkspaceAbove) -> Self {
+        Self {
+            id: &above.id,
+            owner: &above.owner,
+        }
+    }
 }
 
 /// Another open change on the same paths (#263). Always
@@ -163,6 +186,12 @@ impl<'a> From<&'a json::Workspace> for Workspace<'a> {
             disk: None,
             overlaps: ws.overlaps.iter().map(Overlap::from).collect(),
             overlap_count: ws.overlap_count,
+            workspaces_above: ws
+                .workspaces_above
+                .iter()
+                .map(WorkspaceAbove::from)
+                .collect(),
+            workspaces_above_count: ws.workspaces_above_count,
             workspaces_above_unread: ws.workspaces_above_unread,
         }
     }
@@ -910,6 +939,32 @@ mod tests {
             overlap_count: 1,
             ..full.clone()
         }
+    }
+
+    // #771: who is built on a change, with each one's owner and the count
+    // past those listed; nothing when nobody is.
+    #[test]
+    fn a_workspace_names_who_is_built_on_it() {
+        let alone = full_workspace("00000000000000aa", "r1");
+        let view = serde_json::to_value(Workspace::from(&alone)).unwrap();
+        assert_eq!(view.get("workspaces_above"), None, "{view}");
+        assert_eq!(view.get("workspaces_above_count"), None, "{view}");
+
+        let built_on = json::Workspace {
+            workspaces_above: vec![json::WorkspaceAbove {
+                id: "00000000000000bb".into(),
+                owner: "bot-1".into(),
+                commit_id: "ef01".into(),
+            }],
+            workspaces_above_count: 12,
+            ..alone
+        };
+        let view = serde_json::to_value(Workspace::from(&built_on)).unwrap();
+        assert_eq!(
+            view["workspaces_above"],
+            json!([{ "id": "00000000000000bb", "owner": "bot-1" }])
+        );
+        assert_eq!(view["workspaces_above_count"], 12);
     }
 
     fn signature() -> Signature {

@@ -305,12 +305,16 @@ changelog-check:
     scripts/test-release-notes.sh
     d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cp -R CHANGELOG.md changelog.d "$d"; scripts/changelog-fold.sh "$d"
 
+# When CI's macOS jobs run (scripts/ci-mac-plan.sh), tested on scratch repositories.
+ci-plan-check:
+    scripts/test-ci-mac-plan.sh
+
 # Every relative link in the repository's Markdown resolves (R1.24).
 doc-links:
     scripts/doc-links.sh
 
 # Everything CI runs, in CI order.
-ci: fmt-check api doc-links changelog-check lint build agent-files installer test doc deny
+ci: fmt-check api doc-links changelog-check ci-plan-check lint build agent-files installer test doc deny
 
 # Before pushing: rustfmt, the doc links, the changelog check, cargo deny and clippy, which are
 # CI's quick gates and cancel the rest of a pull request's run when they fail, then the agent
@@ -319,7 +323,7 @@ ci: fmt-check api doc-links changelog-check lint build agent-files installer tes
 # Not covered: code compiled only on another platform (clippy on macOS skips the Linux code) and
 # the API schema's breaking check (`just api-breaking`). The API schema and the installer lint
 # need buf and shellcheck, and are skipped with a warning without them; CI still runs both.
-preflight: fmt-check doc-links changelog-check
+preflight: fmt-check doc-links changelog-check ci-plan-check
     if command -v shellcheck >/dev/null; then {{just_executable()}} installer-lint; else echo "preflight: shellcheck is not installed, so the installer was not linted" >&2; fi
     if command -v buf >/dev/null; then {{just_executable()}} api; else echo "preflight: buf is not installed, so the API schema was not checked (brew install bufbuild/buf/buf)" >&2; fi
     {{just_executable()}} deny lint doc agent-files
