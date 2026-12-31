@@ -746,21 +746,91 @@ async fn watchman_status_source() {
     let (daemon, repo) = fixture(Preset::Small, |_| {}).await;
     let ws = create(&daemon, &repo).await;
     subscribed(&ws, 1).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    // No scheduled snapshot, which could take the loss before the status
+    // does. One already running ends before the next status scans.
+    let _pause = scheduler.pause(id_of(&ws));
     let index = (StatusSource::Index, StatusWalkReason::Unspecified);
     wait_for(Duration::from_secs(20), "an index status", || async {
         status_source(&daemon, &ws).await == index
     })
     .await;
-    daemon
-        .handle
-        .state()
-        .manager
-        .scheduler()
-        .inject_event(id_of(&ws), Vec::new(), true);
+    scheduler.inject_event(id_of(&ws), Vec::new(), true);
     assert_eq!(
         status_source(&daemon, &ws).await,
         (StatusSource::Walk, StatusWalkReason::EventsLost)
     );
+    assert_eq!(status_source(&daemon, &ws).await, index);
+}
+
+/// A new subscription asks for a snapshot. A status that walked once the
+/// subscription was up has already covered the writes made before it, so
+/// that request, handled afterwards, is not a loss (#783).
+#[tokio::test(flavor = "multi_thread")]
+async fn watchman_subscription_is_walked_once() {
+    require_watchman!();
+    let _serial = SERIAL.lock().await;
+    let (daemon, repo) = fixture(Preset::Small, |config| {
+        // No fallback snapshot may walk in the status's place.
+        config.file.watcher.fallback_interval = Duration::from_hours(1);
+        config.file.watcher.watched_fallback_interval = Duration::from_hours(1);
+    })
+    .await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let events = scheduler.hold_events().await;
+    let ws = create(&daemon, &repo).await;
+    wait_for(
+        Duration::from_secs(20),
+        "the subscription's request",
+        || async { scheduler.held_events() == 1 },
+    )
+    .await;
+    let index = (StatusSource::Index, StatusWalkReason::Unspecified);
+    assert_eq!(
+        status_source(&daemon, &ws).await,
+        (StatusSource::Walk, StatusWalkReason::NotWatched)
+    );
+    assert_eq!(status_source(&daemon, &ws).await, index);
+    drop(events);
+    wait_for(
+        Duration::from_secs(10),
+        "the request to be handled",
+        || async { scheduler.held_events() == 0 },
+    )
+    .await;
+    assert_eq!(status_source(&daemon, &ws).await, index);
+}
+
+/// Events lost while a status walks for an earlier loss are another loss:
+/// the next status walks again (#783).
+#[tokio::test(flavor = "multi_thread")]
+async fn watchman_loss_during_a_walk_is_walked_again() {
+    require_watchman!();
+    let _serial = SERIAL.lock().await;
+    let (daemon, repo) = fixture(Preset::Small, |_| {}).await;
+    let ws = create(&daemon, &repo).await;
+    subscribed(&ws, 1).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let id = id_of(&ws);
+    let _pause = scheduler.pause(id);
+    let index = (StatusSource::Index, StatusWalkReason::Unspecified);
+    let lost = (StatusSource::Walk, StatusWalkReason::EventsLost);
+    wait_for(Duration::from_secs(20), "an index status", || async {
+        status_source(&daemon, &ws).await == index
+    })
+    .await;
+    let commit = scheduler.hold_commits(id).await;
+    scheduler.inject_event(id, Vec::new(), true);
+    let (first, ()) = tokio::join!(status_source(&daemon, &ws), async {
+        wait_for(Duration::from_secs(10), "the walk", || async {
+            scheduler.held_commits() == 1
+        })
+        .await;
+        scheduler.inject_event(id, Vec::new(), true);
+        drop(commit);
+    });
+    assert_eq!(first, lost);
+    assert_eq!(status_source(&daemon, &ws).await, lost);
     assert_eq!(status_source(&daemon, &ws).await, index);
 }
 
