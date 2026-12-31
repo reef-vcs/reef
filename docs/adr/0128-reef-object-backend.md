@@ -355,3 +355,9 @@ A clone has the objects and no pair. Old ids on a clone are PR 11's or a later p
 Where this differs from decision 8, this is newer.
 
 A rebuild copies `git_map` from the old index where it can read it, and computes tree, file and symlink pairs again from the objects. It computes no commit pair. So a rebuild that cannot read the old index loses the commit pairs, and its result says so (`commit_pairs_lost`). This replaces "a lost pairing is checked again on demand" for commits. The migrator's record still has them, and PR 12 brings them back from it before `reef fsck --rebuild-index` exists.
+
+## Amendment, 2026-12-30 (R4.04 PR 1): what may be evicted
+
+This replaces decision 13's rule that only a row with `on_store` 1 may be evicted. It takes effect with R4.04's PR 4, and until then nothing is evicted.
+
+A mark is true when it is set, and nobody tells the daemon when it stops being true. So what allows removal is not the mark but the store's answer at the time: what was downloaded is kept in packs of its own, removed whole, and only after [`ConfirmObjects`](0127-store-protocol.md) has answered `ANCHORED` for every object in them. What was written on this machine is never removed to make room. There is no `accessed` table. See [R4.04's brief](../dev-tickets/phase-4/R4.04-lazy-fetch-cache.md).

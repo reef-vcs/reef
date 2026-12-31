@@ -45,7 +45,7 @@ async fn conformance_against_memory_store() {
         println!("{}: {}", case.name, case.outcome);
     }
     let names: Vec<&str> = report.cases.iter().map(|case| case.name).collect();
-    assert_eq!(names, CASES, "the suite names exactly its 15 cases");
+    assert_eq!(names, CASES, "the suite names exactly its 18 cases");
     assert_eq!(report.failed(), 0, "failed cases: {:?}", report.failures());
     assert_eq!(report.skipped(), 0, "skipped cases: {:?}", report.skips());
     assert_eq!(report.passed(), CASES.len());
@@ -54,7 +54,7 @@ async fn conformance_against_memory_store() {
 }
 
 /// Without hooks the hook-free assertions still run, and only the
-/// hook-dependent parts of the four affected cases report skipped.
+/// hook-dependent parts of the six affected cases report skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn conformance_without_hooks_runs_hook_free_assertions() {
     let store = start_store().await;
@@ -65,8 +65,8 @@ async fn conformance_without_hooks_runs_hook_free_assertions() {
         println!("{}: {}", case.name, case.outcome);
     }
     assert_eq!(report.failed(), 0, "failed cases: {:?}", report.failures());
-    assert_eq!(report.skipped(), 4, "skipped cases: {:?}", report.skips());
-    assert_eq!(report.passed(), 11);
+    assert_eq!(report.skipped(), 6, "skipped cases: {:?}", report.skips());
+    assert_eq!(report.passed(), 12);
     assert!(!report.is_green());
     let skipped: Vec<&str> = report.skips().iter().map(|(name, _)| *name).collect();
     assert_eq!(
@@ -76,6 +76,8 @@ async fn conformance_without_hooks_runs_hook_free_assertions() {
             "streams_resume",
             "subscriptions",
             "retained_until_is_a_day_ahead",
+            "anchored_outlives_its_ref_by_the_window",
+            "a_reader_may_confirm",
         ]
     );
     store.shutdown().await;

@@ -31,7 +31,9 @@ pub struct Want {
     pub closure: Closure,
     /// Path prefixes that narrow a `Trees` or `Files` closure; empty means all paths.
     pub path_prefixes: Vec<String>,
-    /// Ids the caller already holds.
+    /// Root trees whose closure, as `closure` says and under `path_prefixes`, the caller still
+    /// holds whole. A source skips what they hold, so a caller that holds less is not told about
+    /// files it lacks.
     pub have: Vec<ObjectId>,
 }
 
