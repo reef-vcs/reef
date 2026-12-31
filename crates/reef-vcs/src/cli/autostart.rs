@@ -21,7 +21,8 @@
 //! A daemon that has stopped serving keeps the lock until the file work it
 //! began has ended, a large removal or a backup (#786). Its pid file is gone
 //! by then, so such a holder gets [`DRAIN_WAIT`], and the command says what
-//! it waits for.
+//! it waits for. The limit counts from when the pid file last appeared or
+//! went, and [`DRAIN_WAIT`] plus [`HOLDER_WAIT`] bound the whole wait.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -52,11 +53,28 @@ const HOLDER_WAIT: Duration = Duration::from_secs(15);
 pub(crate) const DRAIN_WAIT: Duration = Duration::from_mins(5);
 /// How long a wait for the lock's holder is silent.
 const QUIET_WAIT: Duration = Duration::from_secs(2);
+/// The limits of [`wait_for_holder`].
+const WAITS: Waits = Waits {
+    serving: HOLDER_WAIT,
+    draining: DRAIN_WAIT,
+    quiet: QUIET_WAIT,
+};
 /// The daemon binary's name.
 pub(crate) const DAEMON_BIN: &str = "reef-daemon";
 /// The single-instance lock's name in the state directory (the daemon's
 /// `LOCK_FILE`), which its holder writes its pid into.
 pub(crate) const LOCK_FILE: &str = "daemon.lock";
+
+/// How long a wait for the lock's holder lasts, and is silent.
+#[derive(Clone, Copy)]
+struct Waits {
+    /// For a holder with a pid file: [`HOLDER_WAIT`].
+    serving: Duration,
+    /// For one without: [`DRAIN_WAIT`].
+    draining: Duration,
+    /// Before the note: [`QUIET_WAIT`].
+    quiet: Duration,
+}
 
 /// A daemon that answers, once [`start`] is done.
 pub(crate) struct Started {
@@ -174,13 +192,25 @@ pub(crate) async fn start_with(
 /// answering on the socket: one starting up or shutting down (#162).
 /// Whether it answered; `false` when the lock is free, or freed meanwhile.
 async fn wait_for_holder(out: &Out, config: &ClientConfig) -> Result<bool, CliError> {
+    wait_within(config, WAITS, |text| out.note(text)).await
+}
+
+/// [`wait_for_holder`] with the limits `waits`, giving its notes to `note`.
+async fn wait_within(
+    config: &ClientConfig,
+    waits: Waits,
+    mut note: impl FnMut(&str),
+) -> Result<bool, CliError> {
     let lock = config.state_dir.join(LOCK_FILE);
     if !lock_held(&lock) {
         return Ok(false);
     }
     tracing::debug!(lock = %lock.display(), "a daemon holds the lock but does not answer; waiting");
-    let begun = Instant::now();
-    let mut told = false;
+    // A full drain and one silent start or stop beside it, however often the
+    // pid file comes and goes.
+    let most = waits.draining + waits.serving;
+    let first = Instant::now();
+    let (mut begun, mut told, mut last_limit) = (first, false, None);
     loop {
         if Client::connect(&config.socket).await.is_ok() {
             return Ok(true);
@@ -189,16 +219,22 @@ async fn wait_for_holder(out: &Out, config: &ClientConfig) -> Result<bool, CliEr
             return Ok(false);
         }
         let limit = if config.pid.exists() {
-            HOLDER_WAIT
+            waits.serving
         } else {
-            DRAIN_WAIT
+            waits.draining
         };
+        if last_limit.replace(limit).is_some_and(|last| last != limit) {
+            (begun, told) = (Instant::now(), false);
+        }
         if begun.elapsed() >= limit {
             return Err(holder_stayed(config, &lock, limit));
         }
-        if !told && begun.elapsed() >= QUIET_WAIT {
+        if first.elapsed() >= most {
+            return Err(holder_stayed(config, &lock, most));
+        }
+        if !told && begun.elapsed() >= waits.quiet {
             told = true;
-            out.note(&waiting_for_holder(&lock, limit));
+            note(&waiting_for_holder(&lock, limit, limit == waits.draining));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -230,9 +266,9 @@ pub(crate) fn how_to_end(pid: Option<u32>) -> String {
 }
 
 /// The note a command prints while it waits for the lock's holder.
-fn waiting_for_holder(lock: &Path, limit: Duration) -> String {
+fn waiting_for_holder(lock: &Path, limit: Duration, draining: bool) -> String {
     let pid = holder_pid(lock);
-    let why = if limit == DRAIN_WAIT {
+    let why = if draining {
         "finishing file work before it exits, or still starting"
     } else {
         "starting or shutting down"
@@ -381,5 +417,104 @@ mod tests {
             Some(bin.join(DAEMON_BIN))
         );
         assert_eq!(locate(None, None), None);
+    }
+
+    /// A state directory whose lock this test holds, with nothing on the
+    /// socket.
+    struct Holder {
+        _tmp: tempfile::TempDir,
+        lock: fs::File,
+        config: ClientConfig,
+    }
+
+    fn holder() -> Holder {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().to_owned();
+        let lock = fs::File::create(state_dir.join(LOCK_FILE)).unwrap();
+        lock.lock().unwrap();
+        let config = ClientConfig {
+            config_file: state_dir.join("config.toml"),
+            auto_register: false,
+            socket: state_dir.join("daemon.sock"),
+            pid: state_dir.join("daemon.pid"),
+            state_dir,
+        };
+        Holder {
+            _tmp: tmp,
+            lock,
+            config,
+        }
+    }
+
+    /// #786: a pid file that appears late in a wait gets the holder
+    /// its own limit, counted from then.
+    #[tokio::test]
+    async fn a_pid_file_that_appears_starts_the_clock_again() {
+        let held = holder();
+        let waits = Waits {
+            serving: Duration::from_millis(500),
+            draining: Duration::from_secs(30),
+            quiet: Duration::from_millis(700),
+        };
+        let mut appeared = None;
+        let result = wait_within(&held.config, waits, |_| {
+            if appeared.is_none() {
+                fs::write(&held.config.pid, "1\n").unwrap();
+                appeared = Some(Instant::now());
+            }
+        })
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let waited = appeared.expect("a note").elapsed();
+        assert!(
+            waited >= waits.serving,
+            "refused {waited:?} after the pid file"
+        );
+    }
+
+    /// #786: when the pid file goes, the note is printed again with
+    /// the longer limit.
+    #[tokio::test]
+    async fn a_new_limit_is_noted() {
+        let held = holder();
+        fs::write(&held.config.pid, "1\n").unwrap();
+        let waits = Waits {
+            serving: Duration::from_secs(2),
+            draining: Duration::from_secs(3),
+            quiet: Duration::from_millis(100),
+        };
+        let mut notes = Vec::new();
+        let result = wait_within(&held.config, waits, |text| {
+            notes.push(text.to_owned());
+            if notes.len() == 1 {
+                fs::remove_file(&held.config.pid).unwrap();
+            } else {
+                held.lock.unlock().unwrap();
+            }
+        })
+        .await;
+        assert_eq!(notes.len(), 2, "{notes:?}, then {result:?}");
+        assert!(notes[0].contains("waiting up to 2s "), "{notes:?}");
+        assert!(notes[1].contains("waiting up to 3s "), "{notes:?}");
+        assert!(matches!(result, Ok(false)), "{result:?}");
+    }
+
+    /// A pid file that keeps coming and going starts the clock again each
+    /// time, and the wait ends all the same.
+    #[tokio::test]
+    async fn a_pid_file_that_comes_and_goes_does_not_make_the_wait_endless() {
+        let held = holder();
+        let waits = Waits {
+            serving: Duration::from_millis(500),
+            draining: Duration::from_millis(700),
+            quiet: Duration::from_millis(50),
+        };
+        let wait = wait_within(&held.config, waits, |_| {
+            if fs::remove_file(&held.config.pid).is_err() {
+                fs::write(&held.config.pid, "1\n").unwrap();
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        assert!(matches!(result, Ok(Err(_))), "{result:?}");
     }
 }
