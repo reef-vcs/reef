@@ -1,0 +1,60 @@
+name: Store slow tests
+
+# The store's ignored tests (R4.02, crates/reef-store), too slow for every pull request: the
+# ownership rules against a real primary and synchronous standby (tests/lease_pair.rs) and the
+# whole searches of the ownership model (src/owner/model.rs). Weekly and by hand (a dispatch
+# needs the workflow on main first).
+on:
+  schedule:
+    - cron: "17 6 * * 0"     # Sundays 06:17 UTC, after the load tests
+  workflow_dispatch:
+
+concurrency:
+  group: store-slow-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  store-slow:
+    name: store slow tests (Postgres and S3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # ci.yml lints the tests with warnings denied; a lint must not fail this run. No cache: one
+      # left unused for a week is dropped, and saving it would push out CI's.
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: warn
+          cache: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9
+      # As ci.yml's `store` job. The pair's own Postgres servers come from the runner's.
+      - name: Postgres and S3
+        run: |
+          scripts/store-services.sh up
+          cat target/store-services.env >>"$GITHUB_ENV"
+          echo "REEF_STORE_TESTS_REQUIRE_SERVICES=1" >>"$GITHUB_ENV"
+      # A release build for the model searches, of millions of states each. One test at a time:
+      # the pair tests are bound by time, and each search holds its states in memory, up to
+      # 12 GB. No retries, so a race shows.
+      #
+      # Left out: the lease search with two sessions beating takes 24 GB, and this runner has 16.
+      # On a machine that has it: cargo nextest run --release -p reef-store --run-ignored only
+      # -E 'test(a_lease_ends_30_s_after_a_takeovers_put_with_two_beating)'
+      - name: Ignored store tests
+        run: >-
+          cargo nextest run --release -p reef-store --run-ignored only --test-threads 1
+          --no-fail-fast
+          -E 'not test(a_lease_ends_30_s_after_a_takeovers_put_with_two_beating)'
+      - name: Services down
+        if: always()
+        run: scripts/store-services.sh down
