@@ -5,6 +5,10 @@
 //! takes them in id order, so that two writers of overlapping ids do not
 //! deadlock. Each transaction that writes these tables holds the repository's
 //! [`fence`], shared.
+//!
+//! None joins `objects` to what another part of it selected: with no
+//! statistics for a new repository the planner expects one row of it, and
+//! would compare every row with every id.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
@@ -78,20 +82,26 @@ pub(crate) async fn extend(
     expired: SystemTime,
 ) -> Result<HashMap<ObjectId, bool>, DbError> {
     let repo = repo.as_i64();
-    let extended = client
-        .query(
-            "WITH prev AS (
+    // The rows are locked here, in id order, and what had expired is recorded
+    // before the next statement moves it.
+    client
+        .execute(
+            "WITH prev AS MATERIALIZED (
                  SELECT object_id, retained_until FROM objects
                  WHERE repo_id = $1 AND object_id = ANY($2) AND NOT anchored
                  ORDER BY object_id FOR UPDATE
-             ), resurrected AS (
-                 INSERT INTO gc_resurrected (repo_id, object_id)
-                 SELECT $1, object_id FROM prev WHERE retained_until <= $4
              )
-             UPDATE objects o SET retained_until = GREATEST(o.retained_until, $3)
-             FROM prev WHERE o.repo_id = $1 AND o.object_id = prev.object_id
-             RETURNING o.object_id, o.complete",
-            &[&repo, &bytes_of(ids), &until, &expired],
+             INSERT INTO gc_resurrected (repo_id, object_id)
+             SELECT $1, object_id FROM prev WHERE retained_until <= $3",
+            &[&repo, &bytes_of(ids), &expired],
+        )
+        .await?;
+    let extended = client
+        .query(
+            "UPDATE objects SET retained_until = GREATEST(retained_until, $3)
+             WHERE repo_id = $1 AND object_id = ANY($2) AND NOT anchored
+             RETURNING object_id, complete",
+            &[&repo, &bytes_of(ids), &until],
         )
         .await?;
     let mut found = HashMap::with_capacity(ids.len());
@@ -272,7 +282,7 @@ pub(crate) async fn insert(
             .count();
         parent_counts.push(
             (kind == Kind::Commit)
-                .then(|| i16::try_from(parents).map_err(|_| corrupt()))
+                .then(|| i32::try_from(parents).map_err(|_| corrupt()))
                 .transpose()?,
         );
         edges.push(
@@ -291,7 +301,7 @@ pub(crate) async fn insert(
                     new.change_id, new.parent_count, new.edges, $2, new.segment_offset,
                     new.complete, $3, $4
              FROM unnest($5::bytea[], $6::int2[], $7::int4[], $8::int8[], $9::int2[],
-                         $10::bytea[], $11::int2[], $12::bytea[], $13::int4[], $14::bool[])
+                         $10::bytea[], $11::int4[], $12::bytea[], $13::int4[], $14::bool[])
                   AS new(object_id, kind, size, content_size, level, change_id, parent_count,
                          edges, segment_offset, complete)
              ON CONFLICT DO NOTHING
@@ -324,16 +334,24 @@ pub(crate) async fn set_complete(
     repo: RepoId,
     ids: &[ObjectId],
 ) -> Result<(), DbError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let repo = repo.as_i64();
+    // Locked in id order first: an `UPDATE` alone takes no order.
     client
         .execute(
-            "WITH found AS (
-                 SELECT object_id FROM objects
-                 WHERE repo_id = $1 AND object_id = ANY($2) AND NOT complete
-                 ORDER BY object_id FOR UPDATE
-             )
-             UPDATE objects o SET complete = true
-             FROM found WHERE o.repo_id = $1 AND o.object_id = found.object_id",
-            &[&repo.as_i64(), &bytes_of(ids)],
+            "SELECT FROM objects
+             WHERE repo_id = $1 AND object_id = ANY($2) AND NOT complete
+             ORDER BY object_id FOR UPDATE",
+            &[&repo, &bytes_of(ids)],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE objects SET complete = true
+             WHERE repo_id = $1 AND object_id = ANY($2) AND NOT complete",
+            &[&repo, &bytes_of(ids)],
         )
         .await?;
     Ok(())
@@ -369,28 +387,32 @@ pub(crate) async fn settle_segment(
     now: SystemTime,
 ) -> Result<(), DbError> {
     let live = i32::try_from(live).unwrap_or(i32::MAX);
-    let settled = client
+    let repo = repo.as_i64();
+    // By the key alone: a `state = 0` beside it would have the planner read
+    // every pending segment of the repository through their index.
+    let state: Option<i16> = client
+        .query_opt(
+            "SELECT state FROM segments WHERE repo_id = $1 AND segment_id = $2 FOR UPDATE",
+            &[&repo, &segment.0.as_slice()],
+        )
+        .await?
+        .map(|row| row.get(0));
+    // One that is not pending may be swept, and its bytes with it.
+    if state != Some(0) {
+        return Err(DbError::Corrupt(
+            "a segment lost its pending row".to_owned(),
+        ));
+    }
+    client
         .execute(
             "UPDATE segments SET
                  state = CASE WHEN $3::int4 > 0 THEN 1 ELSE 2 END,
                  live = $3, live_bytes = $4,
                  dead_at = CASE WHEN $3::int4 > 0 THEN NULL ELSE $5::timestamptz END
-             WHERE repo_id = $1 AND segment_id = $2 AND state = 0",
-            &[
-                &repo.as_i64(),
-                &segment.0.as_slice(),
-                &live,
-                &live_bytes,
-                &now,
-            ],
+             WHERE repo_id = $1 AND segment_id = $2",
+            &[&repo, &segment.0.as_slice(), &live, &live_bytes, &now],
         )
         .await?;
-    // Without its pending row nothing would say the bytes are there.
-    if settled != 1 {
-        return Err(DbError::Corrupt(
-            "a segment lost its pending row".to_owned(),
-        ));
-    }
     Ok(())
 }
 
