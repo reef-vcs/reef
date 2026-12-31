@@ -71,7 +71,9 @@ impl From<CacheError> for SourceError {
 
 /// Where an `ObjectSource` delivers raw encodings: the cache's verifying insert.
 pub trait ObjectSink: Send + Sync {
-    /// Inserts an encoding; `complete` is the store's `COMPLETE` answer and becomes `on_store`.
+    /// Inserts an encoding. `complete` becomes `on_store`, and lets a delivered tree record its
+    /// files' sizes. A source does not pass a store's `COMPLETE` answer through: it carries no
+    /// epoch and does not say that a ref holds the object.
     fn put(&self, encoding: &[u8], complete: bool) -> Result<ObjectId, CacheError>;
 }
 

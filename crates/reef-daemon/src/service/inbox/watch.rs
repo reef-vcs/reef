@@ -175,9 +175,9 @@ impl InboxWatch {
     }
 
     /// `MarkInboxSeen` moved a mark of `identity`'s: its streams read their
-    /// digests again. So do the streams with no identity: they have no mark,
-    /// and a move is one of the times their base of a day ago catches up
-    /// (#391).
+    /// digests again. So do the streams with no identity (#391). They have no
+    /// mark, and need no such wake: each reads again by itself when a landing
+    /// its digest counts turns a day old (#732).
     pub(crate) fn marks_moved(&self, identity: &str) {
         let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
         for viewer in [Viewer::Identity(identity.to_owned()), Viewer::Nobody] {
