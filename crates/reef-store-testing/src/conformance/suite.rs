@@ -231,6 +231,12 @@ impl Suite {
         })
     }
 
+    /// The connection the suite calls over.
+    #[cfg(test)]
+    pub(crate) fn channel(&self) -> Channel {
+        self.channel.clone()
+    }
+
     /// Runs one suite call under the configured timeout.
     async fn call<F, T>(&self, future: F) -> Result<T, Status>
     where

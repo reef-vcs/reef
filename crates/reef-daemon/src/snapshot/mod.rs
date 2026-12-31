@@ -339,6 +339,13 @@ struct Inner {
     /// least that long before the next retry, so retries hold the
     /// debouncer's lock at most half the time.
     last_retry: Mutex<Option<(Instant, Duration)>>,
+    /// Test hook: while [`Scheduler::hold_events`]' guard holds it for
+    /// writing, the scheduler waits before it handles a watcher's event.
+    #[cfg(any(test, feature = "testing"))]
+    event_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Test hook: events at that hold, or being handled after it.
+    #[cfg(any(test, feature = "testing"))]
+    held_events: AtomicUsize,
     /// Test hook: while [`Scheduler::hold_scans`]' guard holds it for
     /// writing, every snapshot waits after taking its trigger.
     #[cfg(any(test, feature = "testing"))]
@@ -580,6 +587,10 @@ impl Scheduler {
                 refuse_watches: AtomicBool::new(false),
                 rewatching: AtomicBool::new(false),
                 last_retry: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                event_hold: Arc::new(tokio::sync::RwLock::new(())),
+                #[cfg(any(test, feature = "testing"))]
+                held_events: AtomicUsize::new(0),
                 #[cfg(any(test, feature = "testing"))]
                 scan_hold: Arc::new(tokio::sync::RwLock::new(())),
                 #[cfg(any(test, feature = "testing"))]
@@ -850,6 +861,21 @@ impl Scheduler {
             everything,
             at: Instant::now(),
         });
+    }
+
+    /// Test hook: until the guard drops, the scheduler handles no watcher
+    /// event and, waiting on the first that arrives, starts no snapshot of
+    /// its own either.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn hold_events(&self) -> EventHold {
+        EventHold(Arc::clone(&self.inner.event_hold).write_owned().await)
+    }
+
+    /// Test hook: 1 while the scheduler waits at [`Scheduler::hold_events`]'
+    /// hold with an event, and until it has handled that event; else 0.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn held_events(&self) -> usize {
+        self.inner.held_events.load(Ordering::SeqCst)
     }
 
     /// Test hook: until the guard drops, notify's background attaches
@@ -1301,6 +1327,15 @@ impl Scheduler {
     }
 }
 
+/// Holds the scheduler before a watcher's event; see
+/// [`Scheduler::hold_events`].
+#[cfg(any(test, feature = "testing"))]
+#[must_use = "dropping the guard handles the held event at once"]
+#[derive(Debug)]
+pub struct EventHold(
+    #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockWriteGuard<()>,
+);
+
 /// Holds every snapshot before its scan; see [`Scheduler::hold_scans`].
 #[cfg(any(test, feature = "testing"))]
 #[must_use = "dropping the guard lets the held snapshots scan at once"]
@@ -1684,7 +1719,16 @@ impl Inner {
                 () = shutdown.cancelled() => break,
                 () = self.stop.cancelled() => break,
                 event = events.recv(), if events_open => match event {
-                    Some(event) => self.on_event(&event),
+                    Some(event) => {
+                        #[cfg(any(test, feature = "testing"))]
+                        {
+                            self.held_events.fetch_add(1, Ordering::SeqCst);
+                            drop(self.event_hold.read().await);
+                        }
+                        self.on_event(&event);
+                        #[cfg(any(test, feature = "testing"))]
+                        self.held_events.fetch_sub(1, Ordering::SeqCst);
+                    }
                     None => events_open = false,
                 },
                 _ = tick.tick() => self.start_due(),

@@ -12,18 +12,22 @@ use reef_store_core::refs::{Planned, Recorded, RefPlan, RefRow, RefWrite, valida
 use reef_store_core::tokens::{Cursor, fingerprint, make, page_size, parse};
 use tonic::Status;
 
+use crate::memory::access::Granted;
 use crate::memory::objects::{complete_commit_facts, now_ms};
-use crate::memory::{RefEntry, Shared, resolved_repo};
+use crate::memory::{RefEntry, Shared};
 
 /// `ListRefs` (ADR 0127 decision 9), paged by keyset cursor.
 pub(crate) fn list_refs(
     shared: &Shared,
+    granted: &Granted,
     request: v1::ListRefsRequest,
 ) -> Result<v1::ListRefsResponse, Status> {
     let limit = page_size(request.page_size)?;
     let data = shared.lock();
-    let repo_id = resolved_repo(&data, &request.repository)?;
-    let repo = &data.repos[&repo_id];
+    let repo_id = granted.id();
+    let Some(repo) = data.repos.get(repo_id) else {
+        return Err(repository_not_found(&request.repository));
+    };
     let mut parts: Vec<Vec<u8>> = vec![b"list_refs".to_vec(), repo_id.as_bytes().to_vec()];
     for name in &request.bookmarks {
         parts.push(name.as_bytes().to_vec());
@@ -87,13 +91,14 @@ pub(crate) fn list_refs(
 /// `UpdateRefs` (ADR 0127 decisions 9 and 12).
 pub(crate) fn update_refs(
     shared: &Shared,
+    granted: &Granted,
     caller: &Caller,
     request: v1::UpdateRefsRequest,
 ) -> Result<v1::UpdateRefsResponse, Status> {
     let valid = validate_update_refs(request)?;
     let mut data = shared.lock();
     let epoch = data.epoch;
-    let repo_id = resolved_repo(&data, &valid.repository)?;
+    let repo_id = granted.id().to_owned();
     let now = now_ms(data.clock_offset);
     let Some(mut repo) = data.repos.get(&repo_id).cloned() else {
         return Err(repository_not_found(&valid.repository));

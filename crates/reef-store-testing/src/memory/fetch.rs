@@ -16,6 +16,7 @@ use tonic::codegen::BoxStream;
 use tonic::codegen::tokio_stream;
 
 use crate::memory::Shared;
+use crate::memory::access::Granted;
 use crate::memory::objects::object_state;
 
 struct PlanItem {
@@ -36,9 +37,10 @@ fn resume_start(resume: Option<u64>, len: usize) -> Result<usize, Status> {
 /// `FetchObjects` (ADR 0127 decision 8).
 pub(crate) fn fetch_objects(
     shared: &Shared,
-    repo_id: &str,
+    granted: &Granted,
     mut request: v1::FetchObjectsRequest,
 ) -> Result<BoxStream<v1::FetchObjectsResponse>, Status> {
+    let repo_id = granted.id();
     repo_id.clone_into(&mut request.repository);
     let valid = validate_fetch_objects(&request)?;
     let data = shared.lock();
@@ -110,9 +112,10 @@ pub(crate) fn fetch_objects(
 /// `FetchCommits` (ADR 0127 decision 8).
 pub(crate) fn fetch_commits(
     shared: &Shared,
-    repo_id: &str,
+    granted: &Granted,
     mut request: v1::FetchCommitsRequest,
 ) -> Result<BoxStream<v1::FetchCommitsResponse>, Status> {
+    let repo_id = granted.id();
     repo_id.clone_into(&mut request.repository);
     let valid = validate_fetch_commits(&request)?;
     let data = shared.lock();
