@@ -26,25 +26,9 @@ tmp=$(mktemp -d /tmp/reef-mcpb.XXXXXX)
 tmp=$(cd "$tmp" && pwd -P)
 state="$tmp/state"
 
-# `limit <seconds> <what> <command...>`: macOS has no `timeout`. The command gets a process
-# group of its own, which is killed whole if it has not ended in time.
-limit() {
-    python3 -I -c '
-import os, signal, subprocess, sys
-
-seconds, what = int(sys.argv[1]), sys.argv[2]
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-child = subprocess.Popen(sys.argv[3:], start_new_session=True)
-try:
-    status = child.wait(seconds)
-    sys.exit(status if status >= 0 else 128 - status)
-except subprocess.TimeoutExpired:
-    sys.exit(f"error: {what} did not end within {seconds} s")
-finally:
-    if child.returncode is None:
-        os.killpg(child.pid, signal.SIGKILL)
-' "$@"
-}
+# `limit <seconds> <what> <command...>`: scripts/limit.py.
+here=$(cd "$(dirname "$0")" && pwd)
+limit() { python3 -I "$here/limit.py" "$@"; }
 
 cleanup() {
     REEF_STATE_DIR="$state" limit 30 "daemon stop" "$tmp/x/reef" --no-autostart daemon stop >/dev/null 2>&1 || true
@@ -64,7 +48,8 @@ daemon_log() {
 mkdir -p "$tmp/x"
 unzip -q "$bundle" -d "$tmp/x"
 manifest="$tmp/x/manifest.json"
-limit 120 "npx $mcpb validate" npx --yes "$mcpb" validate "$manifest" >/dev/null
+# 300 s: run alone, this is the `npx` that downloads the CLI.
+limit 300 "npx $mcpb validate" npx --yes "$mcpb" validate "$manifest" >/dev/null
 case "$target" in
     *-apple-darwin) platform=darwin ;;
     *) platform=linux ;;

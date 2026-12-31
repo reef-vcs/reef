@@ -111,7 +111,9 @@ marketplace_copy() {
     echo "$copy"
 }
 
-step "Claude Code $("$claude" --version)"
+# Assigned first: a failure inside `step`'s argument would not stop the script.
+version=$(bounded 60 "claude --version" "$claude" --version)
+step "Claude Code $version"
 (cd "$root" && harness_env "$tmp/claude-validate" "$claude" plugin validate . --strict)
 harness_env "$tmp/claude-validate" "$claude" plugin validate "$root/plugins/claude-code" --strict
 harness_env "$tmp/claude-validate" "$claude" plugin validate "$root/plugins/claude-code-workspaces" --strict
@@ -186,7 +188,8 @@ if ! (cd "$ws" && harness_env "$home" "$claude" mcp list 2>&1 | grep -E 'reef');
     echo "claude mcp list shows no reef server"
 fi
 
-step "Codex $("$codex" --version)"
+version=$(bounded 60 "codex --version" "$codex" --version)
+step "Codex $version"
 # shellcheck disable=SC2016 # a jq variable, not the shell's
 market=$(marketplace_copy .agents/plugins/marketplace.json '{"source": "local", "path": $path}')
 home="$tmp/codex-home"
@@ -223,7 +226,8 @@ harness_env "$home" CODEX_HOME="$home/.codex" "$codex" mcp list --json |
 status=$(mcp_status "$home")
 [[ "$status" == "{\"name\":\"reef\",\"tools\":$tools}" ]] || fail "Codex's configured server: $status"
 
-step "opencode $("$opencode" --version)"
+version=$(bounded 60 "opencode --version" "$opencode" --version)
+step "opencode $version"
 home="$tmp/opencode-home"
 mkdir -p "$home/.claude/skills"
 HOME="$home" XDG_CONFIG_HOME="$home/.config" init --agents opencode --user
