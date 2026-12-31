@@ -26,8 +26,11 @@
 //! after `Create` returns is in the workspace's first watcher snapshot,
 //! whether its watch was up at the time or not. A watch that is not up yet
 //! is *pending* ([`Attach::Pending`], [`PendingWatch`]); when it comes up,
-//! the watcher reports it through the [`HealthHook`] and sends an
-//! `everything` event, so the scheduler takes one full scan. Watchman
+//! the watcher reports it through the [`HealthHook`] and asks for a
+//! snapshot. notify sends an `everything` event, so the scheduler takes one
+//! full scan. A new Watchman subscription sends an event with no paths that
+//! does not say `everything` (#783): the journal is `not-watched` until it
+//! is up, and jj's clock decides what the scan covers. Watchman
 //! defers a new subscription until creates go quiet (R1.29). On Linux,
 //! notify attaches a created workspace's inotify watches on a worker thread,
 //! one workspace at a time (R1.32): one `inotify_add_watch` per directory
@@ -102,8 +105,8 @@ pub enum Attach {
     Attached,
     /// The watch is being set up in the background. The outcome (and any
     /// later loss and recovery) arrives through the watcher's
-    /// [`HealthHook`], and a watch that comes up is followed by an
-    /// `everything` event, so nothing written meanwhile is lost.
+    /// [`HealthHook`], and a watch that comes up is followed by an event
+    /// that asks for a snapshot, so nothing written meanwhile is lost.
     Pending,
 }
 
