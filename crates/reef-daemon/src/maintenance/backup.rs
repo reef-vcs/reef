@@ -77,7 +77,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -265,21 +265,31 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + use<> {
 }
 
 /// A directory held open from the start of its use, so that no other can take its inode.
-struct Held {
+pub(crate) struct Held {
     path: PathBuf,
     began: fs::File,
 }
 
 impl Held {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let began = fs::OpenOptions::new()
+            .read(true)
+            // Opening a FIFO would otherwise wait for a writer.
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         Ok(Self {
             path: path.to_owned(),
-            began: fs::File::open(path)?,
+            began,
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Whether the path still names the directory held.
-    fn is_in_place(&self) -> bool {
+    pub(crate) fn is_in_place(&self) -> bool {
         match (self.began.metadata(), fs::metadata(&self.path)) {
             (Ok(began), Ok(now)) => (began.dev(), began.ino()) == (now.dev(), now.ino()),
             _ => false,
@@ -589,6 +599,8 @@ pub async fn run(
         }
     }
 
+    name_held_git(&mut manifest.repos);
+
     // 5.
     for (id, repo_heads) in heads {
         let (root, dir) = (dest.to_owned(), repo_dir(dest, id));
@@ -621,6 +633,27 @@ pub async fn run(
         });
     }
     Ok(manifest)
+}
+
+/// An entry whose git directory is the `.git` another entry holds says so instead of
+/// listing it as left out (#773).
+fn name_held_git(repos: &mut [RepoManifest]) {
+    let held: Vec<(PathBuf, String)> = repos
+        .iter()
+        .filter(|repo| repo.colocated)
+        .filter_map(|repo| {
+            let git = fs::canonicalize(repo.root.join(".git")).ok()?;
+            Some((git, repo.id.clone()))
+        })
+        .collect();
+    for repo in repos {
+        for (git, holder) in &held {
+            if let Some(at) = repo.left_out.iter().position(|path| path == git) {
+                repo.left_out.remove(at);
+                repo.git_in = Some(holder.clone());
+            }
+        }
+    }
 }
 
 /// Removes what was copied of a repository that failed, and returns its
@@ -846,7 +879,7 @@ impl GitDir {
 
 /// `path` with each `..` taking the name before it, for an error to name a path that is not
 /// there.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {
@@ -947,13 +980,8 @@ async fn copy_repo(
         let from = state.artifacts.dir(id).join("sha256");
         let into = dir.join(crate::artifacts::ARTIFACTS_DIR).join("sha256");
         let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            if !from.is_dir() {
-                return Ok((0, 0));
-            }
-            copy_from(&root, &from, &into, &[], Existing::Keep)
-        })
-        .await??
+        tokio::task::spawn_blocking(move || copy_from(&root, &from, &into, &[], Existing::Keep))
+            .await??
     };
     report(
         BackupStep::Artifacts,
@@ -1080,6 +1108,7 @@ async fn copy_repo(
         artifact_files,
         artifact_bytes,
         left_out,
+        git_in: None,
     };
     Ok((entry, heads))
 }
@@ -1127,11 +1156,11 @@ fn check_copy(
             .map_err(|error| reading_copy(&copy.join(&operation), &jj.join(&operation), error))?;
         written(&format!("{store}/views/{view}"))?;
     }
-    let left_out = match git {
+    let mut left_out = match git {
         Some(git) => check_git_copy(dir, jj, git)?,
         None => Vec::new(),
     };
-    check_links(dir, jj, git)?;
+    left_out.extend(check_links(dir, jj, git)?);
     Ok(left_out)
 }
 
@@ -1172,10 +1201,12 @@ fn check_git_copy(dir: &Path, jj: &Path, git: &GitDir) -> Result<Vec<PathBuf>, F
 
 /// Fails if `dir`, the copy of the repository whose `.jj/repo` is `jj`, has a link a
 /// restore would refuse: one out of the copy where the repository's data belongs. The
-/// backup holds it as a link, not as what it names.
-fn check_links(dir: &Path, jj: &Path, git: Option<&GitDir>) -> Result<(), Failure> {
+/// backup holds it as a link, not as what it names. Returns what a git directory's
+/// `config`, `modules` and `lfs` link to outside the copy.
+fn check_links(dir: &Path, jj: &Path, git: Option<&GitDir>) -> Result<Vec<PathBuf>, Failure> {
     use super::restore::{holds_data, in_git, is_symbolic_ref};
     let within = fs::canonicalize(dir).map_err(|error| Failure::Backup(io_at(dir)(error)))?;
+    let mut named = BTreeSet::new();
     for entry in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
         let entry = entry.map_err(|error| Failure::Backup(io_at(dir)(error.into())))?;
         if !entry.path_is_symlink() {
@@ -1185,8 +1216,21 @@ fn check_links(dir: &Path, jj: &Path, git: Option<&GitDir>) -> Result<(), Failur
         let to = fs::read_link(link).map_err(|error| Failure::Backup(io_at(link)(error)))?;
         let relative = link.strip_prefix(dir).unwrap_or(link);
         // As the restore reads it: a symbolic ref, or a link that is not data.
-        if in_git(relative).is_some_and(|(_, path)| is_symbolic_ref(path, &to) || !holds_data(path))
+        if let Some((_, path)) = in_git(relative)
+            && (is_symbolic_ref(path, &to) || !holds_data(path))
         {
+            let data_elsewhere = ["config", "modules", "lfs"]
+                .iter()
+                .any(|name| path.starts_with(name));
+            let outside = !fs::canonicalize(link).is_ok_and(|at| at.starts_with(&within));
+            if data_elsewhere
+                && outside
+                && let Some(git) = git
+            {
+                let live = git.path.join(path);
+                let target = live.parent().unwrap_or(&live).join(&to);
+                named.insert(fs::canonicalize(&live).unwrap_or(target));
+            }
             continue;
         }
         match fs::canonicalize(link) {
@@ -1207,7 +1251,7 @@ fn check_links(dir: &Path, jj: &Path, git: Option<&GitDir>) -> Result<(), Failur
             }
         }
     }
-    Ok(())
+    Ok(named.into_iter().collect())
 }
 
 /// The object directories that `objects` borrows from, in its `info/alternates` and theirs
@@ -1306,10 +1350,9 @@ fn copy_immutable(
     let mut bytes = 0;
     for (from, skip) in [("op_store", &[][..]), ("store/extra", &["heads"][..])] {
         let src = jj.join(from);
-        if let Err(error) = fs::metadata(&src) {
-            if from != "op_store" && error.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
+        if from == "op_store"
+            && let Err(error) = fs::metadata(&src)
+        {
             return Err(unreadable(&src, error));
         }
         let (f, b) = copy_from(dest, &src, &to.join(from), skip, existing)?;
@@ -1353,11 +1396,13 @@ fn copy_operations(dest: &Path, jj: &Path, to: &Path) -> Result<(RepoHeads, u64,
         bytes += b;
     };
     let copy = |from: &str, skip: &[&str]| -> Result<(u64, u64), Failure> {
-        let src = jj.join(from);
-        if !src.exists() {
-            return Ok((0, 0));
-        }
-        copy_from(dest, &src, &to.join(from), skip, Existing::Replace)
+        copy_from(
+            dest,
+            &jj.join(from),
+            &to.join(from),
+            skip,
+            Existing::Replace,
+        )
     };
     add(copy_immutable(dest, jj, to, Existing::Keep)?);
     add(copy("workspace_store", &[])?);
@@ -1396,18 +1441,13 @@ fn copy_git(dest: &Path, from: &Path, into: &Path) -> Result<(u64, u64), Failure
     let mut skip = GIT_SKIP.to_vec();
     skip.push("objects");
     let (files, bytes) = copy_from(dest, from, into, &skip, Existing::Replace)?;
-    let objects = from.join("objects");
-    let (object_files, object_bytes) = if objects.is_dir() {
-        copy_from(
-            dest,
-            &objects,
-            &into.join("objects"),
-            &[],
-            Existing::Replace,
-        )?
-    } else {
-        (0, 0)
-    };
+    let (object_files, object_bytes) = copy_from(
+        dest,
+        &from.join("objects"),
+        &into.join("objects"),
+        &[],
+        Existing::Replace,
+    )?;
     Ok((files + object_files, bytes + object_bytes))
 }
 
@@ -1433,8 +1473,14 @@ pub fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<(u64, u64)
 pub enum Existing {
     /// Replace it.
     Replace,
-    /// Keep it: content-addressed files (git objects) are the same.
+    /// Keep it: content-addressed files are the same.
     Keep,
+    /// For the files of a live git `objects` directory. A loose object, and a pack with its
+    /// index, is replaced unless it has the source's bytes: the name fixes what it holds,
+    /// and a length alone would keep one that a power cut or a bad block left wrong at the
+    /// right size. Any other file may rightly differ (alternates, an index of the packs), so
+    /// it is replaced only when it is how the source's begins, as a copy cut off leaves it.
+    Repair,
 }
 
 /// [`copy_tree`] with a choice for files that exist at the destination.
@@ -1528,8 +1574,82 @@ fn at_fault(path: &Path, metadata: &Metadata) -> bool {
             .is_err()
 }
 
-/// [`walk_copy`], saying which side failed. With `below`, the backup being
-/// written, no directory is made at or above it.
+/// Whether the name of the file at `path`, below a git `objects` directory, fixes its
+/// bytes: a loose object, or a pack or its index.
+fn named_by_content(path: &Path) -> bool {
+    let hex = |name: &str| name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let mut names = path.iter().map(|name| name.to_str().unwrap_or_default());
+    match (names.next(), names.next(), names.next()) {
+        (Some("pack"), Some(name), None) => {
+            name.starts_with("pack-")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|it| it == "pack" || it == "idx" || it == "rev")
+        }
+        (Some(directory), Some(name), None) => directory.len() == 2 && hex(directory) && hex(name),
+        _ => false,
+    }
+}
+
+/// Whether `live`, the file a restore found where it has `from`, is to stay
+/// ([`Existing::Repair`]). `named` says that its name fixes its bytes. One that cannot be
+/// read is not how `from` begins.
+fn stays(from: &Path, live: &Path, named: bool) -> bool {
+    let compare = || -> io::Result<bool> {
+        let (mut from, mut live) = (fs::File::open(from)?, fs::File::open(live)?);
+        let (whole, part) = (from.metadata()?.len(), live.metadata()?.len());
+        // Only a file of the source's length, or a shorter one, can matter.
+        if part > whole || (named && part != whole) {
+            return Ok(!named);
+        }
+        let (mut left, mut right) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+        loop {
+            let read = live.read(&mut left)?;
+            if read == 0 {
+                break;
+            }
+            from.read_exact(&mut right[..read])?;
+            if left[..read] != right[..read] {
+                return Ok(!named);
+            }
+        }
+        Ok(named || part == whole)
+    };
+    compare().unwrap_or(false)
+}
+
+/// Where a restore writes `to` before renaming it, which a killed one leaves behind: at
+/// the top of `into`, the directory copied into, where git reads no file it does not know,
+/// since `git fsck` reads every file among `refs`. Beside `to` only where that is on another
+/// filesystem, which a rename does not cross. A backup skips `*.lock`.
+fn temporary_for(into: &Path, to: &Path) -> io::Result<PathBuf> {
+    let parent = to.parent().unwrap_or(into);
+    let device = |path: &Path| fs::metadata(path).map(|found| found.dev());
+    let top = if device(parent)? == device(into)? {
+        into
+    } else {
+        parent
+    };
+    Ok(top.join(format!("tmp_obj_reef_{}.lock", std::process::id())))
+}
+
+/// Removes `path` if it is there.
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// [`walk_copy`], saying which side failed.
+///
+/// With `below`, the backup being written, no directory is made at or above it, and `src`
+/// is a live repository: its writers may remove files meanwhile. Without it, `src` is a
+/// backup, which nothing may remove files from, and each file of `dst` is written under a
+/// temporary name and renamed, so that a name there always has a whole file (ADR 0020).
+///
+/// Either way `src` is held open, and the copy fails unless its path still names it at the
+/// end: a drive that went away looks like files removed one by one.
 #[allow(clippy::too_many_lines, reason = "one walk, entry by entry")]
 fn tree_copy(
     below: Option<&Path>,
@@ -1541,13 +1661,22 @@ fn tree_copy(
     write: bool,
 ) -> Result<(u64, u64), CopyError> {
     use CopyError::{Dest, Source};
+    let live = below.is_some();
     // Walked as given, a linked `src` would be recreated as a link at `dst`,
     // and what is below it written back into `src` (#761).
     let src = match fs::canonicalize(src) {
         Ok(src) => src,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        // A live repository need not have it. A link that leads nowhere is not absent.
+        Err(error)
+            if live
+                && error.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(src).is_err() =>
+        {
+            return Ok((0, 0));
+        }
         Err(error) => return Err(Source(src.to_owned(), error)),
     };
+    let held = Held::open(&src).map_err(|error| Source(src.clone(), error))?;
     // Resolved as `dst` is, which `make_dirs` compares it with.
     let below = below.map(fs::canonicalize).transpose().map_err(Dest)?;
     let below = below.as_deref();
@@ -1565,6 +1694,10 @@ fn tree_copy(
             dst.display()
         ))));
     }
+    let top = match dst.parent() {
+        Some(parent) if !src.is_dir() => parent,
+        _ => &dst,
+    };
     let walk_failed = |error: walkdir::Error| {
         let path = error.path().unwrap_or(&src).to_owned();
         Source(path, io::Error::from(error))
@@ -1590,7 +1723,7 @@ fn tree_copy(
         // writer's temporary file) was never part of what is copied.
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if vanished(error.io_error()) => continue,
+            Err(error) if live && vanished(error.io_error()) => continue,
             Err(error) => return Err(walk_failed(error)),
         };
         // `src` itself is `dst`: joining the empty path would add a slash.
@@ -1623,8 +1756,16 @@ fn tree_copy(
         }
         let found = fs::symlink_metadata(&to).ok();
         let exists = found.is_some();
-        if exists && existing == Existing::Keep {
-            continue;
+        if exists {
+            let below_src = entry.path().strip_prefix(&src).unwrap_or(entry.path());
+            let keep = match existing {
+                Existing::Replace => false,
+                Existing::Keep => true,
+                Existing::Repair => !write || stays(entry.path(), &to, named_by_content(below_src)),
+            };
+            if keep {
+                continue;
+            }
         }
         if let Some(found) = found {
             check_replaceable(&entry, &to, &found).map_err(Dest)?;
@@ -1640,33 +1781,67 @@ fn tree_copy(
         }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
-            Err(error) if vanished(error.io_error()) => continue,
+            Err(error) if live && vanished(error.io_error()) => continue,
             Err(error) => return Err(walk_failed(error)),
         };
         let source = |error| Source(entry.path().to_owned(), error);
         #[cfg(feature = "testing")]
         crate::testing::before_copy(entry.path());
-        if exists {
-            // A read-only file (a git object) cannot be opened for writing;
-            // replace it instead.
-            fs::remove_file(&to).map_err(Dest)?;
-        }
-        if file_type.is_symlink() {
-            match fs::read_link(entry.path()) {
-                Ok(target) => std::os::unix::fs::symlink(target, &to).map_err(Dest)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(source(error)),
-            }
+        let at = if live {
+            to.clone()
         } else {
-            match fs::copy(entry.path(), &to) {
-                Ok(copied) => bytes += copied,
-                Err(error) if source_vanished(entry.path(), &error) => continue,
-                Err(error) if at_fault(entry.path(), &metadata) => return Err(source(error)),
-                Err(error) => return Err(Dest(error)),
+            temporary_for(top, &to).map_err(Dest)?
+        };
+        // A read-only file (a git object) cannot be opened for writing: remove it, the
+        // destination itself in a backup, a leftover of an earlier attempt in a restore.
+        remove_if_there(&at).map_err(Dest)?;
+        let written = (|| {
+            let copied = if file_type.is_symlink() {
+                match fs::read_link(entry.path()) {
+                    Ok(target) => std::os::unix::fs::symlink(target, &at).map_err(Dest)?,
+                    Err(error) if live && error.kind() == io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(source(error)),
+                }
+                None
+            } else {
+                match fs::copy(entry.path(), &at) {
+                    Ok(copied) => Some(copied),
+                    Err(error) if live && source_vanished(entry.path(), &error) => {
+                        return Ok(None);
+                    }
+                    Err(error) if at_fault(entry.path(), &metadata) => return Err(source(error)),
+                    Err(error) => return Err(Dest(error)),
+                }
+            };
+            restore_mtime(&at, &metadata).map_err(Dest)?;
+            if !live {
+                fs::rename(&at, &to).map_err(Dest)?;
             }
-            files += 1;
+            Ok(copied)
+        })();
+        match written {
+            Ok(Some(copied)) => {
+                files += 1;
+                bytes += copied;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if !live {
+                    let _ = fs::remove_file(&at);
+                }
+                return Err(error);
+            }
         }
-        restore_mtime(&to, &metadata).map_err(Dest)?;
+    }
+    // What went away looks, file by file, like files removed meanwhile.
+    if !held.is_in_place() {
+        let gone = io::Error::new(
+            io::ErrorKind::NotFound,
+            "moved, replaced or removed while it was copied",
+        );
+        return Err(Source(src.clone(), gone));
     }
     Ok((files, bytes))
 }
@@ -2181,6 +2356,64 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// Finding 1: a restore writes beside the file and renames, so a copy that fails leaves
+    /// what was there.
+    #[test]
+    fn a_file_that_cannot_be_copied_leaves_the_old_one_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("ref"), "new\n").unwrap();
+        fs::write(dst.join("ref"), "old\n").unwrap();
+        fs::set_permissions(src.join("ref"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same.
+        if fs::File::open(src.join("ref")).is_ok() {
+            return;
+        }
+        copy_tree(&src, &dst, &[]).unwrap_err();
+        assert_eq!(fs::read_to_string(dst.join("ref")).unwrap(), "old\n");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+    }
+
+    /// What a killed restore leaves of a file it was writing is nothing to git.
+    #[test]
+    fn git_passes_over_what_a_killed_restore_leaves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "git {args:?}: {said}");
+            said + &String::from_utf8_lossy(&output.stdout)
+        };
+        git(&["init", "--quiet"]);
+        let dot_git = tmp.path().join(".git");
+        // A restore copies into `.git`, and apart into its `objects`.
+        for (into, written) in [
+            (dot_git.clone(), "refs/heads/name"),
+            (dot_git.join("objects"), "ab/cdef"),
+            (dot_git.join("objects"), "pack/pack-1.pack"),
+        ] {
+            let to = into.join(written);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            // Cut off, as a copy the kill interrupted is.
+            let left = temporary_for(&into, &to).unwrap();
+            fs::write(&left, "cut").unwrap();
+            let said = git(&["fsck", "--full", "--strict"]);
+            assert!(!said.contains("tmp_obj_reef"), "{written}: {said}");
+            fs::remove_file(left).unwrap();
+        }
+        assert_eq!(git(&["for-each-ref"]), "");
     }
 
     #[test]

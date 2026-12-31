@@ -86,6 +86,19 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
                 repo.id
             ));
         }
+        if let Some(holder) = &repo.git_in {
+            if restored.repos.iter().any(|other| &other.id == holder) {
+                out.note(&format!(
+                    "repository {} uses the git directory of repository {holder}, which was restored with it",
+                    repo.id
+                ));
+            } else {
+                out.error_line(&format!(
+                    "warning: repository {} uses the git directory of repository {holder}, which was not restored: it must be where it was",
+                    repo.id
+                ));
+            }
+        }
     }
     for warning in &restored.warnings {
         out.note(&format!("warning: {warning}"));

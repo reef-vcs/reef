@@ -2068,10 +2068,18 @@ async fn a_repository_at_the_root_operation_is_backed_up() {
 /// Every file and link under `dirs`, links not followed: a file's bytes, a
 /// link's target.
 fn tree(dirs: &[&Path]) -> BTreeMap<PathBuf, Vec<u8>> {
+    // The history index is left out: a task of the daemon that its stop does not wait for
+    // may still be settling it, and restore never opens it.
+    let history = |entry: &walkdir::DirEntry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("history.sqlite3")
+    };
     dirs.iter()
         .flat_map(|dir| walkdir::WalkDir::new(dir).follow_root_links(false))
         .map(Result::unwrap)
-        .filter(|entry| !entry.file_type().is_dir())
+        .filter(|entry| !entry.file_type().is_dir() && !history(entry))
         .map(|entry| {
             let path = entry.into_path();
             let contents = match std::fs::read_link(&path) {
@@ -3131,4 +3139,274 @@ async fn a_restore_of_two_workspaces_of_one_repository_restores_it_once() {
     assert!(main.root.join(".jj/repo/from-the-colocated-copy").exists());
     open(&main.root).await;
     git(&main.root, &["fsck", "--full", "--strict"]);
+}
+
+/// Finding 2 of the third review: the drive a linked directory is on goes away during the
+/// copy. What is left of it is not a whole repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_directory_that_goes_away_during_its_copy_is_missing() {
+    for inner in [".git/objects", ".jj/repo/op_store", ".jj/repo/store/extra"] {
+        let (daemon, root) = colocated().await;
+        let (repo, _) = register_with_work(&daemon, &root).await;
+        let drive = link_out(&daemon, &root, inner, false);
+        let away = daemon.tmp.path().join("unplugged");
+        let ran = change_during_copy(drive.clone(), 1, move || {
+            std::fs::rename(drive, away).unwrap();
+        });
+
+        let dest = daemon.tmp.path().join("backup");
+        let error = backup_error(&daemon, &dest).await;
+        assert!(ran.load(Ordering::SeqCst), "{inner}");
+        assert_eq!(error.reason(), "BACKUP_PARTIAL", "{inner}: {error:?}");
+        let manifest = Manifest::read(&dest).unwrap();
+        let why = why_missing(&manifest, &repo);
+        assert!(why.contains("moved, replaced or removed"), "{inner}: {why}");
+    }
+}
+
+/// Finding 3: a restore whose backup goes away, or loses a file, does not say it restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_backup_goes_away_while_it_is_read_fails() {
+    // What is being copied when it happens, and whether only that file goes.
+    for (under, only_the_file) in [
+        ("repo", false),
+        // Before `.git` is looked for: none of it is copied.
+        ("git", false),
+        ("git/objects", false),
+        ("git/objects", true),
+    ] {
+        let (daemon, root) = colocated().await;
+        let (repo, _) = register_with_work(&daemon, &root).await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, "").await;
+        let stopped = daemon.stop_keeping().await;
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        std::fs::remove_dir_all(root.join(".jj/repo")).unwrap();
+
+        let dest = std::fs::canonicalize(&dest).unwrap();
+        let (from, away) = (dest.clone(), stopped.tmp.path().join("unplugged"));
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let watched = dest.join("repos").join(&repo).join(under);
+        on_backup_copy(move |path| {
+            if path.starts_with(&watched) && !flag.swap(true, Ordering::SeqCst) {
+                if only_the_file {
+                    std::fs::remove_file(path).unwrap();
+                } else {
+                    std::fs::rename(&from, &away).unwrap();
+                }
+            }
+        });
+        let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+        opts.force = true;
+        let restored = run_restore(&dest, opts).await;
+        assert!(ran.load(Ordering::SeqCst), "{under}");
+        assert!(restored.is_err(), "{under} {only_the_file}: {restored:?}");
+    }
+}
+
+/// Every file at or below `dir`, with its bytes.
+fn contents_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    tree(&[dir])
+        .into_iter()
+        .map(|(path, bytes)| (path.strip_prefix(dir).unwrap().to_owned(), bytes))
+        .collect()
+}
+
+/// Finding 1: a live object that is cut off, or wrong at the right length, is not kept over
+/// the backup's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_over_damaged_objects_leaves_the_backup_s() {
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    git(&root, &["multi-pack-index", "write"]);
+    std::fs::write(root.join("loose"), "a loose object\n").unwrap();
+    git(&root, &["hash-object", "-w", "loose"]);
+    // A file whose name does not fix what it holds, the live repository's to change.
+    let note = root.join(".git/objects/info/note");
+    std::fs::write(&note, "as backed up\n").unwrap();
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let objects = root.join(".git/objects");
+    let whole = contents_of(&objects);
+    let damaged: Vec<&PathBuf> = whole
+        .keys()
+        .filter(|path| !path.starts_with("info"))
+        .collect();
+    assert!(
+        damaged
+            .iter()
+            .any(|path| path.extension().is_some_and(|it| it == "pack")),
+        "{damaged:?}"
+    );
+    assert!(
+        damaged
+            .iter()
+            .any(|path| path.ends_with("multi-pack-index"))
+    );
+    std::fs::write(&note, "changed since\n").unwrap();
+    for (index, path) in damaged.iter().enumerate() {
+        let file = objects.join(path);
+        let mut bytes = whole[*path].clone();
+        // Cut off, or the same length with a byte turned over. An index of the packs is
+        // told from a newer one only when cut off.
+        if index % 2 == 0 || path.ends_with("multi-pack-index") {
+            bytes.truncate(bytes.len() / 2);
+        } else {
+            *bytes.last_mut().unwrap() ^= 0xff;
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+    }
+
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    run_restore(&dest, opts).await.unwrap();
+    let after = contents_of(&objects);
+    for path in damaged {
+        assert!(after.get(path) == whole.get(path), "{}", path.display());
+    }
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "changed since\n");
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// The entries of `dir` that a restore staged.
+fn staged_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".restore"))
+        .collect()
+}
+
+/// Finding 4: a restore that fails before it replaces anything leaves nothing it staged, the
+/// copy that failed included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_before_the_swap_leaves_nothing_staged() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let operation = dest
+        .join("repos")
+        .join(&repo)
+        .join("repo/op_store/operations");
+    let operation = std::fs::read_dir(operation).unwrap().next().unwrap();
+    let operation = operation.unwrap().path();
+    let chmod = |mode| {
+        std::fs::set_permissions(&operation, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let restore = || {
+        let mut opts = options(&stopped.config, &state_dir);
+        opts.force = true;
+        run_restore(&dest, opts)
+    };
+
+    // The staged copy itself cannot be made. Root can read the file, so it fails nowhere.
+    chmod(0o000);
+    if std::fs::File::open(&operation).is_err() {
+        restore().await.unwrap_err();
+        assert_eq!(staged_in(&root.join(".jj")), Vec::<String>::new());
+    }
+    chmod(0o600);
+
+    // The database cannot be copied, with no old one set aside.
+    std::fs::remove_file(&stopped.config.paths.db).unwrap();
+    let in_the_way = stopped.config.paths.db.with_extension("sqlite3.restore");
+    std::fs::create_dir_all(in_the_way.join("something")).unwrap();
+    restore().await.unwrap_err();
+    assert_eq!(staged_in(&root.join(".jj")), Vec::<String>::new());
+}
+
+/// Finding 5: with both workspaces in the backup, neither backup nor restore says the second
+/// one's git directory is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_workspace_whose_git_directory_is_in_the_backup_says_so() {
+    GIT_ONLY.announce();
+    let (daemon, _) = fixture_on(GIT_ONLY).await;
+    let main = register(&daemon, "main", init_colocated).await;
+    let at = main.root.clone();
+    let second = register(&daemon, "second", move |second| {
+        add_jj_workspace(&at, second);
+    })
+    .await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let manifest = manifest_json(&dest);
+    let entry = manifest["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == second.id.as_str())
+        .unwrap();
+    assert_eq!(entry["git_in"], main.id.as_str(), "{entry}");
+    assert_eq!(left_out(&dest, &second.id), Vec::<String>::new());
+
+    let stopped = daemon.stop_keeping().await;
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    let report = run_restore(&dest, opts).await.unwrap();
+    assert_eq!(report.left_out, []);
+}
+
+/// Finding 6: a second workspace cannot be restored by itself somewhere else, and the restore
+/// says so before it changes anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_workspace_is_not_restored_alone_elsewhere() {
+    GIT_ONLY.announce();
+    let (daemon, _) = fixture_on(GIT_ONLY).await;
+    let main = register(&daemon, "main", init_colocated).await;
+    let at = main.root.clone();
+    let second = register(&daemon, "second", move |second| {
+        add_jj_workspace(&at, second);
+    })
+    .await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let elsewhere = stopped.tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let watched = [&main.root, &second.root, &state_dir, &elsewhere];
+    let watched: Vec<&Path> = watched.iter().map(|path| path.as_path()).collect();
+    let before = tree(&watched);
+
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    opts.repo = Some(second.id.parse().unwrap());
+    opts.root = Some(elsewhere.clone());
+    let said = run_restore(&dest, opts).await.unwrap_err().to_string();
+    assert!(said.contains(&main.id), "{said}");
+    assert!(said.contains("--root"), "{said}");
+    assert_unchanged(&before, &tree(&watched));
+}
+
+/// Links at `.git/config`, `.git/modules` and `.git/lfs` that lead outside are named by the
+/// backup, as the restore names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_names_the_links_it_does_not_follow() {
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let outside = std::fs::canonicalize(daemon.tmp.path())
+        .unwrap()
+        .join("outside");
+    std::fs::create_dir_all(outside.join("modules")).unwrap();
+    std::fs::create_dir_all(outside.join("lfs")).unwrap();
+    std::fs::rename(root.join(".git/config"), outside.join("config")).unwrap();
+    for name in ["config", "modules", "lfs"] {
+        std::os::unix::fs::symlink(outside.join(name), root.join(".git").join(name)).unwrap();
+    }
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let named: BTreeSet<PathBuf> = left_out(&dest, &repo)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let expected = ["config", "lfs", "modules"].map(|name| outside.join(name));
+    assert_eq!(named, expected.into_iter().collect());
 }

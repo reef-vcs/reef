@@ -41,7 +41,7 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
 
    The manifest records:
    - `version` (1, or 2 when `missing` is not empty), `created_at`, `daemon_instance_id`, `reef_version`, `jj_lib_version`, and `state_dir`;
-   - per repository: id, root, `.jj/repo` path, whether it was colocated when copied, op heads, files, bytes, how long its thread was paused, and `left_out`: the git data it uses that the backup does not hold;
+   - per repository: id, root, `.jj/repo` path, whether it was colocated when copied, op heads, files, bytes, how long its thread was paused, and `left_out`: the git data it uses that the backup does not hold (an entry whose git directory is another entry's `.git`, a second workspace of a colocated repository, has that entry's id in `git_in` instead, which a reef that does not know the field ignores);
    - the database's pages and bytes;
    - `complete`;
    - `missing`: the repositories the backup could not copy, each with its id, root and why.
@@ -80,6 +80,8 @@ Reef writes every jj operation from the repository's thread (ADR 0012), so pausi
    It then writes, in order:
    - **Each `.jj/repo` copy, staged** beside its target, so a failed copy changes nothing.
    - **The database.** The old one is renamed aside with its `-wal` and `-shm`, so SQLite cannot replay them over the copy.
+   - **Each file written into a live directory** goes to a temporary name (`tmp_obj_reef_<pid>.lock` at the top of the directory copied into, where git reads no file it does not know) and is renamed, so a name there always has a whole file, after a failure or a kill too. A live loose object, pack or pack index is replaced unless it has the backup's bytes; another file under `objects` is the live repository's and stays, unless it is how the backup's begins, as a copy cut off leaves it.
+   - **A source that goes away** fails the copy: each directory copied is held open and its path must still name it at the end, and a restore takes no missing file for one removed meanwhile. What is staged is removed when the restore fails.
    - **Each staged copy, renamed into place**, the live `.jj/repo` renamed aside first. A `.jj/repo` that two entries name, as two workspaces of one repository do, is restored once: from the colocated entry, whose `.git` was copied with it, or else from the last (#774). What was replaced (the old database, each old `.jj/repo`) is kept under a `.replaced-<nanos>` name and listed in the report: the way back from a `--force`. Nothing removes it. *(addition)*
    - **A colocated `.git`.** If missing, it is created from the copy, without git's index (jj's next colocated command writes it). Otherwise the copy's objects are added (none removed), and its loose refs, `packed-refs`, `HEAD`, and `config` are written over. Loose refs the copy lacks are left alone; a ref only in the live `packed-refs` is lost with it.
    - **The `default` working copy, with `--root` on a directory that has none.** It is recreated through `LocalWorkingCopy::init`, with the `type` file written by hand, and its commit's files are checked out.

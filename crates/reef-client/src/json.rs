@@ -4910,6 +4910,9 @@ pub struct RestoredRepo {
     /// Git data it uses that the backup does not hold, which must be where it was.
     #[serde(default)]
     pub left_out: Vec<String>,
+    /// The repository whose `.git` it uses, when the backup holds that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_in: Option<String>,
 }
 
 #[cfg(test)]

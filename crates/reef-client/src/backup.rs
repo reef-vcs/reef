@@ -79,6 +79,11 @@ pub struct RepoManifest {
     /// are.
     #[serde(default)]
     pub left_out: Vec<PathBuf>,
+    /// The id of the entry whose `git/` is the git directory this repository uses, which is
+    /// then not in `left_out`: this one is a second jj workspace of that colocated
+    /// repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_in: Option<String>,
 }
 
 /// A repository the backup could not copy.

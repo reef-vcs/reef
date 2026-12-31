@@ -191,7 +191,7 @@ pub(crate) async fn refuse_older(ctx: &Ctx) -> Result<(), CliError> {
         // No command to run: stopping it lets the next daemon migrate the database, so
         // the way back has to come first.
         advice: reef_error::Advice::hint(
-            "Before you stop this daemon, read the Upgrading section of the changelog: the next one migrates the database.",
+            "Before you stop this daemon, read \"Upgrading from 0.5\" in the changelog: the next one migrates the database.",
         ),
     })
 }

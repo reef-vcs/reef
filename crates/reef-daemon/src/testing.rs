@@ -78,7 +78,8 @@ type CopyHook = Box<dyn FnMut(&Path) + Send>;
 
 static BACKUP_COPY_HOOK: Mutex<Option<CopyHook>> = Mutex::new(None);
 
-/// Runs `hook` with each file a backup or a restore is about to copy, on the thread that
+/// Runs `hook` with each file a backup or a restore is about to copy, and with a backup's
+/// `git/` before a restore looks for it, on the thread that
 /// copies it, which waits: a test changes a repository at a known point of its copy.
 /// Nextest runs each test in its own process.
 pub fn on_backup_copy(hook: impl FnMut(&Path) + Send + 'static) {

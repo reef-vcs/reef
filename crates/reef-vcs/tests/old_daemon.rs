@@ -456,7 +456,7 @@ fn backup_refuses_an_older_daemon() {
     assert!(message.contains("reef 0.5.0, older than"), "{error}");
     let hint = error["hint"].as_str().unwrap();
     assert!(
-        hint.contains("Upgrading section of the changelog"),
+        hint.contains("\"Upgrading from 0.5\" in the changelog"),
         "{error}"
     );
     // Nothing to run: stopping the daemon comes after the way back.

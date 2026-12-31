@@ -229,6 +229,11 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
                     .filter(|(of, _)| of == id)
                     .map(|(_, path)| path.display().to_string())
                     .collect(),
+                git_in: report
+                    .git_in
+                    .iter()
+                    .find(|(of, _)| of == id)
+                    .map(|(_, holder)| holder.clone()),
             })
             .collect(),
         missing: report.missing,

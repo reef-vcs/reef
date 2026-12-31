@@ -52,8 +52,10 @@
 //!    key is not in the backup: the next start makes a new one, and every
 //!    certificate the old one issued still verifies.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,9 +68,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
-    Existing, HEADS_FILE, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest, ManifestError,
-    MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, is_within, read_op_heads, repo_dir,
-    walk_copy,
+    Existing, HEADS_FILE, Held, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest,
+    ManifestError, MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, is_within, lexical,
+    read_op_heads, repo_dir, walk_copy,
 };
 use crate::backend::fs_util::restore_mtime;
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
@@ -149,6 +151,9 @@ pub struct RestoreReport {
     /// Git data the restored repositories use that the backup does not hold
     /// ([`RepoManifest::left_out`]): each one's id and path.
     pub left_out: Vec<(RepoId, PathBuf)>,
+    /// The restored repositories that use another entry's git directory
+    /// ([`RepoManifest::git_in`]): each one's id and that entry's.
+    pub git_in: Vec<(RepoId, String)>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -233,6 +238,19 @@ pub enum RestoreError {
         backup: PathBuf,
         /// The directory it is in.
         moved: PathBuf,
+    },
+    /// `--root` for a repository whose git directory is not in its copy and would not be
+    /// found from there.
+    #[error("repository {repo} keeps its git directory at {}, which its copy in the backup does not hold, and from {} it would not be found: {}", git.display(), root.display(), instead(holder.as_deref(), git))]
+    RootWithoutGit {
+        /// The repository.
+        repo: RepoId,
+        /// Its git directory.
+        git: PathBuf,
+        /// The `--root` asked for.
+        root: PathBuf,
+        /// The entry of the backup that holds the git directory.
+        holder: Option<String>,
     },
     /// A step failed after the restore had begun to replace things.
     #[error("the restore is not finished; {}", left_as(replaced, not_restored))]
@@ -322,6 +340,7 @@ impl Classify for RestoreError {
             Self::Incomplete(_)
             | Self::BackupLink { .. }
             | Self::BackupInTheWay { .. }
+            | Self::RootWithoutGit { .. }
             | Self::UnsupportedVersion { .. }
             | Self::RootNeedsRepo(_)
             | Self::BadManifest { .. }
@@ -385,6 +404,7 @@ impl Advise for RestoreError {
             Self::BackupInTheWay { .. } => Some(Advice::hint(
                 "Nothing was changed. Move the backup out of that directory and restore it from there.",
             )),
+            Self::RootWithoutGit { .. } => Some(Advice::hint("Nothing was changed.")),
             Self::Unfinished { .. } => Some(Advice::hint(
                 "Some of the restore is in place and some is not. Fix what failed, then run the same restore again with --force. What was set aside stays where it is; no copy of a .git is set aside.",
             )),
@@ -444,6 +464,8 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         return Err(RestoreError::SchemaTooNew { found: schema });
     }
     let paths = StateFiles::in_dir(&opts.into);
+    // Held for the whole restore: what is read by name must have been there to read.
+    let source = Held::open(src).map_err(io_at(src))?;
     match crate::daemon::ensure_private_dir(&paths.state_dir, true) {
         Ok(Some(mode)) => crate::daemon::log_tightened(&paths.state_dir, mode),
         Ok(None) => {}
@@ -469,22 +491,27 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_nanos();
-    let staged = stage_all(src, &targets, stamp)?;
+    let mut staging = Staging::default();
+    let staged = stage_all(src, &targets, stamp, &mut staging)?;
+    still_there(&source)?;
     // From here a failure names what was set aside.
     let mut replaced = Vec::new();
     let mut restored = 0;
-    let unfinished = |replaced: &[PathBuf], restored: usize, error| {
-        remove_staged(&staged);
-        RestoreError::Unfinished {
-            replaced: replaced.to_vec(),
-            not_restored: targets[restored..]
-                .iter()
-                .map(|target| target.root.clone())
-                .collect(),
-            source: Box::new(error),
-        }
+    let unfinished = |replaced: &[PathBuf], restored: usize, error| RestoreError::Unfinished {
+        replaced: replaced.to_vec(),
+        not_restored: targets[restored..]
+            .iter()
+            .map(|target| target.root.clone())
+            .collect(),
+        source: Box::new(error),
     };
-    if let Err(error) = restore_db(&src.join(SQLITE_FILE), &paths.db, stamp, &mut replaced) {
+    if let Err(error) = restore_db(
+        &src.join(SQLITE_FILE),
+        &paths.db,
+        stamp,
+        &mut replaced,
+        &mut staging,
+    ) {
         return Err(if replaced.is_empty() {
             error
         } else {
@@ -504,8 +531,23 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         &mut replaced,
         &mut restored,
     )
+    .and_then(|applied| still_there(&source).map(|()| applied))
     .map_err(|error| unfinished(&replaced, restored, error))?;
-    Ok(RestoreReport {
+    Ok(report(
+        &manifest, &targets, opts, &applied, replaced, warnings,
+    ))
+}
+
+/// What a finished restore of `targets` reports.
+fn report(
+    manifest: &Manifest,
+    targets: &[Target<'_>],
+    opts: &RestoreOptions,
+    applied: &Applied,
+    replaced: Vec<PathBuf>,
+    warnings: Vec<String>,
+) -> RestoreReport {
+    RestoreReport {
         repos: targets
             .iter()
             .map(|target| (target.id, target.jj.clone()))
@@ -521,16 +563,52 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
                 paths.map(|path| (target.id, path.clone()))
             })
             .collect(),
+        git_in: targets
+            .iter()
+            .filter_map(|target| Some((target.id, target.entry.git_in.clone()?)))
+            .collect(),
         replaced,
         workspaces_kept: u64::try_from(applied.workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(applied.leases_extended).unwrap_or(u64::MAX),
         default_workspace_recreated: applied.default_workspace_recreated,
         warnings,
+    }
+}
+
+/// Fails unless the backup is still where the restore began to read it.
+fn still_there(source: &Held) -> Result<(), RestoreError> {
+    if source.is_in_place() {
+        return Ok(());
+    }
+    Err(RestoreError::Io {
+        path: source.path().to_owned(),
+        source: io::Error::new(
+            io::ErrorKind::NotFound,
+            "the backup was moved, replaced or removed while it was read",
+        ),
     })
 }
 
-/// Step 3 for every repository. A failure removes what was staged.
-fn stage_all(src: &Path, targets: &[Target<'_>], stamp: u128) -> Result<Vec<Staged>, RestoreError> {
+/// What a restore has written beside its targets. Whatever is not renamed into place by
+/// the time this is dropped is removed, a copy that failed part-way included.
+#[derive(Default)]
+struct Staging(Vec<PathBuf>);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = crate::backend::fs_util::remove_all(path);
+        }
+    }
+}
+
+/// Step 3 for every repository.
+fn stage_all(
+    src: &Path,
+    targets: &[Target<'_>],
+    stamp: u128,
+    staging: &mut Staging,
+) -> Result<Vec<Staged>, RestoreError> {
     let mut staged: Vec<Staged> = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         // Workspaces of one repository share its `.jj/repo` (#774): one entry's replaces
@@ -540,26 +618,15 @@ fn stage_all(src: &Path, targets: &[Target<'_>], stamp: u128) -> Result<Vec<Stag
             .iter()
             .position(|other| shares(other) && other.entry.colocated)
             .or_else(|| targets.iter().rposition(shares));
-        match stage_repo(src, target, stamp, from == Some(index)) {
-            Ok(copies) => staged.push(copies),
-            Err(error) => {
-                remove_staged(&staged);
-                return Err(error);
-            }
-        }
+        staged.push(stage_repo(
+            src,
+            target,
+            stamp,
+            from == Some(index),
+            staging,
+        )?);
     }
     Ok(staged)
-}
-
-/// Removes the staged copies that are not in place, as far as it can.
-fn remove_staged(staged: &[Staged]) {
-    for copy in staged
-        .iter()
-        .flat_map(|copies| [&copies.jj, &copies.artifacts])
-        .flatten()
-    {
-        let _ = crate::backend::fs_util::remove_all(copy);
-    }
 }
 
 /// What steps 4 and 5 did.
@@ -774,6 +841,9 @@ fn targets<'a>(
             .join("repos")
             .join(id.to_string())
             .join(crate::artifacts::ARTIFACTS_DIR);
+        if opts.root.is_some() && !entry.colocated {
+            reachable_git(src, entry, id, &root, &jj)?;
+        }
         for moved in [&jj, &artifacts] {
             if is_within(&backup, moved).map_err(io_at(moved))? {
                 return Err(RestoreError::BackupInTheWay {
@@ -806,6 +876,49 @@ fn targets<'a>(
         });
     }
     Ok(targets)
+}
+
+/// Refuses `--root` for a repository whose `git_target` leads out of its `.jj/repo` and,
+/// from `jj` below `root`, not to where it led: a second workspace's always, another's when
+/// nothing is there.
+fn reachable_git(
+    src: &Path,
+    entry: &RepoManifest,
+    repo: RepoId,
+    root: &Path,
+    jj: &Path,
+) -> Result<(), RestoreError> {
+    let named = repo_dir(src, repo).join("repo/store/git_target");
+    let Ok(target) = fs::read(named) else {
+        return Ok(());
+    };
+    let target = PathBuf::from(OsStr::from_bytes(&target));
+    let from = lexical(&entry.jj_repo_path.join("store").join(&target));
+    let to = lexical(&jj.join("store").join(&target));
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let second = entry.jj_repo_path != entry.root.join(".jj/repo");
+    if to.starts_with(jj) || real(&from) == real(&to) || (!second && to.is_dir()) {
+        return Ok(());
+    }
+    Err(RestoreError::RootWithoutGit {
+        repo,
+        git: from,
+        root: root.to_owned(),
+        holder: entry.git_in.clone(),
+    })
+}
+
+/// What [`RestoreError::RootWithoutGit`] says works.
+fn instead(holder: Option<&str>, git: &Path) -> String {
+    match holder {
+        Some(holder) => format!(
+            "restore the whole backup without --root, or move the repository with --repo {holder} --root <dir>"
+        ),
+        None => format!(
+            "restore it without --root, with {} where it was",
+            git.display()
+        ),
+    }
 }
 
 /// The op heads of the live `.jj/repo` at `jj`.
@@ -980,6 +1093,7 @@ fn restore_db(
     to: &Path,
     stamp: u128,
     replaced: &mut Vec<PathBuf>,
+    staging: &mut Staging,
 ) -> Result<(), RestoreError> {
     let tmp = to.with_extension("sqlite3.restore");
     // Not written through, should a link be left there (#761).
@@ -988,6 +1102,7 @@ fn restore_db(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(source) => return Err(RestoreError::Io { path: tmp, source }),
     }
+    staging.0.push(tmp.clone());
     fs::copy(from, &tmp).map_err(io_at(&tmp))?;
     let aside = sibling(to, &format!("replaced-{stamp}"));
     if to.exists() {
@@ -1028,8 +1143,11 @@ fn stage_repo(
     target: &Target<'_>,
     stamp: u128,
     jj: bool,
+    staging: &mut Staging,
 ) -> Result<Staged, RestoreError> {
-    let staged = jj.then(|| stage_jj(src, target, stamp)).transpose()?;
+    let staged = jj
+        .then(|| stage_jj(src, target, stamp, staging))
+        .transpose()?;
     let backed_up = repo_dir(src, target.id).join(crate::artifacts::ARTIFACTS_DIR);
     let artifacts = if backed_up.is_dir() {
         let parent = target.artifacts.parent().unwrap_or(Path::new("/"));
@@ -1038,15 +1156,8 @@ fn stage_repo(
             "{}.restore-{stamp}",
             crate::artifacts::ARTIFACTS_DIR
         ));
-        if let Err(error) = copy_tree(&backed_up, &copy, &[]) {
-            if let Some(staged) = &staged {
-                let _ = crate::backend::fs_util::remove_all(staged);
-            }
-            return Err(RestoreError::Io {
-                path: copy,
-                source: error,
-            });
-        }
+        staging.0.push(copy.clone());
+        copy_tree(&backed_up, &copy, &[]).map_err(io_at(&copy))?;
         Some(copy)
     } else {
         None
@@ -1058,10 +1169,16 @@ fn stage_repo(
 }
 
 /// `.jj/repo`'s copy staged beside the target.
-fn stage_jj(src: &Path, target: &Target<'_>, stamp: u128) -> Result<PathBuf, RestoreError> {
+fn stage_jj(
+    src: &Path,
+    target: &Target<'_>,
+    stamp: u128,
+    staging: &mut Staging,
+) -> Result<PathBuf, RestoreError> {
     let parent = target.jj.parent().unwrap_or(Path::new("/"));
     fs::create_dir_all(parent).map_err(io_at(parent))?;
     let staged = parent.join(format!("repo.restore-{stamp}"));
+    staging.0.push(staged.clone());
     copy_tree(&repo_dir(src, target.id).join("repo"), &staged, &[]).map_err(io_at(&staged))?;
     // The staged `.jj/repo` replaces the live one whole, so what is kept of a
     // `store/git` goes into it.
@@ -1071,10 +1188,9 @@ fn stage_jj(src: &Path, target: &Target<'_>, stamp: u128) -> Result<PathBuf, Res
         };
         let into = staged.join(path);
         let live = target.jj.join(path);
-        if let Err(source) = fs::remove_file(&into).and_then(|()| copy_as_is(&live, &into)) {
-            let _ = crate::backend::fs_util::remove_all(&staged);
-            return Err(RestoreError::Io { path: live, source });
-        }
+        fs::remove_file(&into)
+            .and_then(|()| copy_as_is(&live, &into))
+            .map_err(io_at(&live))?;
     }
     // The copied store/type says which backend the repository uses; a
     // Reef-backend repository holds every object local only (on_store 0)
@@ -1165,6 +1281,11 @@ fn swap_repo(
 /// with the copy's file. Without `write`, nothing is changed.
 fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Result<()> {
     let from = held.join("git");
+    #[cfg(feature = "testing")]
+    if write {
+        crate::testing::before_copy(&from);
+    }
+    // A backup gone by now copies nothing here: the restore looks for it again at its end.
     if !from.is_dir() {
         return Ok(());
     }
@@ -1183,7 +1304,7 @@ fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Res
         &to.join("objects"),
         &[],
         &[],
-        Existing::Keep,
+        Existing::Repair,
         write,
     )?;
     walk_copy(&from, to, &["objects"], &kept, Existing::Replace, write)?;
