@@ -25,10 +25,12 @@ use reef_api::v1::{
     EditFilesRequest, FileEdit, GetChangeRequest, ListEvidenceRequest, RemoteScope,
     UploadArtifactRequest, UploadArtifactResponse, Workspace, edit_files_request, file_edit,
 };
-use reef_daemon::artifacts::{Holder, LockHook};
+use reef_daemon::artifacts::{Digest, Holder, LockHook, StoreStep};
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::{ByteSize, Config};
+use reef_daemon::db::ArtifactRow;
+use reef_daemon::model::Timestamp;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots, test_settings};
 use reef_evidence::{Artifact, Claim, Outcome, SigningKey, TreeDigest};
 use reef_lib::error::{Classify as _, ErrorKind};
@@ -1545,6 +1547,262 @@ async fn gc_lock_and_race() {
     for id in &plain {
         assert!(!evidence_exists(&client, &repo.id, id).await, "{id} goes");
     }
+    daemon.stop().await;
+}
+
+/// Holds the store at `step`: the receiver says one is there, each message
+/// sent lets one go on, and dropping the sender lets them all.
+fn hold_at(
+    daemon: &TestDaemon,
+    step: StoreStep,
+) -> (tokio::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (held, held_rx) = tokio::sync::mpsc::channel(1);
+    let (go, resume) = std::sync::mpsc::channel::<()>();
+    let resume = std::sync::Mutex::new(resume);
+    daemon
+        .handle
+        .state()
+        .artifacts
+        .set_store_hold(Some(Arc::new(move |at| {
+            if at == step {
+                let _ = held.try_send(());
+                let _ = resume.lock().unwrap().recv();
+            }
+        })));
+    (held_rx, go)
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+// #768: a second client's chunk that arrives between a commit's two steps
+// waits for the commit and is told the artifact is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_during_a_commit_is_told_stored() {
+    let (daemon, repo) = fixture().await;
+    let client = daemon.client.clone();
+    let second = Client::connect(daemon.handle.socket_path()).await.unwrap();
+    let data = bytes(2 * MIB, 90);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let (mut held, go) = hold_at(&daemon, StoreStep::Commit);
+    let first = tokio::spawn({
+        let (client, id, data) = (client.clone(), repo.id.clone(), data.clone());
+        async move { upload(&client, &id, &data).await }
+    });
+    held.recv().await.unwrap();
+    // Its first chunk, and a later one of an upload it had begun.
+    let chunks = [0, MIB].map(|at| {
+        let request = chunk(
+            &repo.id,
+            &sha,
+            size,
+            u64::try_from(at).unwrap(),
+            &data[at..at + MIB],
+        );
+        let second = second.clone();
+        tokio::spawn(async move { second.upload_artifact(request).await })
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(go);
+    assert!(first.await.unwrap().created);
+    for answer in chunks {
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!((answer.received, answer.created), (size, false));
+        assert!(answer.artifact.is_some(), "stored");
+    }
+    let incoming = store_dir(&daemon, &repo).join("incoming");
+    assert_eq!(std::fs::read_dir(incoming).unwrap().count(), 0);
+    daemon.stop().await;
+}
+
+// #768: between a commit's rename and its row, a chunk waits for the row
+// rather than starting another partial upload. A stored file that no row
+// ever names (the daemon stopped there) does not block the next upload.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_after_the_rename_waits_for_the_row() {
+    let (daemon, repo) = fixture().await;
+    let client = daemon.client.clone();
+    let repo_id = repo.id.parse().unwrap();
+    let artifacts = &daemon.handle.state().artifacts;
+    let store = artifacts.bytes(repo_id);
+    let data = bytes(2 * MIB, 91);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let digest = Digest::parse(&sha).unwrap();
+    let incoming = store_dir(&daemon, &repo).join("incoming");
+
+    // A commit as far as its rename, the lock still held.
+    let lock = artifacts.lock(repo_id);
+    let held = lock.acquire(Holder::Upload).await;
+    assert_eq!(store.append(&digest, size, 0, &data).unwrap(), size);
+    store.commit(&digest, size).unwrap();
+    let late = tokio::spawn({
+        let request = chunk(&repo.id, &sha, size, 0, &data[..MIB]);
+        let client = client.clone();
+        async move { client.upload_artifact(request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!late.is_finished(), "it waits for the row");
+    let now = Timestamp::now();
+    daemon
+        .handle
+        .state()
+        .db
+        .store_artifact(&ArtifactRow {
+            repo_id,
+            sha256: sha.clone(),
+            size,
+            stored_at: now,
+            used_at: now,
+            collected_at: None,
+            added_by_agent: None,
+            remote_token_id: None,
+        })
+        .unwrap();
+    drop(held);
+    let late = late.await.unwrap().unwrap();
+    assert_eq!((late.received, late.created), (size, false));
+    assert!(late.artifact.is_some(), "stored");
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+
+    // The same state with no row ever: a chunk past byte 0 is told to start
+    // there, and the upload stores the artifact.
+    let data = bytes(2 * MIB, 92);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let digest = Digest::parse(&sha).unwrap();
+    assert_eq!(store.append(&digest, size, 0, &data).unwrap(), size);
+    store.commit(&digest, size).unwrap();
+    let error = client
+        .upload_artifact(chunk(
+            &repo.id,
+            &sha,
+            size,
+            u64::try_from(MIB).unwrap(),
+            &data[MIB..],
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), reef_api::error::ARTIFACT_OFFSET_MISMATCH);
+    assert_eq!(meta(&error, "received"), "0");
+    assert!(upload(&client, &repo.id, &data).await.created);
+    daemon.stop().await;
+}
+
+// #768: a daemon stopped between a commit's two steps leaves a complete,
+// read-only partial upload. A client that lost that answer sends its last
+// chunk again, without a probe, and it is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_for_a_read_only_partial_upload_stores_it() {
+    let (daemon, repo) = fixture().await;
+    let data = bytes(2 * MIB, 93);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let incoming = store_dir(&daemon, &repo).join("incoming");
+    std::fs::create_dir_all(&incoming).unwrap();
+    let partial = incoming.join(format!("{sha}.{size}"));
+    std::fs::write(&partial, &data).unwrap();
+    set_mode(&partial, 0o444);
+    let daemon = daemon.restart().await;
+    // A complete partial upload takes no bytes: the chunk commits it.
+    let done = daemon
+        .client
+        .upload_artifact(chunk(
+            &repo.id,
+            &sha,
+            size,
+            u64::try_from(MIB).unwrap(),
+            &data[MIB..],
+        ))
+        .await
+        .unwrap();
+    assert_eq!((done.received, done.created), (size, true));
+    assert_eq!(
+        std::fs::read(stored_path(&daemon, &repo, &sha)).unwrap(),
+        data
+    );
+    daemon.stop().await;
+}
+
+// #768: a request reset while it removes a stored file that no row names
+// does not let the removal take what another client stores next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_during_a_removal_keeps_the_next_upload() {
+    let (daemon, repo) = fixture().await;
+    let client = daemon.client.clone();
+    let artifacts = &daemon.handle.state().artifacts;
+    let store = artifacts.bytes(repo.id.parse().unwrap());
+    let data = bytes(2 * MIB, 94);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let digest = Digest::parse(&sha).unwrap();
+    assert_eq!(store.append(&digest, size, 0, &data).unwrap(), size);
+    store.commit(&digest, size).unwrap();
+
+    let (mut held, go) = hold_at(&daemon, StoreStep::Remove);
+    // The last chunk of an upload under way finds that file and removes it.
+    let reset = tokio::spawn({
+        let request = chunk(
+            &repo.id,
+            &sha,
+            size,
+            u64::try_from(MIB).unwrap(),
+            &data[MIB..],
+        );
+        let client = client.clone();
+        async move { client.upload_artifact(request).await }
+    });
+    held.recv().await.unwrap();
+    // Only this removal is held.
+    artifacts.set_store_hold(None);
+    reset.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let next = tokio::spawn({
+        let (client, id, data) = (client.clone(), repo.id.clone(), data.clone());
+        async move { upload(&client, &id, &data).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(go);
+    assert!(next.await.unwrap().created);
+    // Long enough for a removal still to come.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (messages, error) = read(&client, &repo.id, &sha, 0, 0).await.unwrap();
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(joined(&messages), data);
+    daemon.stop().await;
+}
+
+// #768: a request reset during its commit still records the row, and
+// another client's upload of the same bytes is told "stored".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_during_a_commit_still_stores_it() {
+    let (daemon, repo) = fixture().await;
+    let client = daemon.client.clone();
+    let second = Client::connect(daemon.handle.socket_path()).await.unwrap();
+    let data = bytes(2 * MIB, 95);
+    let (sha, size) = (sha256(&data), size_of(&data));
+    let (mut held, go) = hold_at(&daemon, StoreStep::Commit);
+    let reset = tokio::spawn({
+        let (client, id, data) = (client.clone(), repo.id.clone(), data.clone());
+        async move { upload(&client, &id, &data).await }
+    });
+    held.recv().await.unwrap();
+    reset.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Its probe finds the partial upload complete, and commits it.
+    let next = tokio::spawn({
+        let request = chunk(&repo.id, &sha, size, 0, &[]);
+        async move { second.upload_artifact(request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The reset request's commit goes on first.
+    go.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(go);
+    let next = next.await.unwrap().unwrap();
+    assert_eq!((next.received, next.created), (size, false));
+    assert!(next.artifact.is_some(), "stored");
+    let (messages, error) = read(&client, &repo.id, &sha, 0, 0).await.unwrap();
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(joined(&messages), data);
     daemon.stop().await;
 }
 
