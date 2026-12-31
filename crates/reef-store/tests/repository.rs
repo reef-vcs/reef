@@ -9,7 +9,7 @@
 
 mod support;
 
-use reef_api::store::auth::Scope;
+use reef_api::store::auth::{Caller, Scope};
 use reef_api::store::v1;
 use reef_evidence::KeyId;
 use reef_store::{Seams, Server, Store};
@@ -192,4 +192,36 @@ async fn a_declared_v1_method_is_not_implemented() {
     let refused = client::call(&channel, &token, later).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unimplemented);
     server.shutdown().await;
+}
+
+/// `CreateRepository` is an administrator's: the store's own authorizer, asked
+/// by the call itself, refuses a `write` token and makes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_token_cannot_create_a_repository() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let owner = store.owner().await;
+    let writer = Caller {
+        scope: Scope::Write,
+        ..caller()
+    };
+
+    let refused = owner
+        .create_repository(&writer, create_request("a"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    let detail = reef_api::error::detail(&refused).unwrap();
+    assert_eq!(detail.metadata["scope"], "write");
+    assert_eq!(detail.metadata["access"], "admin");
+    let made = store
+        .sql()
+        .await
+        .query_one("SELECT count(*) FROM repositories", &[])
+        .await
+        .unwrap();
+    assert_eq!(made.get::<_, i64>(0), 0);
 }

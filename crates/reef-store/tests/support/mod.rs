@@ -10,6 +10,7 @@
 pub(crate) mod client;
 pub(crate) mod postgres;
 pub(crate) mod proxy;
+pub(crate) mod serve;
 pub(crate) mod store;
 
 use std::path::Path;

@@ -117,16 +117,9 @@ impl Keks {
         })
     }
 
-    /// Whether a listed KEK is the one `sealed` says it is under, or opens it
-    /// all the same.
-    pub(crate) fn may_open(&self, name: &str, sealed: &Sealed) -> bool {
-        self.0.iter().any(|kek| {
-            let under = Sealed {
-                kek_id: kek.id.clone(),
-                ..sealed.clone()
-            };
-            kek.id == sealed.kek_id || self.open(name, &under).is_ok()
-        })
+    /// Whether a KEK with this id is listed, which is how a row is opened.
+    pub(crate) fn lists(&self, kek_id: &str) -> bool {
+        self.find(kek_id).is_ok()
     }
 
     /// The secret in `sealed`, which was sealed for `name`.

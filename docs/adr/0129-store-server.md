@@ -1224,7 +1224,15 @@ A primary with `default_transaction_read_only` on, which some services set when 
 
 **A name that is taken.** `CreateRepository` asks about the whole store before it looks the name up, so a caller who may not create learns nothing about it. A name whose repository the authorizer hides cannot be answered as free: it is `ALREADY_EXISTS`, `REPOSITORY_EXISTS`, with nothing about the repository, in either object format. So a caller who may create repositories can learn that a name is taken.
 
-**A lost KEK (decisions 11 and 13).** The generated TLS identity is sealed as the signing key is, so with its KEK gone no replica would start. `key rotate --lost-kek` also deletes a sealed identity that no listed KEK opens, after printing its pin, and the next `serve` makes a new one, which every client has to pin. A row sealed under a listed KEK that does not open, or opens to what is no key, is damaged: nothing deletes it, and `serve` says so.
+**A lost KEK (decisions 11 and 13).** The generated TLS identity is sealed as the signing key is, so with its KEK gone no replica would start. `key rotate --lost-kek` also deletes a sealed identity whose KEK is not listed, after printing its pin, and the next `serve` makes a new one, which every client has to pin. A row under a listed KEK that does not open, or opens to what is no key, is damaged: nothing deletes it, and `serve` says so and how to clear it.
 
-**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2).
+**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2). It listens on every address `listen.address` names, and does not start where one is taken.
+
+**Reading the tokens again (decision 12).** The tokens and the signing key are read over a connection of their own, on a notice and every 20 s by the store's clock, and a read that fails is tried again within a second. So a revocation holds within 30 s while the database answers, also when requests hold every pooled connection, and a notice that is lost costs no more than that.
+
+**Time (decisions 5 and 13).** One bucket operation, its retries and a conditional write's read back included, ends within 25 s, where it could take about 61 s, so that a call's caller reads that the bucket did not answer rather than that the call ran out of time. A client waits 35 s for a call, longer than the server's 30 s.
+
+**The ledger's mark (decision 8).** It is set after each window of positions, as well as at the end, so that a call that is cut off keeps what it keyed. Each window's mark is set only while the lease that window was read under lasts.
+
+**What an error repeats.** At most 256 bytes of a caller's own text, with its control characters escaped. A message travels encoded in a trailer several times over, and a 4 MiB repository reference was answered with 95 MB.
 

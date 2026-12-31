@@ -55,7 +55,8 @@ pub(crate) fn router(
 #[derive(Clone)]
 pub(crate) struct Bounds {
     pub(crate) deadline: Duration,
-    pub(crate) abort: CancellationToken,
+    /// Cancelled once a stopping server's grace is over.
+    pub(crate) ended: CancellationToken,
 }
 
 impl<S> tower::Layer<S> for Bounds {
@@ -90,13 +91,13 @@ where
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let Bounds { deadline, abort } = self.bounds.clone();
+        let Bounds { deadline, ended } = self.bounds.clone();
         // The service that was polled ready serves this request.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move {
             tokio::select! {
-                () = abort.cancelled() => Ok(unavailable(RETRY_AFTER_MS).into_http()),
+                () = ended.cancelled() => Ok(unavailable(RETRY_AFTER_MS).into_http()),
                 answered = tokio::time::timeout(deadline, inner.call(request)) => {
                     answered.unwrap_or_else(|_| {
                         let status = failure(

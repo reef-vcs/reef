@@ -54,7 +54,11 @@ pub enum TlsError {
     )]
     Unopenable(#[source] KeyError),
     /// The sealed identity is not what the store wrote.
-    #[error("the database's TLS identity is damaged: {0}")]
+    #[error(
+        "the database's TLS identity is damaged: {0}. Serve a certificate of your own with \
+         tls.cert_file and tls.key_file, or delete the row (DELETE FROM tls_identity), and the \
+         next `serve` makes a new one, which every client has to pin"
+    )]
     Damaged(String),
     /// A certificate could not be generated.
     #[error("cannot make the listener's certificate: {0}")]

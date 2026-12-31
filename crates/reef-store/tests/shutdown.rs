@@ -10,10 +10,7 @@
 
 mod support;
 
-use std::io::{BufRead as _, BufReader};
-use std::net::SocketAddr;
 use std::ops::Range;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,81 +18,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hyper::body::Bytes;
 use reef_api::store::auth::Scope;
+use reef_client::remote::{RemoteUrl, tls_connect};
 use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::testing::{Knobs, Timings};
 use reef_store::{Seams, Server};
 use support::TestServices;
 use support::client;
+use support::serve::Served;
 use support::store::{Held, TestStore, until};
+use tokio::io::AsyncReadExt as _;
 use tokio::time::timeout;
-use tonic::transport::Channel;
-
-/// `reef-store serve` as a process, killed with the test that leaves it.
-struct Served {
-    child: Child,
-    address: SocketAddr,
-    pin: String,
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Served {
-    fn start(store: &TestStore) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_reef-store"))
-            .arg("--config")
-            .arg(store.config_file())
-            .arg("serve")
-            .env_remove("RUST_LOG")
-            .env_remove("REEF_LOG")
-            .env_remove("REEF_LOG_FORMAT")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        let said = log
-            .by_ref()
-            .map(Result::unwrap)
-            .find_map(|line| {
-                let event: serde_json::Value = serde_json::from_str(&line).ok()?;
-                (event["message"] == "serving").then_some(event)
-            })
-            .expect("the server says where it serves");
-        // The pipe is read to its end, so that the server never waits for it.
-        std::thread::spawn(move || log.for_each(drop));
-        Self {
-            child,
-            address: said["address"].as_str().unwrap().parse().unwrap(),
-            pin: said["pin"].as_str().unwrap().to_owned(),
-        }
-    }
-
-    async fn connect(&self) -> Result<Channel, tonic::transport::Error> {
-        client::connect(self.address, &self.pin).await
-    }
-
-    fn terminate(&self) {
-        let sent = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
-    }
-
-    async fn exit_code(&mut self) -> Option<i32> {
-        let mut status = None;
-        until("the server exits", async || {
-            status = self.child.try_wait().unwrap();
-            status.is_some()
-        })
-        .await;
-        status.unwrap().code()
-    }
-}
 
 /// A server with one call in it, a `CreateRepository` whose commit waits for
 /// the test.
@@ -108,7 +40,7 @@ async fn serving_a_held_call(
     tokio::task::JoinHandle<Result<(), tonic::Status>>,
 ) {
     let token = client::token(&store.config, Scope::Admin).await;
-    let server = Served::start(store);
+    let server = Served::start(store).await;
     let channel = server.connect().await.unwrap();
     until("the server owns its bucket", async || {
         client::create(&channel, &token, "first").await.is_ok()
@@ -178,7 +110,12 @@ async fn a_call_still_in_flight_after_the_grace_is_ended() {
         .await
         .expect("the call is ended")
         .unwrap();
-    ended.expect_err("the call was held past the grace");
+    // By the server's answer, which says to try again, not by the connection
+    // closing under it.
+    let ended = ended.expect_err("the call was held past the grace");
+    assert_eq!(ended.code(), tonic::Code::Unavailable, "{ended:?}");
+    let detail = reef_api::error::detail(&ended).expect("the store's own answer");
+    assert!(detail.metadata.contains_key("retry_after_ms"), "{detail:?}");
     assert_eq!(server.exit_code().await, Some(0));
     held.rollback().await;
 }
@@ -253,4 +190,29 @@ async fn a_loop_that_ends_stops_the_server() {
     client::connect(address, &pin)
         .await
         .expect_err("it still listens");
+}
+
+/// A connection with no call in it, and nothing to make it go, is ended with
+/// the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_connection_is_ended_with_the_server() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.shutdown.grace = Duration::from_millis(500);
+    let server = Server::start(&store.config, Seams::default())
+        .await
+        .unwrap();
+    let url = RemoteUrl::parse(&format!("https://{}", server.api_addr())).expect("a URL");
+    let mut silent = tls_connect(&url, Some(&server.pin())).await.unwrap();
+
+    server.shutdown().await;
+
+    let mut read = Vec::new();
+    // The server's preface, then the end.
+    timeout(Duration::from_secs(5), silent.read_to_end(&mut read))
+        .await
+        .expect("the server ends the connection")
+        .ok();
 }

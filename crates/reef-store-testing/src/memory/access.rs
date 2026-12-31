@@ -4,7 +4,7 @@
 
 use reef_api::store::auth::{AuthError, Caller, Resource};
 use reef_api::v1::Access;
-use reef_store_core::errors::repository_not_found;
+use reef_store_core::errors::{check_reference, repository_not_found};
 use tonic::Status;
 
 use crate::memory::{Data, Shared};
@@ -54,6 +54,7 @@ impl Shared {
         reference: &str,
         method: &str,
     ) -> Result<Granted, Status> {
+        check_reference(reference)?;
         let id = data
             .repo_id(reference)
             .ok_or_else(|| repository_not_found(reference))?;

@@ -69,6 +69,29 @@ pub(crate) async fn loopback(
     Ok(addresses)
 }
 
+/// Listens on every one of `addresses`, so that no other process can take the
+/// name's other address. A port of 0 is chosen once, for the first.
+pub(crate) async fn bind(addresses: &[SocketAddr]) -> io::Result<Vec<TcpListener>> {
+    let mut listeners: Vec<TcpListener> = Vec::new();
+    let mut bound: Vec<SocketAddr> = Vec::new();
+    for &address in addresses {
+        let mut address = address;
+        if address.port() == 0
+            && let Some(first) = bound.first()
+        {
+            address.set_port(first.port());
+        }
+        // A lookup may name one address twice.
+        if bound.contains(&address) {
+            continue;
+        }
+        let listener = TcpListener::bind(address).await?;
+        bound.push(listener.local_addr()?);
+        listeners.push(listener);
+    }
+    Ok(listeners)
+}
+
 /// A connection that finished its handshake, ended when the server's time to
 /// stop is up.
 pub(crate) struct Conn {
@@ -139,28 +162,29 @@ impl AsyncWrite for Conn {
     }
 }
 
-/// What the accept loop hands the server, and how it is told to stop.
+/// What an accept loop hands the server, and how it is told to stop.
+#[derive(Clone)]
 pub(crate) struct Intake {
-    pub(crate) listener: TcpListener,
+    /// The server's [`MAX_HANDSHAKES`] slots, which its listeners share.
+    pub(crate) handshakes: Arc<Semaphore>,
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) handshake_timeout: Duration,
     /// Cancelled to stop accepting.
     pub(crate) closing: CancellationToken,
     /// Cancelled to end the connections that remain.
-    pub(crate) abort: CancellationToken,
+    pub(crate) cut: CancellationToken,
     pub(crate) connections: mpsc::Sender<io::Result<Conn>>,
 }
 
-/// Accepts until `closing`.
-pub(crate) async fn accept(intake: Intake) {
-    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+/// Accepts from `listener` until `closing`.
+pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
     let mut warned_at: Option<Instant> = None;
     loop {
         let accepted = tokio::select! {
             () = intake.closing.cancelled() => return,
             accepted = async {
-                let slot = Arc::clone(&handshakes).acquire_owned().await;
-                (slot, intake.listener.accept().await)
+                let slot = Arc::clone(&intake.handshakes).acquire_owned().await;
+                (slot, listener.accept().await)
             } => accepted,
         };
         let (slot, stream) = match accepted {
@@ -180,7 +204,7 @@ pub(crate) async fn accept(intake: Intake) {
         let _ = stream.set_nodelay(true);
         let acceptor = intake.acceptor.clone();
         let connections = intake.connections.clone();
-        let ended = intake.abort.clone().cancelled_owned();
+        let ended = intake.cut.clone().cancelled_owned();
         let within = intake.handshake_timeout;
         tokio::spawn(async move {
             let handshake = timeout(within, acceptor.accept(stream)).await;

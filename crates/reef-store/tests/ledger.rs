@@ -959,3 +959,136 @@ async fn a_position_read_before_a_beat_is_keyed() {
     let (_, hex) = id_of(&store, "a").await;
     assert!(store.object(&key(&hex, 1)).await.is_some());
 }
+
+/// A bucket that holds the first ledger PUT whose key ends as
+/// [`HeldPut::hold`] said, until it is opened.
+struct HeldPut {
+    inner: Arc<dyn Bucket>,
+    held: Mutex<Option<String>>,
+    reached: Notify,
+    open: Notify,
+}
+
+impl HeldPut {
+    fn new(inner: Arc<dyn Bucket>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            held: Mutex::new(None),
+            reached: Notify::new(),
+            open: Notify::new(),
+        })
+    }
+
+    fn hold(&self, suffix: &str) {
+        *self.held.lock().unwrap() = Some(suffix.to_owned());
+    }
+}
+
+#[async_trait]
+impl Bucket for HeldPut {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        let held = self
+            .held
+            .lock()
+            .unwrap()
+            .take_if(|suffix| key.as_str().ends_with(suffix.as_str()));
+        if held.is_some() {
+            self.reached.notify_one();
+            self.open.notified().await;
+        }
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
+async fn mark(store: &TestStore, repo_id: i64) -> i64 {
+    store
+        .sql()
+        .await
+        .query_one(
+            "SELECT log_sequence FROM ledger_heads WHERE repo_id = $1",
+            &[&repo_id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Positions are keyed 1,000 at a time. A call that is cut off has recorded
+/// the windows it finished, so the next one does not start over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_is_cut_off_keeps_the_windows_it_keyed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = HeldPut::new(store.s3.clone());
+    let replica = store
+        .replica_with(bucket.clone(), Arc::new(SystemClock))
+        .await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    create(&replica, "a").await.unwrap();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    add_operations(&store.sql().await, repo_id, 2, 2500, "long").await;
+    // In the second window, which ends at 2001.
+    bucket.hold(&key(&hex, 1500));
+
+    let cut_off = timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            answered = get(&replica, "a") => answered.map(drop),
+            () = async {
+                bucket.reached.notified().await;
+            } => Ok(()),
+        }
+    })
+    .await;
+
+    cut_off.expect("the second window is reached").unwrap();
+    assert_eq!(mark(&store, repo_id).await, 1001);
+}
+
+/// A window's mark is written only while the lease it was judged with lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_whose_lease_ended_leaves_no_mark() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let bucket = HeldPut::new(store.s3.clone());
+    let clock = Arc::new(ManualClock::default());
+    let replica = store.replica_with(bucket.clone(), clock.clone()).await;
+    assert_eq!(replica.hooks().beat().await, "advanced");
+    create(&replica, "a").await.unwrap();
+    let (repo_id, hex) = id_of(&store, "a").await;
+    add_operations(&store.sql().await, repo_id, 2, 2500, "long").await;
+    // The last key of the first window.
+    bucket.hold(&key(&hex, 1001));
+
+    let (answered, ()) = tokio::join!(get(&replica, "a"), async {
+        bucket.reached.notified().await;
+        clock.advance(Duration::from_secs(31));
+        bucket.open.notify_one();
+    });
+
+    assert_eq!(cause(&answered.unwrap_err()), "not_owner");
+    assert_eq!(mark(&store, repo_id).await, 1);
+}

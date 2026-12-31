@@ -4131,6 +4131,7 @@ version = "0.6.0"
 dependencies = [
  "hyper-util",
  "prost",
+ "prost-reflect",
  "prost-types",
  "rcgen",
  "reef-api",

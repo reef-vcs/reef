@@ -347,6 +347,7 @@ fn bearer_of(value: &str) -> Option<&str> {
 /// no declared method: `UNIMPLEMENTED`, reason `UNKNOWN_METHOD`, metadata
 /// `method`.
 fn unknown_method(path: &str) -> Status {
+    let path = &crate::error::echo(path);
     let message = format!("this store does not serve {path}");
     let detail = v1::ErrorDetail {
         kind: v1::ErrorKind::Unsupported.into(),
@@ -364,6 +365,7 @@ fn unknown_method(path: &str) -> Status {
 /// The refusal for a path outside the Reef API packages' access tables: an
 /// undeclared service is never reachable without authentication.
 fn undeclared_path(path: &str) -> Status {
+    let path = &crate::error::echo(path);
     let message = format!("this store refuses undeclared path {path}");
     let detail = v1::ErrorDetail {
         kind: v1::ErrorKind::PermissionDenied.into(),
@@ -554,6 +556,18 @@ mod tests {
         );
         assert_eq!(detail.metadata["access"], "write");
         assert_eq!(detail.metadata["scope"], "read");
+    }
+
+    #[test]
+    fn a_refused_path_is_not_repeated_whole() {
+        let long = "a".repeat(10_000);
+        for status in [
+            unknown_method(&format!("/reef.store.v1.{long}")),
+            undeclared_path(&format!("/{long}")),
+        ] {
+            let size = status.message().len() + status.details().len();
+            assert!(size < 2048, "{size}");
+        }
     }
 
     #[test]

@@ -41,7 +41,10 @@ server by the pin.
 - `token create --scope read|write|admin --label <text> [--expires <duration>]`
   prints a token once; only a digest of its secret is kept. `token list` shows
   every token without it, and `token revoke <id>` ends one. A serving replica
-  hears of both at once, and reads the tokens every 30 s besides;
+  hears of both at once, and reads the tokens every 20 s besides, so one that
+  misses a notice still refuses a revoked token within 30 s. Where a
+  synchronous standby has stopped answering, `token revoke` waits for it and
+  says so, and the token keeps working until then;
 - `pin` prints the SPKI pin of the certificate `serve` presents. For a
   generated identity that is one `serve` has made;
 - `migrate` brings the database's schema up to date;
@@ -52,7 +55,7 @@ server by the pin.
   KEK that opened the old one. It refuses unless the KEKs here open the current
   key. `--lost-kek` is for a KEK that is gone for good: it retires the key
   unopened and seals the new one under the first KEK. It also deletes a
-  generated TLS identity that no listed KEK opens, printing the pin that goes
+  generated TLS identity whose KEK is not listed, printing the pin that goes
   with it: the next `serve` makes a new one, which every client has to pin
   again;
 - `key rewrap` reseals every signing key and the TLS identity under the first
@@ -64,24 +67,59 @@ Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 
 ## Configuration
 
-The listener's keys; `migrate`, `init` and `serve` also read `[database]`,
-`[bucket]`, `[signing]` and `[ownership]`.
+A whole configuration, for a database and a bucket on this machine:
 
 ```toml
 [listen]
-address = "127.0.0.1:7470"     # a loopback address; the default, 0.0.0.0:7470, is refused
-
-[tls]                          # with neither file, the store makes an identity and keeps it sealed
-# cert_file = "cert.pem"       # read again when the files change
-# key_file = "key.pem"
-# generated_names = ["store.internal"]   # besides localhost and 127.0.0.1; the same on every replica
+address = "127.0.0.1:7470"   # a loopback address; the default, 0.0.0.0:7470, is refused
 
 [database]
-migrate_on_start = true        # false: `serve` refuses a database that lacks a migration
+url = "postgresql://reef@localhost/reef"   # no password in it
+password_file = "db-password"
+tls = "disable"              # loopback only; "require", the default, verifies the server
+
+[bucket]
+endpoint = "http://127.0.0.1:7070"   # https:// anywhere but loopback
+name = "reef-store"                  # an existing bucket
+access_key_id_file = "s3-access-key-id"
+secret_access_key_file = "s3-secret-access-key"
+
+[signing]
+kek_files = ["kek"]          # `init --create-kek` makes the first
+```
+
+Secrets are only ever files: write the database password and the two S3 keys
+into theirs, mode 0600, and keep the KEK apart from the database's backups.
+Relative paths are read from the directory the command runs in.
+
+What else may be set, with its default:
+
+```toml
+[tls]                        # with neither file, the store makes an identity and keeps it sealed
+# cert_file = "cert.pem"     # read again when the files change
+# key_file = "key.pem"
+generated_names = []         # besides localhost and 127.0.0.1; the same on every replica
+
+[database]
+max_connections = 32
+migrate_on_start = true      # false: `serve` refuses a database that lacks a migration
+plaintext_ok = false         # true: tls = "disable" to another machine
+# ca_file = "db-ca.pem"      # in place of the system's roots
+
+[bucket]
+region = "us-east-1"
+prefix = ""                  # one bucket can hold several stores
+path_style = true            # false: name.endpoint/key
+plaintext_ok = false         # true: http:// to another machine
+# ca_file = "s3-ca.pem"
 
 [shutdown]
 drain = "5s"
 grace = "20s"
+
+[ownership]
+# instance = "production"    # default: database.url's host:port/dbname
+# system_identifier = 0      # only where pg_control_system() is revoked
 ```
 
 A call has 30 s, a TLS handshake 10 s, with 256 under way at once.

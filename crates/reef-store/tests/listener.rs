@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use reef_api::store::auth::{AuthError, Authorizer, Caller, Resource, Role, Scope};
 use reef_api::v1::Access;
+use reef_store::clock::SystemClock;
 use reef_store::config::{Config, ListenConfig};
-use reef_store::testing::Timings;
+use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle, StartError};
 use reef_store_core::errors::repository_not_found;
 use reef_store_core::repository::name_taken;
@@ -27,7 +28,8 @@ use support::client;
 use support::store::{TestStore, until};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
+use tonic::transport::Channel;
 
 async fn serve(config: &Config, seams: Seams) -> ServerHandle {
     let server = Server::start(config, seams).await.unwrap();
@@ -346,4 +348,176 @@ async fn a_stalled_database_holds_no_call() {
     assert_eq!(bounded.unwrap_err().code(), tonic::Code::Unavailable);
     assert_eq!(cut_off.unwrap_err().code(), tonic::Code::DeadlineExceeded);
     assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// Whether a call with `token` is refused as revoked.
+async fn refused_as_revoked(channel: &Channel, token: &str) -> bool {
+    client::store_info(channel, token)
+        .await
+        .is_err_and(|status| status.code() == tonic::Code::PermissionDenied)
+}
+
+async fn revoke(config: &Config, token: &str) {
+    let id = token.split('_').nth(1).expect("reef_<id>_<secret>");
+    reef_store::revoke_token(config, &SystemClock, id)
+        .await
+        .unwrap();
+}
+
+/// The tokens are read over a connection that requests cannot take.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_token_stops_working_while_requests_hold_the_whole_pool() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.database.max_connections = 2;
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(&store.config, Seams::default()).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    let _taken = server.store().hooks().take_the_pool().await;
+
+    revoke(&store.config, &token).await;
+
+    until("the token is refused", async || {
+        refused_as_revoked(&channel, &token).await
+    })
+    .await;
+}
+
+/// A notice that never comes delays a revocation by the poll and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_token_stops_working_on_the_timer_alone() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let proxy = store.proxy(None).await;
+    // The connection that listens hears nothing from its first statement on.
+    proxy.deafen_from(b"LISTEN");
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default();
+    seams.clock = clock.clone();
+    let server = serve(&store.through(&proxy), seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+
+    revoke(&store.config, &token).await;
+
+    sleep(Duration::from_secs(2)).await;
+    client::store_info(&channel, &token)
+        .await
+        .expect("nothing has told the replica yet");
+    clock.advance(Duration::from_secs(30));
+    // By the store's clock, not by waiting out 30 real seconds.
+    timeout(
+        Duration::from_secs(10),
+        until("the token is refused", async || {
+            refused_as_revoked(&channel, &token).await
+        }),
+    )
+    .await
+    .expect("the replica reads the tokens when its clock says to");
+}
+
+/// A connection that stops answering is found by the ping, made again, and
+/// what was sent meanwhile is read over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_connection_that_goes_silent_is_made_again_and_read_after() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let proxy = store.proxy(None).await;
+    let seams = Seams::default().with_timings(Timings {
+        token_poll: Duration::from_hours(1),
+        key_poll: Duration::from_millis(200),
+        ..Timings::default()
+    });
+    let server = serve(&store.through(&proxy), seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    // Long enough to be listening.
+    sleep(Duration::from_secs(1)).await;
+    proxy.cut();
+
+    revoke(&store.config, &token).await;
+
+    until("the token is refused", async || {
+        refused_as_revoked(&channel, &token).await
+    })
+    .await;
+}
+
+/// A reference no repository can have is refused without repeating it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_reference_is_answered_in_a_few_bytes() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Admin).await;
+    let server = serve(&store.config, Seams::default()).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    let huge = "\u{1}".repeat(4_000_000);
+
+    let got = client::get(&channel, &token, &huge).await.unwrap_err();
+
+    assert_eq!(got.code(), tonic::Code::NotFound, "{}", got.message());
+    for answer in [
+        got,
+        client::create(&channel, &token, &huge).await.unwrap_err(),
+    ] {
+        let size = answer.message().len() + answer.details().len();
+        assert!(size < 4096, "{} answered {size} bytes", answer.code());
+    }
+}
+
+/// Every address the name has is listened on, and one of them taken refuses
+/// the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_address_of_the_listen_name_is_served() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let addresses: [SocketAddr; 2] = [
+        format!("[::1]:{port}").parse().unwrap(),
+        format!("127.0.0.1:{port}").parse().unwrap(),
+    ];
+    store.config.listen.address = format!("localhost:{port}");
+    let seams = || {
+        Seams::default().with_timings(Timings {
+            resolved: Some(addresses.to_vec()),
+            ..Timings::default()
+        })
+    };
+
+    let refused = Server::start(&store.config, seams())
+        .await
+        .err()
+        .expect("one of the addresses is taken");
+    assert!(matches!(refused, StartError::Bind { .. }), "{refused:?}");
+    assert_eq!(refused.exit_code(), 1);
+
+    drop(holder);
+    let server = serve(&store.config, seams()).await;
+    for address in addresses {
+        let channel = client::connect(address, &server.pin()).await.unwrap();
+        client::store_info(&channel, &token).await.unwrap();
+    }
 }

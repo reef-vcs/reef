@@ -66,7 +66,8 @@ enum TokenCommand {
         #[arg(long, value_parser = humantime::parse_duration)]
         expires: Option<Duration>,
     },
-    /// End a token. Replicas refuse it within a second.
+    /// End a token. Once the database has it, a serving replica refuses it at
+    /// once, or within 30 s if it misses the notice.
     Revoke {
         /// The 16 hex digits after `reef_`.
         id: String,

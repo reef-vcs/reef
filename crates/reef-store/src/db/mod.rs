@@ -362,6 +362,21 @@ impl Pool {
         drop(self.0.retain(|_, _| false));
     }
 
+    /// One read on a pooled connection, within [`STEP_LIMIT`]. The connection
+    /// goes back once the read is answered, and is closed otherwise.
+    pub(crate) async fn read<T>(
+        &self,
+        read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.in_time(async {
+            let client = self.get().await?;
+            let answer = read(&client).await;
+            client.answered();
+            answer
+        })
+        .await
+    }
+
     /// What `work` answers, or an error after [`STEP_LIMIT`]: a server that
     /// has stopped answering enforces no timeout of its own, and a commit has
     /// none. A [`Pooled`] that `work` holds is closed with it, as the idle

@@ -4,7 +4,7 @@
 
 use reef_api::store::auth::{AuthError, Caller, Resource};
 use reef_api::v1::Access;
-use reef_store_core::errors::repository_not_found;
+use reef_store_core::errors::{check_reference, repository_not_found};
 use tonic::Status;
 
 use super::{Replica, database};
@@ -56,13 +56,10 @@ impl Replica {
         reference: &str,
         method: &str,
     ) -> Result<Granted, Status> {
-        let found = self.pool.in_time(async {
-            let client = self.pool.get().await?;
-            let found = repos::named(&*client, reference).await;
-            client.answered();
-            found
-        });
-        let found = found
+        check_reference(reference)?;
+        let found = self
+            .pool
+            .read(async |client| repos::named(client, reference).await)
             .await
             .map_err(database)?
             .ok_or_else(|| repository_not_found(reference))?;

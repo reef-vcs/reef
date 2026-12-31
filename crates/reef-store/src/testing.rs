@@ -10,6 +10,7 @@ use reef_api::store::auth::ScopeAuthorizer;
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
+use crate::db::Pooled;
 use crate::owner::Tick;
 use crate::server::Seams;
 pub use crate::server::Timings;
@@ -71,6 +72,10 @@ impl Seams {
     }
 }
 
+/// Every pooled connection of one replica.
+#[must_use]
+pub struct TakenPool(#[allow(dead_code, reason = "held for its drop")] Vec<Pooled>);
+
 /// One replica's insides.
 #[derive(Clone, Copy)]
 pub struct Hooks<'a>(&'a Store);
@@ -91,6 +96,17 @@ impl Hooks<'_> {
     /// the row were read.
     pub async fn poll(&self) -> bool {
         self.0.replica.owner.renew_and_log().await
+    }
+
+    /// Takes every pooled connection, as requests that do not answer do, and
+    /// holds them until the answer is dropped.
+    pub async fn take_the_pool(&self) -> TakenPool {
+        let mut taken = Vec::new();
+        // The last try waits out the acquire timeout with the pool empty.
+        while let Ok(connection) = self.0.replica.pool.get().await {
+            taken.push(connection);
+        }
+        TakenPool(taken)
     }
 
     /// Whether this replica may write now.

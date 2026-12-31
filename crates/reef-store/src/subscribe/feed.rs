@@ -1,25 +1,30 @@
 //! The replica's `LISTEN` connection and what it has the replica read again:
-//! the tokens and the signing key. Each is also read on a timer, over the
-//! pool, so a notice that is lost, or a connection that cannot be made, only
-//! delays it.
+//! the tokens and the signing key. Each is also read on a timer, so a notice
+//! that is lost only delays it. The reading has a connection of its own, which
+//! requests cannot take, so that a revocation does not wait behind them.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Notify;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 use crate::auth::Tokens;
-use crate::db::tokens::TokenRow;
-use crate::db::{self, Database, DbError, Pool};
+use crate::clock::Clock;
+use crate::db::{self, Database, DbError, POOL_SETTINGS, Session};
+use crate::keys::Keks;
 use crate::owner::STEP_LIMIT;
-use crate::store::Replica;
 
 /// The channel every notice is sent on.
 const CHANNEL: &str = "reef_store";
 /// Between two tries at the `LISTEN` connection, doubling.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(30);
+/// How often the reading looks at the clock, which is also how soon it tries
+/// again after a read that failed.
+const TICK: Duration = Duration::from_secs(1);
+/// The longest one read may take.
+const READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// What has to be read again. A notice already waiting covers the next one.
 #[derive(Default)]
@@ -66,73 +71,117 @@ pub(crate) async fn listen(database: Database, notices: Arc<Notices>, ping: Dura
     }
 }
 
-/// Every token, as the database holds them now.
-pub(crate) async fn read_tokens(pool: &Pool) -> Result<Vec<TokenRow>, DbError> {
-    pool.in_time(async {
-        let client = pool.get().await?;
-        let found = db::tokens::all(&*client).await;
-        client.answered();
-        found
-    })
-    .await
+/// What the last look at the signing key found.
+enum Key {
+    Usable,
+    /// It could not be read, which says nothing about the key.
+    Unread(String),
+    /// It is there and this replica cannot open it.
+    Unusable(String),
 }
 
-/// Whether this replica's KEKs open the current signing key, and why not.
-async fn check_key(replica: &Replica) -> Result<(), String> {
-    let found = replica.pool.in_time(async {
-        let client = replica.pool.get().await?;
-        let found = db::keys::current(&*client).await;
-        client.answered();
-        found
-    });
-    let key = found
+impl Key {
+    fn say(&self) {
+        match self {
+            Self::Usable => tracing::info!("the signing key is usable again"),
+            Self::Unread(error) => {
+                tracing::warn!(error = %error, "the signing key could not be read");
+            }
+            Self::Unusable(error) => {
+                tracing::error!(error = %error, "this replica cannot use the signing key");
+            }
+        }
+    }
+}
+
+/// What `read` answers over the reading's connection, in its time. One that
+/// answers is kept for the next read; any other is closed.
+async fn over<T>(
+    database: &Database,
+    session: &mut Option<Session>,
+    read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let open = match session.take() {
+        Some(open) => open,
+        None => database.session(POOL_SETTINGS).await?,
+    };
+    let answer = timeout(READ_LIMIT, read(&open))
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or("the database holds no signing key")?;
-    replica
-        .keks
-        .open(&key.key_id, &key.sealed)
-        .map(drop)
-        .map_err(|error| error.to_string())
+        .unwrap_or_else(|_| Err(DbError::Unreachable("no answer in time".to_owned())))?;
+    *session = Some(open);
+    Ok(answer)
 }
 
-/// Reads the tokens and the key again, on a notice and on a timer, for as
-/// long as it runs.
-pub(crate) async fn reload(
-    replica: Arc<Replica>,
-    tokens: Arc<Tokens>,
-    notices: Arc<Notices>,
-    token_poll: Duration,
-    key_poll: Duration,
-) {
-    let mut every_token_poll = interval(token_poll);
-    let mut every_key_poll = interval(key_poll);
-    every_token_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    every_key_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // What was last said of the key, so that a change is said once.
-    let mut key_refused = None;
+/// What the reading works from.
+pub(crate) struct Reload {
+    pub(crate) database: Database,
+    pub(crate) keks: Arc<Keks>,
+    pub(crate) tokens: Arc<Tokens>,
+    pub(crate) notices: Arc<Notices>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) token_poll: Duration,
+    pub(crate) key_poll: Duration,
+}
+
+/// Reads the tokens and the key again, on a notice and when the store's clock
+/// says to, for as long as it runs. A read that fails stays due.
+pub(crate) async fn reload(from: Reload) {
+    let tick = TICK.min(from.token_poll).min(from.key_poll);
+    let mut session = None;
+    // The server read the tokens as it started.
+    let mut tokens_read = from.clock.boot_now();
+    let mut key_read = tokens_read;
+    let (mut tokens_due, mut key_due) = (false, true);
+    // What was last said, so that each change is said once.
+    let mut tokens_unread = false;
+    let mut key = Key::Usable;
     loop {
-        let (read_the_tokens, look_at_the_key) = tokio::select! {
-            () = notices.tokens.notified() => (true, false),
-            _ = every_token_poll.tick() => (true, false),
-            () = notices.key.notified() => (false, true),
-            _ = every_key_poll.tick() => (false, true),
-        };
-        if read_the_tokens {
-            match read_tokens(&replica.pool).await {
-                Ok(rows) => tokens.replace(rows),
+        tokio::select! {
+            () = from.notices.tokens.notified() => tokens_due = true,
+            () = from.notices.key.notified() => key_due = true,
+            () = sleep(tick) => {}
+        }
+        let now = from.clock.boot_now();
+        tokens_due |= now.saturating_sub(tokens_read) >= from.token_poll;
+        key_due |= now.saturating_sub(key_read) >= from.key_poll;
+        let mut failed = false;
+        if tokens_due {
+            let read = async |client: &tokio_postgres::Client| db::tokens::all(client).await;
+            match over(&from.database, &mut session, read).await {
+                Ok(rows) => {
+                    from.tokens.replace(rows);
+                    (tokens_read, tokens_due) = (now, false);
+                    if std::mem::take(&mut tokens_unread) {
+                        tracing::info!("the tokens are read again");
+                    }
+                }
                 Err(error) => {
-                    tracing::warn!(error = %error, "the tokens could not be read again");
+                    failed = true;
+                    if !std::mem::replace(&mut tokens_unread, true) {
+                        tracing::warn!(error = %error, "the tokens could not be read again");
+                    }
                 }
             }
         }
-        if look_at_the_key {
-            let refused = check_key(&replica).await.err();
-            if refused != key_refused {
-                if let Some(error) = &refused {
-                    tracing::error!(error = %error, "this replica cannot use the signing key");
+        // After a failure the tokens are tried again first, not behind the key.
+        if key_due && !failed {
+            let read = async |client: &tokio_postgres::Client| db::keys::current(client).await;
+            let found = match over(&from.database, &mut session, read).await {
+                Err(error) => Key::Unread(error.to_string()),
+                Ok(current) => {
+                    (key_read, key_due) = (now, false);
+                    match current {
+                        None => Key::Unusable("the database holds no signing key".to_owned()),
+                        Some(current) => from
+                            .keks
+                            .open(&current.key_id, &current.sealed)
+                            .map_or_else(|error| Key::Unusable(error.to_string()), |_| Key::Usable),
+                    }
                 }
-                key_refused = refused;
+            };
+            if std::mem::discriminant(&found) != std::mem::discriminant(&key) {
+                found.say();
+                key = found;
             }
         }
     }

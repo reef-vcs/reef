@@ -8,12 +8,13 @@
 )]
 
 use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reef_api::store::auth::ScopeAuthorizer;
+use reef_api::store::auth::{Scope, ScopeAuthorizer};
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::bucket::{Bucket, ProbeError};
 use reef_store::clock::SystemClock;
@@ -24,7 +25,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::support::TestServices;
 use crate::support::client;
-use crate::support::store::{TestStore, caller};
+use crate::support::postgres::{OLD, Servers, session};
+use crate::support::serve::Served;
+use crate::support::store::{TestStore, caller, until};
 
 mod support;
 
@@ -1012,6 +1015,10 @@ async fn a_damaged_tls_identity_is_not_a_lost_kek() {
         "{refused:?}"
     );
     assert_eq!(refused.exit_code(), 1);
+    // Both ways out are named.
+    let said = refused.to_string();
+    assert!(said.contains("DELETE FROM tls_identity"), "{said}");
+    assert!(said.contains("tls.cert_file"), "{said}");
     let rotated = reef_store::rotate_key(&store.config, &SystemClock, true)
         .await
         .unwrap();
@@ -1095,4 +1102,185 @@ async fn token_create_then_revoke() {
         "{lines}"
     );
     assert!(!lines.contains(secret), "{lines}");
+}
+
+/// A row that names a KEK nobody lists is as good as lost, whatever opens it:
+/// `serve` reads it by that name. So `--lost-kek` deletes it, and the advice
+/// `serve` gives leads somewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_under_an_unlisted_kek_id_is_replaced() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let serve = async || Server::start(&store.config, Seams::default()).await;
+    let pin = serve().await.unwrap().pin();
+    store
+        .sql()
+        .await
+        .batch_execute("UPDATE tls_identity SET kek_id = '0000000000000000'")
+        .await
+        .unwrap();
+    let refused = serve().await.err().expect("no listed KEK is that one");
+    assert!(
+        refused.to_string().contains("key rotate --lost-kek"),
+        "{refused}"
+    );
+
+    let rotated = reef_store::rotate_key(&store.config, &SystemClock, true)
+        .await
+        .unwrap();
+
+    assert_eq!(rotated.dropped_pin, Some(pin.clone()));
+    assert_ne!(serve().await.unwrap().pin(), pin);
+}
+
+/// A read that fails is not a key that does not open, and either is taken back
+/// when it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_says_what_is_wrong_with_the_signing_key_and_when_it_is_over() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let server = Served::start(&store).await;
+    let about_the_key = |level: &'static str| {
+        move |event: &serde_json::Value| {
+            event["level"] == level
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("signing key"))
+        }
+    };
+    let sql = store.sql().await;
+    sql.batch_execute("ALTER TABLE signing_keys RENAME TO signing_keys_gone")
+        .await
+        .unwrap();
+
+    server.logs("the read fails", about_the_key("WARN")).await;
+    assert_eq!(
+        server.logged(about_the_key("ERROR")),
+        [] as [serde_json::Value; 0]
+    );
+    sql.batch_execute("ALTER TABLE signing_keys_gone RENAME TO signing_keys")
+        .await
+        .unwrap();
+    server.logs("the key is back", about_the_key("INFO")).await;
+
+    // A key under a KEK this replica does not hold.
+    let dir = tempfile::tempdir().unwrap();
+    let mut elsewhere = store.config.clone();
+    elsewhere.signing.kek_files = vec![another_kek(dir.path(), "new", 9)];
+    reef_store::rotate_key(&elsewhere, &SystemClock, true)
+        .await
+        .unwrap();
+    server
+        .logs("the key does not open", about_the_key("ERROR"))
+        .await;
+}
+
+/// Postgres answers a commit only once a synchronous standby has it, and the
+/// command says so while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn token_revoke_says_that_it_waits_for_the_standby() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(server) = Servers::primary() else {
+        assert!(
+            std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+            "no initdb: set PG_BIN"
+        );
+        println!("skipped: no initdb (PG_BIN unset)");
+        return;
+    };
+    let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+    // Its database goes with its server.
+    store.leave_database();
+    store.init().await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let id = token.split('_').nth(1).unwrap().to_owned();
+    let admin = session(&server.superuser(OLD, store.name())).await;
+    let standby = async |names: &str| {
+        admin
+            .batch_execute(&format!(
+                "ALTER SYSTEM SET synchronous_standby_names = '{names}'"
+            ))
+            .await
+            .unwrap();
+        admin
+            .batch_execute("SELECT pg_reload_conf()")
+            .await
+            .unwrap();
+        until("the setting is read", async || {
+            let set = admin
+                .query_one("SHOW synchronous_standby_names", &[])
+                .await
+                .unwrap();
+            set.get::<_, &str>(0) == names
+        })
+        .await;
+    };
+    standby("absent").await;
+    let mut revoking = Command::new(env!("CARGO_BIN_EXE_reef-store"))
+        .arg("--config")
+        .arg(store.config_file())
+        .args(["token", "revoke", &id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(revoking.stderr.take().unwrap()).lines();
+    let (said, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+
+    let waiting = timeout(Duration::from_secs(20), heard.recv()).await;
+
+    // Whatever it says, the server is left able to answer again.
+    let still_running = revoking.try_wait().unwrap().is_none();
+    standby("").await;
+    let done = revoking.wait().unwrap();
+    let waiting = waiting
+        .expect("the command says nothing while it waits")
+        .unwrap();
+    assert!(waiting.contains("standby"), "{waiting}");
+    assert!(waiting.contains("keeps working"), "{waiting}");
+    assert!(still_running, "it gave up waiting");
+    assert!(done.success(), "{done}");
+}
+
+/// "A request failed on the database" says which call it was, and whose.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_is_logged_with_its_method_and_token() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = Served::start(&store).await;
+    let channel = server.connect().await.unwrap();
+    store
+        .sql()
+        .await
+        .batch_execute("ALTER TABLE repositories RENAME TO repositories_gone")
+        .await
+        .unwrap();
+
+    client::get(&channel, &token, "absent").await.unwrap_err();
+
+    let failed = server
+        .logs("the failure is logged", |event| {
+            event["message"] == "a request failed on the database"
+        })
+        .await;
+    assert_eq!(failed["span"]["method"], "GetRepository", "{failed}");
+    assert_eq!(
+        failed["span"]["token_id"],
+        token.split('_').nth(1).unwrap(),
+        "{failed}"
+    );
 }

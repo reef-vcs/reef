@@ -887,8 +887,12 @@ mod tests {
     use reef_evidence::sigstore::binding_payload;
     use reef_testing::sigstore::{Entry, Leaf, San, TestSigstore};
 
+    use prost_reflect::{
+        DescriptorPool, DynamicMessage, FieldDescriptor, MessageDescriptor, Value,
+    };
     use reef_api::store::auth::Resource;
     use reef_store_core::errors::repository_not_found;
+    use tonic::transport::Channel;
 
     use super::*;
     use crate::conformance::Tokens;
@@ -1306,6 +1310,146 @@ mod tests {
             let got = suite.create_repository(ADMIN, &refused.name, 2, "").await;
             same("CreateRepository, format 2", got.map(|_| ()), &wanted);
         }
+        store.shutdown().await;
+    }
+
+    /// Every path through `message` that ends at a string or bytes field.
+    fn text_fields(message: &MessageDescriptor) -> Vec<Vec<FieldDescriptor>> {
+        message
+            .fields()
+            .flat_map(|field| match field.kind() {
+                prost_reflect::Kind::String | prost_reflect::Kind::Bytes => vec![vec![field]],
+                prost_reflect::Kind::Message(inner) => text_fields(&inner)
+                    .into_iter()
+                    .map(|mut path| {
+                        path.insert(0, field.clone());
+                        path
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// A `message` that holds `leaf` at the end of `path` and nothing else.
+    fn holding(
+        message: MessageDescriptor,
+        path: &[FieldDescriptor],
+        leaf: Value,
+    ) -> DynamicMessage {
+        let field = &path[0];
+        let value = match field.kind() {
+            prost_reflect::Kind::Message(inner) if path.len() > 1 => {
+                Value::Message(holding(inner, &path[1..], leaf))
+            }
+            _ => leaf,
+        };
+        let mut message = DynamicMessage::new(message);
+        let value = if field.is_list() {
+            Value::List(vec![value])
+        } else {
+            value
+        };
+        message.set_field(field, value);
+        message
+    }
+
+    /// The size of what `path` answers `message`: nothing for a success.
+    async fn answer_size(channel: Channel, path: &'static str, message: DynamicMessage) -> usize {
+        let mut client = tonic::client::Grpc::new(channel);
+        client.ready().await.expect("connected");
+        let mut request = tonic::Request::new(message);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {ADMIN}").parse().unwrap());
+        let codec = tonic_prost::ProstCodec::<DynamicMessage, ()>::default();
+        // Every method answers as a stream would: an error at once, or with
+        // its first message.
+        let answered = client
+            .server_streaming(request, path.parse().unwrap(), codec)
+            .await;
+        let failed = match answered {
+            Ok(response) => {
+                let mut stream = response.into_inner();
+                tokio::time::timeout(Duration::from_secs(1), stream.message())
+                    .await
+                    .unwrap_or(Ok(None))
+                    .err()
+            }
+            Err(status) => Some(status),
+        };
+        failed.map_or(0, |status| {
+            // An answer too large for the client to take reaches it as an
+            // error of its own, with no detail of the store's.
+            assert!(
+                !status.details().is_empty(),
+                "{path} was not answered: {:?}: {}",
+                status.code(),
+                status.message()
+            );
+            status.message().len() + status.details().len()
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_answer_repeats_more_than_a_short_piece_of_a_request() {
+        let store = test_builder().start().await.expect("store starts");
+        let suite = Suite::connect(&store.endpoint(), &tokens(), Duration::from_secs(30))
+            .await
+            .expect("suite connects");
+        let repo = suite.fresh_repo("oversized", "").await.expect("repository");
+        let pool = DescriptorPool::decode(reef_api::STORE_FILE_DESCRIPTOR_SET).unwrap();
+        // Control characters, which an escaping error would grow most.
+        let huge = "\u{1}".repeat(4_000_000);
+        let mut fields = 0;
+        for path in reef_api::store_methods() {
+            let (service, method) = path[1..].split_once('/').unwrap();
+            let input = pool
+                .get_service_by_name(service)
+                .and_then(|service| service.methods().find(|found| found.name() == method))
+                .expect(path)
+                .input();
+            for field_path in text_fields(&input) {
+                let leaf = if field_path.last().unwrap().kind() == prost_reflect::Kind::String {
+                    Value::String(huge.clone())
+                } else {
+                    Value::Bytes(huge.clone().into())
+                };
+                let mut message = holding(input.clone(), &field_path, leaf);
+                if field_path[0].name() != "repository"
+                    && input.get_field_by_name("repository").is_some()
+                {
+                    message.set_field_by_name("repository", Value::String(repo.id.clone()));
+                }
+                let named: Vec<&str> = field_path.iter().map(FieldDescriptor::name).collect();
+                let size = answer_size(suite.channel(), path, message).await;
+                assert!(size < 4096, "{path} {named:?} answered {size} bytes");
+                fields += 1;
+            }
+        }
+        assert!(fields > 25, "{fields}");
+
+        // A library's own words for an envelope can quote it.
+        let envelope = format!(
+            r#"{{"payloadType":"{}","payload":"","signatures":[{{"keyid":"k","sig":""}}]}}"#,
+            "x".repeat(60_000)
+        );
+        let refused = suite
+            .put_attestations(
+                ADMIN,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: vec![v1::Attestation {
+                        envelope: envelope.into_bytes(),
+                        ..Default::default()
+                    }],
+                    change_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("no such payload type");
+        let size = refused.message().len() + refused.details().len();
+        assert!(size < 4096, "{}: {size}", refused.message().len());
         store.shutdown().await;
     }
 }

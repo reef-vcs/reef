@@ -8,6 +8,7 @@ use prometheus_client::registry::Registry;
 use reef_api::store::auth::{Scope, TokenState};
 use reef_evidence::{KeyId, SigningKey};
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 use tokio_postgres::{GenericClient, Transaction};
 use zeroize::Zeroizing;
 
@@ -297,8 +298,8 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
 /// open the key it retires, and seals the new one under the KEK that did.
 /// Only `key rewrap` moves keys to another. `lost_kek` is for a KEK that is
 /// gone: it retires that key unopened, and seals under the first. It also
-/// deletes a generated TLS identity that no listed KEK can open, without
-/// which no replica would start.
+/// deletes a generated TLS identity whose KEK is not listed, without which no
+/// replica would start.
 pub async fn rotate_key(
     config: &Config,
     clock: &dyn Clock,
@@ -329,14 +330,14 @@ pub async fn rotate_key(
     db::keys::insert(&tx, &key, now).await?;
     db::keys::notify(&tx).await?;
     let dropped_pin = match db::tls::current(&tx).await? {
-        Some(identity) if lost_kek && !keks.may_open(db::tls::SEALED_AS, &identity.sealed) => {
+        Some(identity) if lost_kek && !keks.lists(&identity.sealed.kek_id) => {
             let pin = pin_of(&identity.certificate).unwrap_or_else(|| "unreadable".to_owned());
             tracing::warn!(
                 target: "reef_store::audit",
                 method = "key rotate",
                 pin = %pin,
-                "deleting the TLS identity, which no KEK here opens: clients have to pin the \
-                 one the next `serve` makes"
+                "deleting the TLS identity, whose KEK is not listed here: clients have to pin \
+                 the one the next `serve` makes"
             );
             db::tls::delete(&tx).await?;
             Some(pin)
@@ -449,6 +450,9 @@ pub struct TokenInfo {
     pub ended: Option<TokenState>,
 }
 
+/// How long `token revoke` waits for its commit before it says so.
+const SAY_WAITING_AFTER: Duration = Duration::from_secs(3);
+
 /// The longest label a token takes.
 const MAX_LABEL: usize = 200;
 
@@ -527,7 +531,17 @@ pub async fn revoke_token(
         .await?
         .ok_or_else(|| StartError::NoSuchToken(token_id.to_owned()))?;
     db::tokens::notify(&tx).await?;
-    commit(tx).await?;
+    let mut committed = std::pin::pin!(commit(tx));
+    // It waits as long as it takes: a commit given up on may or may not hold.
+    if let Ok(done) = timeout(SAY_WAITING_AFTER, &mut committed).await {
+        done?;
+    } else {
+        tracing::warn!(
+            "still waiting for the database to acknowledge the revocation, which a synchronous \
+             standby that has stopped answering holds up. The token keeps working until it does"
+        );
+        committed.await?;
+    }
     tracing::info!(
         target: "reef_store::audit",
         method = "token revoke",

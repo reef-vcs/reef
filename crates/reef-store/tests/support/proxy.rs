@@ -69,12 +69,13 @@ impl Proxy {
                         });
                         continue;
                     }
-                    tokio::spawn(serve(
-                        client,
-                        upstream.clone(),
-                        tls.clone(),
-                        cut.subscribe(),
-                    ));
+                    let mut deaf_from = cut.subscribe();
+                    // A rule about what a connection sends holds for the ones
+                    // made after it was set, too.
+                    if matches!(*deaf_from.borrow(), Cut::AnswersFrom(_)) {
+                        deaf_from.mark_changed();
+                    }
+                    tokio::spawn(serve(client, upstream.clone(), tls.clone(), deaf_from));
                 }
             }
         })

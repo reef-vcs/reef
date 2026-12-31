@@ -325,7 +325,7 @@ pub(crate) struct Replica {
     clock: Arc<dyn Clock>,
     authorizer: Arc<dyn Authorizer>,
     /// The keys that open what the database holds sealed.
-    pub(crate) keks: Keks,
+    pub(crate) keks: Arc<Keks>,
     /// What a listener needs of the database outside the pool.
     pub(crate) database: Database,
 }
@@ -362,35 +362,26 @@ impl Store {
         let pool = database.pool(config.database.max_connections)?;
 
         // A database with no store is left as it is, with no table made in it.
-        let written = pool.in_time(async {
-            let client = pool.get().await?;
-            let written = db::has_store(&*client).await;
-            client.answered();
-            written
-        });
-        if !written.await? {
+        if !pool
+            .read(async |client| db::has_store(client).await)
+            .await?
+        {
             return Err(StartError::NoSigningKey);
         }
         if config.database.migrate_on_start {
             migrate::run(&database, system_time(clock.now_ms())).await?;
         } else {
-            let lacking = pool.in_time(async {
-                let client = pool.get().await?;
-                let lacking = migrate::require_all(&*client).await;
-                client.answered();
-                Ok(lacking)
-            });
-            lacking.await??;
+            pool.read(async |client| Ok(migrate::require_all(client).await))
+                .await??;
         }
 
-        let read = pool.in_time(async {
-            let client = pool.get().await?;
-            let found = meta::read(&*client, config.ownership.system_identifier).await;
-            let signing = db::keys::current(&*client).await;
-            client.answered();
-            Ok((found?, signing?))
-        });
-        let (found, signing) = read.await?;
+        let (found, signing) = pool
+            .read(async |client| {
+                let found = meta::read(client, config.ownership.system_identifier).await;
+                let signing = db::keys::current(client).await;
+                Ok((found?, signing?))
+            })
+            .await?;
         let found = found.ok_or(StartError::NoSigningKey)?;
         if let Some(signing) = &signing {
             keks.open(&signing.key_id, &signing.sealed)
@@ -455,7 +446,7 @@ impl Store {
                 writes,
                 clock,
                 authorizer,
-                keks,
+                keks: Arc::new(keks),
                 database,
             }),
             loops: Mutex::new(loops),
@@ -487,14 +478,13 @@ impl Store {
     }
 
     /// `GetStoreInfo`.
+    #[tracing::instrument(skip_all, fields(method = "GetStoreInfo", token_id = %caller.token_id))]
     pub async fn store_info(&self, caller: &Caller) -> Result<v1::GetStoreInfoResponse, Status> {
         let replica = &*self.replica;
         replica.on_store(caller, GET_STORE_INFO)?;
-        let read = replica.pool.in_time(async {
-            let client = replica.pool.get().await?;
-            let found = replica.owner.read_row(&*client).await;
-            let signing = db::keys::current(&*client).await;
-            client.answered();
+        let read = replica.pool.read(async |client| {
+            let found = replica.owner.read_row(client).await;
+            let signing = db::keys::current(client).await;
             Ok((found?, signing?))
         });
         let (found, signing) = read.await.map_err(database)?;
@@ -521,6 +511,7 @@ impl Store {
 
     /// `GetRepository`. A replica that is not the owner answers it too, for
     /// positions the ledger already holds.
+    #[tracing::instrument(skip_all, fields(method = "GetRepository", token_id = %caller.token_id))]
     pub async fn get_repository(
         &self,
         caller: &Caller,
@@ -536,6 +527,10 @@ impl Store {
     }
 
     /// `CreateRepository`, which only the owner answers.
+    #[tracing::instrument(
+        skip_all,
+        fields(method = "CreateRepository", token_id = %caller.token_id)
+    )]
     pub async fn create_repository(
         &self,
         caller: &Caller,

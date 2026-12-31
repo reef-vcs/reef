@@ -805,6 +805,36 @@ mod tests {
         assert_eq!(refused(&config), "tls.generated_names");
     }
 
+    /// The `toml` blocks of `markdown`, in order.
+    fn toml_blocks(markdown: &str) -> Vec<String> {
+        markdown
+            .split("```toml\n")
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// What an operator copies from the README starts a store: every key that
+    /// has no usable default is in it.
+    #[test]
+    fn the_readme_holds_a_whole_configuration() {
+        let blocks = toml_blocks(include_str!("../README.md"));
+        let whole = Config::parse(&blocks[0]).unwrap();
+        whole.validate().unwrap();
+        assert!(!whole.signing.kek_files.is_empty(), "init needs a KEK file");
+        assert!(
+            whole.database.password_file.is_some(),
+            "secrets are only ever files"
+        );
+        assert!(
+            whole.listen.address.starts_with("127.0.0.1:"),
+            "serve refuses the default"
+        );
+        for block in &blocks[1..] {
+            Config::parse(block).unwrap();
+        }
+    }
+
     #[test]
     fn plaintext_ops_off_loopback_is_refused() {
         let mut config = valid();

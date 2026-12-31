@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reef_api::store::auth::{Authenticator, Authorizer, ScopeAuthorizer};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -18,10 +18,11 @@ use crate::auth::{TokenAuthenticator, Tokens};
 use crate::bucket::{Bucket, S3Bucket};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, DatabaseTls, ShutdownConfig};
+use crate::db;
 use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES};
 use crate::service::{self, Bounds, DEADLINE};
 use crate::store::{Knobs, LoopEnded, StartError, Store, system_time};
-use crate::subscribe::feed::{self, Notices};
+use crate::subscribe::feed::{self, Notices, Reload};
 use crate::tls::{self, Certificate};
 
 /// What a server is given besides its configuration.
@@ -75,13 +76,16 @@ impl Default for Timings {
             replica: Knobs::default(),
             handshake: HANDSHAKE_TIMEOUT,
             deadline: DEADLINE,
-            token_poll: Duration::from_secs(30),
+            token_poll: Duration::from_secs(20),
             key_poll: Duration::from_secs(5),
             certificate_check: Duration::from_secs(60),
             resolved: None,
         }
     }
 }
+
+/// How long an ended call's answer has to leave before its connection is cut.
+const ANSWERING: Duration = Duration::from_millis(500);
 
 /// The store server.
 pub struct Server;
@@ -99,7 +103,8 @@ impl Server {
             timings,
         } = seams;
         // Before anything is opened.
-        let addresses = listener::loopback(&config.listen.address, timings.resolved).await?;
+        let resolved = timings.resolved.clone();
+        let addresses = listener::loopback(&config.listen.address, resolved).await?;
         warn_of_plaintext(config);
         let bucket = match bucket {
             Some(bucket) => bucket,
@@ -118,7 +123,12 @@ impl Server {
         let certificate = Arc::new(Certificate::load(&config.tls, &replica, now).await?);
         let tls = tls::server_config(certificate.clone())?;
         let tokens = Arc::new(Tokens::default());
-        tokens.replace(feed::read_tokens(&replica.pool).await?);
+        tokens.replace(
+            replica
+                .pool
+                .read(async |client| db::tokens::all(client).await)
+                .await?,
+        );
         let authenticator = authenticator
             .unwrap_or_else(|| Arc::new(TokenAuthenticator::new(tokens.clone(), clock.clone())));
 
@@ -126,44 +136,32 @@ impl Server {
             address: config.listen.address.clone(),
             source,
         };
-        let listener = TcpListener::bind(&addresses[..]).await.map_err(bind)?;
-        let address = listener.local_addr().map_err(bind)?;
+        let listeners = listener::bind(&addresses).await.map_err(bind)?;
+        // `loopback` answers at least one address.
+        let address = listeners[0].local_addr().map_err(bind)?;
 
         let closing = CancellationToken::new();
-        let abort = CancellationToken::new();
+        let calls = CancellationToken::new();
+        let cut = CancellationToken::new();
         let (connections, incoming) = mpsc::channel(MAX_HANDSHAKES);
-        let notices = Arc::new(Notices::default());
-        store.run_loop(feed::listen(
-            replica.database.clone(),
-            notices.clone(),
-            timings.key_poll,
-        ));
-        store.run_loop(feed::reload(
-            replica.clone(),
-            tokens,
-            notices,
-            timings.token_poll,
-            timings.key_poll,
-        ));
-        store.run_loop(watch_certificate(
-            certificate.clone(),
-            replica,
-            clock,
-            timings.certificate_check,
-        ));
-        store.run_loop(listener::accept(Intake {
-            listener,
-            acceptor: TlsAcceptor::from(Arc::new(tls)),
-            handshake_timeout: timings.handshake,
-            closing: closing.clone(),
-            abort: abort.clone(),
-            connections,
-        }));
+        keep_current(&mut store, certificate.clone(), tokens, clock, &timings);
+        accept_on(
+            &mut store,
+            listeners,
+            &Intake {
+                acceptor: TlsAcceptor::from(Arc::new(tls)),
+                handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+                handshake_timeout: timings.handshake,
+                closing: closing.clone(),
+                cut: cut.clone(),
+                connections,
+            },
+        );
 
         let store = Arc::new(store);
         let bounds = Bounds {
             deadline: timings.deadline,
-            abort: abort.clone(),
+            ended: calls.clone(),
         };
         let router = service::router(authenticator, authorizer, store.clone(), bounds);
         let served = CancellationToken::new();
@@ -186,11 +184,52 @@ impl Server {
             address,
             certificate,
             closing,
-            abort,
+            calls,
+            cut,
             served,
             task: task.abort_handle(),
             limits: config.shutdown,
         })
+    }
+}
+
+/// The loops that keep what the replica holds in memory as the database and the
+/// files have it: the tokens, the signing key and the certificate.
+fn keep_current(
+    store: &mut Store,
+    certificate: Arc<Certificate>,
+    tokens: Arc<Tokens>,
+    clock: Arc<dyn Clock>,
+    timings: &Timings,
+) {
+    let replica = store.replica.clone();
+    let notices = Arc::new(Notices::default());
+    store.run_loop(feed::listen(
+        replica.database.clone(),
+        notices.clone(),
+        timings.key_poll,
+    ));
+    store.run_loop(feed::reload(Reload {
+        database: replica.database.clone(),
+        keks: replica.keks.clone(),
+        tokens,
+        notices,
+        clock: clock.clone(),
+        token_poll: timings.token_poll,
+        key_poll: timings.key_poll,
+    }));
+    store.run_loop(watch_certificate(
+        certificate,
+        replica,
+        clock,
+        timings.certificate_check,
+    ));
+}
+
+/// Gives each listener a loop of its own over one `intake`.
+fn accept_on(store: &mut Store, listeners: Vec<TcpListener>, intake: &Intake) {
+    for listener in listeners {
+        store.run_loop(listener::accept(listener, intake.clone()));
     }
 }
 
@@ -227,7 +266,8 @@ pub struct ServerHandle {
     address: SocketAddr,
     certificate: Arc<Certificate>,
     closing: CancellationToken,
-    abort: CancellationToken,
+    calls: CancellationToken,
+    cut: CancellationToken,
     /// Cancelled when the listener's task has ended.
     served: CancellationToken,
     task: AbortHandle,
@@ -288,8 +328,12 @@ impl ServerHandle {
         {
             tracing::warn!("ending what was still open after shutdown.grace");
         }
-        self.abort.cancel();
-        let _ = timeout(Duration::from_secs(1), self.served.cancelled()).await;
+        // The calls first, so that each gets its answer, then the connections
+        // that are still open a moment later.
+        self.calls.cancel();
+        let _ = timeout(ANSWERING, self.served.cancelled()).await;
+        self.cut.cancel();
+        let _ = timeout(ANSWERING, self.served.cancelled()).await;
         self.task.abort();
         self.store.close().await;
     }
