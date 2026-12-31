@@ -776,7 +776,8 @@ async fn colocated_repo_round_trips() {
     let stopped = daemon.stop_keeping().await;
     let state_dir = stopped.config.paths.state_dir.clone();
 
-    // `--force` writes over a colocated repository's `.git`, so the hint says so (#746).
+    // `--force` writes over a colocated repository's `.git`, so the hint says so (#746), and
+    // where what its refs named is kept (#757).
     let heads_type = root.join(".jj/repo/op_heads/type");
     let kept = std::fs::read(&heads_type).unwrap();
     Damage::HeadsType.apply(&root);
@@ -785,7 +786,7 @@ async fn colocated_repo_round_trips() {
         .await
         .unwrap_err();
     let hint = error.advice().expect("advice").hint;
-    assert!(hint.contains("copy .git first"), "{hint}");
+    assert!(hint.contains("refs/reef/replaced/"), "{hint}");
     std::fs::write(&heads_type, kept).unwrap();
 
     remove(&root.join(".jj/repo"));
@@ -3476,4 +3477,487 @@ async fn a_backup_names_the_links_it_does_not_follow() {
         .collect();
     let expected = ["config", "lfs", "modules"].map(|name| outside.join(name));
     assert_eq!(named, expected.into_iter().collect());
+}
+
+/// Flips the middle byte of a file a restore or git may have made read-only.
+fn damage(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The file below `objects` that holds `object` loose.
+fn loose_file(object: &str) -> PathBuf {
+    Path::new(&object[..2]).join(&object[2..])
+}
+
+/// A loose object of the repository at `git_dir` that no ref reaches.
+fn loose_object(git_dir: &Path, contents: &str) -> String {
+    let file = git_dir.join("written");
+    std::fs::write(&file, contents).unwrap();
+    let object = git(git_dir, &["hash-object", "-w", file.to_str().unwrap()]);
+    std::fs::remove_file(file).unwrap();
+    object
+}
+
+/// The packs of `objects`, by name without their extension.
+fn packs(objects: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_dir(objects.join("pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|it| it == "pack"))
+        .map(|path| path.with_extension(""))
+        .collect()
+}
+
+async fn force_restore(stopped: &common::StoppedDaemon, dest: &Path) -> RestoreReport {
+    let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+    opts.force = true;
+    run_restore(dest, opts).await.unwrap()
+}
+
+fn says(report: &RestoreReport, words: &[&str]) -> bool {
+    report
+        .warnings
+        .iter()
+        .any(|warning| words.iter().all(|word| warning.contains(word)))
+}
+
+/// #795: a damaged file of the backup is not copied where the repository has none of that
+/// name, so it does not stand in for the good copy the repository has elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_backup_file_is_not_copied_where_the_repository_has_none() {
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dot_git = root.join(".git");
+    let blob = loose_object(&dot_git, "kept loose\n");
+    git(&root, &["update-ref", "refs/tags/blob", &blob]);
+    let module = dot_git.join("modules/m");
+    std::fs::create_dir_all(&module).unwrap();
+    git(&module, &["init", "--quiet", "--bare"]);
+    let lent = loose_object(&module, "of a submodule\n");
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let held = dest.join("repos").join(&repo).join("git");
+    let held_blob = held.join("objects").join(loose_file(&blob));
+    let held_lent = held.join("modules/m/objects").join(loose_file(&lent));
+    damage(&held_blob);
+    damage(&held_lent);
+    // The repair of a bad object: the good copy is now in a pack, and the loose name free.
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    let live_blob = dot_git.join("objects").join(loose_file(&blob));
+    assert!(!live_blob.exists());
+
+    let report = force_restore(&stopped, &dest).await;
+    assert!(!live_blob.exists(), "{report:#?}");
+    assert_eq!(git(&root, &["cat-file", "blob", &blob]), "kept loose");
+    git(&root, &["fsck", "--full", "--strict"]);
+    // A submodule's objects are checked too: its good one stays.
+    assert_eq!(git(&module, &["cat-file", "blob", &lent]), "of a submodule");
+    assert!(report.damaged.contains(&held_lent), "{report:#?}");
+    assert!(says(&report, &[held_blob.to_str().unwrap()]), "{report:#?}");
+}
+
+/// #795: where the restore makes the `.git`, a damaged loose object is left out, and a
+/// damaged pack, which git still reads the rest of, is restored and named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_makes_the_git_directory_names_what_is_damaged() {
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let dot_git = root.join(".git");
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    let blob = loose_object(&dot_git, "kept loose\n");
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let held = dest.join("repos").join(&repo).join("git/objects");
+    let held_blob = held.join(loose_file(&blob));
+    let pack = packs(&held).pop_first().unwrap().with_extension("pack");
+    damage(&held_blob);
+    damage(&pack);
+    std::fs::remove_dir_all(&dot_git).unwrap();
+
+    let report = force_restore(&stopped, &dest).await;
+    let restored = dot_git.join("objects");
+    assert!(!restored.join(loose_file(&blob)).exists(), "{report:#?}");
+    let live_pack = restored.join(pack.strip_prefix(&held).unwrap());
+    assert_eq!(
+        std::fs::read(&live_pack).unwrap(),
+        std::fs::read(&pack).unwrap()
+    );
+    assert!(says(&report, &[held_blob.to_str().unwrap()]), "{report:#?}");
+    assert!(says(&report, &[live_pack.to_str().unwrap()]), "{report:#?}");
+    assert_eq!(staged_in(&root.join(".jj")), Vec::<String>::new());
+}
+
+/// #795: a whole pack, index or reverse index under another's name does not go over the
+/// live one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_under_another_name_does_not_replace_the_live_one() {
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    let objects = root.join(".git/objects");
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    let first = packs(&objects);
+    let blob = loose_object(&root.join(".git"), "in the second pack\n");
+    git(&root, &["update-ref", "refs/tags/blob", &blob]);
+    git(&root, &["repack", "-d", "-q"]);
+    let second = packs(&objects).difference(&first).next().unwrap().clone();
+    let first = first.into_iter().next().unwrap();
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let held = dest.join("repos").join(&repo).join("git/objects");
+    let held = |pack: &Path| held.join(pack.strip_prefix(&objects).unwrap());
+    let mut wrong = Vec::new();
+    for extension in ["pack", "idx", "rev"] {
+        let to = held(&first).with_extension(extension);
+        if !to.exists() {
+            continue;
+        }
+        let other = std::fs::read(held(&second).with_extension(extension)).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        std::fs::write(&to, other).unwrap();
+        wrong.push(to);
+    }
+    assert!(wrong.len() >= 2, "{wrong:?}");
+    let before = contents_of(&objects);
+
+    let report = force_restore(&stopped, &dest).await;
+    assert_eq!(contents_of(&objects), before, "{report:#?}");
+    for file in wrong {
+        assert!(report.damaged.contains(&file), "{report:#?}");
+    }
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// #795: git once named packs otherwise, so a pack that does not hold its name's hash, live
+/// and in the backup, is restored as any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_named_otherwise_is_still_restored() {
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    let objects = root.join(".git/objects");
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    let pack = packs(&objects).pop_first().unwrap();
+    let renamed = objects.join(format!("pack/pack-{}", "1".repeat(40)));
+    for extension in ["pack", "idx", "rev"] {
+        let from = pack.with_extension(extension);
+        if from.exists() {
+            std::fs::rename(from, renamed.with_extension(extension)).unwrap();
+        }
+    }
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let before = contents_of(&objects);
+    damage(&renamed.with_extension("pack"));
+    std::fs::remove_file(renamed.with_extension("idx")).unwrap();
+
+    let report = force_restore(&stopped, &dest).await;
+    assert_eq!(report.damaged, Vec::<PathBuf>::new(), "{report:#?}");
+    assert_eq!(contents_of(&objects), before, "{report:#?}");
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// The command a warning gives, run as a person would.
+fn run_the_command(report: &RestoreReport, about: &Path) {
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.contains(about.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("nothing about {}: {report:#?}", about.display()));
+    let command = warning.split('`').nth(1).unwrap();
+    let status = std::process::Command::new("sh")
+        .args(["-c", command])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
+}
+
+/// #795: a damaged `multi-pack-index` or commit-graph is named with the command that writes
+/// it again, and left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_index_of_the_live_repository_is_named_with_its_repair() {
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    git(&root, &["multi-pack-index", "write"]);
+    git(&root, &["commit-graph", "write", "--reachable"]);
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let midx = root.join(".git/objects/pack/multi-pack-index");
+    let graph = root.join(".git/objects/info/commit-graph");
+    damage(&midx);
+    damage(&graph);
+    let bad = [
+        std::fs::read(&midx).unwrap(),
+        std::fs::read(&graph).unwrap(),
+    ];
+
+    let report = force_restore(&stopped, &dest).await;
+    assert_eq!(
+        [
+            std::fs::read(&midx).unwrap(),
+            std::fs::read(&graph).unwrap()
+        ],
+        bad
+    );
+    run_the_command(&report, &midx);
+    run_the_command(&report, &graph);
+    git(&root, &["fsck", "--full", "--strict"]);
+}
+
+/// #795: what a killed restore left is named, and nothing of it removed, since another
+/// restore may be writing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_killed_restore_left_is_named_and_kept() {
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let left = [
+        root.join(".jj/repo.restore-1"),
+        root.join(".jj/git.restore-1"),
+        root.join(".git/tmp_obj_reef_1.lock"),
+        root.join(".git/objects/tmp_obj_reef_2.lock"),
+    ];
+    std::fs::create_dir(&left[0]).unwrap();
+    std::fs::create_dir(&left[1]).unwrap();
+    std::fs::write(&left[2], "cut").unwrap();
+    std::fs::write(&left[3], "cut").unwrap();
+
+    let report = force_restore(&stopped, &dest).await;
+    for path in left {
+        assert!(path.exists(), "{}", path.display());
+        assert!(says(&report, &[path.to_str().unwrap()]), "{report:#?}");
+    }
+}
+
+/// An empty commit of the repository at `git_dir`, named by nothing yet.
+fn commit(git_dir: &Path, message: &str) -> String {
+    let tree = git(git_dir, &["mktree"]);
+    let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    let command = ["commit-tree", &tree, "-m", message];
+    git(git_dir, &[who.as_slice(), &command].concat())
+}
+
+/// Each ref below `refs/reef/replaced/` of the repository at `git_dir`, without the time,
+/// and what it names.
+fn saved_refs(git_dir: &Path) -> BTreeSet<(String, String)> {
+    let listed = git(
+        git_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/reef/replaced",
+        ],
+    );
+    listed
+        .lines()
+        .map(|line| {
+            let (name, object) = line.split_once(' ').unwrap();
+            let name = name.splitn(5, '/').nth(4).unwrap();
+            (name.to_owned(), object.to_owned())
+        })
+        .collect()
+}
+
+/// #757: a forced restore keeps a name for every commit whose name it moves or removes, a
+/// restore that fails part-way included, and jj does not show them.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one repository with each kind of name"
+)]
+async fn a_forced_restore_never_removes_the_only_name_of_a_commit() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    let dot_git = root.join(".git");
+    let set = |name: &str, commit: &str| {
+        git(&root, &["update-ref", name, commit]);
+    };
+    let old = commit(&dot_git, "backed up");
+    set("refs/heads/main", &old);
+    set("refs/tags/v1", &old);
+    git(
+        &root,
+        &["symbolic-ref", "refs/heads/sym", "refs/heads/main"],
+    );
+    let linked = daemon.tmp.path().join("linked");
+    let linked_text = linked.to_str().unwrap();
+    git(
+        &root,
+        &["worktree", "add", "--quiet", "--detach", linked_text, &old],
+    );
+    let module = dot_git.join("modules/m");
+    std::fs::create_dir_all(&module).unwrap();
+    git(&module, &["init", "--quiet", "--bare"]);
+    let module_old = commit(&module, "submodule, backed up");
+    git(&module, &["update-ref", "refs/heads/main", &module_old]);
+    // As `core.preferSymlinkRefs` writes a symbolic `HEAD`.
+    std::fs::remove_file(module.join("HEAD")).unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", module.join("HEAD")).unwrap();
+    git(&root, &["pack-refs", "--all"]);
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+
+    let [main, topic, tag, detached, sym, work, later] =
+        ["main", "topic", "tag", "detached", "sym", "linked", "later"]
+            .map(|name| commit(&dot_git, name));
+    set("refs/heads/main", &main);
+    set("refs/heads/topic", &topic);
+    set("refs/tags/v1", &tag);
+    git(&root, &["symbolic-ref", "--delete", "refs/heads/sym"]);
+    set("refs/heads/sym", &sym);
+    // `topic`, `v1` and the rest are only in `packed-refs`, which the restore replaces.
+    git(&root, &["pack-refs", "--all"]);
+    set("refs/heads/later", &later);
+    git(&root, &["update-ref", "--no-deref", "HEAD", &detached]);
+    git(&linked, &["update-ref", "--no-deref", "HEAD", &work]);
+    let module_new = commit(&module, "submodule, later");
+    git(&module, &["update-ref", "refs/heads/main", &module_new]);
+    let module_detached = commit(&module, "submodule, detached");
+    std::fs::remove_file(module.join("HEAD")).unwrap();
+    std::fs::write(module.join("HEAD"), format!("{module_detached}\n")).unwrap();
+    std::fs::write(root.join(".jj/repo/op_heads/type"), "damaged").unwrap();
+
+    // Fails at `refs/heads`, after `HEAD`: what was saved must be there already.
+    let heads = dot_git.join("refs/heads");
+    let mode = |mode| std::fs::set_permissions(&heads, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    if std::fs::write(heads.join("probe"), "").is_err() {
+        let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+        opts.force = true;
+        let error = run_restore(&dest, opts).await.unwrap_err();
+        assert!(
+            matches!(error, RestoreError::Unfinished { .. }),
+            "{error:?}"
+        );
+    }
+    mode(0o755).unwrap();
+    let first = saved_refs(&dot_git);
+    let copies_of_later = || {
+        let listed = git(
+            &root,
+            &["for-each-ref", "--format=%(refname)", "refs/reef/replaced"],
+        );
+        listed
+            .lines()
+            .filter(|name| name.ends_with("/heads/later"))
+            .count()
+    };
+    let before = copies_of_later();
+    let report = force_restore(&stopped, &dest).await;
+
+    let saved = saved_refs(&dot_git);
+    assert!(first.is_subset(&saved), "{first:?} {saved:?}");
+    for (name, commit) in [
+        ("heads/main", &main),
+        ("heads/topic", &topic),
+        ("tags/v1", &tag),
+        ("heads/sym", &sym),
+        ("HEAD", &detached),
+        ("worktrees/linked/HEAD", &work),
+    ] {
+        assert!(
+            saved.contains(&(name.to_owned(), commit.clone())),
+            "{name}: {saved:?} {report:#?}"
+        );
+    }
+    // Left where it was, so the finished restore keeps no copy of it: only the one that
+    // failed, which could not yet tell, did.
+    assert_eq!(copies_of_later(), before, "{saved:?}");
+    assert_eq!(git(&root, &["rev-parse", "refs/heads/later"]), later);
+    assert_eq!(git(&root, &["rev-parse", "refs/heads/main"]), old);
+    for saved in [("heads/main", &module_new), ("HEAD", &module_detached)] {
+        let saved = (saved.0.to_owned(), saved.1.clone());
+        assert!(
+            saved_refs(&module).contains(&saved),
+            "{saved:?} {report:#?}"
+        );
+    }
+
+    // jj neither imports them nor shows their commits.
+    jj_does_not_show(&root, &[&main, &topic, &tag, &detached, &sym, &work]);
+
+    git(&root, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&root, &["gc", "--quiet", "--prune=now"]);
+    for commit in [&main, &topic, &tag, &detached, &sym, &work, &later, &old] {
+        git(&root, &["cat-file", "-e", commit]);
+    }
+    git(&module, &["gc", "--quiet", "--prune=now"]);
+    git(&module, &["cat-file", "-e", &module_new]);
+    git(&module, &["cat-file", "-e", &module_detached]);
+}
+
+/// With the `jj` on `PATH`, if there is one: imports the refs of the colocated repository at
+/// `root` and looks at every commit jj then shows.
+#[allow(clippy::print_stderr, reason = "a skipped check says so")]
+fn jj_does_not_show(root: &Path, commits: &[&String]) {
+    let jj = |args: &[&str]| {
+        std::process::Command::new("jj")
+            .arg("-R")
+            .arg(root)
+            .arg("--ignore-working-copy")
+            .args(args)
+            .env("JJ_CONFIG", "/dev/null")
+            .output()
+    };
+    if jj(&["--version"]).is_err() {
+        eprintln!("no jj on PATH: what jj shows is not looked at");
+        return;
+    }
+    let imported = jj(&["git", "import"]).unwrap();
+    assert!(imported.status.success(), "{imported:?}");
+    let shown = jj(&[
+        "log",
+        "--no-graph",
+        "-r",
+        "all()",
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ])
+    .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let bookmarks = jj(&["bookmark", "list", "--all-remotes"]).unwrap();
+    assert!(bookmarks.status.success(), "{bookmarks:?}");
+    assert!(!String::from_utf8_lossy(&bookmarks.stdout).contains("reef"));
+    for commit in commits {
+        assert!(!shown.contains(commit.as_str()), "{commit}");
+    }
+}
+
+/// #757: reef cannot read git's reftable format, so it does not write over refs kept in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_directory_with_reftables_is_refused_and_unchanged() {
+    let (daemon, root) = colocated().await;
+    register_with_work(&daemon, &root).await;
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    std::fs::create_dir(root.join(".git/reftable")).unwrap();
+    std::fs::write(root.join(".git/reftable/tables.list"), "0x1.ref\n").unwrap();
+    let state_dir = stopped.config.paths.state_dir.clone();
+    let before = tree(&[&root.join(".git")]);
+
+    let mut opts = options(&stopped.config, &state_dir);
+    opts.force = true;
+    let error = run_restore(&dest, opts).await.unwrap_err();
+    assert!(matches!(error, RestoreError::LivePath { .. }), "{error:?}");
+    assert!(
+        ErrorChain(&error).to_string().contains("reftable"),
+        "{error:?}"
+    );
+    assert_unchanged(&before, &tree(&[&root.join(".git")]));
 }

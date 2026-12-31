@@ -4894,15 +4894,33 @@ pub struct Restored {
     pub default_workspace_recreated: bool,
     /// What was replaced, kept under `.replaced-<nanos>` names.
     pub replaced: Vec<String>,
-    /// Where the backup has a link: the live files and directories kept in
-    /// its place, and the links restored although the backup does not hold
-    /// what they lead to.
+    /// Where the backup has a link, the live files and directories kept in its place and
+    /// the links restored although the backup does not hold what they lead to; damaged
+    /// files and the commands that write them again; and what a killed restore left.
     #[serde(default)]
     pub warnings: Vec<String>,
     /// Files of the backup that are damaged and were not restored: the repository's own
     /// were kept.
     #[serde(default)]
     pub damaged: Vec<String>,
+    /// Damaged files of the backup that were not restored, though the repository has none
+    /// of their names; `warnings` says what can be done about each.
+    #[serde(default)]
+    pub not_restored: Vec<String>,
+    /// The refs that this restore and earlier ones moved or removed, and keep.
+    #[serde(default)]
+    pub saved_refs: Vec<SavedRefs>,
+}
+
+/// Refs that `reef restore` moved or removed in one git directory, and keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SavedRefs {
+    /// The git directory they are in.
+    pub git_dir: String,
+    /// `refs/reef/replaced/<time>`, one for each restore.
+    pub under: String,
+    /// How many are under it.
+    pub refs: u64,
 }
 
 /// One repository `reef restore` restored.

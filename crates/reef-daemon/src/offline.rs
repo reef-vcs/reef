@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use reef_client::error::kind_text;
-use reef_client::json::{ErrorDocument, ErrorObject, Restored, RestoredRepo};
+use reef_client::json::{ErrorDocument, ErrorObject, Restored, RestoredRepo, SavedRefs};
 use reef_client::logging::EnvLog;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 
@@ -249,6 +249,20 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
             .damaged
             .iter()
             .map(|path| path.display().to_string())
+            .collect(),
+        not_restored: report
+            .not_restored
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        saved_refs: report
+            .saved_refs
+            .into_iter()
+            .map(|saved| SavedRefs {
+                git_dir: saved.git_dir.display().to_string(),
+                under: saved.under.display().to_string(),
+                refs: u64::try_from(saved.refs).unwrap_or(u64::MAX),
+            })
             .collect(),
         warnings: report.warnings,
     };
