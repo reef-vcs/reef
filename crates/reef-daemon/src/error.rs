@@ -907,6 +907,13 @@ fn reason_and_metadata(
             replay_reason(error)
         } else if let Some(error) = error.downcast_ref::<WebError>() {
             web_reason(error)
+        } else if let Some(BackupError::Partial { dest, .. }) = error.downcast_ref::<BackupError>()
+        {
+            let manifest = dest.join(crate::maintenance::backup::MANIFEST_FILE);
+            Some((
+                reef_api::error::BACKUP_PARTIAL,
+                meta(&[("manifest_path", manifest.display().to_string())]),
+            ))
         } else if let Some(error) = error.downcast_ref::<RemoteError>() {
             remote_reason(error)
         } else {

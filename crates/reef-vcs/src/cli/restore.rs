@@ -60,8 +60,13 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         advice: None,
     })?;
     let count = restored.repos.len();
+    let but = match restored.damaged.len() {
+        0 => String::new(),
+        1 => ", all but 1 damaged file of the backup".to_owned(),
+        files => format!(", all but {files} damaged files of the backup"),
+    };
     let note = format!(
-        "restored the database and {count} {} from {}; {} active workspaces kept, rematerialized when the daemon starts",
+        "restored the database and {count} {} from {}{but}; {} active workspaces kept, rematerialized when the daemon starts",
         if count == 1 {
             "repository"
         } else {
@@ -71,6 +76,40 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         restored.workspaces_kept
     );
     out.done(&restored, &note)?;
+    for path in &restored.damaged {
+        out.error_line(&format!(
+            "warning: {path} is damaged and was not restored: the repository's own file was kept. Check it with `git fsck`, and take a new backup"
+        ));
+    }
+    for repo in &restored.missing {
+        out.error_line(&format!(
+            "warning: repository {} at {} is not in the backup and was not restored: {}",
+            repo.id,
+            repo.root.display(),
+            repo.error
+        ));
+    }
+    for repo in &restored.repos {
+        for path in &repo.left_out {
+            out.error_line(&format!(
+                "warning: repository {} uses {path}, which is not in the backup: it must be where it was",
+                repo.id
+            ));
+        }
+        if let Some(holder) = &repo.git_in {
+            if restored.repos.iter().any(|other| &other.id == holder) {
+                out.note(&format!(
+                    "repository {} uses the git directory of repository {holder}, which was restored with it",
+                    repo.id
+                ));
+            } else {
+                out.error_line(&format!(
+                    "warning: repository {} uses the git directory of repository {holder}, which was not restored: it must be where it was",
+                    repo.id
+                ));
+            }
+        }
+    }
     for warning in &restored.warnings {
         out.note(&format!("warning: {warning}"));
     }
