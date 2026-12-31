@@ -55,12 +55,15 @@ pub(crate) async fn add(
 }
 
 /// The quota `repo` is at or over, by the name `RESOURCE_EXHAUSTED` carries;
-/// `None` while it is under all four. Expired staging bookmarks count, and
-/// the repository's own limits stand in for the configured ones.
+/// `None` while it is under all four. Expired staging bookmarks count, and so
+/// do the bytes of segments still pending, which the bucket may hold; the
+/// repository's own limits stand in for the configured ones. A call that only
+/// `completes` uploads is not held to `partial_bytes`, which it frees.
 pub(crate) async fn over_quota(
     client: &impl GenericClient,
     repo: RepoId,
     quota: &QuotaConfig,
+    completes: bool,
 ) -> Result<Option<&'static str>, DbError> {
     let limit = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
     let row = client
@@ -74,13 +77,17 @@ pub(crate) async fn over_quota(
                  SELECT COALESCE(sum(objects), 0) AS objects, COALESCE(sum(bytes), 0) AS bytes,
                         COALESCE(sum(edge_bytes), 0) AS edge_bytes
                  FROM staging_pushes WHERE repo_id = $1 AND expired_at IS NOT NULL
+             ), pending AS (
+                 SELECT COALESCE(sum(bytes), 0) AS bytes
+                 FROM segments WHERE repo_id = $1 AND state = 0
              )
              SELECT used.objects + abandoned.objects >= COALESCE(r.quota_unanchored_objects, $2),
-                    used.bytes + abandoned.bytes >= COALESCE(r.quota_unanchored_bytes, $3),
+                    used.bytes + abandoned.bytes + pending.bytes
+                        >= COALESCE(r.quota_unanchored_bytes, $3),
                     used.edge_bytes + abandoned.edge_bytes
                         >= COALESCE(r.quota_unanchored_edge_bytes, $4),
                     used.partial_bytes >= $5::int8
-             FROM repositories r, used, abandoned WHERE r.repo_id = $1",
+             FROM repositories r, used, abandoned, pending WHERE r.repo_id = $1",
             &[
                 &repo.as_i64(),
                 &limit(quota.unanchored_objects),
@@ -99,6 +106,9 @@ pub(crate) async fn over_quota(
     Ok(names
         .into_iter()
         .enumerate()
-        .find(|(at, _)| row.get::<_, Option<bool>>(*at) == Some(true))
+        .find(|(at, name)| {
+            row.get::<_, Option<bool>>(*at) == Some(true)
+                && !(completes && *name == "partial_bytes")
+        })
         .map(|(_, name)| name))
 }

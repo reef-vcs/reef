@@ -17,7 +17,8 @@ use reef_store_core::closure::{ClosureWalk, Node};
 use reef_store_core::errors::{exhausted, unavailable, unavailable_cause};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{
-    Edge, Verified, batch_complete, inspect, ts, validate_check, validate_put,
+    Edge, ValidPart, ValidPut, Verified, batch_complete, check_part_sizes, inspect, ts,
+    validate_check, validate_put,
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
@@ -84,6 +85,11 @@ impl Walking {
             self.walk.feed(id, node);
         }
     }
+}
+
+/// Whether `part` can add nothing to a partial upload: it ends its object.
+fn ends_its_object(part: &ValidPart) -> bool {
+    !part.data.is_empty() && part.offset + part.data.len() as u64 == part.size
 }
 
 /// Sorted, each id once: the order rows are locked in.
@@ -171,16 +177,22 @@ impl Replica {
         let repo = self.writable(granted)?;
         let valid = blocking(move || validate_put(request)).await??;
         let quota = self.quota;
+        // A call that only completes uploads stores what `partial_bytes`
+        // holds, which it then no longer does.
+        let completes = valid.wholes.is_empty()
+            && !valid.parts.is_empty()
+            && valid.parts.iter().all(ends_its_object);
         let read = self.pool.read(async |client| {
-            let over = usage::over_quota(client, repo, &quota).await;
+            let over = usage::over_quota(client, repo, &quota, completes).await;
             let window = objects::retention(client).await;
             Ok((over?, window?))
         });
         let (over, window) = read.await.map_err(|error| self.failed(error))?;
         if let Some(limit) = over {
-            self.metrics.refused(limit);
+            self.metrics.refused(limit, repo);
             return Err(exhausted(limit, RETRY_AFTER_MS));
         }
+        self.check_parts(repo, &caller.token_id, &valid).await?;
         // Every transaction below reads the clock later, and keeps at least
         // this long.
         let until_ms = retained_until_ms(self.clock.now_ms(), window);
@@ -254,6 +266,28 @@ impl Replica {
             parts,
             retained_until: Some(ts(until_ms)),
         })
+    }
+
+    /// Refuses a call whose parts cannot go together, before anything of it
+    /// is stored.
+    async fn check_parts(
+        &self,
+        repo: RepoId,
+        token_id: &str,
+        valid: &ValidPut,
+    ) -> Result<(), Status> {
+        if valid.parts.is_empty() {
+            return Ok(());
+        }
+        let ids = sorted(&valid.parts.iter().map(|part| part.id).collect::<Vec<_>>());
+        let read = self.pool.read(async |client| {
+            let uploads = objects::upload_sizes(client, repo, token_id, &ids).await;
+            let held = objects::held(client, repo, &ids).await;
+            Ok((uploads?, held?))
+        });
+        let (uploads, mut held) = read.await.map_err(|error| self.failed(error))?;
+        held.extend(valid.wholes.iter().map(|object| object.id));
+        check_part_sizes(&valid.parts, &uploads, |id| held.contains(id))
     }
 
     /// Stores a call's whole objects in one segment of those the repository

@@ -14,7 +14,7 @@ use reef_store_core::errors::{exhausted, repository_not_found};
 use reef_store_core::limits::RETAIN_FLOOR_MS;
 use reef_store_core::names::{parse_object_id, special};
 use reef_store_core::objects::{
-    PartStep, Partial as CorePartial, ValidPart, completes_part, inspect, part_step,
+    PartStep, Partial as CorePartial, ValidPart, check_part_sizes, inspect, part_step,
     validate_check, validate_put, verify_assembled,
 };
 use reef_store_core::refs::CommitFacts;
@@ -271,42 +271,36 @@ pub(crate) fn put_objects(
     let mut data = shared.lock();
     let now = now_ms(data.clock_offset);
     let retain = now + RETAIN_FLOOR_MS;
-    let Some(original) = data.repos.get(repo_id).cloned() else {
+    let unreferenced_object_quota = shared.unreferenced_object_quota;
+    let Some(repo) = data.repos.get_mut(repo_id) else {
         return Err(repository_not_found(repo_id));
     };
-    let mut repo = original;
-    if let Some(limit) = shared.unreferenced_object_quota
-        && count_unreferenced(&repo) >= limit
+    if let Some(limit) = unreferenced_object_quota
+        && count_unreferenced(repo) >= limit
     {
         return Err(exhausted("unanchored_objects", 1000));
     }
+    let uploads = valid
+        .parts
+        .iter()
+        .filter_map(|part| {
+            let key = (caller.token_id.clone(), part.id);
+            Some((part.id, repo.partials.get(&key)?.size))
+        })
+        .collect();
+    let wholes: HashSet<ObjectId> = valid.wholes.iter().map(|verified| verified.id).collect();
+    check_part_sizes(&valid.parts, &uploads, |id| {
+        wholes.contains(id) || repo.objects.contains_key(id)
+    })?;
+    // What follows is kept as it is stored, as a server with a database keeps
+    // it: a part that fails refuses the call, not what came before it.
     for verified in &valid.wholes {
-        insert_object(
-            &mut repo,
-            verified.id,
-            Arc::clone(&verified.encoding),
-            retain,
-        );
+        insert_object(repo, verified.id, Arc::clone(&verified.encoding), retain);
     }
     let mut part_results = Vec::with_capacity(valid.parts.len());
     for part in &valid.parts {
-        let key = (caller.token_id.clone(), part.id);
-        let existing = repo.partials.get(&key).map(|partial| CorePartial {
-            size: partial.size,
-            received: partial.bytes.len() as u64,
-        });
-        let completes = completes_part(existing.as_ref(), part);
-        match apply_part(&mut repo, &caller.token_id, part, retain) {
-            Ok(result) => part_results.push(result),
-            Err(status) => {
-                // A completing part whose bytes do not verify keeps nothing
-                // of the object, its earlier parts included.
-                if completes && let Some(actual) = data.repos.get_mut(repo_id) {
-                    actual.partials.remove(&key);
-                }
-                return Err(status);
-            }
-        }
+        // A completing part whose bytes do not verify has dropped its upload.
+        part_results.push(apply_part(repo, &caller.token_id, part, retain)?);
     }
     let ids: Vec<Vec<u8>> = valid
         .wholes
@@ -316,9 +310,8 @@ pub(crate) fn put_objects(
     let states: Vec<i32> = valid
         .wholes
         .iter()
-        .map(|verified| i32::from(object_state(&repo, &verified.id)))
+        .map(|verified| i32::from(object_state(repo, &verified.id)))
         .collect();
-    data.repos.insert(repo_id.to_owned(), repo);
     drop(data);
     shared.bump();
     Ok(v1::PutObjectsResponse {

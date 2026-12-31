@@ -494,10 +494,7 @@ pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartSte
     if let Some(existing) = existing
         && existing.size != part.size
     {
-        return Err(object_invalid_id(
-            &part.id,
-            "the part's size differs from the partial upload's",
-        ));
+        return Err(object_invalid_id(&part.id, SIZE_DIFFERS));
     }
     let received = existing.map_or(0, |partial| partial.received);
     if part.data.is_empty() && part.offset == 0 {
@@ -513,6 +510,37 @@ pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartSte
         Ok(PartStep::Append { received: after })
     }
 }
+
+/// Refuses parts whose sizes cannot go together, so that a call is refused
+/// for them before any of it is stored: two of one object that disagree, or
+/// one that disagrees with the caller's upload of it, whose sizes are
+/// `uploads`. Nothing is asked of a part whose object is `held`, stored
+/// already or by the call's whole objects: its size is not looked at.
+#[allow(
+    clippy::implicit_hasher,
+    reason = "callers hold their own maps, as for `batch_complete`"
+)]
+pub fn check_part_sizes(
+    parts: &[ValidPart],
+    uploads: &HashMap<ObjectId, u64>,
+    held: impl Fn(&ObjectId) -> bool,
+) -> Result<(), Status> {
+    let mut sizes: HashMap<ObjectId, u64> = HashMap::new();
+    for part in parts {
+        if held(&part.id) {
+            continue;
+        }
+        let size = sizes
+            .entry(part.id)
+            .or_insert_with(|| uploads.get(&part.id).copied().unwrap_or(part.size));
+        if *size != part.size {
+            return Err(object_invalid_id(&part.id, SIZE_DIFFERS));
+        }
+    }
+    Ok(())
+}
+
+const SIZE_DIFFERS: &str = "the part's size differs from the partial upload's";
 
 /// Whether `part` would complete the partial upload `existing`, by
 /// `part_step`'s own rule.

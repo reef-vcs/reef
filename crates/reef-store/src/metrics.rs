@@ -19,6 +19,7 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::TokenState;
+use reef_store_core::names::RepoId;
 use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codegen::{Service, http};
@@ -68,6 +69,25 @@ struct LimitLabels {
     limit: &'static str,
 }
 
+/// When each warning was last said, so that each is said now and then.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<HashMap<&'static str, Instant>>>);
+
+impl Warnings {
+    /// Whether the warning named `of` has not been said for [`WARN_EVERY`].
+    fn due(&self, of: &'static str) -> bool {
+        let now = Instant::now();
+        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = said
+            .get(of)
+            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY);
+        if due {
+            said.insert(of, now);
+        }
+        due
+    }
+}
+
 /// What the replica itself counts, below the listener: its writes, its objects
 /// and the refusals it makes.
 #[derive(Clone)]
@@ -78,6 +98,7 @@ pub(crate) struct StoreMetrics {
     pub(crate) transaction_seconds: Histogram,
     pub(crate) db_errors: Counter,
     resource_refusals: Family<LimitLabels, Counter>,
+    warnings: Warnings,
 }
 
 impl StoreMetrics {
@@ -129,14 +150,19 @@ impl StoreMetrics {
             transaction_seconds,
             db_errors,
             resource_refusals,
+            warnings: Warnings::default(),
         }
     }
 
-    /// Counts a call refused at the bound named `limit`.
-    pub(crate) fn refused(&self, limit: &'static str) {
+    /// Counts a call refused at the bound named `limit`, and says so now and
+    /// then, with the repository it was for, which no metric carries.
+    pub(crate) fn refused(&self, limit: &'static str, repository: RepoId) {
         self.resource_refusals
             .get_or_create(&LimitLabels { limit })
             .inc();
+        if self.warnings.due(limit) {
+            tracing::warn!(limit, repository_id = %repository, "refusing at a bound");
+        }
     }
 }
 
@@ -167,7 +193,7 @@ pub(crate) struct Metrics {
     owner_valid: Gauge,
     blocked_repositories: Gauge,
     pool: Family<StateLabels, Gauge>,
-    warned: Mutex<HashMap<&'static str, Instant>>,
+    warnings: Warnings,
 }
 
 impl Metrics {
@@ -287,7 +313,7 @@ impl Metrics {
             owner_valid,
             blocked_repositories,
             pool,
-            warned: Mutex::default(),
+            warnings: Warnings::default(),
         })
     }
 
@@ -303,7 +329,7 @@ impl Metrics {
         self.resource_refusals
             .get_or_create(&LimitLabels { limit })
             .inc();
-        if self.due(limit) {
+        if self.warnings.due(limit) {
             let address = address.map(|ip| tracing::field::display(address_of(ip)));
             tracing::warn!(limit, address, "refusing at a bound");
         }
@@ -313,26 +339,13 @@ impl Metrics {
     /// header, and says so now and then.
     pub(crate) fn proxy_refused(&self, peer: IpAddr, why: &str) {
         self.proxy_refusals.inc();
-        if self.due("proxy_header") {
+        if self.warnings.due("proxy_header") {
             tracing::warn!(
                 address = %address_of(peer),
                 error = why,
                 "a trusted proxy's connection was refused"
             );
         }
-    }
-
-    /// Whether the warning named `of` has not been said for [`WARN_EVERY`].
-    fn due(&self, of: &'static str) -> bool {
-        let now = Instant::now();
-        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = warned
-            .get(of)
-            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY);
-        if due {
-            warned.insert(of, now);
-        }
-        due
     }
 
     /// The text `GET /metrics` answers.

@@ -198,6 +198,26 @@ pub(crate) async fn stored(
         .collect()
 }
 
+/// The sizes of the caller's partial uploads of those of `ids` it has one of.
+pub(crate) async fn upload_sizes(
+    client: &impl GenericClient,
+    repo: RepoId,
+    token_id: &str,
+    ids: &[ObjectId],
+) -> Result<HashMap<ObjectId, u64>, DbError> {
+    let found = client
+        .query(
+            "SELECT object_id, size FROM partial_uploads
+             WHERE repo_id = $1 AND token_id = $2 AND object_id = ANY($3)",
+            &[&repo.as_i64(), &token_id, &bytes_of(ids)],
+        )
+        .await?;
+    found
+        .iter()
+        .map(|row| Ok((object_id(row.get(0))?, unsigned(row.get(1))?)))
+        .collect()
+}
+
 /// What a new parent needs to know of the stored ones of `ids`, its children.
 /// Each unanchored one that had expired by `expired` is recorded as
 /// resurrected: the new parent is what reaches it now.

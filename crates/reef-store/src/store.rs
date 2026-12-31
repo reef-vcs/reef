@@ -47,8 +47,10 @@ pub(crate) use access::Granted;
 pub use error::StartError;
 pub(crate) use reader::ObjectReader;
 
-/// How many objects over 1 MiB a replica assembles at once.
-const ASSEMBLIES: usize = 16;
+/// How many objects over 1 MiB a replica assembles at once. The widest one,
+/// a tree of 16 MiB, takes about 150 MiB while it is verified and committed,
+/// and a replica of 2 GiB has a collector's mark to hold beside these.
+const ASSEMBLIES: usize = 4;
 /// How many completeness walks a replica runs at once; the next one waits.
 const WALKS: usize = 4;
 

@@ -141,24 +141,30 @@ impl Replica {
             let (token_id, part) = (token_id.clone(), part.clone());
             Box::pin(async move {
                 let id = part.id;
-                // Held, whoever uploaded it: reporting it keeps it.
+                let upload = Upload {
+                    repo,
+                    token_id: &token_id,
+                    id,
+                };
+                // The upload's row before any object's, as a completing part
+                // takes them.
+                let existing = upload.lock(tx).await?;
+                // Held, whoever uploaded it: reporting it keeps it, and what
+                // this caller had of it is of no more use.
                 let held = objects::stored(tx, repo, &[id]).await?;
                 if let Some(row) = held.get(&id) {
                     let kept =
                         objects::extend(tx, repo, &[id], times.until(), times.expired()).await?;
                     let complete = *kept.get(&id).ok_or(Fault::Again)?;
+                    if existing.is_some() {
+                        drop_upload(tx, upload).await?;
+                    }
                     return Ok(Stepped::Done(Put {
                         received: u64::from(row.size),
                         complete: Some(complete),
                         assembled: None,
                     }));
                 }
-                let upload = Upload {
-                    repo,
-                    token_id: &token_id,
-                    id,
-                };
-                let existing = upload.lock(tx).await?;
                 let received = match part_step(existing.as_ref(), &part)? {
                     PartStep::Probe { received } | PartStep::Ignore { received } => {
                         upload.extend(tx, times.until()).await?;
@@ -201,7 +207,7 @@ impl Replica {
         part: &Arc<ValidPart>,
     ) -> Result<Option<Put>, Status> {
         let Ok(_permit) = self.assemblies.try_acquire() else {
-            self.metrics.refused("assemblies");
+            self.metrics.refused("assemblies", repo);
             return Err(exhausted("assemblies", RETRY_AFTER_MS));
         };
         let id = part.id;
