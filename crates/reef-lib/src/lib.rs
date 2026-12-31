@@ -9,6 +9,7 @@
 //! See <https://github.com/reef-vcs/reef> for the design document and roadmap.
 
 pub mod error;
+pub mod git_wire;
 pub mod jj;
 pub mod spec;
 pub mod telemetry;

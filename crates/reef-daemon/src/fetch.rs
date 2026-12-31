@@ -9,7 +9,8 @@
 //! unrecorded. Git runs under a guard (`crate::git`) that ends it at
 //! `[fetch] timeout` (R4.14); a dropped connection is tried once more. A
 //! fetch that finds an unrecorded push's commit records the push first, so
-//! the commit is not imported as someone else's.
+//! the commit is not imported as someone else's. Where no git program is
+//! found, Reef's own git code runs in git's place, under the same guard.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::daemon::AppState;
 use crate::error::{Advice, Advise};
-use crate::git::{Excess, Stopped};
+use crate::git::{Excess, Guards, Stopped};
 use crate::model::{RepoId, WorkspaceRecord};
 use crate::repo::{RepoHandle, RepoThreadError};
 use crate::workspace::ManagerError;
@@ -161,6 +162,15 @@ fn fetch_reason(error: &FetchError) -> Option<(&'static str, Vec<(&'static str, 
         }
         FetchError::GitNotFound(path) => (reason::GIT_NOT_FOUND, vec![("git", path.clone())]),
         FetchError::GitTooOld(_) => (reason::GIT_TOO_OLD, Vec::new()),
+        FetchError::Setting(name) => (
+            reason::GIT_SETTING_UNSUPPORTED,
+            vec![("setting", name.clone())],
+        ),
+        FetchError::Required(what) => (
+            reason::GIT_REQUIRED,
+            vec![("needs", what.as_str().to_owned())],
+        ),
+        FetchError::SshNotFound(program) => (reason::SSH_NOT_FOUND, vec![("ssh", program.clone())]),
         _ => return None,
     })
 }
@@ -240,6 +250,15 @@ fn fetch_advice(error: &FetchError) -> Option<Advice> {
         )),
         FetchError::GitTooOld(_) => Some(Advice::hint(
             "Upgrade git: jj-lib's fetch needs a newer one.",
+        )),
+        FetchError::Setting(name) => Some(Advice::hint(format!(
+            "No git program was found, and Reef's own git code cannot follow {name}. Install git, or remove the setting from git's configuration or the daemon's environment."
+        ))),
+        FetchError::Required(_) => Some(Advice::hint(
+            "Install git: the daemon uses it as soon as it is on its PATH.",
+        )),
+        FetchError::SshNotFound(_) => Some(Advice::hint(
+            "Install OpenSSH, or name your ssh program in git's core.sshCommand.",
         )),
         _ => None,
     }
@@ -347,9 +366,21 @@ fn fetch_guarded(
     deadline: Instant,
 ) -> Result<FetchedRefs, FetchFailure> {
     let mut tried = false;
+    // Chosen once, before anything connects.
+    let own = Guards::uses_own_git(&state.config);
     loop {
-        let step = state.git.step(&state.config, deadline);
-        let error = match fetch::fetch(readonly, plan, &crate::publish::env, &step.runner) {
+        let (step, fetched) = if own {
+            let step = state.git.own_step(&state.config, deadline);
+            let (command, response) = (step.command(), step.response());
+            let env = &crate::publish::env;
+            let fetched = fetch::fetch_own(readonly, plan, env, command, &response);
+            (step, fetched)
+        } else {
+            let step = state.git.step(&state.config, deadline);
+            let fetched = fetch::fetch(readonly, plan, &crate::publish::env, &step.runner);
+            (step, fetched)
+        };
+        let error = match fetched {
             Ok(fetched) => return Ok(fetched),
             Err(error) => error,
         };

@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 83;
+pub const API_REVISION: u32 = 84;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -327,6 +327,9 @@ pub const API_DIGESTS: &[&str] = &[
     "1bfdd66cacd5d5a4ee057be51c77fc3195f1d1ca0ecbcdcd0b2bb4d8563d9b11",
     // #738: `Workspace.workspaces_above_unread`.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.14: `GetWorkspaceResponse.own_git` and
+    // `ListRepositoriesResponse.own_git`.
+    "c571ab82e920fdae4b05c67e254bfec618b7d6832c2c6ec04f2d81e9612723e1",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1406,6 +1409,16 @@ pub mod error {
     /// cannot write its report, so git was not started (R4.14). Metadata:
     /// `program`.
     pub const GIT_GUARD_UNAVAILABLE: &str = "GIT_GUARD_UNAVAILABLE";
+    /// No git program was found, and a git setting or environment variable
+    /// that applies is one Reef's own git code cannot honour, so nothing was
+    /// fetched (R4.14). Metadata: `setting`, its name without its value.
+    pub const GIT_SETTING_UNSUPPORTED: &str = "GIT_SETTING_UNSUPPORTED";
+    /// No git program was found, and only one can do this (R4.14). Metadata:
+    /// `needs`: `shallow`, `partial`, `local_remote` or `protocol`.
+    pub const GIT_REQUIRED: &str = "GIT_REQUIRED";
+    /// An SSH remote, and no `ssh` program to reach it with (R4.14).
+    /// Metadata: `ssh`, the program looked for.
+    pub const SSH_NOT_FOUND: &str = "SSH_NOT_FOUND";
     /// `PushLanded` on a destination whose policy has no `[landing] push`
     /// (R3.17). Metadata: `destination`.
     pub const DESTINATION_NOT_PUSHED: &str = "DESTINATION_NOT_PUSHED";

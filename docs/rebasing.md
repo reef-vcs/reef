@@ -37,9 +37,29 @@ By default a rebase first fetches the destination's branch (trunk's, or the book
 - A branch the remote does not have is reported `missing` and left as it is. Run `jj git fetch` to forget a branch deleted on the host.
 - A fetch is not undoable: it records what the remote has. Fetch again instead.
 
-**A failed fetch fails the rebase**, with its reason (`GIT_AUTH_FAILED`, `GIT_UNREACHABLE`, `GIT_FETCH_FAILED`, `FETCH_TIMEOUT`, `FETCH_IN_PROGRESS`, `FETCH_DISABLED`) and `next` the same command with `--no-fetch`, which rebases onto the trunk Reef last saw. A repository with no git remote rebases without fetching and says so. `[fetch] enabled = false` in the daemon's config refuses every fetch.
+**A failed fetch fails the rebase**, with its reason (`GIT_AUTH_FAILED`, `GIT_UNREACHABLE`, `GIT_FETCH_FAILED`, `FETCH_TIMEOUT`, `FETCH_IN_PROGRESS`, `FETCH_DISABLED`, and [without git](#without-a-git-program) `GIT_SETTING_UNSUPPORTED`, `GIT_REQUIRED`, `SSH_NOT_FOUND`) and `next` the same command with `--no-fetch`, which rebases onto the trunk Reef last saw. A repository with no git remote rebases without fetching and says so. `[fetch] enabled = false` in the daemon's config refuses every fetch.
 
 Through the remote listener a rebase never fetches (the note says so), and `reef fetch` is refused: a remote token never reaches the user's git credentials.
+
+### Without a git program
+
+Where git is installed, Reef uses it, and nothing below applies. Where the daemon finds no `git` on its `PATH`, it fetches with its own code, over HTTPS (and plain HTTP) and SSH, and `reef here` says so. macOS's `/usr/bin/git` counts only once the developer tools behind it are installed. A git named in `[gc] git_executable` is never replaced: when it is missing, the fetch fails with `GIT_NOT_FOUND`. Publishing and landing pushes still need git.
+
+It moves the same refs to the same commits, under the same guard, limits, reasons and texts. No ref moves unless every object it reaches is here. SSH goes through your `ssh` program, as git's does, so its configuration, agents, keys and jump hosts keep working; without one, the fetch fails with `SSH_NOT_FOUND`.
+
+It follows these, from the system's, your and the repository's git configuration and the daemon's environment:
+
+- `remote.<name>.url`, `url.<base>.insteadOf`, `protocol.allow`, `protocol.<name>.allow`, `protocol.version`, `GIT_ALLOW_PROTOCOL`
+- `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.sslCAInfo`, also scoped to a URL (`http.<url>.*`), and `GIT_SSL_CAINFO`, `GIT_HTTP_USER_AGENT`
+- `credential.helper`, `credential.username`, `credential.useHttpPath`, also scoped to a URL
+- `core.sshCommand`, `ssh.variant`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`
+- `http.proxy` or `remote.<name>.proxy` set empty, and `no_proxy`, which turn a proxy off
+
+A credential helper that starts with `!` or is a path runs through the shell, as git runs it. A named one (`helper = store`) runs `git-credential-<name>` from the daemon's `PATH`; `store`, `cache` and the macOS keychain's come with git, so they are refused when a remote asks for credentials. A helper's standard error is dropped.
+
+**A setting it cannot follow stops the fetch**, with `GIT_SETTING_UNSUPPORTED` and the setting's name, before anything is sent. It is never ignored. That is every setting under `http.*`, `credential.*`, `remote.<name>.*` (of the remote fetched), `url.*`, `ssh.*`, `protocol.*` or `transfer.*` that applies and is not listed above or known to change nothing about a fetch: proxies, client certificates, `http.sslVerify = false`, cookie files, `transfer.fsckObjects` and the rest. So are a proxy variable that applies (`https_proxy`, `ALL_PROXY`, …), `GIT_SSL_NO_VERIFY` and git's other TLS variables, `GIT_ASKPASS` or `core.askPass` when a password is needed, a `~/.netrc` entry for the host, `GIT_CONFIG_PARAMETERS`, and an `includeIf` condition other than `gitdir` and `onbranch`. `http.*` and `credential.*` do not apply to an SSH remote.
+
+Four things only git does, and are refused with `GIT_REQUIRED` and `needs`: a `shallow` repository, a `partial` clone, a remote that is a path on this machine (`local_remote`), and `git://` or a remote helper (`protocol`).
 
 ## Conflicts
 

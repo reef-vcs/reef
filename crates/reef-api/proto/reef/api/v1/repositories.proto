@@ -129,6 +129,9 @@ message ListRepositoriesResponse {
   repeated Repository repositories = 1;
   // The token for the next page; empty on the last page.
   string next_page_token = 2;
+  // No git program was found, so the daemon fetches with Reef's own git
+  // code, and cannot publish or push landed history (R4.14).
+  bool own_git = 3;
 }
 
 // Unregister a repository.

@@ -63,11 +63,14 @@ pub(crate) struct FetchArgs {
 
 /// Reasons a rebase's fetch fails for: the same rebase without the fetch
 /// is the way on.
-const FETCH_REASONS: [&str; 10] = [
+const FETCH_REASONS: [&str; 13] = [
     reason::GIT_AUTH_FAILED,
     reason::GIT_UNREACHABLE,
     reason::GIT_NOT_FOUND,
     reason::GIT_TOO_OLD,
+    reason::GIT_SETTING_UNSUPPORTED,
+    reason::GIT_REQUIRED,
+    reason::SSH_NOT_FOUND,
     reason::GIT_FETCH_FAILED,
     reason::FETCH_TIMEOUT,
     reason::FETCH_IN_PROGRESS,

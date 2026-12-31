@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use reef_api::v1::{self, GetWorkspaceRequest};
+use reef_api::v1::{self, GetWorkspaceRequest, ListRepositoriesRequest};
 use reef_client::json::{
     AttentionEffect, DiskStatus, MissingStore, Repository, Workspace, human_bytes, millis_of,
     missing_stores_advice,
@@ -70,9 +70,17 @@ pub(crate) struct Inside {
     /// failed authentication. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<PushAttention>,
+    /// Present, and true, when the daemon found no git program: it fetches
+    /// with Reef's own git code, and cannot publish or push landed history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_git: bool,
     hint: String,
     next: Vec<String>,
 }
+
+/// The line that says git is Reef's own.
+const OWN_GIT: &str =
+    "no git program found: Reef fetches with its own git code; publish and landing pushes need git";
 
 /// A destination whose push needs a person (`reef landing pushes`).
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -123,6 +131,9 @@ pub(crate) struct Outside {
     in_workspace: bool,
     directory: String,
     repo: Option<Repository>,
+    /// As inside a workspace.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_git: bool,
     hint: String,
     /// `ws run` with no command: the one `next` that is a prefix, since
     /// the command is the agent's (ADR 0025).
@@ -172,11 +183,22 @@ pub(crate) async fn run(ctx: &Ctx, global: &Global, args: Args) -> Result<(), Cl
             };
             let mut here = inside(&ws, from_env.is_some(), held, disk.as_ref(), target_warning);
             here.push = PushAttention::first(&pushes);
+            here.own_git = response.own_git;
             ctx.out.object_with(&here, BriefInside::from)
         }
         Err(CliError::Daemon(error)) if from_env.is_none() && is_workspace_not_found(&error) => {
             let repos = ctx.call(ctx.client.list_repositories()).await?;
-            ctx.out.object(&outside(&cwd, &repos))
+            let mut here = outside(&cwd, &repos);
+            // Which git the daemon runs is its own answer, on any page.
+            let first = ListRepositoriesRequest {
+                page_size: 1,
+                page_token: String::new(),
+            };
+            here.own_git = ctx
+                .call(ctx.client.list_repositories_page(first))
+                .await?
+                .own_git;
+            ctx.out.object(&here)
         }
         Err(error) => Err(error),
     }
@@ -235,6 +257,7 @@ fn inside(
         in_workspace: true,
         held,
         push: None,
+        own_git: false,
         snapshot_age_ms: ws
             .last_snapshot_at
             .as_ref()
@@ -1345,6 +1368,7 @@ fn outside(dir: &Path, repos: &[v1::Repository]) -> Outside {
         in_workspace: false,
         directory: dir.display().to_string(),
         repo,
+        own_git: false,
         hint,
         next: ["reef", "ws", "run", "--"].map(str::to_owned).to_vec(),
     }
@@ -1447,6 +1471,9 @@ pub(crate) struct BriefInside<'a> {
     /// A destination whose push needs a person.
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<&'a PushAttention>,
+    /// The daemon fetches with Reef's own git code.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_git: bool,
     /// Other open changes on its paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     overlaps: Vec<reef_client::brief::Overlap<'a>>,
@@ -1495,6 +1522,7 @@ impl<'a> From<&'a Inside> for BriefInside<'a> {
             disk: ws.disk.as_ref().map(reef_client::brief::Disk::from),
             disk_status: here.disk_status.as_ref(),
             push: here.push.as_ref(),
+            own_git: here.own_git,
             overlaps: ws
                 .overlaps
                 .iter()
@@ -1555,6 +1583,9 @@ impl TextRender for Inside {
         if let Some(push) = &self.push {
             pairs.push(("push", push.text()));
         }
+        if self.own_git {
+            pairs.push(("git", OWN_GIT.to_owned()));
+        }
         if let Some(undone) = &ws.undone_operation {
             let conflicted = if undone.conflicted {
                 ", and it no longer applies"
@@ -1596,16 +1627,17 @@ impl TextRender for Outside {
             || "none registered here".to_owned(),
             |repo| format!("{} ({})", repo.id, repo.root),
         );
-        block(
-            w,
-            &[
-                ("workspace", "none".to_owned()),
-                ("directory", self.directory.clone()),
-                ("repo", repo),
-                ("hint", self.hint.clone()),
-                ("next", format!("{} <command>", shell_line(&self.next))),
-            ],
-        )
+        let mut pairs = vec![
+            ("workspace", "none".to_owned()),
+            ("directory", self.directory.clone()),
+            ("repo", repo),
+        ];
+        if self.own_git {
+            pairs.push(("git", OWN_GIT.to_owned()));
+        }
+        pairs.push(("hint", self.hint.clone()));
+        pairs.push(("next", format!("{} <command>", shell_line(&self.next))));
+        block(w, &pairs)
     }
 }
 
@@ -2060,6 +2092,7 @@ mod tests {
             snapshot_age_ms: None,
             disk_status: None,
             push: None,
+            own_git: false,
             hint,
             next,
         };
@@ -2118,6 +2151,24 @@ mod tests {
         assert!(outside(Path::new("/srcx"), &repos).repo.is_none());
     }
 
+    #[test]
+    fn here_says_when_git_is_reefs_own() {
+        let mut here = outside(Path::new("/elsewhere"), &[]);
+        let render = |here: &Outside| {
+            let mut text = Vec::new();
+            here.render(&mut text).unwrap();
+            String::from_utf8(text).unwrap()
+        };
+        assert!(!render(&here).contains("git:"));
+        here.own_git = true;
+        let text = render(&here);
+        assert!(
+            text.contains("no git program found: Reef fetches with its own git code"),
+            "{text}"
+        );
+        assert_eq!(serde_json::to_value(&here).unwrap()["own_git"], true);
+    }
+
     fn overlap(workspace_id: Option<&str>, active: bool) -> reef_client::json::Overlap {
         reef_client::json::Overlap {
             change_id: "4567".into(),
@@ -2174,6 +2225,7 @@ mod tests {
                 state: "diverged".into(),
                 reason: "BRANCH_DIVERGED".into(),
             }),
+            own_git: false,
             hint,
             next,
         };

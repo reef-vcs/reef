@@ -35,7 +35,15 @@ reef-pack.workspace = true       # the local object cache behind `ReefBackend` (
 async-trait.workspace = true     # jj-lib's `Backend` trait macro (R4.03)
 jj-lib.workspace = true
 watchman_client = { workspace = true, optional = true }
-gix.workspace = true
+gix = { workspace = true, features = ["blocking-network-client"] }
+gix-transport.workspace = true   # the `Http` trait Reef's own client implements (R4.14)
+# Reef's own fetch, where there is no git program (R4.14): HTTP/1.1 and TLS on ring.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
 prost.workspace = true
 futures.workspace = true
 pollster.workspace = true

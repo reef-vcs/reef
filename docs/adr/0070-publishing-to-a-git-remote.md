@@ -45,6 +45,19 @@ This replaces the request timeout and the lock of decision 2, the last sentence 
 - **A push is written down before git runs** (`push_attempts`) until one of its branch is recorded, or git says it changed nothing. The remote's refusal and "no repository at that path" do not say that for good, since either can answer a second copy while the first is still applied: the push is kept. A later push or fetch that finds the commit on the remote records it, so a lost answer followed by an amend does not leave the change divergent. A fetch never waits for a running publish.
 - R4.14's own git engine, for a machine without git, is a later change of the same ticket; this one keeps git.
 
+## Amendment 2, 2026-12-30 (R4.14): Reef's own fetch
+
+This ends the last sentence of the first amendment.
+
+- **git stays the engine where it is installed**, and nothing about that path changed. Reef's own code (`reef_lib::git_wire`) runs only when the daemon finds no git on its `PATH` and the person named none in `[gc] git_executable`. It is chosen once, before anything connects. A named git that is missing is an error, not a reason to use the other engine.
+- **It fetches; it does not push yet.** Publish and landing push need git until the same code can push.
+- **It runs as a process under the same guard**: the daemon's own binary in git's place. The deadline, the memory limit, the output bound, the daemon's stop and its death end it, its credential helpers and its `ssh` as they end git, with the same reasons. A hostile pack can exhaust that process's memory, not the daemon's.
+- **A setting it cannot honour stops the fetch and is named.** `git_wire::settings` holds the table of known settings. A setting under `http.*`, `credential.*`, `remote.*`, `url.*`, `ssh.*`, `protocol.*` or `transfer.*` that applies and is not in it counts as one it cannot honour. Ignoring one could send a fetch around a company's proxy or without a certificate it needs.
+- **gitoxide, at jj-lib's version (0.90).** It gives the protocol, the negotiation and the pack. gitoxide 0.91 can be taken only with jj-lib's own upgrade; what 0.91 adds here, a fix for proxies in a client Reef does not use, costs nothing.
+- **Its own HTTP client**, on hyper and rustls with ring: `cargo deny` allows no OpenSSL, and gitoxide's curl client stops for ever when a server answers before an upload ends, which a push will meet. SSH is the user's `ssh` program.
+- **Its own connectivity check**: gitoxide moves a ref to a pack that lacks a file. What an existing ref reaches is taken as complete, as git takes it.
+- A shallow or partial repository, a remote on this machine's disk and `git://` are refused: each needs more of git than a fetch over HTTPS or SSH.
+
 ## Alternatives considered
 
 - **`push_updates` plus Reef writing jj's fetched-ref namespace**: duplicates jj-lib's private bookkeeping.

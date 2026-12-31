@@ -28,6 +28,8 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use jj_lib::backend::{BackendError, CommitId};
@@ -46,12 +48,13 @@ use super::push::{self, GitFailure, PushError};
 use super::repo::{CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset;
 use crate::error::{Classify, ErrorKind, classify_by_source};
+use crate::git_wire::{self, Failure, Requirement};
 
 /// The most branches one fetch names.
 pub const MAX_BRANCHES: usize = 20;
 
 /// The git ref namespace jj-lib fetches remote branches into.
-const FETCHED_NAMESPACE: &str = "refs/jj/remote-bookmarks/";
+pub(crate) const FETCHED_NAMESPACE: &str = "refs/jj/remote-bookmarks/";
 
 /// What [`plan_fetch`] chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +166,15 @@ pub enum FetchError {
     /// Git is older than jj-lib needs.
     #[error("the daemon's git is too old: {0}")]
     GitTooOld(String),
+    /// Reef's own git code cannot honour a setting or variable.
+    #[error("Reef's own git code cannot honour {0}, and no git program was found")]
+    Setting(String),
+    /// Something only a git program does.
+    #[error("{0} needs a git program, and none was found")]
+    Required(Requirement),
+    /// The `ssh` program is not there.
+    #[error("cannot run {0}: an SSH remote needs an ssh program")]
+    SshNotFound(String),
     /// Git refused to update a fetched ref.
     #[error("git refused to update {0}")]
     Rejected(String),
@@ -187,15 +199,19 @@ impl Classify for FetchError {
     fn kind(&self) -> ErrorKind {
         match self {
             FetchError::Plan(error) => error.kind(),
-            FetchError::NoBranch { .. } | FetchError::GitTooOld(_) => ErrorKind::Conflict,
+            FetchError::NoBranch { .. }
+            | FetchError::GitTooOld(_)
+            | FetchError::Setting(_)
+            | FetchError::Required(_) => ErrorKind::Conflict,
             FetchError::TooManyBranches => ErrorKind::InvalidArgument,
             FetchError::Git {
                 failure: GitFailure::Auth,
                 ..
             } => ErrorKind::PermissionDenied,
-            FetchError::Git { .. } | FetchError::GitNotFound(_) | FetchError::Rejected(_) => {
-                ErrorKind::Unavailable
-            }
+            FetchError::Git { .. }
+            | FetchError::GitNotFound(_)
+            | FetchError::SshNotFound(_)
+            | FetchError::Rejected(_) => ErrorKind::Unavailable,
             FetchError::Import(error) | FetchError::Backend(error) => classify_by_source(error),
             FetchError::Index(error) => classify_by_source(error),
             FetchError::Settings(_) => ErrorKind::Internal,
@@ -367,6 +383,68 @@ pub fn fetch(
             );
         }
     }
+    fetched_refs(repo, plan)
+}
+
+/// [`fetch`] with Reef's own git code ([`git_wire`]), for a machine without a
+/// git program: `command` must run [`git_wire::serve`], which answers in
+/// `response`. git's objects and jj's fetched refs change, the view does
+/// not. Its environment is [`fetch`]'s over the process environment `env`
+/// reads. Blocks on the process.
+pub fn fetch_own(
+    repo: &Arc<ReadonlyRepo>,
+    plan: &FetchPlan,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    mut command: Command,
+    response: &Path,
+) -> Result<FetchedRefs, FetchError> {
+    if backend_kind_of(repo.store()) == BackendKind::Reef {
+        return Err(FetchError::Plan(PushError::NoGitBackend));
+    }
+    let request = git_wire::Request {
+        git_dir: jj_lib::git::get_git_backend(repo.store())
+            .map_err(|_| PushError::NoGitBackend)?
+            .git_repo_path()
+            .to_owned(),
+        remote: plan.remote.clone(),
+        branches: plan.branches.clone(),
+        response: response.to_owned(),
+    };
+    let request = serde_json::to_string(&request).map_err(|error| FetchError::Git {
+        failure: GitFailure::Other,
+        stderr: format!("fatal: the repository's path: {error}"),
+    })?;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .envs(push::push_environment(
+            env,
+            push::core_ssh_command(repo).as_deref(),
+        ))
+        .env(git_wire::ENV, request)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| FetchError::GitNotFound(program))?;
+    let answered = std::fs::read(response)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<git_wire::Response>(&text).ok());
+    let _ = std::fs::remove_file(response);
+    let failed = |stderr: &str| FetchError::Git {
+        failure: push::classify_stderr(stderr),
+        stderr: push::redact(stderr),
+    };
+    match answered {
+        Some(Ok(())) => fetched_refs(repo, plan),
+        Some(Err(Failure::Git(stderr))) => Err(failed(&stderr)),
+        Some(Err(Failure::Setting(name))) => Err(FetchError::Setting(name)),
+        Some(Err(Failure::Required(what))) => Err(FetchError::Required(what)),
+        Some(Err(Failure::NoSsh(program))) => Err(FetchError::SshNotFound(program)),
+        // It was ended, or it failed before it could answer.
+        None => Err(failed(&String::from_utf8_lossy(&output.stderr))),
+    }
+}
+
+/// jj's fetched refs of `plan`'s branches, as a fetch left them.
+fn fetched_refs(repo: &ReadonlyRepo, plan: &FetchPlan) -> Result<FetchedRefs, FetchError> {
     let git = jj_lib::git::get_git_repo(repo.store()).map_err(|_| PushError::NoGitBackend)?;
     let refs = plan
         .branches

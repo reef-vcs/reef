@@ -203,4 +203,4 @@ A harness sandbox that denies an agent the network but lets it reach Reef's sock
 - A policy or checks gate before a publish.
 - Stacked pull requests: each change of a stack on its own branch, based on its parent's.
 - Publishing through the remote listener, and forwarding a remote client's SSH agent.
-- Publishing where no git program is installed (R4.14).
+- Publishing and landing pushes where no git program is installed (R4.14). A fetch already works there ([rebasing](rebasing.md#without-a-git-program)).
