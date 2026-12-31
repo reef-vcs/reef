@@ -398,7 +398,7 @@ async fn a_revoked_token_stops_working_on_the_timer_alone() {
     let token = client::token(&store.config, Scope::Read).await;
     let proxy = store.proxy(None).await;
     // The connection that listens hears nothing from its first statement on.
-    proxy.deafen_from(b"LISTEN");
+    proxy.deafen_every_from(b"LISTEN");
     let clock = Arc::new(ManualClock::default());
     let mut seams = Seams::default();
     seams.clock = clock.clone();
