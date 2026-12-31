@@ -15,7 +15,7 @@ use reef_store_core::limits::RETAIN_FLOOR_MS;
 use reef_store_core::names::{parse_object_id, special};
 use reef_store_core::objects::{
     PartStep, Partial as CorePartial, ValidPart, completes_part, inspect, part_step,
-    validate_check, validate_put, verify_assembled,
+    validate_check, validate_confirm, validate_put, verify_assembled,
 };
 use reef_store_core::refs::CommitFacts;
 use tonic::Status;
@@ -146,13 +146,19 @@ pub(crate) fn mark_reachable(repo: &Repo, id: ObjectId, out: &mut HashSet<Object
     }
 }
 
-fn count_unreferenced(repo: &Repo) -> usize {
+/// Every object id a ref reaches.
+pub(crate) fn reached_by_refs(repo: &Repo) -> HashSet<ObjectId> {
     let mut reachable = HashSet::new();
     for entry in repo.refs.values() {
         if let Some(id) = parse_object_id(&entry.commit_id) {
             mark_reachable(repo, id, &mut reachable);
         }
     }
+    reachable
+}
+
+fn count_unreferenced(repo: &Repo) -> usize {
+    let reachable = reached_by_refs(repo);
     repo.objects
         .keys()
         .filter(|id| !reachable.contains(id))
@@ -184,6 +190,37 @@ pub(crate) fn check_objects(
     Ok(v1::CheckObjectsResponse {
         states: states.into_iter().map(i32::from).collect(),
         retained_until: Some(ts(retain)),
+    })
+}
+
+/// `ConfirmObjects`. This store is its only replica, so it may always answer.
+pub(crate) fn confirm_objects(
+    shared: &Shared,
+    granted: &Granted,
+    request: v1::ConfirmObjectsRequest,
+) -> Result<v1::ConfirmObjectsResponse, Status> {
+    let ids = validate_confirm(&request)?;
+    let data = shared.lock();
+    let Some(repo) = data.repos.get(granted.id()) else {
+        return Err(repository_not_found(granted.id()));
+    };
+    let anchored = reached_by_refs(repo);
+    let holds = ids
+        .iter()
+        .map(|id| {
+            i32::from(if !repo.objects.contains_key(id) {
+                v1::ObjectHold::None
+            } else if anchored.contains(id) {
+                v1::ObjectHold::Anchored
+            } else {
+                v1::ObjectHold::Temporary
+            })
+        })
+        .collect();
+    Ok(v1::ConfirmObjectsResponse {
+        holds,
+        epoch: data.epoch,
+        head_sequence: repo.head_sequence,
     })
 }
 

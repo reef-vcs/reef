@@ -341,7 +341,7 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 /// decision 2). It starts at 1 and increases by one with every change to the
 /// package. Separate from [`API_REVISION`], which moves with changes that
 /// mean nothing to a store. `GetStoreInfo` reports it.
-pub const STORE_REVISION: u32 = 2;
+pub const STORE_REVISION: u32 = 3;
 
 /// blake3 of the `reef.store.v1` descriptors without comments, one per
 /// revision, oldest first: entry `n - 1` is revision `n`'s (ADR 0127 decision
@@ -351,6 +351,8 @@ pub const STORE_DIGESTS: &[&str] = &[
     "4a55acf6bc006e80d1b6a77229643d236c6679b8ab51d2d7573e84b9566ffa90",
     // R4.03: `ListStoreOperationsResponse.head_sequence` and `epoch`.
     "708b36e14578164f8a515833f3f7745327bda921572de6828375e978ed83e566",
+    // R4.04: `ObjectService.ConfirmObjects`, its messages and `ObjectHold`.
+    "a9469883f9c2f030b41d7c7d2681695d8a053a5571ea6729925cb99d6d4a2cdd",
 ];
 
 /// The `reef.store.v1` files and their imports, with comments, as an encoded
@@ -1773,7 +1775,7 @@ mod tests {
             "a /reef.store.v1. path is in the v1 access table"
         );
         let store: Vec<&str> = store_methods().collect();
-        assert_eq!(store.len(), 13, "{store:?}");
+        assert_eq!(store.len(), 14, "{store:?}");
         assert!(store.windows(2).all(|pair| pair[0] < pair[1]), "sorted");
         for path in &store {
             assert!(path.starts_with("/reef.store.v1."), "{path}");
@@ -1786,6 +1788,7 @@ mod tests {
             "/reef.store.v1.RepositoryService/CreateRepository",
             "/reef.store.v1.RepositoryService/GetRepository",
             "/reef.store.v1.ObjectService/CheckObjects",
+            "/reef.store.v1.ObjectService/ConfirmObjects",
             "/reef.store.v1.ObjectService/PutObjects",
             "/reef.store.v1.ObjectService/FetchObjects",
             "/reef.store.v1.ObjectService/FetchCommits",

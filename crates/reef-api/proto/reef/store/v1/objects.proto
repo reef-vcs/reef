@@ -15,7 +15,8 @@ package reef.store.v1;
 import "google/protobuf/timestamp.proto";
 import "reef/api/v1/options.proto";
 
-// Object upload and download: check, put, and the two download streams.
+// Object upload and download: check, confirm, put, and the two download
+// streams.
 service ObjectService {
   // Reports each object's state, in request order: it is the have/want
   // negotiation, and a client asks about its roots first and stops
@@ -29,6 +30,27 @@ service ObjectService {
   rpc CheckObjects(CheckObjectsRequest) returns (CheckObjectsResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
     option idempotency_level = IDEMPOTENT;
+  }
+
+  // Says for each object what keeps it on the store, so that a client knows
+  // which of its copies it may remove and fetch again. CheckObjects cannot say
+  // that: its COMPLETE means held today. This call changes nothing on the
+  // store, extending no retention. Only a replica that may speak for the
+  // store answers it; another answers UNAVAILABLE, metadata `cause`
+  // `not_owner`.
+  //
+  // A store older than STORE_REVISION 3 answers UNIMPLEMENTED, reason
+  // UNKNOWN_METHOD, and one that does not serve the call yet answers
+  // UNIMPLEMENTED. A client that gets either removes nothing.
+  //
+  // Limits: at most 10,000 ids (`max_check_ids`), each 32 bytes. Object
+  // existence is per repository. Idempotent: NO_SIDE_EFFECTS.
+  //
+  // Errors: NOT_FOUND with reason REPOSITORY_NOT_FOUND; INVALID_ARGUMENT
+  // for more than 10,000 ids or an id that is not 32 bytes.
+  rpc ConfirmObjects(ConfirmObjectsRequest) returns (ConfirmObjectsResponse) {
+    option (reef.api.v1.access) = ACCESS_READ;
+    option idempotency_level = NO_SIDE_EFFECTS;
   }
 
   // Uploads whole objects of at most 1 MiB in `objects`, and parts of larger
@@ -59,7 +81,8 @@ service ObjectService {
   // under it; with CLOSURE_FILES also every chunk list, blob and symlink.
   // `path_prefixes` limit a closure to those repository paths and their
   // ancestors' trees; `have_ids` are root trees the client holds with the
-  // same closure. The walk is depth first, a tree before its children,
+  // same closure, and a subtree, file or symlink equal to a have's at the
+  // same path is skipped. The walk is depth first, a tree before its children,
   // entries in tree order.
   //
   // Limits: at most 10,000 ids and at most 16 `have_ids`. A frame carries
@@ -114,6 +137,21 @@ enum ObjectState {
   OBJECT_STATE_COMPLETE = 3;
 }
 
+// What keeps an object on a store.
+enum ObjectHold {
+  // Never sent.
+  OBJECT_HOLD_UNSPECIFIED = 0;
+  // The store does not hold the object.
+  OBJECT_HOLD_NONE = 1;
+  // The store holds the object and promises nothing beyond the retention time
+  // it last answered for it.
+  OBJECT_HOLD_TEMPORARY = 2;
+  // A promise: the store keeps the object fetchable until the later of one
+  // retention window after this answer and one retention window after the
+  // last ref stops reaching it.
+  OBJECT_HOLD_ANCHORED = 3;
+}
+
 // Bytes [offset, offset + len(data)) of an encoding of `size` bytes, over
 // 1 MiB, whose id is `id`. `offset` is a multiple of 1,048,576; `data` is
 // 1,048,576 bytes except in the part that ends at `size`.
@@ -155,6 +193,24 @@ message CheckObjectsResponse {
   // The store will not collect any object it reported present before this
   // time, at least 24 hours ahead.
   google.protobuf.Timestamp retained_until = 2;
+}
+
+// Ask what holds some objects.
+message ConfirmObjectsRequest {
+  // The repository's 16-hex id or its name.
+  string repository = 1;
+  // At most 10,000 ids, each 32 raw bytes.
+  repeated bytes ids = 2;
+}
+
+// The hold on each object asked about, and where the store was.
+message ConfirmObjectsResponse {
+  // One hold per id, in request order.
+  repeated ObjectHold holds = 1;
+  // The repository's epoch when read.
+  uint64 epoch = 2;
+  // The repository's highest operation sequence when read.
+  uint64 head_sequence = 3;
 }
 
 // Put whole objects and the parts of larger ones.
@@ -205,7 +261,8 @@ message FetchObjectsRequest {
   // their ancestors' trees; empty for everything.
   repeated string path_prefixes = 4;
   // Root trees the client holds with the same closure, at most 16; the
-  // store skips a subtree whose id equals the have's at the same path.
+  // store skips a subtree, a file or a symlink whose id equals the have's at
+  // the same path.
   repeated bytes have_ids = 5;
   // A previous frame's `resume_token`; empty for a new download.
   string resume_token = 6;

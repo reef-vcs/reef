@@ -405,14 +405,45 @@ impl TreeWalker {
         Ok(Some(current))
     }
 
-    fn have_skips(&mut self, id: ObjectId, path: &str) -> Result<bool, ()> {
+    /// The tree each have holds at `path`.
+    fn have_trees_at(&mut self, path: &str) -> Result<Vec<ObjectId>, ()> {
         let roots = self.have_roots.clone();
+        let mut trees = Vec::with_capacity(roots.len());
         for root in roots {
-            if self.have_tree_at(root, path)? == Some(id) {
-                return Ok(true);
+            trees.extend(self.have_tree_at(root, path)?);
+        }
+        Ok(trees)
+    }
+
+    /// The files and symlinks in `trees`, the haves' trees at `path`, by name.
+    /// It asks for the subtrees the walk will compare in the same round, so
+    /// that a have costs no round per directory.
+    fn files_in(
+        &mut self,
+        trees: &[ObjectId],
+        path: &str,
+    ) -> Result<std::collections::HashSet<(String, ObjectId)>, ()> {
+        let mut files = std::collections::HashSet::new();
+        for tree in trees {
+            let Some(loaded) = self.loaded.get(tree).cloned() else {
+                self.request(*tree);
+                return Err(());
+            };
+            let Loaded::Tree(info) = loaded else { continue };
+            for (name, value) in info.entries {
+                match value {
+                    EntryInfo::File(id) | EntryInfo::Symlink(id) => {
+                        files.insert((name, id));
+                    }
+                    EntryInfo::Tree(id) => {
+                        if tree_included(&join_path(path, &name), &self.prefixes) {
+                            self.request(id);
+                        }
+                    }
+                }
             }
         }
-        Ok(false)
+        Ok(files)
     }
 
     /// The next emit, or `None` when blocked on [`TreeWalker::wants`] or done.
@@ -448,13 +479,12 @@ impl TreeWalker {
                         continue;
                     }
                     self.prefetch_have_path(&path);
-                    match self.have_skips(id, &path) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(()) => {
-                            self.stack.push(WalkTask::Tree(id, path));
-                            return None;
-                        }
+                    let Ok(haves) = self.have_trees_at(&path) else {
+                        self.stack.push(WalkTask::Tree(id, path));
+                        return None;
+                    };
+                    if haves.contains(&id) {
+                        continue;
                     }
                     let Some(loaded) = self.loaded.get(&id).cloned() else {
                         self.request(id);
@@ -467,26 +497,30 @@ impl TreeWalker {
                         }
                         continue;
                     };
+                    let held = if self.closure == v1::Closure::Files {
+                        let Ok(held) = self.files_in(&haves, &path) else {
+                            self.stack.push(WalkTask::Tree(id, path));
+                            return None;
+                        };
+                        held
+                    } else {
+                        std::collections::HashSet::new()
+                    };
                     let mut children = Vec::new();
-                    for (name, value) in &info.entries {
-                        let child_path = join_path(&path, name);
+                    for (name, value) in info.entries {
+                        let child_path = join_path(&path, &name);
                         match value {
                             EntryInfo::Tree(child) => {
-                                children.push(WalkTask::Tree(*child, child_path));
+                                children.push(WalkTask::Tree(child, child_path));
                             }
-                            EntryInfo::File(child)
+                            EntryInfo::File(child) | EntryInfo::Symlink(child)
                                 if self.closure == v1::Closure::Files
-                                    && file_included(&child_path, &self.prefixes) =>
+                                    && file_included(&child_path, &self.prefixes)
+                                    && !held.contains(&(name.clone(), child)) =>
                             {
-                                children.push(WalkTask::File(*child));
+                                children.push(WalkTask::File(child));
                             }
-                            EntryInfo::Symlink(child)
-                                if self.closure == v1::Closure::Files
-                                    && file_included(&child_path, &self.prefixes) =>
-                            {
-                                children.push(WalkTask::File(*child));
-                            }
-                            _ => {}
+                            EntryInfo::File(_) | EntryInfo::Symlink(_) => {}
                         }
                     }
                     self.prefetch_tasks(&children);
@@ -1079,6 +1113,75 @@ mod tests {
         let plan = planner.finish();
         assert_eq!(plan.unknown_haves, vec![blob_id]);
         assert_eq!(plan.order, vec![blob_id, commit_id]);
+    }
+
+    #[test]
+    fn a_have_costs_no_round_per_directory() {
+        let mut store: std::collections::HashMap<ObjectId, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut put = |object: &Object<'_>| {
+            let encoding = encode(object);
+            let id = ObjectId::of(&encoding);
+            store.insert(id, encoding);
+            id
+        };
+        let names: Vec<String> = (0..16).map(|index| format!("d{index:02}")).collect();
+        let mut root = |version: &str| {
+            let entries = names
+                .iter()
+                .map(|name| {
+                    let content = format!("{name} {version}");
+                    let blob = put(&Object::Blob(content.as_bytes()));
+                    let dir = put(&Object::Tree(Tree {
+                        entries: vec![reef_objects::Entry {
+                            name: "f",
+                            value: EntryValue::File {
+                                id: blob,
+                                executable: false,
+                                size: content.len() as u64,
+                            },
+                            git_mode: None,
+                        }],
+                    }));
+                    reef_objects::Entry {
+                        name: name.as_str(),
+                        value: EntryValue::Tree(dir),
+                        git_mode: None,
+                    }
+                })
+                .collect();
+            put(&Object::Tree(Tree { entries }))
+        };
+        let (old, new) = (root("old"), root("new"));
+        let rounds = |haves: Vec<ObjectId>| {
+            let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+                repository: "0000000000000001".to_owned(),
+                ids: vec![new.as_bytes().to_vec()],
+                closure: i32::from(v1::Closure::Files),
+                path_prefixes: Vec::new(),
+                have_ids: haves.iter().map(|id| id.as_bytes().to_vec()).collect(),
+                resume_token: String::new(),
+            })
+            .expect("valid fetch");
+            let mut walker = TreeWalker::new(&valid);
+            let mut rounds = 0;
+            loop {
+                while walker.next().is_some() {}
+                let wants = walker.wants();
+                if wants.is_empty() {
+                    return rounds;
+                }
+                rounds += 1;
+                for id in wants {
+                    walker.feed(id, store.get(&id).map(Vec::as_slice));
+                }
+            }
+        };
+        let (without, with) = (rounds(Vec::new()), rounds(vec![old]));
+        assert!(
+            with <= without + 1,
+            "a have of 16 changed directories took {with} rounds, {without} without it"
+        );
     }
 
     #[test]

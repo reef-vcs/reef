@@ -1240,3 +1240,19 @@ The tokens and the signing key are read on a notice and every 5 s, and a read th
 
 **What an error repeats.** At most 256 bytes of a caller's own text, with its control characters escaped. A message travels encoded in a trailer several times over, and a 4 MiB repository reference was answered with 95 MB.
 
+## Amendment, 2026-12-30 (R4.04 PR 1): `ConfirmObjects` on the server
+
+[0127](0127-store-protocol.md) added `ConfirmObjects`. The server does not serve it yet: it serves no `ObjectService`, and its PR 3 answers this call `UNIMPLEMENTED` until PR 4 has what it reads. PR 4 builds it.
+
+**Decision 7 gains the call.**
+
+- It is owner-only, although it writes nothing: a copy of the database can hold refs, anchors and rows that the owner has since changed, and a promise made from it would be false. A replica that is not owner-valid refuses it with `UNAVAILABLE`, metadata `cause` `not_owner`, and a blocked repository refuses it as it does every call.
+- Its `head_sequence` is a shown position, so the ledger holds it before the answer leaves (decision 8, G1), as for `ListRefs`.
+- It reads rows and walks nothing. A row with `anchored` set is `ANCHORED`, any other row is `TEMPORARY`, and no row is `NONE`. It extends no `retained_until`.
+
+`anchored` means that a ref has reached the object (decision 6), not that one reaches it now: a ref deleted or moved back leaves it set, and a `UpdateRefs` that fails after anchoring sets it with no ref at all. The answer is still true while nothing removes an anchor, because an anchored row is never collected.
+
+**Decision 18, R4.08.** Once anchors are removed, `ANCHORED` may be answered only for what a current ref reaches, or for what is certain to stay a full retention window from the answer. The column alone will not do: an object that left its last ref 23 hours ago is still anchored under decision 18's rule, and could be collected an hour after a client was told to rely on it.
+
+**Decision 17 gains three cases**: `a_have_skips_an_equal_file` (served from PR 3), and `anchored_outlives_its_ref_by_the_window` and `a_reader_may_confirm`, which need the collector's hook (PR 6). The second tests the promise and not how a store keeps it, so it is the one that holds R4.08 to the paragraph above.
+

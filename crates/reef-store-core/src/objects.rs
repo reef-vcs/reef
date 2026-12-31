@@ -424,17 +424,23 @@ pub fn validate_put(request: v1::PutObjectsRequest) -> Result<ValidPut, Status> 
 
 /// Validates a `CheckObjects` request's ids.
 pub fn validate_check(request: &v1::CheckObjectsRequest) -> Result<Vec<ObjectId>, Status> {
-    if request.ids.len() > MAX_CHECK_IDS {
+    validate_ids("CheckObjects", &request.ids)
+}
+
+/// Validates a `ConfirmObjects` request's ids.
+pub fn validate_confirm(request: &v1::ConfirmObjectsRequest) -> Result<Vec<ObjectId>, Status> {
+    validate_ids("ConfirmObjects", &request.ids)
+}
+
+fn validate_ids(rpc: &str, ids: &[Vec<u8>]) -> Result<Vec<ObjectId>, Status> {
+    if ids.len() > MAX_CHECK_IDS {
         return Err(invalid_argument(
             "",
-            format!(
-                "CheckObjects names {} ids; at most {MAX_CHECK_IDS}",
-                request.ids.len()
-            ),
+            format!("{rpc} names {} ids; at most {MAX_CHECK_IDS}", ids.len()),
             std::collections::BTreeMap::new(),
         ));
     }
-    for id in &request.ids {
+    for id in ids {
         if id.len() != ID_LEN {
             return Err(invalid_argument(
                 "",
@@ -443,9 +449,7 @@ pub fn validate_check(request: &v1::CheckObjectsRequest) -> Result<Vec<ObjectId>
             ));
         }
     }
-    request
-        .ids
-        .iter()
+    ids.iter()
         .map(|id| ObjectId::from_bytes(id))
         .collect::<Result<_, _>>()
         .map_err(|_| {
