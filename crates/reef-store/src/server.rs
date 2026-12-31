@@ -115,8 +115,7 @@ pub struct Server;
 
 impl Server {
     /// Starts a replica over an initialized store and serves it on
-    /// `listen.address`, which has to be a loopback address, and its health
-    /// and metrics on `ops.address`.
+    /// `listen.address`, and its health and metrics on `ops.address`.
     #[allow(
         clippy::too_many_lines,
         reason = "one replica's parts, wired in the order they have to exist"
@@ -132,7 +131,7 @@ impl Server {
         } = seams;
         // Before anything is opened.
         let resolved = timings.resolved.clone();
-        let addresses = listener::loopback(&config.listen.address, resolved).await?;
+        let addresses = listener::resolve(&config.listen.address, resolved).await?;
         let caps = listener::caps(&config.listen, config.database.max_connections)?;
         warn_of_plaintext(config);
         let bucket = match bucket {
@@ -174,7 +173,7 @@ impl Server {
         let listeners = listener::bind(&addresses)
             .await
             .map_err(|(at, source)| refused(at.to_string(), source))?;
-        // `loopback` answers at least one address.
+        // `resolve` answers at least one address.
         let address = listeners[0]
             .local_addr()
             .map_err(|source| refused("bound".to_owned(), source))?;

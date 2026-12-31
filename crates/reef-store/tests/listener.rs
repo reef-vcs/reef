@@ -19,7 +19,7 @@ use reef_api::store::auth::{AuthError, Authorizer, Caller, Resource, Role, Scope
 use reef_api::v1::Access;
 use reef_client::remote::{RemoteUrl, tls_connect};
 use reef_store::clock::SystemClock;
-use reef_store::config::{Config, ListenConfig};
+use reef_store::config::Config;
 use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle, StartError};
 use reef_store_core::errors::repository_not_found;
@@ -76,62 +76,26 @@ async fn a_generated_identity_is_shared_by_replicas() {
 /// Refused before anything is opened, so this needs no service: the database
 /// and the bucket the configuration names are not there.
 #[tokio::test]
-async fn it_listens_on_this_machine_only() {
+async fn a_listen_name_with_no_address_is_refused() {
     let mut config = Config::default();
     "postgresql://reef@127.0.0.1:1/reef".clone_into(&mut config.database.url);
     "https://s3.example.com".clone_into(&mut config.bucket.endpoint);
     "reef".clone_into(&mut config.bucket.name);
     config.bucket.access_key_id_file = "/nonexistent/id".into();
     config.bucket.secret_access_key_file = "/nonexistent/key".into();
-    let lan: SocketAddr = "192.168.1.10:7470".parse().unwrap();
-    let here: SocketAddr = "127.0.0.1:7470".parse().unwrap();
-    let mapped: SocketAddr = "[::ffff:10.0.0.5]:7470".parse().unwrap();
-    let named = "store.example:7470";
+    "store.example:7470".clone_into(&mut config.listen.address);
+    let seams = Seams::default().with_timings(Timings {
+        resolved: Some(Vec::new()),
+        ..Timings::default()
+    });
 
-    for (address, resolved) in [
-        ("0.0.0.0:7470", None),
-        ("[::]:7470", None),
-        ("192.168.1.10:7470", None),
-        (named, Some(vec![lan])),
-        (named, Some(vec![here, lan])),
-        (named, Some(vec![mapped])),
-        (named, Some(Vec::new())),
-    ] {
-        address.clone_into(&mut config.listen.address);
-        let seams = Seams::default().with_timings(Timings {
-            resolved,
-            ..Timings::default()
-        });
-        let refused = Server::start(&config, seams).await.err().expect(address);
-        assert!(matches!(refused, StartError::Listen(_)), "{refused:?}");
-        assert_eq!(refused.exit_code(), 2, "{address}");
-    }
-    // The default is one of the addresses refused.
-    let refused = Server::start(
-        &Config {
-            listen: ListenConfig::default(),
-            ..config.clone()
-        },
-        Seams::default(),
-    )
-    .await
-    .err()
-    .expect("the default listens everywhere");
-    let said = refused.to_string();
-    assert!(said.contains("not a loopback address"), "{said}");
-    assert!(said.contains("127.0.0.1:7470"), "{said}");
+    let refused = Server::start(&config, seams)
+        .await
+        .err()
+        .expect("no address");
 
-    for address in ["127.0.0.1:0", "[::1]:0", "localhost:0"] {
-        address.clone_into(&mut config.listen.address);
-        let further = Server::start(&config, Seams::default())
-            .await
-            .err()
-            .expect("there is no bucket");
-        assert!(
-            !matches!(further, StartError::Listen(_)),
-            "{address}: {further}"
-        );
-    }
+    assert!(matches!(refused, StartError::Listen(_)), "{refused:?}");
+    assert_eq!(refused.exit_code(), 2);
 }
 
 /// Refuses one repository, or the whole store, and records every question.
@@ -1411,4 +1375,18 @@ async fn server_reads_the_token_through(server: &ServerHandle, token: &str) {
         answers(server.api_addr(), &pin, token).await || answers(through.address, &pin, token).await
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_serves_an_address_that_is_not_loopback() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    "0.0.0.0:0".clone_into(&mut store.config.listen.address);
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(&store.config, Seams::default()).await;
+    let address = SocketAddr::from(([127, 0, 0, 1], server.api_addr().port()));
+    assert!(answers(address, &server.pin(), &token).await);
+    server.shutdown().await;
 }

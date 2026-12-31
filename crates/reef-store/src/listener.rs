@@ -50,9 +50,8 @@ const WARN_EVERY: Duration = Duration::from_secs(10);
 /// How long looking the listener's host name up may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The addresses `address` names, every one of them this machine's own.
-/// `resolved` stands in for the lookup.
-pub(crate) async fn loopback(
+/// The addresses `address` names. `resolved` stands in for the lookup.
+pub(crate) async fn resolve(
     address: &str,
     resolved: Option<Vec<SocketAddr>>,
 ) -> Result<Vec<SocketAddr>, StartError> {
@@ -67,18 +66,6 @@ pub(crate) async fn loopback(
     };
     if addresses.is_empty() {
         return Err(unresolved("it names no address".to_owned()));
-    }
-    if let Some(open) = addresses
-        .iter()
-        .find(|address| !address.ip().to_canonical().is_loopback())
-    {
-        return Err(StartError::Listen(format!(
-            "{address} is {} which is not a loopback address. This build serves only its own \
-             machine: it does not yet read PROXY protocol, back off an address that guesses \
-             tokens or close a connection that shows none. Set listen.address to 127.0.0.1:7470 \
-             or [::1]:7470",
-            open.ip()
-        )));
     }
     Ok(addresses)
 }
