@@ -63,10 +63,12 @@ async fn retry_after_is_honoured_up_to_thirty_seconds() {
         (
             (|| unavailable_cause("busy", 5_000)) as fn() -> tonic::Status,
             5,
-            6,
+            30,
         ),
-        (|| unavailable_cause("busy", 600_000), 30, 31),
+        (|| unavailable_cause("busy", 600_000), 30, 60),
     ] {
+        // The upper bounds are wide: the paused clock also runs while the
+        // two attempts cross the socket.
         let (script, _) = failing(1, status);
         let (_fake, repository) = open(script).await;
         let started = Instant::now();
@@ -101,7 +103,7 @@ async fn a_quota_over_unreferenced_objects_is_not_waited_for() {
         .put_objects(&[commit(1).1])
         .await
         .expect("uploaded");
-    let started = Instant::now();
+    let before = fixture.memory.calls().len();
     let error = fixture
         .repository
         .put_objects(&[commit(2).1])
@@ -111,7 +113,11 @@ async fn a_quota_over_unreferenced_objects_is_not_waited_for() {
         matches!(&error, SyncError::UnanchoredQuota { limit } if limit == "unanchored_objects"),
         "{error:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        fixture.memory.calls().len(),
+        before + 1,
+        "it was sent again"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -1596,7 +1596,7 @@ impl Installed {
     }
 
     fn signal(&mut self, signal: nix::sys::signal::Signal) {
-        let mut child = self.child.take().unwrap();
+        let child = self.child.as_mut().unwrap();
         let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
         nix::sys::signal::kill(pid, signal).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1604,6 +1604,8 @@ impl Installed {
             assert!(Instant::now() < deadline, "the daemon did not exit");
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Kept until it has exited, so that drop kills one that does not.
+        self.child = None;
     }
 }
 
