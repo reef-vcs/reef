@@ -268,7 +268,7 @@ async fn file_id_of(
     // not stand in the way of the next one.
     match read.await {
         Err(error @ (BackendError::ObjectNotFound { .. } | BackendError::ReadObject { .. })) => {
-            tracing::warn!(file = %id.hex(), %error, "cannot read a file to check an old id");
+            tracing::warn!(%error, "cannot read file {} to check an old id", id.hex());
             Ok((Computed::Unread, 0))
         }
         other => other,
