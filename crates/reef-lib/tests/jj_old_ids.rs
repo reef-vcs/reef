@@ -55,13 +55,8 @@ fn bad_header_commit(root: &Path, tree: &str, parent: &str) -> String {
         .objects
         .write_buf(gix::object::Kind::Commit, body.as_bytes())
         .unwrap();
-    repo.reference(
-        "refs/heads/change",
-        id,
-        gix::refs::transaction::PreviousValue::Any,
-        "a commit",
-    )
-    .unwrap();
+    // The ref file, not `Repository::reference`: its reflog takes the machine's git identity.
+    std::fs::write(root.join(".git/refs/heads/change"), format!("{id}\n")).unwrap();
     id.to_string()
 }
 
