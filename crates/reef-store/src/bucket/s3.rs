@@ -24,9 +24,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jiff::Timestamp;
 use quick_xml::events::Event;
-use rustls::RootCertStore;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
@@ -34,6 +32,7 @@ use zeroize::Zeroizing;
 use super::sigv4::{self, Credentials};
 use super::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use crate::config::{BucketConfig, Endpoint};
+use crate::secrets::{client_tls, read_secret};
 
 /// How long an unused connection is kept, under the idle timeouts servers and
 /// load balancers commonly apply.
@@ -69,20 +68,23 @@ impl S3Bucket {
             .validate()
             .map_err(|error| BucketError::Setup(error.to_string()))?;
         let credentials = Credentials {
-            access_key_id: read_secret(&config.access_key_id_file)?.to_string(),
-            secret_access_key: read_secret(&config.secret_access_key_file)?,
+            access_key_id: credential(&config.access_key_id_file)?.to_string(),
+            secret_access_key: credential(&config.secret_access_key_file)?,
         };
         let mut builder = HyperClient::builder(TokioExecutor::new());
         builder
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(POOL_IDLE);
-        let http = if endpoint.scheme == Scheme::HTTPS {
-            Http::Tls(builder.build(TlsConnector {
-                config: Arc::new(tls_config(config.ca_file.as_deref())?),
-            }))
-        } else {
-            Http::Plain(builder.build(HttpConnector::new()))
-        };
+        let http =
+            if endpoint.scheme == Scheme::HTTPS {
+                Http::Tls(builder.build(TlsConnector {
+                    config: Arc::new(client_tls(config.ca_file.as_deref()).map_err(|error| {
+                        BucketError::Setup(format!("bucket.endpoint: {error}"))
+                    })?),
+                }))
+            } else {
+                Http::Plain(builder.build(HttpConnector::new()))
+            };
         Ok(Self {
             http,
             endpoint,
@@ -184,52 +186,8 @@ fn transport(error: &dyn std::error::Error) -> BucketError {
     BucketError::Transport(text)
 }
 
-fn read_secret(path: &Path) -> Result<Zeroizing<String>, BucketError> {
-    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
-        BucketError::Setup(format!(
-            "read the credential file {}: {error}",
-            path.display()
-        ))
-    })?);
-    let secret = text.trim();
-    if secret.is_empty() {
-        return Err(BucketError::Setup(format!(
-            "the credential file {} is empty",
-            path.display()
-        )));
-    }
-    Ok(Zeroizing::new(secret.to_owned()))
-}
-
-/// TLS that verifies the endpoint against `ca_file`, or else the system's
-/// roots, on ring.
-fn tls_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, BucketError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(path) = ca_file {
-        let unreadable = |error: String| {
-            BucketError::Setup(format!("read bucket.ca_file {}: {error}", path.display()))
-        };
-        for certificate in
-            CertificateDer::pem_file_iter(path).map_err(|error| unreadable(error.to_string()))?
-        {
-            roots
-                .add(certificate.map_err(|error| unreadable(error.to_string()))?)
-                .map_err(|error| unreadable(error.to_string()))?;
-        }
-    } else {
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    }
-    if roots.is_empty() {
-        return Err(BucketError::Setup(
-            "no root certificate to verify the bucket's endpoint against".to_owned(),
-        ));
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| BucketError::Setup(error.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+fn credential(path: &Path) -> Result<Zeroizing<String>, BucketError> {
+    read_secret(path).map_err(|error| BucketError::Setup(format!("credential file: {error}")))
 }
 
 #[derive(Clone)]

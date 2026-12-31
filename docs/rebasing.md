@@ -29,7 +29,7 @@ Without `--onto`, the destination is `trunk()` after the fetch, or its remote-tr
 
 ## The fetch
 
-By default a rebase first fetches the destination's branch (trunk's, or the bookmark `--onto` names; a commit or a revset fetches nothing) in an operation of its own, of kind `fetch`. The daemon runs the user's git with the daemon's environment, every prompt disabled, as a publish does ([publishing](publishing.md#credentials)), never on the repository's thread, and within `[fetch] timeout` (default 2 minutes). It fetches named branches only: no tags, no other branches.
+By default a rebase first fetches the destination's branch (trunk's, or the bookmark `--onto` names; a commit or a revset fetches nothing) in an operation of its own, of kind `fetch`. The daemon runs the user's git with the daemon's environment, every prompt disabled, as a publish does ([publishing](publishing.md#credentials-and-failures)), never on the repository's thread, under the same guard ([publishing](publishing.md#how-long-git-may-run-and-how-much-memory)), which ends git at `[fetch] timeout` (default 2 minutes). A dropped connection is tried once more. It fetches named branches only: no tags, no other branches.
 
 - The remote-tracking bookmark (`main@origin`) moves to what the remote has.
 - A tracked local bookmark of the same name is fast-forwarded, **except git's checked-out branch** in a colocated repository: a person's checkout is never moved under them; the note says so, and the rebase targets the remote bookmark.

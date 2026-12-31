@@ -37,10 +37,15 @@ fn remote_on(config: &mut Config) {
 }
 
 async fn fixture() -> (TestDaemon, SyntheticRepo) {
+    fixture_with(|_| {}).await
+}
+
+async fn fixture_with(configure: impl FnOnce(&mut Config)) -> (TestDaemon, SyntheticRepo) {
     let (daemon, repo) = TestDaemon::with_synthetic_repo_and(Preset::Small, |config| {
         no_automatic_snapshots(config);
         config.file.history.enabled = false;
         remote_on(config);
+        configure(config);
     })
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
@@ -1179,6 +1184,135 @@ async fn a_mark_reaches_every_stream_of_its_identity() {
         let read = caller.get_inbox(GetInboxRequest::default()).await.unwrap();
         assert_eq!(frame.sections[0].landed, read.sections[0].landed);
     }
+}
+
+const DAY: Duration = Duration::from_hours(24);
+/// How far short of a landing's day a test puts the daemon's clock.
+const EDGE: Duration = Duration::from_secs(10);
+
+/// Lands one change, and returns the digest that counts it.
+async fn land_one(daemon: &TestDaemon, repo: &SyntheticRepo) -> v1::LandedDigest {
+    let client = &daemon.client;
+    let main = setup(daemon, repo, PERMISSIVE).await;
+    let repo = repo.id.as_str();
+    let change = commit_on(client, repo, &main.commit_id, &[("a.txt", "a\n")]).await;
+    propose(client, repo, &change).await;
+    client
+        .land_change(LandChangeRequest {
+            repo: repo.to_owned(),
+            revision: change.commit_id,
+            wait_ms: 60_000,
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap();
+    let read = inbox_until(client, &[repo], "the landing is counted", |read| {
+        landed(&read.sections).is_some_and(|landed| landed.count == 1)
+    })
+    .await;
+    read.sections[0].landed.clone().unwrap()
+}
+
+fn landed(sections: &[v1::InboxSection]) -> Option<&v1::LandedDigest> {
+    sections.first()?.landed.as_ref()
+}
+
+/// Reads `stream` to its next digest of `count` landings.
+async fn digest_of(
+    stream: &mut tonic::Streaming<WatchInboxResponse>,
+    count: u64,
+) -> v1::LandedDigest {
+    let found = |frame: &WatchInboxResponse| {
+        frame
+            .sections
+            .first()
+            .and_then(|section| section.landed.clone())
+            .filter(|landed| landed.count == count)
+    };
+    let frame = frame_until(stream, &format!("a digest of {count}"), |frame| {
+        found(frame).is_some()
+    })
+    .await;
+    found(&frame).unwrap()
+}
+
+/// The stream's digest and `GetInbox`'s hold the same landings. `since`
+/// moves with each read of a digest with no mark.
+async fn same_landings(client: &Client, streamed: &v1::LandedDigest) {
+    let read = client.get_inbox(GetInboxRequest::default()).await.unwrap();
+    let read = landed(&read.sections).unwrap().clone();
+    let held = |landed: v1::LandedDigest| v1::LandedDigest {
+        since: None,
+        ..landed
+    };
+    assert_eq!(held(streamed.clone()), held(read));
+}
+
+async fn open(client: &Client) -> tonic::Streaming<WatchInboxResponse> {
+    client
+        .watch_inbox(WatchInboxRequest::default())
+        .await
+        .unwrap()
+}
+
+// #732: a landing passing out of the day records nothing, so an open stream
+// sends the new digest on its own. The keepalive is too long to be what
+// sends it. A digest from a mark does not move.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_drops_a_landing_that_turns_a_day_old() {
+    let (daemon, repo) =
+        fixture_with(|config| config.subscribe.keepalive = Duration::from_hours(1)).await;
+    let client = &daemon.client;
+    let counted = land_one(&daemon, &repo).await;
+    let alice = remote_client(&daemon, "linked", RemoteScope::Write, "alice").await;
+    let plain = remote_client(&daemon, "plain", RemoteScope::Write, "").await;
+    alice
+        .mark_inbox_seen(MarkInboxSeenRequest {
+            marks: vec![InboxMark {
+                repo: repo.id.clone(),
+                seq: 0,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let at = counted.newest[0].landed_at.unwrap();
+    let at = UNIX_EPOCH + Duration::new(at.seconds.unsigned_abs(), at.nanos.unsigned_abs());
+    let age = SystemTime::now().duration_since(at).unwrap();
+    daemon
+        .handle
+        .state()
+        .executor
+        .advance(DAY.checked_sub(age + EDGE).unwrap());
+
+    let mut unmarked = open(client).await;
+    let mut nobody = open(&plain).await;
+    let mut marked = open(&alice).await;
+    digest_of(&mut unmarked, 1).await;
+    digest_of(&mut nobody, 1).await;
+    let from_mark = digest_of(&mut marked, 1).await;
+
+    for (stream, caller) in [(&mut unmarked, client), (&mut nobody, &plain)] {
+        let after = digest_of(stream, 0).await;
+        same_landings(caller, &after).await;
+    }
+    same_landings(&alice, &from_mark).await;
+}
+
+// #732: a timer's wait does not count a machine's sleep, nor a clock set
+// forward, so every pass of a stream checks its digests against the clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_catches_up_with_a_clock_that_jumped() {
+    let (daemon, repo) =
+        fixture_with(|config| config.subscribe.keepalive = Duration::from_millis(200)).await;
+    land_one(&daemon, &repo).await;
+    let mut stream = open(&daemon.client).await;
+    digest_of(&mut stream, 1).await;
+
+    daemon.handle.state().executor.advance(2 * DAY);
+
+    let after = digest_of(&mut stream, 0).await;
+    same_landings(&daemon.client, &after).await;
 }
 
 /// R3.29 test 20, through the daemon: an escalation is one item, the

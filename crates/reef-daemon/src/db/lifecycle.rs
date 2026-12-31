@@ -832,11 +832,17 @@ fn commit_transition_in(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::repositories::tests::repo;
 
-    fn pending(repo_id: RepoId, id: &str, change: &str, from: &str, to: &str) -> TransitionRow {
+    pub(crate) fn pending(
+        repo_id: RepoId,
+        id: &str,
+        change: &str,
+        from: &str,
+        to: &str,
+    ) -> TransitionRow {
         TransitionRow {
             repo_id,
             id: id.to_owned(),
@@ -870,7 +876,7 @@ mod tests {
         }
     }
 
-    fn state_of(row: &TransitionRow) -> LifecycleUpdate {
+    pub(crate) fn state_of(row: &TransitionRow) -> LifecycleUpdate {
         LifecycleUpdate::Set(Box::new(LifecycleRow {
             repo_id: row.repo_id,
             change_id: row.change_id.clone(),

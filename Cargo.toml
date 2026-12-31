@@ -20,7 +20,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/reef-vcs/reef"
@@ -30,23 +30,23 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 # Internal
-reef-error = { path = "crates/reef-error", version = "0.5.1" }
-reef-lib = { path = "crates/reef-lib", version = "0.5.1" }
-reef-api = { path = "crates/reef-api", version = "0.5.1" }
-reef-client = { path = "crates/reef-client", version = "0.5.1" }
-reef-broker = { path = "crates/reef-broker", version = "0.5.1" }
-reef-symbols = { path = "crates/reef-symbols", version = "0.5.1" }
-reef-evidence = { path = "crates/reef-evidence", version = "0.5.1" }
-reef-objects = { path = "crates/reef-objects", version = "0.5.1" }
-reef-pack = { path = "crates/reef-pack", version = "0.5.1" }
-reef-policy = { path = "crates/reef-policy", version = "0.5.1" }
-reef-web = { path = "crates/reef-web", version = "0.5.1" }
-reef-daemon = { path = "crates/reef-daemon", version = "0.5.1" }
-reef-executor = { path = "crates/reef-executor", version = "0.5.1" }
-reef-sync = { path = "crates/reef-sync", version = "0.5.1" }   # the store client (R4.03)
-reef-testing = { path = "crates/reef-testing", version = "0.5.1" }   # unpublished; see reef-daemon's `testing` feature
-reef-store-core = { path = "crates/reef-store-core", version = "0.5.1" }   # the store protocol's storage-free rules (R4.02)
-reef-store-testing = { path = "crates/reef-store-testing", version = "0.5.1" }   # unpublished; the store conformance suite
+reef-error = { path = "crates/reef-error", version = "0.6.0" }
+reef-lib = { path = "crates/reef-lib", version = "0.6.0" }
+reef-api = { path = "crates/reef-api", version = "0.6.0" }
+reef-client = { path = "crates/reef-client", version = "0.6.0" }
+reef-broker = { path = "crates/reef-broker", version = "0.6.0" }
+reef-symbols = { path = "crates/reef-symbols", version = "0.6.0" }
+reef-evidence = { path = "crates/reef-evidence", version = "0.6.0" }
+reef-objects = { path = "crates/reef-objects", version = "0.6.0" }
+reef-pack = { path = "crates/reef-pack", version = "0.6.0" }
+reef-policy = { path = "crates/reef-policy", version = "0.6.0" }
+reef-web = { path = "crates/reef-web", version = "0.6.0" }
+reef-daemon = { path = "crates/reef-daemon", version = "0.6.0" }
+reef-executor = { path = "crates/reef-executor", version = "0.6.0" }
+reef-sync = { path = "crates/reef-sync", version = "0.6.0" }   # the store client (R4.03)
+reef-testing = { path = "crates/reef-testing", version = "0.6.0" }   # unpublished; see reef-daemon's `testing` feature
+reef-store-core = { path = "crates/reef-store-core", version = "0.6.0" }   # the store protocol's storage-free rules (R4.02)
+reef-store-testing = { path = "crates/reef-store-testing", version = "0.6.0" }   # unpublished; the store conformance suite
 
 # Core
 jj-lib = "=0.47.0"
@@ -197,6 +197,8 @@ quick-xml = { version = "0.42", default-features = false }
 # The store server (R4.02, ADR 0129 decision 1). `tokio-postgres`: `reef-store` judges
 # `database.url`'s hosts with the parser that connects, and queries Postgres through it.
 tokio-postgres = "0.7"
+# Its pool, one per replica (ADR 0129 decision 3).
+deadpool-postgres = "0.15"
 # The store server's metrics (R4.02, ADR 0129 decision 14): the OpenMetrics text its ops
 # listener serves.
 prometheus-client = "0.26"

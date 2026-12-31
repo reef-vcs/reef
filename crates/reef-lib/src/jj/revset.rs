@@ -203,6 +203,19 @@ pub async fn is_ancestor(
         .await
 }
 
+/// Whether `repo`'s index holds `commit`, which [`is_ancestor`] requires of
+/// both its arguments.
+///
+/// # Errors
+///
+/// The index cannot be read.
+pub async fn has_commit(
+    repo: &ReadonlyRepo,
+    commit: &CommitIdHex,
+) -> Result<bool, jj_lib::index::IndexError> {
+    repo.index().has_id(&commit.to_id()).await
+}
+
 /// The bookmarks the daemon's landings landed on, or are queued to land
 /// on (#479): their history is landed, as `trunk()`'s is. Plain data from
 /// the daemon's records, since reef-lib reads no database (ADR 0007).

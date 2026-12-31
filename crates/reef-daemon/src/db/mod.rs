@@ -52,9 +52,10 @@ pub(crate) mod lifecycle;
 mod passkeys;
 mod provenance;
 pub(crate) mod push;
+mod push_attempts;
 mod reclaims;
 mod remote_tokens;
-mod repositories;
+pub(crate) mod repositories;
 mod reverts;
 mod store_remotes;
 mod stores;
@@ -93,6 +94,7 @@ pub use provenance::{
     DeclaredColumns, ProvenanceFilter, ProvenanceRow, ProvenanceSessionRow, StoredProvenance,
 };
 pub use push::{Cursor, NewPushRow, PushResult, PushRow};
+pub use push_attempts::PushAttempt;
 pub use remote_tokens::{Digest, RemoteTokenRow, TokenScope};
 
 pub use base_moves::BaseMoveRow;
@@ -139,7 +141,7 @@ pub use webhooks::{AttemptOutcome, EndpointSummary, WebhookDeliveryRow};
 /// (R3.40's third pull request), `0054_webhook_deliveries` (R3.46),
 /// `0055_landing_destinations` (#479), `0056_store_remotes` (R4.01
 /// PR 1, ADR 0128 decision 12) and `0057_clear_push_stderr` (stored git
-/// stderr that could hold a credential).
+/// stderr that could hold a credential), and `0058_push_attempts` (R4.14).
 /// They are independent of each other, so a database may have a later one
 /// without an earlier one; see [`migrate`].
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -309,6 +311,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0057_clear_push_stderr",
         include_str!("migrations/0057_clear_push_stderr.sql"),
+    ),
+    (
+        "0058_push_attempts",
+        include_str!("migrations/0058_push_attempts.sql"),
     ),
 ];
 
@@ -1125,7 +1131,8 @@ mod tests {
                 "0054_webhook_deliveries",
                 "0055_landing_destinations",
                 "0056_store_remotes",
-                "0057_clear_push_stderr"
+                "0057_clear_push_stderr",
+                "0058_push_attempts"
             ]
         );
         // A newer daemon applied a migration this binary does not have, without
@@ -1201,7 +1208,8 @@ mod tests {
                 "0054_webhook_deliveries",
                 "0055_landing_destinations",
                 "0056_store_remotes",
-                "0057_clear_push_stderr"
+                "0057_clear_push_stderr",
+                "0058_push_attempts"
             ]
         );
         let repo = "aaaa000000000001".parse().unwrap();
@@ -1829,8 +1837,8 @@ mod tests {
         drop(conn);
 
         let db = Db::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 47);
-        assert_eq!(db.schema_version().unwrap(), 47);
+        assert_eq!(SCHEMA_VERSION, 48);
+        assert_eq!(db.schema_version().unwrap(), 48);
         let columns = |table: &str| -> Vec<String> {
             db.with(|conn| {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;

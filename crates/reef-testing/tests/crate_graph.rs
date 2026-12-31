@@ -281,9 +281,38 @@ fn reef_dependencies(metadata: &Value, name: &str, kinds: &[&str]) -> Vec<String
     found
 }
 
+/// R4.02: the store's crates.
+fn store_edges(metadata: &Value, shipped: &[&str]) {
+    // R4.02: the store's protocol rules live once in reef-store-core, and
+    // MemoryStore drives them.
+    assert_eq!(
+        reef_dependencies(metadata, "reef-store-core", shipped),
+        ["reef-api", "reef-evidence", "reef-objects"]
+    );
+    // The server, whose edges grow with what it serves.
+    assert_eq!(
+        reef_dependencies(metadata, "reef-store", shipped),
+        [
+            "reef-api",
+            "reef-client",
+            "reef-error",
+            "reef-evidence",
+            "reef-store-core"
+        ]
+    );
+    assert_eq!(
+        reef_dependencies(metadata, "reef-store-testing", shipped),
+        [
+            "reef-api",
+            "reef-evidence",
+            "reef-objects",
+            "reef-store-core"
+        ]
+    );
+}
+
 /// R2.05 test 1: the edges between Reef crates that keep the client thin.
 #[test]
-#[expect(clippy::too_many_lines, reason = "one assertion per crate")]
 fn crate_edges() {
     let metadata = metadata();
     let shipped = ["normal", "build"];
@@ -327,26 +356,7 @@ fn crate_edges() {
             "reef-objects"
         ]
     );
-    // R4.02: the store's protocol rules live once in reef-store-core, and
-    // MemoryStore drives them.
-    assert_eq!(
-        reef_dependencies(&metadata, "reef-store-core", &shipped),
-        ["reef-api", "reef-evidence", "reef-objects"]
-    );
-    // The server, whose edges grow with what it serves.
-    assert_eq!(
-        reef_dependencies(&metadata, "reef-store", &shipped),
-        ["reef-error"]
-    );
-    assert_eq!(
-        reef_dependencies(&metadata, "reef-store-testing", &shipped),
-        [
-            "reef-api",
-            "reef-evidence",
-            "reef-objects",
-            "reef-store-core"
-        ]
-    );
+    store_edges(&metadata, &shipped);
     // R4.03: the store client takes its TLS connection and token from reef-client and the
     // protocol's limits from the core.
     assert_eq!(

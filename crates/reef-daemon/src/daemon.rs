@@ -122,6 +122,8 @@ pub struct AppState {
     pub started: Instant,
     /// Cancelled when shutdown begins. Long-running tasks select on it.
     pub shutdown: CancellationToken,
+    /// What fetches and pushes run git under (R4.14).
+    pub git: crate::git::Guards,
     /// Reads over jj state (R2.02).
     pub reads: Arc<crate::read::Reads>,
     /// What subscriptions wait on: every repository's operations (R2.09).
@@ -492,7 +494,9 @@ impl Daemon {
         };
         manager.set_build(Arc::clone(&build));
         let webhooks = Arc::new(crate::webhooks::Webhooks::new(&config.file.webhooks, &db));
+        let git = crate::git::Guards::new(&config);
         let state = Arc::new(AppState {
+            git,
             config,
             db,
             repos,
@@ -670,6 +674,19 @@ impl Drop for DaemonHandle {
     }
 }
 
+/// A git still running past the requests' grace is ended (R4.14), so a hung
+/// fetch or push never holds up the daemon's exit.
+fn stop_git_at_shutdown(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    state.hooks.add("git guards", move || {
+        Box::pin(async move {
+            if let Some(state) = weak.upgrade() {
+                state.git.stop();
+            }
+        })
+    });
+}
+
 /// The rest of step 2, and steps 3 to 8 of the start sequence; returns the
 /// bound listener.
 async fn bring_up(state: &Arc<AppState>) -> Result<UnixListener, StartError> {
@@ -775,6 +792,7 @@ async fn bring_up(state: &Arc<AppState>) -> Result<UnixListener, StartError> {
     //    timer, and the summary line. Workspaces were tracked as they loaded.
     //    A quiesce in effect at shutdown resumes first (R1.18), so the hooks
     //    after it never wait on a paused repository thread.
+    stop_git_at_shutdown(state);
     let weak = Arc::downgrade(state);
     state.hooks.add("quiesce", move || {
         Box::pin(async move {

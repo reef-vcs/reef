@@ -8,7 +8,8 @@
 //! 2. [`push`], anywhere: jj-lib's `push_refs` on a transaction started
 //!    from the plan's repository and then dropped, so the remote and git's
 //!    fetched ref (`refs/jj/remote-bookmarks/…`, which only `push_refs`
-//!    writes) change and nothing else does.
+//!    writes) change and nothing else does. A push git's report does not
+//!    settle reads the branch ([`super::outcome`]).
 //! 3. [`Repo::record_push`], on the repository thread: the tracked remote
 //!    bookmark and the local bookmark, in one operation of kind
 //!    [`OpKind::Publish`](super::oplog::OpKind::Publish).
@@ -39,8 +40,8 @@ use futures::StreamExt as _;
 use jj_lib::backend::{BackendError, ChangeId, CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::git::{
-    GitPushError, GitPushOptions, GitPushRefTargets, GitSidebandLineTerminator,
-    GitSubprocessCallback, GitSubprocessOptions,
+    GitPushError, GitPushOptions, GitPushRefTargets, GitPushStats, GitSidebandLineTerminator,
+    GitSubprocessCallback,
 };
 use jj_lib::index::IndexError;
 use jj_lib::merge::{Diff, Merge};
@@ -49,10 +50,12 @@ use jj_lib::ref_name::{RefName, RefNameBuf, RemoteName};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError};
 use jj_lib::transaction::TransactionCommitError;
+use serde::{Deserialize, Serialize};
 
 use super::factories::BackendKind;
 use super::log::Describer;
 use super::oplog::OpMeta;
+use super::outcome::{self, GitRunner, PushOutcome, PushTargets, Seen, UnknownPush};
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo, backend_kind_of};
 use super::revset::{Destinations, RevisionError, RevsetScope};
 use super::rewrite::{self, RewriteError};
@@ -105,7 +108,7 @@ pub struct PushRequest {
 }
 
 /// How a publish moves the branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PushUpdate {
     /// The branch does not exist on the remote (as Reef last saw it).
     Created,
@@ -133,7 +136,7 @@ impl PushUpdate {
 }
 
 /// One commit of the range.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeCommit {
     /// The commit.
     pub commit: CommitIdHex,
@@ -142,7 +145,7 @@ pub struct RangeCommit {
 }
 
 /// What a [`PushPlan`] pushes for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PushMode {
     /// A change, to a review branch (#258).
     #[default]
@@ -152,7 +155,11 @@ pub enum PushMode {
 }
 
 /// What [`plan_push`] decided.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The daemon keeps it in `push_attempts.record` until the push is recorded
+/// (R4.14): a field added here needs `#[serde(default)]`, or the pushes an
+/// earlier Reef wrote down are never recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushPlan {
     /// What it pushes for: the record reads it.
     pub mode: PushMode,
@@ -179,11 +186,15 @@ pub struct PushPlan {
     /// commit: recorded as forced, as a forced remote update is.
     pub local_forced: bool,
     /// `C`'s description.
+    #[serde(skip)]
     pub description: String,
     /// The branch a pull request would target: trunk's bookmark when the
     /// remote has it, else the remote's HEAD branch.
+    #[serde(skip)]
     pub base: Option<String>,
-    /// The remote's push URL, as git configures it after rewriting.
+    /// The remote's push URL, as git configures it after rewriting. Never
+    /// stored: it may hold a token.
+    #[serde(skip)]
     pub push_url: Option<String>,
 }
 
@@ -262,6 +273,8 @@ pub enum GitFailure {
     Auth,
     /// The network or the host.
     Unreachable,
+    /// The connection ended part way.
+    Dropped,
     /// Anything else.
     Other,
 }
@@ -383,6 +396,12 @@ pub enum PushError {
         /// Its stderr, redacted and capped.
         stderr: String,
     },
+    /// git's report did not settle the push, and the remote does not either.
+    #[error(
+        "cannot tell whether {}/{} was updated: {}",
+        .0.remote, .0.branch, .0.seen
+    )]
+    OutcomeUnknown(Box<UnknownPush>),
     /// Git could not be run.
     #[error("cannot run git at {0}")]
     GitNotFound(String),
@@ -432,7 +451,9 @@ impl Classify for PushError {
                 failure: GitFailure::Auth,
                 ..
             } => ErrorKind::PermissionDenied,
-            PushError::Git { .. } | PushError::GitNotFound(_) => ErrorKind::Unavailable,
+            PushError::Git { .. } | PushError::GitNotFound(_) | PushError::OutcomeUnknown(_) => {
+                ErrorKind::Unavailable
+            }
             PushError::Backend(error) => classify_by_source(error),
             PushError::Index(error) => classify_by_source(error),
             PushError::Commit(error) => classify_by_source(error),
@@ -1198,23 +1219,32 @@ pub struct Pushed {
 }
 
 /// Pushes `plan` on a transaction started from `repo` and dropped: the
-/// remote and git's fetched ref change, the view does not. Runs the git
-/// the repository's settings name (`git.executable-path`) with
-/// [`push_environment`] over the process environment `env` reads. Blocks
-/// on git; call it off the repository thread.
+/// remote and git's fetched ref change, the view does not. Runs git through
+/// `runner` with [`push_environment`] over the process environment `env`
+/// reads. `targets` is everywhere the push goes
+/// ([`outcome::push_targets`]). `exited` says, once git is gone, whether it
+/// ran to its own end: its words count only then. A push that git's report
+/// does not settle reads the branch there through `confirm`
+/// ([`super::outcome`]). Blocks on git; call it off the repository thread.
 pub fn push(
     repo: &Arc<ReadonlyRepo>,
     plan: &PushPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<Pushed, PushError> {
+    runner: &GitRunner,
+    targets: &PushTargets,
+    exited: impl FnOnce() -> bool,
+    confirm: impl FnOnce() -> GitRunner,
+) -> PushOutcome {
+    let not_done = |cause: PushError| PushOutcome::NotDone(Box::new(cause));
     if backend_kind_of(repo.store()) == BackendKind::Reef {
-        return Err(PushError::NoGitBackend);
+        return not_done(PushError::NoGitBackend);
     }
-    let mut options: GitSubprocessOptions =
-        jj_lib::git::GitSettings::from_settings(repo.settings())?.to_subprocess_options();
-    options.environment = push_environment(env, core_ssh_command(repo).as_deref());
+    let options = match runner.options(repo, env) {
+        Ok(options) => options,
+        Err(error) => return not_done(error),
+    };
     let mut tx = repo.start_transaction();
-    let targets = GitPushRefTargets {
+    let refs = GitPushRefTargets {
         bookmarks: vec![(
             RefNameBuf::from(plan.branch.clone()),
             Diff::new(
@@ -1230,45 +1260,190 @@ pub fn push(
         tx.repo_mut(),
         options,
         RemoteName::new(&plan.remote),
-        &targets,
+        &refs,
         &mut callback,
         &GitPushOptions::default(),
     );
     drop(tx);
-    let stats = match stats {
-        Ok(stats) => stats,
-        Err(GitPushError::NoSuchRemote(name)) => {
-            return Err(PushError::RemoteNotFound {
-                remote: name.as_str().to_owned(),
-                remotes: Vec::new(),
+    let url = targets.url.as_deref();
+    let cause = match word_of(stats, plan, url, exited(), &callback.local, &executable) {
+        Word::Done => {
+            return PushOutcome::Done(Pushed {
+                remote_messages: callback.lines,
             });
         }
-        Err(GitPushError::RemoteName(_)) => {
-            return Err(PushError::InvalidRemote(plan.remote.clone()));
-        }
-        Err(GitPushError::UnexpectedBackend(_)) => return Err(PushError::NoGitBackend),
-        Err(GitPushError::Subprocess(error)) => {
-            return Err(subprocess_error(
-                &error.to_string(),
-                &callback.local,
-                &executable,
-            ));
-        }
+        Word::NotDone(why) => return not_done(why),
+        Word::Silent(cause) => cause,
     };
-    if !stats.rejected.is_empty() {
-        return Err(PushError::Moved {
-            remote: plan.remote.clone(),
-            branch: plan.branch.clone(),
-        });
+    let seen = match outcome::read_branch(repo, &targets.read, &plan.branch, env, &confirm()) {
+        Ok(branch) if branch.is(&plan.commit) => {
+            return PushOutcome::Done(Pushed {
+                remote_messages: callback.lines,
+            });
+        }
+        Ok(branch) => Seen::Branch(branch),
+        Err(error) => Seen::Unreadable(Box::new(error)),
+    };
+    PushOutcome::Unknown {
+        seen,
+        cause: Box::new(cause),
     }
-    if let Some((_, reason)) = stats.remote_rejected.first() {
-        return Err(PushError::RemoteRejected {
-            reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
-        });
+}
+
+/// What git itself said of the ref.
+enum Word {
+    /// Updated, or already up to date.
+    Done,
+    /// Rejected, never ran, or never got in.
+    NotDone(PushError),
+    /// Nothing that settles it, and why.
+    Silent(PushError),
+}
+
+/// git's word in jj's `stats`, for a push to `url`. With several push URLs,
+/// `None`, jj reads the report of the first and git's message may be about any
+/// of them: nothing but a read says what all did. A git that did not run to
+/// its own end, `exited`, has no word: what it printed may stop anywhere, and
+/// over ssh a server writes to the same stream.
+fn word_of(
+    stats: Result<GitPushStats, GitPushError>,
+    plan: &PushPlan,
+    url: Option<&str>,
+    exited: bool,
+    local: &[String],
+    executable: &str,
+) -> Word {
+    let several = url.is_none();
+    match stats {
+        Ok(_) if !exited => Word::Silent(no_report("git did not run to its own end")),
+        Ok(stats) => {
+            let refused =
+                stats
+                    .remote_rejected
+                    .first()
+                    .map(|(_, reason)| PushError::RemoteRejected {
+                        reason: reason.as_deref().map(|text| sanitize_line(text, 500)),
+                    });
+            let refused = refused.or_else(|| {
+                let (_, why) = stats.rejected.first()?;
+                Some(match why.as_deref() {
+                    // git's own refusal, before it sends anything: the lease.
+                    Some("stale info") => PushError::Moved {
+                        remote: plan.remote.clone(),
+                        branch: plan.branch.clone(),
+                    },
+                    why => no_report(why.unwrap_or("rejected")),
+                })
+            });
+            // Listed with the refusals, and none: the remote's report left
+            // the ref out, or ended before it.
+            let unreported = stats.rejected.iter().any(|(_, why)| {
+                matches!(
+                    why.as_deref(),
+                    Some("remote failed to report status" | "expecting report")
+                )
+            });
+            match refused {
+                Some(refused) if !several && !unreported => Word::NotDone(refused),
+                Some(refused) => Word::Silent(refused),
+                None if several || stats.pushed.is_empty() => {
+                    Word::Silent(no_report("git reported no result for the branch"))
+                }
+                None => Word::Done,
+            }
+        }
+        Err(GitPushError::NoSuchRemote(name)) => Word::NotDone(PushError::RemoteNotFound {
+            remote: name.as_str().to_owned(),
+            remotes: Vec::new(),
+        }),
+        Err(GitPushError::RemoteName(_)) => {
+            Word::NotDone(PushError::InvalidRemote(plan.remote.clone()))
+        }
+        Err(GitPushError::UnexpectedBackend(_)) => Word::NotDone(PushError::NoGitBackend),
+        Err(GitPushError::Subprocess(error)) => {
+            let message = error.to_string();
+            match subprocess_error(&message, local, executable) {
+                // jj could not start the program at all.
+                never_ran @ PushError::GitNotFound(_) => Word::NotDone(never_ran),
+                PushError::Git { failure, stderr }
+                    if exited
+                        && url.is_some_and(|url| {
+                            no_repository(&message, url) || never_got_in(&stderr)
+                        }) =>
+                {
+                    Word::NotDone(PushError::Git { failure, stderr })
+                }
+                cause => Word::Silent(cause),
+            }
+        }
     }
-    Ok(Pushed {
-        remote_messages: callback.lines,
-    })
+}
+
+/// How jj reports that git found no repository.
+const NO_REPOSITORY: &str = "Could not find repository at '";
+
+/// Whether the server turned the push away in its own words: it rejected the
+/// ref, or has no repository at the path. That can answer a copy of the push
+/// sent again while the server still applies the first, so it is no proof
+/// that the push changed nothing for good.
+pub fn refused_by_server(error: &PushError) -> bool {
+    match error {
+        PushError::RemoteRejected { .. } => true,
+        PushError::Git { stderr, .. } => stderr.contains(NO_REPOSITORY),
+        _ => false,
+    }
+}
+
+/// Whether jj's `message` is that there is no repository where `url` points.
+/// jj reads that from git's first line and drops the rest. The line is the
+/// server's, so one about another path, say a mirror's, says nothing.
+fn no_repository(message: &str, url: &str) -> bool {
+    message == format!("{NO_REPOSITORY}{}'", repository_path(url))
+}
+
+/// The path git asks the server at the push URL `url` for, which the server
+/// repeats when it has nothing there. Percent-escapes stay as they are, so a
+/// URL with them never matches.
+fn repository_path(url: &str) -> &str {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |at| &rest[at..]),
+        // `host:path`; a colon after a slash is a local path's.
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => path,
+            _ => url,
+        },
+    };
+    path.strip_prefix('/')
+        .filter(|rest| rest.starts_with('~'))
+        .unwrap_or(path)
+}
+
+/// Whether git's last `fatal:` line says it never reached the branch: these
+/// are its words for a first answer it did not get, or a login it was
+/// refused. A push cut later ends in other words, and stays unsettled.
+fn never_got_in(stderr: &str) -> bool {
+    const SAID: [&str; 7] = [
+        "fatal: could not read from remote repository",
+        "fatal: the remote end hung up upon initial contact",
+        "fatal: unable to access '",
+        "fatal: repository '",
+        "fatal: authentication failed for '",
+        "fatal: could not read username for",
+        "fatal: could not read password for",
+    ];
+    stderr
+        .lines()
+        .rfind(|line| line.starts_with("fatal: "))
+        .map(str::to_lowercase)
+        .is_some_and(|last| SAID.iter().any(|said| last.starts_with(said)))
+}
+
+/// The failure of a push that named no result: git's `why`.
+fn no_report(why: &str) -> PushError {
+    PushError::Git {
+        failure: GitFailure::Other,
+        stderr: sanitize_line(why, 500),
+    }
 }
 
 /// jj-lib's subprocess error, which it does not export, by its message:
@@ -1403,11 +1578,21 @@ pub fn classify_stderr(stderr: &str) -> GitFailure {
         "no route to host",
         "failed to connect",
     ];
+    const DROPPED: [&str; 6] = [
+        "remote end hung up",
+        "unexpected disconnect",
+        "early eof",
+        "connection reset",
+        "empty reply from server",
+        "transfer closed with",
+    ];
     let lower = stderr.to_lowercase();
     if AUTH.iter().any(|pattern| lower.contains(pattern)) {
         GitFailure::Auth
     } else if UNREACHABLE.iter().any(|pattern| lower.contains(pattern)) {
         GitFailure::Unreachable
+    } else if DROPPED.iter().any(|pattern| lower.contains(pattern)) {
+        GitFailure::Dropped
     } else {
         GitFailure::Other
     }
@@ -1850,6 +2035,49 @@ mod tests {
             choose_remote(&names, "fork", &["origin".to_owned()]),
             Err(PushError::RemoteNotAllowed(_))
         ));
+    }
+
+    /// The form `push_attempts.record` keeps: a later Reef must still read it.
+    #[test]
+    fn a_kept_plan_reads() {
+        let kept = r#"{"mode":"Landing","remote":"origin","branch":"main","commit":"0a1b","change":"2c3d","previous":"4e5f","update":"FastForward","range":[{"commit":"0a1b","change":"2c3d"}],"move_local":true,"local_before":"6a7b","local_forced":true}"#;
+        let plan: PushPlan = serde_json::from_str(kept).unwrap();
+        assert_eq!(plan.mode, PushMode::Landing);
+        assert_eq!(plan.commit.as_str(), "0a1b");
+        assert_eq!(plan.range[0].change.as_str(), "2c3d");
+        assert_eq!(plan.local_before.unwrap().as_str(), "6a7b");
+        assert!(plan.move_local && plan.local_forced);
+        assert!(serde_json::from_str::<PushPlan>(&kept.replace("0a1b", "xy")).is_err());
+    }
+
+    #[test]
+    fn only_gits_last_fatal_line_counts() {
+        let refused = "fatal: Could not read from remote repository.";
+        assert!(never_got_in(&format!(
+            "ssh: nope\n{refused}\n\nPlease make sure"
+        )));
+        let cut = "fatal: the remote end hung up unexpectedly";
+        assert!(!never_got_in(&format!("{refused}\n{cut}")));
+        // A server's ERR packet is its own words.
+        assert!(!never_got_in(
+            "fatal: remote error: could not read from remote repository"
+        ));
+    }
+
+    #[test]
+    fn the_path_a_server_is_asked_for() {
+        for (url, path) in [
+            ("/srv/x.git", "/srv/x.git"),
+            ("../x.git", "../x.git"),
+            ("./a:b.git", "./a:b.git"),
+            ("file:///srv/x.git", "/srv/x.git"),
+            ("ssh://git@h:22/srv/x.git", "/srv/x.git"),
+            ("ssh://h/~pat/x.git", "~pat/x.git"),
+            ("git@h:x.git", "x.git"),
+            ("h:/~pat/x.git", "~pat/x.git"),
+        ] {
+            assert_eq!(repository_path(url), path, "{url}");
+        }
     }
 
     #[test]

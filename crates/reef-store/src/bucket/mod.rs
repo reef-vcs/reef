@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use hyper::body::Bytes;
 use reef_error::{Classify, ErrorKind};
 
-pub use client::{BucketMetrics, Client, Owned, ProbeError};
+pub use client::{Attempts, BucketMetrics, Client, Owned, ProbeError, Slot};
 pub use s3::S3Bucket;
 
 /// An object's whole name in the bucket, its configured prefix included.
@@ -136,6 +136,9 @@ pub enum BucketError {
     /// holds nothing.
     #[error("the bucket refuses a conditional write of a key that holds nothing")]
     Vanished,
+    /// The request was not sent: the caller may no longer write.
+    #[error("the write was not sent: this replica is not the bucket's owner")]
+    Withheld,
     /// The bucket refused the request.
     #[error("the bucket answered {status} {code}: {message}")]
     Status {
@@ -181,6 +184,7 @@ impl Classify for BucketError {
             | Self::Timeout(_)
             | Self::Conflict
             | Self::Vanished
+            | Self::Withheld
             | Self::Untrusted(_) => ErrorKind::Unavailable,
             Self::Status { status: 403, .. } => ErrorKind::PermissionDenied,
             Self::Status { status, .. } if *status >= 500 => ErrorKind::Unavailable,

@@ -223,7 +223,8 @@ jobs:
     # ubuntu-24.04 took 47 minutes on main at R3.13 (#250), 40 of them in the tests, and
     # R3.25 (#249) then ran into 50 with one test left; 65 leaves room until the tests are
     # split across runners (#253).
-    timeout-minutes: 65
+    # macOS has 90: at 3,700 tests, on 2026-12-30 main took 62 and was once cut at 65, all passing.
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 90 || 65 }}
     # On a pull request the macOS leg reports and does not block: of the 51 failed attempts from
     # 2026-11-05 to 11-13, 21 were this leg, on timing bounds, and the self-hosted Mac is a laptop
     # that is building other things. Its job still shows red, and `main` requires it after the merge.

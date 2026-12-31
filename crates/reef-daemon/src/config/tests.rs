@@ -1310,3 +1310,15 @@ fn webhook_config_refusals() {
     };
     assert_eq!(key, "webhooks[1].secret");
 }
+
+/// `[git] memory_limit` unset: three quarters of what the daemon may use, in
+/// whole MiB, never more. The setting overrides it.
+#[test]
+fn the_git_memory_limit_follows_the_machine() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    assert_eq!(default_memory_limit(512 * GIB), ByteSize(384 * GIB));
+    assert_eq!(default_memory_limit(16 * GIB), ByteSize(12 * GIB));
+    assert_eq!(default_memory_limit(2 * GIB), ByteSize(1536 * MIB));
+    assert_eq!(default_memory_limit(GIB + 1), ByteSize(768 * MIB));
+}

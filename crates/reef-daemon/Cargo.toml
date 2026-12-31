@@ -32,6 +32,16 @@ name = "reef-daemon"
 path = "src/main.rs"
 bench = false
 
+# The git guard for tests: in a release it is a mode of the `reef` binary
+# (R4.14), which these tests do not build.
+[[bin]]
+name = "reef-test-git-guard"
+path = "src/bin/reef-test-git-guard.rs"
+required-features = ["testing"]
+bench = false
+test = false
+doc = false
+
 [features]
 # Watchman as the snapshot trigger and scan narrowing for large repositories (R1.14, ADR 0023).
 # On by default so released binaries have it; `watcher.backend = "watchman"` is unavailable
@@ -141,7 +151,7 @@ required-features = ["testing"]
 
 [dev-dependencies]
 # Without default features, so `--no-default-features` test builds really leave `watchman` off.
-reef-daemon = { path = ".", version = "0.5.1", default-features = false, features = ["testing"] }
+reef-daemon = { path = ".", version = "0.6.0", default-features = false, features = ["testing"] }
 jj-lib.workspace = true          # tests/workspaces.rs sets a bookmark the way `jj bookmark set` does
 serde_json.workspace = true
 tempfile.workspace = true

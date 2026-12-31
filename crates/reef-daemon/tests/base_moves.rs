@@ -24,7 +24,9 @@ use reef_api::v1::{
     edit_files_request, file_edit,
 };
 use reef_daemon::client::Client;
+use reef_daemon::model::WorkspaceId;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, test_settings};
+use reef_lib::jj::{OpKind, OpMeta, Repo};
 use reef_testing::synth::Preset;
 
 const ALICE: &str = "alice@host";
@@ -399,6 +401,157 @@ async fn the_writer_sees_who_is_built_on_its_change() {
     let row = f.row(&f.w1).await;
     assert!(row.workspaces_above.is_empty(), "{row:#?}");
     assert_eq!(row.workspaces_above_count, 0);
+}
+
+async fn status_of(f: &Fixture, ws: &Workspace) -> v1::WorkspaceStatus {
+    f.daemon
+        .client
+        .get_status(v1::GetStatusRequest {
+            repo: f.repo.id.clone(),
+            workspace: ws.id.clone(),
+            skip_snapshot: true,
+            ..v1::GetStatusRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace_status
+        .unwrap()
+}
+
+// #738: the writer's snapshot has rebased W2 in the view, and W2's row
+// still names the commit from before until W2 follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_that_has_not_followed_yet_is_still_named_above() {
+    let f = fixture().await;
+    let before = f.row(&f.w2).await.commit_id;
+    let scheduler = f.daemon.handle.state().manager.scheduler();
+    let hold = scheduler.hold_commits(f.w2.id.parse().unwrap()).await;
+    write(&f.w1, "x.txt", "v2\n");
+    snapshot(&f.daemon, &f.repo, &f.w1).await;
+    f.eventually("W2's follow to reach the hold", || async {
+        scheduler.held_commits() == 1
+    })
+    .await;
+
+    let row = f.row(&f.w1).await;
+    assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
+    assert_eq!(row.workspaces_above[0].workspace_id, f.w2.id);
+    assert_eq!(row.workspaces_above[0].commit_id, before, "not followed");
+    let status = status_of(&f, &f.w1).await.workspace.unwrap();
+    assert_eq!(status.workspaces_above_count, 1, "{status:#?}");
+    drop(hold);
+}
+
+// #738: a status loads its view, and the writer's snapshot records a commit
+// that view does not have before the status reads who is above.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_whose_view_is_older_than_the_row_still_names_who_is_above() {
+    let f = fixture().await;
+    let state = f.daemon.handle.state();
+    let before = f.row(&f.w1).await.commit_id;
+    // With every read permit taken, the status loads its view and waits.
+    let mut permits = Vec::new();
+    while let Ok(permit) =
+        tokio::time::timeout(Duration::from_millis(100), state.reads.permit()).await
+    {
+        permits.push(permit.unwrap());
+    }
+    let status = {
+        let (client, repo, workspace) =
+            (f.daemon.client.clone(), f.repo.id.clone(), f.w1.id.clone());
+        tokio::spawn(async move {
+            client
+                .get_status(v1::GetStatusRequest {
+                    repo,
+                    workspace,
+                    skip_snapshot: true,
+                    ..v1::GetStatusRequest::default()
+                })
+                .await
+        })
+    };
+    // Time to get there. The assertions below fail if it did not.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    write(&f.w1, "x.txt", "v2\n");
+    snapshot(&f.daemon, &f.repo, &f.w1).await;
+    drop(permits);
+
+    let status = status.await.unwrap().unwrap().workspace_status.unwrap();
+    let row = status.workspace.unwrap();
+    assert_eq!(
+        status.working_copy.unwrap().commit_id,
+        before,
+        "the view is from before the snapshot"
+    );
+    assert_ne!(row.commit_id, before, "the row is from after it");
+    assert_eq!(row.workspaces_above_count, 1, "{row:#?}");
+}
+
+// #738: a failed read is said, never answered as "nobody is above you", and
+// the rest of the answer stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_who_is_above_is_said_and_the_rest_answers() {
+    let f = fixture().await;
+    // An operation head that names no operation: the view cannot be loaded.
+    let heads = f.repo.root.join(".jj/repo/op_heads/heads");
+    std::fs::write(heads.join("0".repeat(127) + "1"), "").unwrap();
+    let row = f.row(&f.w1).await;
+    assert!(row.workspaces_above_unread, "{row:#?}");
+    assert!(row.workspaces_above.is_empty(), "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 0);
+    assert_eq!(row.path, f.w1.path);
+}
+
+/// Forgets `ws`'s jj workspace from outside the daemon, as
+/// `jj workspace forget` does.
+async fn forget_jj_workspace(root: &Path, ws: &Workspace) {
+    let root = root.to_owned();
+    let name = ws.id.parse::<WorkspaceId>().unwrap().jj_workspace_name();
+    tokio::task::spawn_blocking(move || {
+        pollster::block_on(async {
+            let mut repo = Repo::open(&root, &test_settings()).await.unwrap();
+            let meta = OpMeta::new(OpKind::ReleaseWorkspace, "test: forget");
+            repo.forget_workspace(&name, &meta).await.unwrap();
+        });
+    })
+    .await
+    .unwrap();
+}
+
+// #738: the view has no working copy for a workspace jj forgot, on either
+// side of the comparison. Its row's commit stands for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_jj_forgot_is_compared_by_its_rows_commit() {
+    for upper in [true, false] {
+        let f = fixture().await;
+        forget_jj_workspace(&f.repo.root, if upper { &f.w2 } else { &f.w1 }).await;
+        let row = f.row(&f.w1).await;
+        assert!(!row.workspaces_above_unread, "upper {upper}: {row:#?}");
+        assert_eq!(row.workspaces_above_count, 1, "upper {upper}: {row:#?}");
+        assert_eq!(row.workspaces_above[0].workspace_id, f.w2.id);
+    }
+}
+
+// #738: a commit the view does not know is not above, which is no failed
+// read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_workspace_on_an_unknown_commit_is_not_above() {
+    let f = fixture().await;
+    forget_jj_workspace(&f.repo.root, &f.w2).await;
+    f.daemon
+        .handle
+        .state()
+        .db
+        .set_workspace_commit(
+            f.w2.id.parse().unwrap(),
+            &f.w2.change_id,
+            &"f".repeat(40),
+            None,
+        )
+        .unwrap();
+    let row = f.row(&f.w1).await;
+    assert!(!row.workspaces_above_unread, "{row:#?}");
+    assert_eq!(row.workspaces_above_count, 0, "{row:#?}");
 }
 
 // 5

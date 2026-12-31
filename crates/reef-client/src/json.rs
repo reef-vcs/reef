@@ -585,6 +585,11 @@ pub struct Workspace {
     /// Such workspaces, in all; absent when none.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub workspaces_above_count: u32,
+    /// Who is built on its change could not be read (#738):
+    /// `workspaces_above` is then absent, which does not mean none. Absent
+    /// when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub workspaces_above_unread: bool,
     /// With attention `store-missing`: the stores its commit's `reef.toml`
     /// declares that are not mounted in it, set by `ws inspect` and `here`
     /// (#602). Absent when there are none, and elsewhere.
@@ -1037,6 +1042,7 @@ impl From<&v1::Workspace> for Workspace {
                 .map(WorkspaceAbove::from)
                 .collect(),
             workspaces_above_count: ws.workspaces_above_count,
+            workspaces_above_unread: ws.workspaces_above_unread,
             missing_stores: ws.missing_stores.iter().map(MissingStore::from).collect(),
         }
     }
