@@ -3,14 +3,18 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::registry::Registry;
 use reef_api::store::auth::{Authenticator, Authorizer, ScopeAuthorizer};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
@@ -21,6 +25,8 @@ use crate::config::{Config, DatabaseTls, ShutdownConfig};
 use crate::db;
 use crate::limits::{Admission, Slots};
 use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES, PROXY_HEADER_TIMEOUT};
+use crate::metrics::{Measure, Metrics};
+use crate::ops::{self, Health, Ops};
 use crate::service::{self, Age, Bounds, DEADLINE, Guard, Recent, Served};
 use crate::store::{Knobs, LoopEnded, Replica, StartError, Store, system_time};
 use crate::subscribe::feed::{self, Notices, Reload};
@@ -109,7 +115,8 @@ pub struct Server;
 
 impl Server {
     /// Starts a replica over an initialized store and serves it on
-    /// `listen.address`, which has to be a loopback address.
+    /// `listen.address`, which has to be a loopback address, and its health
+    /// and metrics on `ops.address`.
     #[allow(
         clippy::too_many_lines,
         reason = "one replica's parts, wired in the order they have to exist"
@@ -132,14 +139,17 @@ impl Server {
             Some(bucket) => bucket,
             None => Arc::new(S3Bucket::new(&config.bucket)?),
         };
+        let mut registry = Registry::default();
         let mut store = Store::start(
             config,
             bucket,
             clock.clone(),
             authorizer.clone(),
             timings.replica,
+            &mut registry,
         )
         .await?;
+        let metrics = Metrics::register(registry);
         let replica = store.replica.clone();
         let now = system_time(clock.now_ms());
         let certificate = Arc::new(Certificate::load(&config.tls, &replica, now).await?);
@@ -168,20 +178,42 @@ impl Server {
         let address = listeners[0]
             .local_addr()
             .map_err(|source| refused("bound".to_owned(), source))?;
+        let ops_port = OpsPort::bind(config, &tls).await?;
+        let ops_address = ops_port.address;
 
         let closing = CancellationToken::new();
         let calls = CancellationToken::new();
         let cut = CancellationToken::new();
         let (connections, incoming) = mpsc::channel(MAX_HANDSHAKES);
+        let notices = Arc::new(Notices::default());
         keep_current(
             &mut store,
             certificate.clone(),
             tokens,
             clock.clone(),
             &timings,
+            (notices.clone(), metrics.feed_connections.clone()),
         );
         let admission = Admission::new(clock.clone(), caps);
-        store.run_loop(sweep(admission.clone(), own.clone(), clock, timings.sweep));
+        store.run_loop(sweep(
+            admission.clone(),
+            own.clone(),
+            clock.clone(),
+            timings.sweep,
+        ));
+        let replica = store.replica.clone();
+        let health = serve_ops(
+            &mut store,
+            ops_port,
+            Ops {
+                replica,
+                health: Arc::new(Health::default()),
+                notices,
+                tokens: own.map(|tokens| (tokens, timings.token_age_limit)),
+                admission: admission.clone(),
+                metrics: metrics.clone(),
+            },
+        );
         let trusted: Vec<IpAddr> = config
             .listen
             .trusted_proxies
@@ -198,6 +230,7 @@ impl Server {
                 proxy_header_timeout: timings.proxy_header,
                 trusted_proxies: trusted.into(),
                 admission,
+                metrics: metrics.clone(),
                 closing: closing.clone(),
                 cut: cut.clone(),
                 connections,
@@ -212,12 +245,15 @@ impl Server {
         let guard = Guard {
             authenticator: authenticator.clone(),
             calls: Slots::new(timings.calls_per_token),
+            metrics: metrics.clone(),
         };
         let served_by = Served {
             store: store.clone(),
             writes: Slots::new(timings.writes_per_repository),
+            metrics: metrics.clone(),
         };
         let router = service::router(
+            Measure(metrics),
             recent,
             guard,
             (authenticator, authorizer),
@@ -239,9 +275,12 @@ impl Server {
             }
         });
         tracing::info!(address = %address, pin = %certificate.pin(), "serving");
+        tracing::info!(address = %ops_address, "serving health and metrics");
         Ok(ServerHandle {
             store,
+            health,
             address,
+            ops_address,
             certificate,
             closing,
             calls,
@@ -273,13 +312,14 @@ fn keep_current(
     tokens: Arc<Tokens>,
     clock: Arc<dyn Clock>,
     timings: &Timings,
+    (notices, connections): (Arc<Notices>, Counter),
 ) {
     let replica = store.replica.clone();
-    let notices = Arc::new(Notices::default());
     store.run_loop(feed::listen(
         replica.database.clone(),
         notices.clone(),
         timings.key_poll,
+        connections,
     ));
     store.run_loop(feed::reload(Reload {
         database: replica.database.clone(),
@@ -324,6 +364,52 @@ async fn sweep(
     }
 }
 
+/// The ops listener, bound before anything is served.
+struct OpsPort {
+    listener: TcpListener,
+    address: SocketAddr,
+    /// `None` for plaintext.
+    tls: Option<TlsAcceptor>,
+}
+
+impl OpsPort {
+    async fn bind(config: &Config, api: &ServerConfig) -> Result<Self, StartError> {
+        let refused = |source| StartError::Bind {
+            address: format!("{} (ops.address)", config.ops.address),
+            source,
+        };
+        let listener = TcpListener::bind(config.ops.address)
+            .await
+            .map_err(refused)?;
+        let address = listener.local_addr().map_err(refused)?;
+        // The API's identity, over HTTP/1.1 alone.
+        let tls = config.ops.tls.then(|| {
+            let mut tls = api.clone();
+            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+            TlsAcceptor::from(Arc::new(tls))
+        });
+        Ok(Self {
+            listener,
+            address,
+            tls,
+        })
+    }
+}
+
+/// Serves the ops port, with the loops that look at what readiness asks.
+/// Answers what tells it that the server is stopping.
+fn serve_ops(store: &mut Store, port: OpsPort, ops: Ops) -> Arc<Health> {
+    let (replica, health) = (ops.replica.clone(), ops.health.clone());
+    store.run_loop(ops::watch_database(replica.clone(), health.clone()));
+    store.run_loop(ops::watch_bucket(
+        replica.clone(),
+        replica.record_key.clone(),
+        health.clone(),
+    ));
+    store.run_loop(ops::serve(port.listener, Arc::new(ops), port.tls));
+    health
+}
+
 /// Gives each listener a loop of its own over one `intake`.
 fn accept_on(store: &mut Store, listeners: Vec<TcpListener>, intake: &Intake) {
     for listener in listeners {
@@ -361,7 +447,9 @@ async fn watch_certificate(
 /// or [`ServerHandle::shutdown`] does.
 pub struct ServerHandle {
     store: Arc<Store>,
+    health: Arc<Health>,
     address: SocketAddr,
+    ops_address: SocketAddr,
     certificate: Arc<Certificate>,
     closing: CancellationToken,
     calls: CancellationToken,
@@ -376,6 +464,11 @@ impl ServerHandle {
     /// Where the API listens.
     pub fn api_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Where health, readiness and metrics are served.
+    pub fn ops_addr(&self) -> SocketAddr {
+        self.ops_address
     }
 
     /// The SPKI pin of the certificate presented now.
@@ -411,13 +504,16 @@ impl ServerHandle {
         }
     }
 
-    /// Goes on accepting for `shutdown.drain`, then stops, and gives the calls in flight `shutdown.grace`.
+    /// Turns readiness off, goes on accepting for `shutdown.drain`, then
+    /// stops, and gives the calls in flight `shutdown.grace`.
     pub async fn shutdown(self) {
+        self.health.stopping.store(true, Ordering::Relaxed);
         sleep(self.limits.drain).await;
         self.close().await;
     }
 
     async fn close(self) {
+        self.health.stopping.store(true, Ordering::Relaxed);
         self.closing.cancel();
         if timeout(self.limits.grace, self.served.cancelled())
             .await

@@ -10,6 +10,7 @@ use reef_store_core::names::MAX_REPOSITORY_NAME_BYTES;
 use tonic::{Request, Response, Status};
 
 use crate::limits::Slots;
+use crate::metrics::Metrics;
 use crate::store::{RETRY_AFTER_MS, Store};
 
 /// What `RepositoryService` answers from.
@@ -18,6 +19,7 @@ pub(crate) struct Served {
     /// The write calls each repository has in flight, by the name or id the
     /// call gives it.
     pub(crate) writes: Arc<Slots>,
+    pub(crate) metrics: Arc<Metrics>,
 }
 
 /// The caller the auth layer put in the request.
@@ -48,6 +50,7 @@ impl RepositoryService for Served {
         // A longer one names no repository, and is refused for that below.
         let _write = if name.len() <= MAX_REPOSITORY_NAME_BYTES {
             let Some(permit) = self.writes.take(name) else {
+                self.metrics.refused("writes_per_repository", None);
                 return Err(busy("writes_per_repository", RETRY_AFTER_MS));
             };
             Some(permit)

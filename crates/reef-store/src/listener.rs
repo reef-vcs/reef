@@ -25,6 +25,7 @@ use tonic::transport::server::Connected;
 
 use crate::config::ListenConfig;
 use crate::limits::{Admission, Caps, Peer, Slot};
+use crate::metrics::Metrics;
 use crate::proxy;
 use crate::store::StartError;
 
@@ -37,7 +38,7 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a trusted proxy's header may take.
 pub(crate) const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Descriptors kept back from connections: for the bucket's 64 requests, the
-/// replica's own database sessions, the
+/// ops port's 64 connections, the replica's own database sessions, the
 /// listeners and the files it reads. Beside them go the database pool's.
 const OTHER_DESCRIPTORS: u64 = 256;
 /// The fewest connections a server is started with.
@@ -287,6 +288,7 @@ pub(crate) struct Intake {
     /// The peers that send a PROXY protocol header, canonical.
     pub(crate) trusted_proxies: Arc<[IpAddr]>,
     pub(crate) admission: Arc<Admission>,
+    pub(crate) metrics: Arc<Metrics>,
     /// Cancelled to stop accepting.
     pub(crate) closing: CancellationToken,
     /// Cancelled to end the connections that remain.
@@ -315,13 +317,13 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
         };
         let end = intake.cut.child_token();
         let Some(slot) = intake.admission.open(end.clone()) else {
-            tracing::debug!(address = %peer.ip(), "the connection table is full");
+            intake.metrics.refused("connections", Some(peer.ip()));
             continue;
         };
         // A proxy's client is known only once its header is read.
         let proxied = intake.trusted_proxies.contains(&peer.ip().to_canonical());
         if !proxied && let Err(refusal) = slot.admit(peer.ip()) {
-            tracing::debug!(address = %peer.ip(), limit = refusal.limit(), "a connection was refused");
+            intake.metrics.refused(refusal.limit(), Some(peer.ip()));
             continue;
         }
         // Frames are small and answered at once.
@@ -334,16 +336,18 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
                 let client = match header {
                     Ok(Ok(client)) => client.unwrap_or_else(|| peer.ip()),
                     Ok(Err(error)) => {
+                        intake.metrics.proxy_refusals.inc();
                         tracing::debug!(error = %error, "a trusted proxy's connection was refused");
                         return;
                     }
                     Err(_) => {
+                        intake.metrics.proxy_refusals.inc();
                         tracing::debug!("a trusted proxy's header did not arrive in time");
                         return;
                     }
                 };
                 if let Err(refusal) = slot.admit(client) {
-                    tracing::debug!(address = %client, limit = refusal.limit(), "a connection was refused");
+                    intake.metrics.refused(refusal.limit(), Some(client));
                     return;
                 }
             }
@@ -372,10 +376,12 @@ async fn connect(stream: TcpStream, slot: Slot, end: CancellationToken, intake: 
             let _ = intake.connections.send(Ok(conn)).await;
         }
         Ok(Some(Err(error))) => {
+            intake.metrics.handshake_failures.inc();
             tracing::debug!(error = %error, "a TLS handshake failed");
         }
         Ok(None) => {}
         Err(_) => {
+            intake.metrics.handshake_failures.inc();
             tracing::debug!("a TLS handshake timed out");
         }
     }

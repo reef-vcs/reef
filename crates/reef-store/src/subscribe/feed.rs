@@ -7,7 +7,10 @@
 //! last good read is old refuses every call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use prometheus_client::metrics::counter::Counter;
 
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -31,21 +34,43 @@ const TICK: Duration = Duration::from_secs(1);
 /// takes a pooled one.
 const OWN_CONNECTION_WAIT: Duration = Duration::from_secs(2);
 
-/// What has to be read again. A notice already waiting covers the next one.
+/// What has to be read again, and whether it can be. A notice already waiting
+/// covers the next one.
 #[derive(Default)]
 pub(crate) struct Notices {
     tokens: Notify,
     key: Notify,
+    listening: AtomicBool,
+    key_unusable: AtomicBool,
+}
+
+impl Notices {
+    /// Whether the connection that listens is up.
+    pub(crate) fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    /// Whether the signing key could be opened when it was last read.
+    pub(crate) fn key_usable(&self) -> bool {
+        !self.key_unusable.load(Ordering::Relaxed)
+    }
 }
 
 /// Listens for notices for as long as it runs. `ping` is how often an idle
 /// connection is asked whether it still answers.
-pub(crate) async fn listen(database: Database, notices: Arc<Notices>, ping: Duration) {
+pub(crate) async fn listen(
+    database: Database,
+    notices: Arc<Notices>,
+    ping: Duration,
+    connections: Counter,
+) {
     let mut wait = FIRST_RETRY;
     loop {
         match database.listen(CHANNEL).await {
             Ok((session, mut payloads)) => {
                 wait = FIRST_RETRY;
+                connections.inc();
+                notices.listening.store(true, Ordering::Relaxed);
                 // Whatever was sent while nothing listened.
                 notices.tokens.notify_one();
                 notices.key.notify_one();
@@ -65,6 +90,7 @@ pub(crate) async fn listen(database: Database, notices: Arc<Notices>, ping: Dura
                         }
                     }
                 }
+                notices.listening.store(false, Ordering::Relaxed);
                 tracing::warn!("the connection that listens for notices ended");
             }
             Err(error) => {
@@ -243,6 +269,11 @@ pub(crate) async fn reload(from: Reload) {
                     }
                 }
             };
+            // One that could not be read says nothing about the key.
+            if !matches!(found, Key::Unread(_)) {
+                let unusable = matches!(found, Key::Unusable(_));
+                from.notices.key_unusable.store(unusable, Ordering::Relaxed);
+            }
             if std::mem::discriminant(&found) != std::mem::discriminant(&key) {
                 found.say();
                 key = found;

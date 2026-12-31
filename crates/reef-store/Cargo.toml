@@ -51,7 +51,8 @@ async-trait.workspace = true
 # The S3 client is five operations of Reef's own over `hyper-util`'s pooled client and
 # `tokio-rustls`, signed with `ring`; responses are read by `quick-xml` (ADR 0129 decision 1).
 http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
+# The bucket's client, and the ops port's server.
+hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 jiff.workspace = true
 # `boot_now`: `clock_gettime` behind a safe wrapper. And the limit on open files.

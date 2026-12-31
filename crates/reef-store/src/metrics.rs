@@ -1,0 +1,335 @@
+//! `reef_store_*`, in `OpenMetrics` text (ADR 0129 decision 14). No label names
+//! a repository, a token or an address, so their number is fixed and nothing
+//! private is on the port.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::metrics::info::Info;
+use prometheus_client::registry::Registry;
+use tokio::time::Instant;
+use tonic::body::Body;
+use tonic::codegen::{Service, http};
+
+/// Between two warnings that one bound is refusing.
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct MethodLabels {
+    method: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CallLabels {
+    method: &'static str,
+    code: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StateLabels {
+    state: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct LimitLabels {
+    limit: &'static str,
+}
+
+/// The values read when the metrics are asked for.
+pub(crate) struct Now {
+    pub(crate) connections: usize,
+    pub(crate) backoff_addresses: usize,
+    pub(crate) owner_valid: bool,
+    pub(crate) blocked_repositories: i64,
+    pub(crate) pool_in_use: usize,
+    pub(crate) pool_idle: usize,
+    pub(crate) pool_waiting: usize,
+}
+
+/// One replica's metrics.
+pub(crate) struct Metrics {
+    registry: Registry,
+    requests: Family<CallLabels, Counter>,
+    seconds: Family<MethodLabels, Histogram>,
+    in_flight: Family<MethodLabels, Gauge>,
+    auth_refusals: Family<StateLabels, Counter>,
+    resource_refusals: Family<LimitLabels, Counter>,
+    pub(crate) handshake_failures: Counter,
+    pub(crate) proxy_refusals: Counter,
+    pub(crate) feed_connections: Counter,
+    connections: Gauge,
+    backoff_addresses: Gauge,
+    owner_valid: Gauge,
+    blocked_repositories: Gauge,
+    pool: Family<StateLabels, Gauge>,
+    warned: Mutex<HashMap<&'static str, Instant>>,
+}
+
+impl Metrics {
+    /// The server's metrics beside those already in `registry`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one registration after another, each with its help text"
+    )]
+    pub(crate) fn register(mut registry: Registry) -> Arc<Self> {
+        let requests = Family::<CallLabels, Counter>::default();
+        let seconds = Family::<MethodLabels, Histogram>::new_with_constructor(|| {
+            Histogram::new([
+                0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+            ])
+        });
+        let in_flight = Family::<MethodLabels, Gauge>::default();
+        let auth_refusals = Family::<StateLabels, Counter>::default();
+        let resource_refusals = Family::<LimitLabels, Counter>::default();
+        let [handshake_failures, proxy_refusals, feed_connections]: [Counter; 3] =
+            Default::default();
+        let [
+            connections,
+            backoff_addresses,
+            owner_valid,
+            blocked_repositories,
+        ]: [Gauge; 4] = Default::default();
+        let pool = Family::<StateLabels, Gauge>::default();
+        let build = Info::new([
+            ("version", env!("CARGO_PKG_VERSION").to_owned()),
+            ("store_revision", reef_api::STORE_REVISION.to_string()),
+            ("api_revision", reef_api::API_REVISION.to_string()),
+        ]);
+
+        let r = &mut registry;
+        r.register("reef_store_build", "This build", build);
+        r.register(
+            "reef_store_rpc_requests",
+            "Calls answered",
+            requests.clone(),
+        );
+        r.register(
+            "reef_store_rpc_duration_seconds",
+            "How long a call took to answer",
+            seconds.clone(),
+        );
+        r.register(
+            "reef_store_rpc_in_flight",
+            "Calls in flight",
+            in_flight.clone(),
+        );
+        r.register(
+            "reef_store_auth_refusals",
+            "Calls refused for their token",
+            auth_refusals.clone(),
+        );
+        r.register(
+            "reef_store_resource_refusals",
+            "Connections and calls refused at a bound",
+            resource_refusals.clone(),
+        );
+        r.register(
+            "reef_store_tls_handshake_failures",
+            "TLS handshakes that failed or took too long",
+            handshake_failures.clone(),
+        );
+        r.register(
+            "reef_store_proxy_refusals",
+            "Connections from a trusted proxy without a usable PROXY protocol v2 header",
+            proxy_refusals.clone(),
+        );
+        r.register(
+            "reef_store_feed_connections",
+            "Connections made to listen for notices",
+            feed_connections.clone(),
+        );
+        r.register(
+            "reef_store_connections",
+            "Open connections",
+            connections.clone(),
+        );
+        r.register(
+            "reef_store_backoff_addresses",
+            "Addresses in backoff",
+            backoff_addresses.clone(),
+        );
+        r.register(
+            "reef_store_owner_valid",
+            "1 while this replica may write",
+            owner_valid.clone(),
+        );
+        r.register(
+            "reef_store_blocked_repositories",
+            "Repositories blocked by a ledger conflict",
+            blocked_repositories.clone(),
+        );
+        r.register(
+            "reef_store_db_pool_connections",
+            "Pooled database connections, and requests waiting for one",
+            pool.clone(),
+        );
+        Arc::new(Self {
+            registry,
+            requests,
+            seconds,
+            in_flight,
+            auth_refusals,
+            resource_refusals,
+            handshake_failures,
+            proxy_refusals,
+            feed_connections,
+            connections,
+            backoff_addresses,
+            owner_valid,
+            blocked_repositories,
+            pool,
+            warned: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn auth_refused(&self, state: &'static str) {
+        self.auth_refusals
+            .get_or_create(&StateLabels { state })
+            .inc();
+    }
+
+    /// Counts a refusal at the bound named `limit`, and says so now and then,
+    /// with the address that met it, which no metric carries.
+    pub(crate) fn refused(&self, limit: &'static str, address: Option<IpAddr>) {
+        self.resource_refusals
+            .get_or_create(&LimitLabels { limit })
+            .inc();
+        let now = Instant::now();
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned
+            .get(limit)
+            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY)
+        {
+            warned.insert(limit, now);
+            let address = address.map(tracing::field::display);
+            tracing::warn!(limit, address, "refusing at a bound");
+        }
+    }
+
+    /// The text `GET /metrics` answers.
+    pub(crate) fn text(&self, now: &Now) -> Result<String, std::fmt::Error> {
+        let as_i64 = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+        self.connections.set(as_i64(now.connections));
+        self.backoff_addresses.set(as_i64(now.backoff_addresses));
+        self.owner_valid.set(i64::from(now.owner_valid));
+        self.blocked_repositories.set(now.blocked_repositories);
+        for (state, value) in [
+            ("in_use", now.pool_in_use),
+            ("idle", now.pool_idle),
+            ("waiting", now.pool_waiting),
+        ] {
+            self.pool
+                .get_or_create(&StateLabels { state })
+                .set(as_i64(value));
+        }
+        let mut text = String::new();
+        encode(&mut text, &self.registry)?;
+        Ok(text)
+    }
+}
+
+/// The method a path names, if the API declares it.
+fn method(path: &str) -> &'static str {
+    reef_api::store_methods()
+        .chain(reef_api::methods())
+        .find(|known| *known == path)
+        .unwrap_or("other")
+}
+
+/// The status a response's headers carry: none is `OK`, whose status follows
+/// the body.
+fn code(response: &http::Response<Body>) -> String {
+    let code = response
+        .headers()
+        .get("grpc-status")
+        .map_or(tonic::Code::Ok, |value| {
+            tonic::Code::from_bytes(value.as_bytes())
+        });
+    format!("{code:?}")
+}
+
+/// A call in flight, counted until it is answered or given up.
+struct InFlight(Gauge);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
+/// The outermost layer: every call, however it is answered.
+#[derive(Clone)]
+pub(crate) struct Measure(pub(crate) Arc<Metrics>);
+
+impl<S> tower::Layer<S> for Measure {
+    type Service = Measured<S>;
+
+    fn layer(&self, inner: S) -> Measured<S> {
+        Measured {
+            inner,
+            metrics: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Measured<S> {
+    inner: S,
+    metrics: Arc<Metrics>,
+}
+
+impl<S> Service<http::Request<Body>> for Measured<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = http::Response<Body>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let method = method(request.uri().path());
+        let metrics = self.metrics.clone();
+        // The service that was polled ready serves this request.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move {
+            let gauge = metrics
+                .in_flight
+                .get_or_create(&MethodLabels { method })
+                .clone();
+            gauge.inc();
+            let _counted = InFlight(gauge);
+            let started = Instant::now();
+            let answered = inner.call(request).await;
+            metrics
+                .seconds
+                .get_or_create(&MethodLabels { method })
+                .observe(started.elapsed().as_secs_f64());
+            if let Ok(response) = &answered {
+                let code = code(response);
+                metrics
+                    .requests
+                    .get_or_create(&CallLabels { method, code })
+                    .inc();
+            }
+            answered
+        })
+    }
+}

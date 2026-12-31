@@ -1,5 +1,6 @@
-//! The gRPC router (ADR 0129 decision 13): the age of the tokens outermost,
-//! then the bounds a token is held to, authentication, the bounds on a call, and the services. The other four
+//! The gRPC router (ADR 0129 decision 13): the metrics outermost, so that they
+//! count every answer, then the age of the tokens, the bounds a token is held
+//! to, authentication, the bounds on a call, and the services. The other four
 //! services of the protocol are not registered yet, so they answer
 //! `UNIMPLEMENTED`.
 
@@ -25,6 +26,7 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::Tokens;
 use crate::clock::Clock;
+use crate::metrics::Measure;
 use crate::store::RETRY_AFTER_MS;
 pub(crate) use guard::Guard;
 pub(crate) use repository::Served;
@@ -38,10 +40,11 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Layers = Stack<
     NotImplementedLayer,
-    Stack<Bounds, Stack<AuthLayer, Stack<Guard, Stack<Recent, Identity>>>>,
+    Stack<Bounds, Stack<AuthLayer, Stack<Guard, Stack<Recent, Stack<Measure, Identity>>>>>,
 >;
 
 pub(crate) fn router(
+    measure: Measure,
     recent: Recent,
     guard: Guard,
     (authenticator, authorizer): (Arc<dyn Authenticator>, Arc<dyn Authorizer>),
@@ -52,6 +55,7 @@ pub(crate) fn router(
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .max_concurrent_streams(Some(MAX_CONCURRENT_STREAMS))
+        .layer(measure)
         .layer(recent)
         .layer(guard)
         .layer(AuthLayer::new(authenticator, authorizer))

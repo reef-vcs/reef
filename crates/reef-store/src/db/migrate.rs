@@ -107,6 +107,20 @@ pub(crate) async fn require_all(client: &impl GenericClient) -> Result<(), Migra
     }
 }
 
+/// Whether every migration this build lists is applied. A database that a
+/// later build has migrated further still answers yes.
+pub(crate) async fn all_applied(client: &impl GenericClient) -> Result<bool, DbError> {
+    let versions: Vec<i32> = MIGRATIONS.iter().map(|(name, _)| version(name)).collect();
+    let applied: i64 = client
+        .query_one(
+            "SELECT count(*) FROM schema_migrations WHERE version = ANY($1)",
+            &[&versions],
+        )
+        .await?
+        .get(0);
+    Ok(usize::try_from(applied) == Ok(versions.len()))
+}
+
 /// Applies the migrations the database lacks, and returns how many.
 pub(crate) async fn run(database: &Database, now: SystemTime) -> Result<usize, MigrateError> {
     let mut session = database.session(SETTINGS).await?;

@@ -14,6 +14,8 @@ use super::store::{TestStore, until};
 pub(crate) struct Served {
     child: Child,
     address: SocketAddr,
+    /// Where health and metrics are.
+    pub(crate) ops: SocketAddr,
     pin: String,
     /// Every event logged so far.
     log: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -52,6 +54,7 @@ impl Served {
         let mut served = Self {
             child,
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ops: SocketAddr::from(([127, 0, 0, 1], 0)),
             pin: String::new(),
             log,
         };
@@ -60,6 +63,12 @@ impl Served {
             .await;
         served.address = said["address"].as_str().unwrap().parse().unwrap();
         said["pin"].as_str().unwrap().clone_into(&mut served.pin);
+        let ops = served
+            .logs("serving health", |event| {
+                event["message"] == "serving health and metrics"
+            })
+            .await;
+        served.ops = ops["address"].as_str().unwrap().parse().unwrap();
         served
     }
 

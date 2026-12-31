@@ -228,6 +228,20 @@ impl Admission {
         addresses.retain(|_, address| !address.idle(now));
         closed
     }
+
+    pub(crate) fn connections(&self) -> usize {
+        self.state().connections.len()
+    }
+
+    /// How many addresses are in backoff now.
+    pub(crate) fn backed_off(&self) -> usize {
+        let now = self.clock.boot_now();
+        self.state()
+            .addresses
+            .values()
+            .filter(|address| address.backed_off(now))
+            .count()
+    }
 }
 
 /// A connection's place, given up when dropped.
@@ -601,6 +615,7 @@ mod tests {
             Some(Refusal::PerAddress)
         );
         drop(held);
+        assert_eq!(admission.connections(), 0);
         connect(&admission, "192.0.2.1").unwrap();
 
         let slots = Slots::new(2);

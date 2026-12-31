@@ -16,6 +16,7 @@ use tonic::body::Body;
 use tonic::codegen::{Service, http};
 
 use crate::limits::{Peer, Slots};
+use crate::metrics::Metrics;
 use crate::store::RETRY_AFTER_MS;
 
 /// Sits outside the auth layer, and refuses only what is over a bound.
@@ -24,6 +25,7 @@ pub(crate) struct Guard {
     pub(crate) authenticator: Arc<dyn Authenticator>,
     /// The calls each token has in flight.
     pub(crate) calls: Arc<Slots>,
+    pub(crate) metrics: Arc<Metrics>,
 }
 
 impl<S> tower::Layer<S> for Guard {
@@ -81,13 +83,15 @@ where
                         peer.live(&caller.token_id);
                     }
                     let Some(permit) = self.guard.calls.take(&caller.token_id) else {
+                        self.guard.metrics.refused("calls_per_token", None);
                         return Box::pin(async {
                             Ok(busy("calls_per_token", RETRY_AFTER_MS).into_http())
                         });
                     };
                     held = Some(permit);
                 }
-                Err(AuthError::TokenInvalid { .. }) => {
+                Err(AuthError::TokenInvalid { state }) => {
+                    self.guard.metrics.auth_refused(state.as_str());
                     if let Some(address) = peer.and_then(Peer::refused) {
                         tracing::warn!(address = %address, "an address is in backoff");
                     }
