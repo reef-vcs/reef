@@ -32,7 +32,10 @@ fi
 bin=$(cd "$1" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 # Short, for the daemon's socket under the state directory.
-tmp=$(cd "$(mktemp -d /tmp/reef-harness.XXXXXX)" && pwd -P)
+# Two steps: `cd ""` succeeds, so a failed `mktemp` inside `cd` would leave the current
+# directory as `tmp`, for the cleanup to remove.
+tmp=$(mktemp -d /tmp/reef-harness.XXXXXX)
+tmp=$(cd "$tmp" && pwd -P)
 state="$tmp/state"
 # Never the script's result: on Linux a workspace is a mount until it is
 # released, so it is released before the daemon stops, and what is left of
@@ -40,9 +43,9 @@ state="$tmp/state"
 cleanup() {
     local status=$?
     if [[ -n "${ws:-}" ]]; then
-        REEF_STATE_DIR="$state" "$bin/reef" --no-autostart ws release "$ws" >/dev/null 2>&1 || true
+        REEF_STATE_DIR="$state" timeout -k 10 30 "$bin/reef" --no-autostart ws release "$ws" >/dev/null 2>&1 || true
     fi
-    REEF_STATE_DIR="$state" "$bin/reef" --no-autostart daemon stop >/dev/null 2>&1 || true
+    REEF_STATE_DIR="$state" timeout -k 10 30 "$bin/reef" --no-autostart daemon stop >/dev/null 2>&1 || true
     if ! rm -rf "$tmp" 2>/dev/null; then
         echo "note: could not remove all of $tmp" >&2
     fi
@@ -51,6 +54,17 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "error: $*" >&2; exit 1; }
+
+# `bounded <seconds> <what> <command...>`: a harness or a daemon that does not answer is killed,
+# with what it started, and named; on fd 3, past a caller that drops stderr.
+exec 3>&2
+bounded() {
+    local seconds=$1 what=$2 status=0
+    shift 2
+    timeout -k 10 "$seconds" "$@" || status=$?
+    [[ $status -ne 124 && $status -ne 137 ]] || echo "error: timed out: $what" >&3
+    return "$status"
+}
 
 # `reef init` in a scratch directory of its own, never this checkout.
 init() {
@@ -62,7 +76,8 @@ step() { echo "--- $*"; }
 
 # The harnesses, installed once into the scratch directory.
 step "installing harnesses"
-npm install --prefix "$tmp/npm" --no-fund --no-audit --silent \
+bounded 300 "npm install of the harnesses" \
+    npm install --prefix "$tmp/npm" --no-fund --no-audit --silent \
     "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION:?}" \
     "@openai/codex@${CODEX_VERSION:?}" \
     "opencode-ai@${OPENCODE_VERSION:?}"
@@ -76,7 +91,8 @@ harness_env() {
     local home=$1
     shift
     mkdir -p "$home"
-    env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
+    bounded 120 "$*" \
+        env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
         -u CODEX_HOME -u XDG_CONFIG_HOME -u REEF_SOCKET -u REEF_WORKSPACE \
         -u AI_AGENT -u CLAUDE_CODE_SESSION_ID -u REEF_MODEL -u REEF_TASK \
         HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude" REEF_STATE_DIR="$state" \
@@ -95,7 +111,9 @@ marketplace_copy() {
     echo "$copy"
 }
 
-step "Claude Code $("$claude" --version)"
+# Assigned first: a failure inside `step`'s argument would not stop the script.
+version=$(bounded 60 "claude --version" "$claude" --version)
+step "Claude Code $version"
 (cd "$root" && harness_env "$tmp/claude-validate" "$claude" plugin validate . --strict)
 harness_env "$tmp/claude-validate" "$claude" plugin validate "$root/plugins/claude-code" --strict
 harness_env "$tmp/claude-validate" "$claude" plugin validate "$root/plugins/claude-code-workspaces" --strict
@@ -122,7 +140,8 @@ git init -q "$repo"
 echo hello >"$repo/a.txt"
 git -C "$repo" -c user.name=t -c user.email=t@t add -A
 git -C "$repo" -c user.name=t -c user.email=t@t commit -qm first
-ws=$(REEF_STATE_DIR="$state" "$bin/reef" ws create --repo "$repo" --owner test@host -o json | jq -r .path)
+ws=$(REEF_STATE_DIR="$state" bounded 60 "reef ws create" \
+    "$bin/reef" ws create --repo "$repo" --owner test@host -o json | jq -r .path)
 # The trap releases it by path.
 hook=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$installed/hooks/hooks.json")
 event=$(jq -n --arg file "$ws/a.txt" --arg cwd "$ws" \
@@ -130,7 +149,8 @@ event=$(jq -n --arg file "$ws/a.txt" --arg cwd "$ws" \
       tool_input: {file_path: $file, old_string: "hello", new_string: "bye"}}')
 out=$(cd "$ws" && printf '%s' "$event" | harness_env "$home" sh -c "$hook" 2>&1)
 [[ -z "$out" ]] || fail "the hook printed: $out"
-REEF_STATE_DIR="$state" "$bin/reef" --no-autostart presence watch --for 0 --kind editing -o json |
+REEF_STATE_DIR="$state" bounded 60 "reef presence watch" \
+    "$bin/reef" --no-autostart presence watch --for 0 --kind editing -o json |
     jq -e 'select(.presence.by_daemon == false and .presence.paths == ["a.txt"])' >/dev/null ||
     fail "the hook declared no edit"
 
@@ -144,7 +164,7 @@ out=$(cd "$ws" && printf '%s' "$event" |
         sh -c "$hook" 2>&1)
 [[ -z "$out" ]] || fail "the prompt hook printed: $out"
 expected=$(printf '%s' "$prompt" | shasum -a 256 | cut -d' ' -f1)
-REEF_STATE_DIR="$state" "$bin/reef" --no-autostart ws inspect "$ws" -o json |
+REEF_STATE_DIR="$state" bounded 60 "reef ws inspect" "$bin/reef" --no-autostart ws inspect "$ws" -o json |
     jq -e --arg sha "$expected" '.provenance.context |
         select(.instruction_sha256 == $sha and .client_session == "s-1" and .harness == "claude-code/2.1.316")' \
         >/dev/null || fail "the prompt hook declared no instruction"
@@ -168,7 +188,8 @@ if ! (cd "$ws" && harness_env "$home" "$claude" mcp list 2>&1 | grep -E 'reef');
     echo "claude mcp list shows no reef server"
 fi
 
-step "Codex $("$codex" --version)"
+version=$(bounded 60 "codex --version" "$codex" --version)
+step "Codex $version"
 # shellcheck disable=SC2016 # a jq variable, not the shell's
 market=$(marketplace_copy .agents/plugins/marketplace.json '{"source": "local", "path": $path}')
 home="$tmp/codex-home"
@@ -205,7 +226,8 @@ harness_env "$home" CODEX_HOME="$home/.codex" "$codex" mcp list --json |
 status=$(mcp_status "$home")
 [[ "$status" == "{\"name\":\"reef\",\"tools\":$tools}" ]] || fail "Codex's configured server: $status"
 
-step "opencode $("$opencode" --version)"
+version=$(bounded 60 "opencode --version" "$opencode" --version)
+step "opencode $version"
 home="$tmp/opencode-home"
 mkdir -p "$home/.claude/skills"
 HOME="$home" XDG_CONFIG_HOME="$home/.config" init --agents opencode --user

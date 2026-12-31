@@ -20,6 +20,7 @@ use reef_store_core::objects::{
 use reef_store_core::refs::CommitFacts;
 use tonic::Status;
 
+use crate::memory::access::Granted;
 use crate::memory::{Partial, Repo, Shared, StoredObject};
 
 pub(crate) use reef_store_core::objects::ts;
@@ -161,9 +162,10 @@ fn count_unreferenced(repo: &Repo) -> usize {
 /// `CheckObjects` (ADR 0127 decision 7).
 pub(crate) fn check_objects(
     shared: &Shared,
-    repo_id: &str,
+    granted: &Granted,
     request: v1::CheckObjectsRequest,
 ) -> Result<v1::CheckObjectsResponse, Status> {
+    let repo_id = granted.id();
     let ids = validate_check(&request)?;
     let mut data = shared.lock();
     let now = now_ms(data.clock_offset);
@@ -260,10 +262,11 @@ fn apply_part(
 /// `PutObjects` (ADR 0127 decision 7).
 pub(crate) fn put_objects(
     shared: &Shared,
-    repo_id: &str,
+    granted: &Granted,
     caller: &Caller,
     request: v1::PutObjectsRequest,
 ) -> Result<v1::PutObjectsResponse, Status> {
+    let repo_id = granted.id();
     let valid = validate_put(request)?;
     let mut data = shared.lock();
     let now = now_ms(data.clock_offset);

@@ -28,25 +28,49 @@ pub(crate) async fn find(
     client: &impl GenericClient,
     reference: RepositoryRef<'_>,
 ) -> Result<Option<Repository>, DbError> {
-    let id;
-    let (column, value): (&str, &(dyn tokio_postgres::types::ToSql + Sync)) = match &reference {
-        RepositoryRef::Id(wanted) => {
-            id = wanted.as_i64();
-            ("repo_id", &id)
-        }
-        RepositoryRef::Name(name) => ("name", name),
+    match reference {
+        RepositoryRef::Id(wanted) => one(client, Some(wanted.as_i64()), None).await,
+        RepositoryRef::Name(name) => one(client, None, Some(name)).await,
+    }
+}
+
+/// The repository `text` names: the one with that id, else the one with that
+/// name, in one statement, so that finding nothing costs what finding one
+/// does. Text that is no repository name names nothing, and Postgres takes no
+/// NUL, so it is never asked.
+pub(crate) async fn named(
+    client: &impl GenericClient,
+    text: &str,
+) -> Result<Option<Repository>, DbError> {
+    let id = match repository_ref(text) {
+        RepositoryRef::Id(id) => Some(id.as_i64()),
+        RepositoryRef::Name(_) => None,
     };
+    let name = is_repository_name(text).then_some(text);
+    if id.is_none() && name.is_none() {
+        return Ok(None);
+    }
+    one(client, id, name).await
+}
+
+/// The repository with id `id`, else the one named `name`. A `None` matches
+/// nothing.
+async fn one(
+    client: &impl GenericClient,
+    id: Option<i64>,
+    name: Option<&str>,
+) -> Result<Option<Repository>, DbError> {
     let found = client
         .query_opt(
-            &format!(
-                "SELECT repo_id, name, object_format, default_bookmark, created_at, epoch,
-                        head_sequence, attestation_sequence, blocked_at IS NOT NULL
-                 FROM repositories
-                 JOIN log_heads USING (repo_id)
-                 JOIN attestation_heads USING (repo_id)
-                 WHERE {column} = $1"
-            ),
-            &[value],
+            "SELECT repo_id, name, object_format, default_bookmark, created_at, epoch,
+                    head_sequence, attestation_sequence, blocked_at IS NOT NULL
+             FROM repositories
+             JOIN log_heads USING (repo_id)
+             JOIN attestation_heads USING (repo_id)
+             WHERE repo_id = $1 OR name = $2
+             ORDER BY COALESCE(repo_id = $1, false) DESC
+             LIMIT 1",
+            &[&id, &name],
         )
         .await?;
     let Some(found) = found else {
@@ -67,24 +91,6 @@ pub(crate) async fn find(
         attestation_sequence: counter(found.get(7))?,
         blocked: found.get(8),
     }))
-}
-
-/// The repository `text` names: the one with that id, else the one with that
-/// name. Text that is no repository name names nothing, and Postgres takes no
-/// NUL, so it is never asked.
-pub(crate) async fn named(
-    client: &impl GenericClient,
-    text: &str,
-) -> Result<Option<Repository>, DbError> {
-    if let by_id @ RepositoryRef::Id(_) = repository_ref(text)
-        && let Some(found) = find(client, by_id).await?
-    {
-        return Ok(Some(found));
-    }
-    if !is_repository_name(text) {
-        return Ok(None);
-    }
-    find(client, RepositoryRef::Name(text)).await
 }
 
 /// What a new repository is inserted with.

@@ -35,6 +35,10 @@ pub mod fields {
     pub const DATABASE_OID: &str = "database_oid";
     /// A database cluster's system identifier.
     pub const SYSTEM_IDENTIFIER: &str = "system_identifier";
+    /// Where a listener is.
+    pub const ADDRESS: &str = "address";
+    /// The SPKI pin of a listener's certificate.
+    pub const PIN: &str = "pin";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -52,6 +56,8 @@ pub mod fields {
         KEY_ID,
         DATABASE_OID,
         SYSTEM_IDENTIFIER,
+        ADDRESS,
+        PIN,
     ];
 }
 
