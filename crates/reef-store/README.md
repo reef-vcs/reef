@@ -133,7 +133,7 @@ plaintext_ok = false         # true: tls = "disable" to another machine
 [bucket]
 region = "us-east-1"
 prefix = ""                  # one bucket can hold several stores
-# instance = "store-files"   # default: the endpoint's host:port/name/prefix
+# instance = "s3:443"        # default: the endpoint's host:port
 path_style = true            # false: name.endpoint/key
 plaintext_ok = false         # true: http:// to another machine
 # ca_file = "s3-ca.pem"
@@ -226,8 +226,10 @@ the store checks itself.
 ## Ownership
 
 A replica may write only while the bucket's ownership record, `meta/owner`,
-names its database, and calls its bucket what `bucket.instance` does, so that
-a copy of the store's files is not written as the store. It reads the record
+names its database and where it lies, `{address}/{name}/{prefix}`, the address
+being `bucket.instance` or the endpoint's `host:port`, so that a copy of the
+store's files is not written as the store
+([docs/store-server.md](../../docs/store-server.md#one-bucket-one-name)). It reads the record
 every 5 s, and each answer is good for
 30 s from when it was asked for. The bucket, and anything in front of it, must
 answer a GET with the latest object: `init` and each start refuse one that

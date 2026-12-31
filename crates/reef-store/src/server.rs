@@ -296,6 +296,8 @@ async fn read_tokens(replica: &Replica, clock: &dyn Clock) -> Result<Arc<Tokens>
         .read(async |client| db::tokens::all(client).await)
         .await?;
     tokens.replace(rows, began);
+    // Now, since a database restored in place fails every later read.
+    feed::say_forgotten(&tokens, clock, &mut Vec::new());
     Ok(tokens)
 }
 

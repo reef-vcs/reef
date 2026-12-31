@@ -135,7 +135,7 @@ impl Beat {
         let Some(Found { record, etag }) = found else {
             return done(Outcome::NotOwner);
         };
-        if !names(&record, &row, &self.here.identity) || !record.names(&self.here) {
+        if !names(&record, &row, &self.here.identity) || !record.home_is(&self.here.home) {
             return done(Outcome::NotOwner);
         }
         let after_record = record.generation + 1;

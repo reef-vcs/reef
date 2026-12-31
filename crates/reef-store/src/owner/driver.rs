@@ -19,6 +19,7 @@ use crate::clock::Clock;
 use crate::config::OwnershipConfig;
 use crate::db::meta::{self, Meta};
 use crate::db::{Database, DbError, Pool, Session, commit};
+use crate::kept::home_advice;
 use crate::locks::{LOCK_SPACE, OWNERSHIP_LOCK};
 
 /// What the lock's session sets. The timeouts give up a stalled holder's lock.
@@ -512,10 +513,9 @@ impl Owner {
             ),
             Some(Refusal::Elsewhere(recorded)) => tracing::warn!(
                 "the ownership record says the store's files are at {recorded:?}, and this \
-                 configuration reaches them as {:?}; this replica writes nothing. If both name \
-                 one bucket, set bucket.instance = {recorded:?}. If this is a copy of the files, \
-                 stop this replica",
-                self.here.home
+                 configuration names {:?}; this replica writes nothing. {}",
+                self.here.home,
+                home_advice(&recorded, &self.here.home)
             ),
             None => tracing::info!("the ownership record names this database again"),
         }

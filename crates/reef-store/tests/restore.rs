@@ -8,19 +8,23 @@
     reason = "test helpers outside #[test] fns: a panic is the failure report, and a skip is said on stdout"
 )]
 
-use std::io::Read as _;
+use std::io::{Read as _, Write};
+use std::ops::Range;
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use hyper::body::Bytes;
 use reef_api::error::STORE_TOKEN_INVALID;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
-use reef_store::bucket::{Bucket, Condition, Key, List};
+use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put, S3Bucket};
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
 use reef_store::testing::{Knobs, Timings};
 use reef_store::{Seams, Server, ServerHandle, StartError, Store};
-use tokio::time::{Instant, sleep};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout};
 use tonic::transport::Channel;
 
 use crate::support::TestServices;
@@ -164,13 +168,11 @@ async fn signing_keys(store: &TestStore) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-/// Every object under `store`'s prefix, copied under another one, and the
-/// configuration that names the copy.
-async fn copy_of_the_files(store: &TestStore) -> Config {
-    let from = store.config.bucket.prefix.clone();
-    let mut copy = store.config.clone();
-    copy.bucket.prefix = format!("{}-copy/", from.trim_end_matches('/'));
-    for key in keys_under(store, &from).await {
+/// Copies every object under `store`'s prefix to where `copy` names.
+async fn copy_files(store: &TestStore, copy: &Config) {
+    let from = &store.config.bucket.prefix;
+    let into = S3Bucket::new(&copy.bucket).unwrap();
+    for key in keys_under(store, from).await {
         let to = format!("{}{}", copy.bucket.prefix, &key[from.len()..]);
         let (body, _) = store
             .s3
@@ -178,12 +180,42 @@ async fn copy_of_the_files(store: &TestStore) -> Config {
             .await
             .unwrap()
             .unwrap();
-        store
-            .s3
-            .put(&Key::new(to).unwrap(), body, Condition::None)
+        into.put(&Key::new(to).unwrap(), body, Condition::None)
             .await
             .unwrap();
     }
+}
+
+/// A copy of `store`'s files under another prefix, and the configuration that
+/// names it.
+async fn copy_of_the_files(store: &TestStore) -> Config {
+    let mut copy = store.config.clone();
+    let from = &store.config.bucket.prefix;
+    copy.bucket.prefix = format!("{}-copy/", from.trim_end_matches('/'));
+    copy_files(store, &copy).await;
+    copy
+}
+
+/// A copy of `store`'s files in a bucket of another name, under the same
+/// prefix, and the configuration that names it.
+async fn copy_to_another_bucket(store: &TestStore) -> Config {
+    let mut copy = store.config.clone();
+    copy.bucket.name = format!("{}-copy", store.config.bucket.name);
+    let read = |file: &std::path::Path| std::fs::read_to_string(file).unwrap();
+    let credentials = format!(
+        "{}:{}",
+        read(&copy.bucket.access_key_id_file),
+        read(&copy.bucket.secret_access_key_file)
+    );
+    // The store's client makes no bucket. One that is there already will do.
+    let made = Command::new("curl")
+        .args(["-sS", "-X", "PUT", "--aws-sigv4", "aws:amz:us-east-1:s3"])
+        .args(["--user", &credentials])
+        .arg(format!("{}/{}", copy.bucket.endpoint, copy.bucket.name))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", stderr(&made));
+    copy_files(store, &copy).await;
     copy
 }
 
@@ -205,28 +237,409 @@ fn unnoted<T: std::fmt::Debug>(result: Result<T, StartError>) -> String {
 }
 
 /// A replica that wrote a copy of the files, with the store's own database,
-/// would leave the real ones without what the database names.
+/// would leave the real ones without what the database names. A name for the
+/// bucket's address leaves the copy told apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_refuses_a_copy_of_the_stores_files() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    let store = TestStore::start(&services).await;
+    let mut store = TestStore::new(&services).await;
+    store.config.bucket.instance = Some("store-files".to_owned());
+    store.init().await;
     // The store runs, and its heartbeat writes the record that is copied.
-    let _running = Served::start(&store).await;
-    let copy = copy_of_the_files(&store).await;
+    let running = Served::start(&store).await;
+    let (_, id) = new_token(&store.config, "read");
+    let under_another_prefix = copy_of_the_files(&store).await;
+    let in_another_bucket = copy_to_another_bucket(&store).await;
 
-    let (code, said) = serve_exits(&copy).await;
+    for copy in [&under_another_prefix, &in_another_bucket] {
+        let (code, said) = serve_exits(copy).await;
 
-    assert_eq!(code, Some(2), "{said}");
-    assert!(said.contains("bucket.instance"), "{said}");
-    for prefix in [&store.config.bucket.prefix, &copy.bucket.prefix] {
-        assert!(said.contains(prefix.as_str()), "{said}");
+        assert_eq!(code, Some(2), "{said}");
+        assert!(said.contains("a copy of the store's files"), "{said}");
+        assert!(!said.contains("set bucket.instance"), "{said}");
+        for config in [&store.config, copy] {
+            let name = format!(
+                "store-files/{}/{}",
+                config.bucket.name, config.bucket.prefix
+            );
+            assert!(said.contains(&name), "{said}");
+        }
+        for command in [&["init"][..], &["token", "revoke", &id]] {
+            let refused = reef_store(copy, command);
+            assert!(!refused.status.success(), "{command:?}");
+            assert!(
+                stderr(&refused).contains("a copy of the store's files"),
+                "{command:?}: {}",
+                stderr(&refused)
+            );
+        }
     }
-    let initialized = reef_store(&copy, &["init"]);
-    let said = stderr(&initialized);
-    assert_eq!(initialized.status.code(), Some(2), "{said}");
-    assert!(said.contains("bucket.instance"), "{said}");
+    let under = format!("{}meta/kept/token/", under_another_prefix.bucket.prefix);
+    assert_eq!(keys_under(&store, &under).await, Vec::<String>::new());
+
+    // To move the store to the copy on purpose, as docs/store-server.md says:
+    // stop every replica, and take `home` out of the copied record.
+    drop(running);
+    let prefix = under_another_prefix.bucket.prefix.clone();
+    let at = Key::new(format!("{prefix}meta/owner")).unwrap();
+    let (body, _) = store.s3.get(&at, None).await.unwrap().unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    record
+        .as_object_mut()
+        .unwrap()
+        .remove("home")
+        .expect("a home");
+    let body = Bytes::from(record.to_string());
+    store.s3.put(&at, body, Condition::None).await.unwrap();
+
+    let _moved = Served::on(&under_another_prefix).await;
+
+    let name = format!("store-files/{}/{prefix}", store.config.bucket.name);
+    until("the record names the new place", async || {
+        let (body, _) = store.s3.get(&at, None).await.unwrap().unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        record["home"] == name.as_str()
+    })
+    .await;
+}
+
+/// The lines a current-thread test logs, the replica's own among them.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn collect(&self) -> tracing::subscriber::DefaultGuard {
+        let into = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || into.clone())
+                .finish(),
+        )
+    }
+
+    fn says(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text)
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the bucket does with the requests a [`Gate`] is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Holds them until this changes.
+    Held,
+    Refused,
+    Taken,
+}
+
+/// Which requests about the notes of tokens a [`Gate`] is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Put,
+    List,
+}
+
+/// A bucket that holds or refuses one kind of request about the notes of
+/// tokens, and passes all else.
+struct Gate {
+    inner: Arc<S3Bucket>,
+    of: Request,
+    pass: watch::Receiver<Pass>,
+}
+
+impl Gate {
+    fn new(store: &TestStore, of: Request, now: Pass) -> (watch::Sender<Pass>, Arc<Self>) {
+        let (says, pass) = watch::channel(now);
+        let gate = Self {
+            inner: store.s3.clone(),
+            of,
+            pass,
+        };
+        (says, Arc::new(gate))
+    }
+
+    async fn through(&self, request: Request, key: &str) -> Result<(), BucketError> {
+        if request != self.of || !key.contains("meta/kept/token/") {
+            return Ok(());
+        }
+        let mut pass = self.pass.clone();
+        let now = *pass.wait_for(|pass| *pass != Pass::Held).await.unwrap();
+        match now {
+            Pass::Refused => Err(BucketError::Transport("refused by the test".to_owned())),
+            Pass::Held | Pass::Taken => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl Bucket for Gate {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        self.through(Request::Put, key.as_str()).await?;
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.through(Request::List, request.prefix).await?;
+        self.inner.list(request).await
+    }
+}
+
+/// Revokes the token `id` with the bucket away, so that no note is written.
+fn revoke_without_a_note(store: &TestStore, id: &str) {
+    let mut away = store.config.clone();
+    "http://127.0.0.1:1".clone_into(&mut away.bucket.endpoint);
+    let revoked = reef_store(&away, &["token", "revoke", id]);
+    assert_eq!(revoked.status.code(), Some(1), "{}", stderr(&revoked));
+}
+
+/// Shuts the role `role` out of its database, and ends its sessions.
+async fn shut_out(superuser: &tokio_postgres::Client, role: &str) {
+    superuser
+        .batch_execute(&format!("ALTER ROLE {role} NOLOGIN"))
+        .await
+        .unwrap();
+    superuser
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&role],
+        )
+        .await
+        .unwrap();
+}
+
+/// A role of its own for replicas to log in as, so that a test can shut them
+/// out and nobody else, and the configuration that does.
+async fn replica_role(store: &TestStore, superuser: &tokio_postgres::Client) -> (String, Config) {
+    let owner = store.name();
+    let role = format!("{owner}_replica");
+    superuser
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}' IN ROLE {owner};
+             ALTER ROLE {role} SET role = {owner}",
+            password =
+                std::fs::read_to_string(store.config.database.password_file.as_ref().unwrap())
+                    .unwrap()
+        ))
+        .await
+        .unwrap();
+    let mut config = store.config.clone();
+    config.database.url = config
+        .database
+        .url
+        .replace(&format!("user={owner} "), &format!("user={role} "));
+    assert_ne!(config.database.url, store.config.database.url);
+    (role, config)
+}
+
+/// A store that has revocations with no notes, as an older one has, serves
+/// while it writes them. Until they are in, it refuses those tokens all the
+/// same and says that a restore would still undo them.
+#[tokio::test]
+async fn a_replica_serves_while_it_writes_the_notes_it_lacks() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (keeper, _) = new_token(&store.config, "read");
+    let (leaver, leaver_id) = new_token(&store.config, "read");
+    let (_, expired) = new_token(&store.config, "read");
+    for id in [&leaver_id, &expired] {
+        revoke_without_a_note(&store, id);
+    }
+    store
+        .sql()
+        .await
+        .execute(
+            "UPDATE tokens SET expires_at = now() - interval '1 hour' WHERE token_id = $1",
+            &[&expired],
+        )
+        .await
+        .unwrap();
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (bucket_takes, gate) = Gate::new(&store, Request::Put, Pass::Held);
+    let mut seams = Seams::default();
+    seams.bucket = Some(gate);
+
+    let started = timeout(Duration::from_secs(8), Server::start(&store.config, seams)).await;
+
+    let server = started.expect("the start waits for the notes").unwrap();
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &keeper).await.unwrap();
+    client::store_info(&channel, &leaver).await.unwrap_err();
+    until("what is missing is said", async || {
+        log.says("no note in the bucket yet")
+    })
+    .await;
+    bucket_takes.send(Pass::Refused).unwrap();
+    until("the failure is said", async || {
+        log.says("revocations still have no note token_count=1") && log.says("trying again in")
+    })
+    .await;
+    assert!(!log.says("every revocation in the database has its note"));
+
+    bucket_takes.send(Pass::Taken).unwrap();
+
+    until("the gap is said to be closed", async || {
+        log.says("every revocation in the database has its note")
+    })
+    .await;
+    let noted = notes(&store).await;
+    assert!(noted.contains(&format!("token/{leaver_id}")), "{noted:?}");
+    assert!(!noted.contains(&format!("token/{expired}")), "{noted:?}");
+}
+
+/// A command that revokes while the notes are written, and cannot write its
+/// own, leaves a note that the replica writes before it says none is missing.
+#[tokio::test]
+async fn a_revocation_made_while_notes_are_written_is_not_left_out() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (_, before) = new_token(&store.config, "read");
+    let (_, meanwhile) = new_token(&store.config, "read");
+    revoke_without_a_note(&store, &before);
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (bucket_takes, gate) = Gate::new(&store, Request::Put, Pass::Held);
+    let mut seams = Seams::default();
+    seams.bucket = Some(gate);
+    let _server = Server::start(&store.config, seams).await.unwrap();
+    until("the notes are being written", async || {
+        log.says("no note in the bucket yet")
+    })
+    .await;
+
+    revoke_without_a_note(&store, &meanwhile);
+    bucket_takes.send(Pass::Taken).unwrap();
+
+    until("the gap is said to be closed", async || {
+        log.says("every revocation in the database has its note")
+    })
+    .await;
+    let noted = notes(&store).await;
+    for id in [before, meanwhile] {
+        assert!(noted.contains(&format!("token/{id}")), "{noted:?}");
+    }
+}
+
+/// While the tokens stay unread the log names what keeps them so, also when
+/// that changes.
+#[tokio::test]
+async fn a_replica_that_refuses_every_call_says_each_reason_for_it() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let superuser = store.sql().await;
+    let (role, config) = replica_role(&store, &superuser).await;
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (bucket_lists, gate) = Gate::new(&store, Request::List, Pass::Taken);
+    let replica = Running::start(&config, gate).await;
+
+    shut_out(&superuser, &role).await;
+    until("the database is named", async || {
+        log.says("the tokens could not be read again")
+    })
+    .await;
+    assert!(!log.says("could not be listed"));
+    bucket_lists.send(Pass::Refused).unwrap();
+    until("the list is named", async || {
+        log.says("the notes of revoked tokens could not be listed")
+    })
+    .await;
+    // The next list is held until the notices are back, so the read that
+    // follows it was begun without them and is dropped.
+    bucket_lists.send(Pass::Held).unwrap();
+    sleep(Duration::from_secs(2)).await;
+    superuser
+        .batch_execute(&format!("ALTER ROLE {role} LOGIN"))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(3)).await;
+    bucket_lists.send(Pass::Taken).unwrap();
+
+    until("the dropped read is named", async || {
+        log.says("changed under the read")
+    })
+    .await;
+    until("the tokens are read", async || {
+        log.says("the tokens are read again")
+    })
+    .await;
+    replica.server.shutdown().await;
+    drop(superuser);
+    let admin = store.admin().await;
+    admin
+        .batch_execute(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}';
+             DROP ROLE {role}"
+        ))
+        .await
+        .unwrap();
+}
+
+/// A `rewrap` that could not rewrite the notes leaves them under the old KEK.
+/// A replica that no longer lists it rewrites them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_moves_the_notes_off_a_kek_that_is_gone() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    reef_store::rotate_key(&store.config, None, &SystemClock, false)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let next = dir.path().join("next");
+    std::fs::write(&next, [7_u8; 32]).unwrap();
+    store.config.signing.kek_files.insert(0, next.clone());
+    let bucket = takes_no_note(&store);
+    unnoted(reef_store::rewrap_keys(&store.config, Some(bucket)).await);
+    store.config.signing.kek_files = vec![next];
+
+    let _served = Served::start(&store).await;
+
+    for (key_id, kek_id, _) in signing_keys(&store).await {
+        until("the note is moved", async || {
+            key_note(&store, &key_id).await["kek_id"] == kek_id.as_str()
+        })
+        .await;
+    }
 }
 
 /// A recovery forgets what was done after its point. A token revoked then
@@ -291,6 +704,11 @@ async fn a_token_revoked_after_the_recovery_point_stays_revoked() {
         message.contains("was retired")
     };
     recovered.logs("the retired key", warned).await;
+    let refusing = |event: &serde_json::Value| {
+        let message = event["message"].as_str().unwrap_or_default();
+        message.starts_with("refusing tokens that were revoked") && message.contains(&leaver_id)
+    };
+    recovered.logs("the refused token", refusing).await;
     assert!(key_note(&store, &retired).await["retired_at_ms"].is_number());
     // What the restored database does now is its own: it does not own the
     // bucket, so it writes no note.
@@ -472,24 +890,9 @@ async fn a_running_replica_lists_the_notes_again_when_its_notices_come_back() {
     let Some(at) = Recoverable::new(services).await else {
         return;
     };
-    // The replicas log in through a role that the test can shut out. That it
-    // was shut out is after the restore point, so the recovery lets it in.
-    let role = format!("{}_replica", at.store.name());
-    at.superuser()
-        .await
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN IN ROLE {owner};
-             ALTER ROLE {role} SET role = {owner}",
-            owner = at.store.name()
-        ))
-        .await
-        .unwrap();
-    let mut config = at.store.config.clone();
-    config.database.url = config.database.url.replace(
-        &format!("user={}", at.store.name()),
-        &format!("user={role}"),
-    );
-    assert_ne!(config.database.url, at.store.config.database.url);
+    // That the replicas are shut out is after the restore point, so the
+    // recovery lets them in.
+    let (role, config) = replica_role(&at.store, &at.superuser().await).await;
     let listing = Running::start(&config, at.store.s3.clone()).await;
     let faults = at.store.faults();
     let unlisting = Running::start(&config, faults.clone()).await;
@@ -499,18 +902,7 @@ async fn a_running_replica_lists_the_notes_again_when_its_notices_come_back() {
             .unwrap();
     }
     at.mark_the_point().await;
-    let superuser = at.superuser().await;
-    superuser
-        .batch_execute(&format!("ALTER ROLE {role} NOLOGIN"))
-        .await
-        .unwrap();
-    superuser
-        .execute(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
-            &[&role],
-        )
-        .await
-        .unwrap();
+    shut_out(&at.superuser().await, &role).await;
     at.revoke();
     for _ in 0..10_000 {
         faults.fail(KeyMatch::Meta, FailPoint::List);
@@ -591,10 +983,12 @@ async fn a_revocation_succeeds_only_once_its_note_is_in_the_bucket() {
     assert!(said.contains("injected fault"), "{said}");
     assert!(!notes(&store).await.contains(&format!("token/{second}")));
 
-    store.replica().await;
+    let _served = Served::start(&store).await;
 
-    let noted = notes(&store).await;
-    assert!(noted.contains(&format!("token/{second}")), "{noted:?}");
+    until("the replica writes the note", async || {
+        notes(&store).await.contains(&format!("token/{second}"))
+    })
+    .await;
 }
 
 /// A scratch copy of the database, with production's configuration, must not
@@ -625,13 +1019,17 @@ async fn a_command_on_a_copy_of_the_database_writes_no_note() {
     let revoked = reef_store::revoke_token(&scratch, None, &SystemClock, &id).await;
     let rotated = reef_store::rotate_key(&scratch, None, &SystemClock, false).await;
     let rewrapped = reef_store::rewrap_keys(&scratch, None).await;
-    let replica =
-        Store::open_with(&scratch, store.s3.clone(), Arc::new(SystemClock), BY_HAND).await;
 
     for said in [unnoted(revoked), unnoted(rotated), unnoted(rewrapped)] {
         assert!(said.contains("names another database"), "{said}");
     }
-    replica.unwrap();
+    let replica = Served::on(&scratch).await;
+    replica
+        .logs("the copy writes no note", |event| {
+            let message = event["message"].as_str().unwrap_or_default();
+            message.starts_with("no note is written")
+        })
+        .await;
     assert_eq!(notes(&store).await, Vec::<String>::new());
 
     // The store's own database at an address the record does not have.
@@ -665,6 +1063,12 @@ async fn rotate_and_rewrap_keep_the_keys_notes() {
     assert!(key_note(&store, &old).await["retired_at_ms"].is_number());
     assert!(key_note(&store, &new).await["retired_at_ms"].is_null());
     assert_eq!(key_note(&store, &old).await["kek_id"], keys[0].1.as_str());
+
+    let bucket = takes_no_note(&store);
+    let failed = reef_store::rotate_key(&store.config, Some(bucket), &SystemClock, false).await;
+    let said = unnoted(failed);
+    assert!(said.contains("which would rotate once more"), "{said}");
+    let keys = signing_keys(&store).await;
 
     let dir = tempfile::tempdir().unwrap();
     let next = dir.path().join("next");
@@ -756,8 +1160,13 @@ async fn a_false_or_damaged_note_does_not_stop_the_store() {
     for token in [&accused, &gone] {
         client::store_info(&channel, token).await.unwrap_err();
     }
+    until("the damaged note is rewritten", async || {
+        let body = store.object(&format!("meta/kept/key/{current}")).await;
+        serde_json::from_slice::<serde_json::Value>(&body.unwrap()).is_ok()
+    })
+    .await;
     let note = key_note(&store, &current).await;
-    assert!(note["retired_at_ms"].is_null(), "rewritten: {note}");
+    assert!(note["retired_at_ms"].is_null(), "{note}");
     drop(served);
 
     // A retirement that no rotation made is kept, and only said.
@@ -772,6 +1181,12 @@ async fn a_false_or_damaged_note_does_not_stop_the_store() {
     let served = Served::start(&store).await;
     let channel = served.connect().await.unwrap();
     client::store_info(&channel, &keeper).await.unwrap();
+    served
+        .logs("the retirement is said", |event| {
+            let message = event["message"].as_str().unwrap_or_default();
+            message.contains("was retired")
+        })
+        .await;
     assert_eq!(key_note(&store, &current).await["retired_at_ms"], 1);
 }
 
@@ -833,8 +1248,11 @@ async fn a_second_address_for_one_bucket_is_refused_until_it_is_named() {
 
     assert_eq!(refused.exit_code(), 2);
     let said = refused.to_string();
-    assert!(said.contains("set bucket.instance = "), "{said}");
-    other.bucket.instance = store.record().await["home"].as_str().map(str::to_owned);
+    // The advice, followed to the letter.
+    let address = store.config.bucket.endpoint.trim_start_matches("http://");
+    let advised = format!("set bucket.instance = \"{address}\"");
+    assert!(said.contains(&advised), "{said}");
+    other.bucket.instance = Some(address.to_owned());
     let replica = open(&other).await.unwrap();
     assert_eq!(replica.hooks().beat().await, "advanced");
     assert!(replica.hooks().is_owner_valid());

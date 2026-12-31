@@ -426,8 +426,8 @@ pub async fn rotate_key(
         return Err(StartError::Unnoted {
             done,
             why,
-            then: "A replica of the store's database writes the notes its keys call for when it \
-                   next starts"
+            then: "Do not run `key rotate` again, which would rotate once more: a replica of the \
+                   store's database writes the notes when it next starts"
                 .to_owned(),
         });
     }

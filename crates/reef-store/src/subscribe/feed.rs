@@ -245,11 +245,14 @@ enum Unread {
     Notes(#[from] BucketError),
     #[error(transparent)]
     Table(#[from] DbError),
+    /// They were read, and the notes have to be listed again before them.
+    #[error("the connection that listens for notices changed under the read")]
+    Dropped,
 }
 
 /// Says which tokens are refused that the database holds as live, where that
 /// has changed since it was last said.
-fn say_forgotten(tokens: &Tokens, clock: &dyn Clock, said: &mut Vec<String>) {
+pub(crate) fn say_forgotten(tokens: &Tokens, clock: &dyn Clock, said: &mut Vec<String>) {
     let forgotten = tokens.forgotten(system_time(clock.now_ms()));
     if forgotten != *said && !forgotten.is_empty() {
         tracing::warn!(
@@ -271,9 +274,10 @@ pub(crate) async fn reload(from: Reload) {
     let mut key_read = tokens_read;
     let (mut tokens_due, mut key_due) = (false, true);
     // What was last said, so that each change is said once.
-    let mut tokens_unread = false;
+    let mut tokens_unread = None;
     let mut key = Key::Usable;
-    let mut forgotten = Vec::new();
+    // What the server said as it started.
+    let mut forgotten = from.tokens.forgotten(system_time(from.clock.now_ms()));
     // The connection that listened when the notes were last listed.
     let mut listed = 0;
     loop {
@@ -310,21 +314,25 @@ pub(crate) async fn reload(from: Reload) {
                 let rows = over(&from.database, pool, &mut session, read).await?;
                 Ok::<_, Unread>((rows, began))
             };
-            match taken.await {
-                Ok((rows, began)) if from.notices.connection() == connection => {
+            let taken = taken.await.and_then(|read| {
+                let same = from.notices.connection() == connection;
+                same.then_some(read).ok_or(Unread::Dropped)
+            });
+            match taken {
+                Ok((rows, began)) => {
                     from.tokens.replace(rows, began);
                     (tokens_read, tokens_due) = (now, false);
-                    if std::mem::take(&mut tokens_unread) {
+                    if tokens_unread.take().is_some() {
                         tracing::info!("the tokens are read again");
                     }
                     say_forgotten(&from.tokens, &*from.clock, &mut forgotten);
                 }
-                // The listening connection changed under the read: the notes
-                // are listed again before it is taken.
-                Ok(_) => {}
                 Err(error) => {
                     failed = matches!(error, Unread::Table(_));
-                    if !std::mem::replace(&mut tokens_unread, true) {
+                    // Once for each kind of reason, so that the log never
+                    // names one that has passed while calls are refused.
+                    let why = std::mem::discriminant(&error);
+                    if tokens_unread.replace(why) != Some(why) {
                         tracing::warn!(error = %error, "the tokens could not be read again");
                     }
                 }

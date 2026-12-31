@@ -5,21 +5,26 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use futures::stream::{self, StreamExt as _};
 use hyper::body::Bytes;
 use reef_error::{Classify, ErrorKind};
 use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
 
 use crate::auth::is_token_id;
 use crate::bucket::{BucketError, Client, Condition, Key, List, Put};
+use crate::clock::Clock;
 use crate::db::keys::KeyHistory;
 use crate::db::tokens::TokenRow;
-use crate::db::{self, DbError, Pool};
+use crate::db::{self, DbError, Pool, meta};
 use crate::keys::Keks;
+use crate::owner;
 use crate::owner::record::{Here, OwnerRecord, Row};
+use crate::store::system_time;
 
 /// How often a key's note that another writer changes underneath is read
 /// again.
@@ -60,8 +65,8 @@ pub enum NotOwner {
     /// The record calls its bucket by another name.
     #[error(
         "the ownership record says the store's files are at {recorded:?}, and this configuration \
-         reaches them as {configured:?}. If both name one bucket, set bucket.instance = \
-         {recorded:?}"
+         names {configured:?}. {advice}",
+        advice = home_advice(recorded, configured)
     )]
     Bucket {
         /// The record's.
@@ -86,7 +91,7 @@ pub(crate) fn owns(record: Option<&OwnerRecord>, row: &Row, here: &Here) -> Resu
         return Err(NotOwner::Store);
     }
     if let Some(recorded) = &record.home
-        && *recorded != here.home
+        && !record.home_is(&here.home)
     {
         return Err(NotOwner::Bucket {
             recorded: recorded.clone(),
@@ -282,27 +287,32 @@ impl Kept {
     /// [`KeyNote::over`] replaces. The key's row is read from `rows` after the
     /// note: a note written since then fails the `If-Match`, so an older row
     /// never replaces a newer one.
+    ///
+    /// Answers whether the note held a retirement that the row lacks: the
+    /// database is then from before it.
     pub(crate) async fn note_key(
         &self,
         key_id: &str,
         rows: &impl KeyRows,
         keks: &Keks,
         reseal: bool,
-    ) -> Result<(), Unnoted> {
+    ) -> Result<bool, Unnoted> {
         let at = self.key(&format!("key/{key_id}"))?;
         for _ in 0..NOTE_ROUNDS {
             let held = self.key_note(key_id).await?;
             // No row is ever deleted by the store: nothing to note.
             let Some(key) = rows.key_row(key_id).await? else {
-                return Ok(());
+                return Ok(false);
             };
+            let taken_back = key.retired_at.is_none()
+                && matches!(&held, Some((Some(note), _)) if note.retired_at_ms.is_some());
             let row = KeyNote::of(&key);
             let (note, condition) = match held {
                 None => (row, Condition::IfNoneMatch),
                 Some((None, etag)) => (row, Condition::IfMatch(etag)),
                 Some((Some(held), etag)) => match KeyNote::over(&held, row, keks, reseal) {
                     Some(note) => (note, Condition::IfMatch(etag)),
-                    None => return Ok(()),
+                    None => return Ok(taken_back),
                 },
             };
             let body = Bytes::from(serde_json::to_vec(&note).unwrap_or_default());
@@ -310,52 +320,191 @@ impl Kept {
                 self.bucket.put(&at, body, condition).await?,
                 Put::Created { .. }
             ) {
-                return Ok(());
+                return Ok(taken_back);
             }
         }
         Err(BucketError::Conflict.into())
     }
+}
 
-    /// Writes what notes `tokens` and `history` call for and the bucket lacks:
-    /// those of tokens not in `noted` first, which open a door. For the
-    /// database that [`owns`] the bucket.
-    pub(crate) async fn catch_up(
-        &self,
-        tokens: &[TokenRow],
-        noted: &HashSet<String>,
-        history: &[KeyHistory],
-        rows: &impl KeyRows,
-        keks: &Keks,
-    ) -> Result<(), Unnoted> {
-        for token in tokens {
-            if let Some(revoked_at) = token.revoked_at
-                && !noted.contains(&token.token_id)
-            {
-                self.note_token(&token.token_id, revoked_at).await?;
-            }
+/// Notes written at once by a replica that catches up.
+const AT_ONCE: usize = 16;
+/// Between two tries at them, doubling.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(60);
+
+/// What a replica writes the notes from that its database calls for and the
+/// bucket lacks: a command may have failed to write one, and an older build
+/// writes none.
+pub(crate) struct CatchUp {
+    pub(crate) kept: Kept,
+    pub(crate) pool: Pool,
+    pub(crate) record_key: Key,
+    pub(crate) here: Here,
+    pub(crate) keks: Arc<Keks>,
+    pub(crate) clock: Arc<dyn Clock>,
+    /// `ownership.system_identifier`, for reading the row.
+    pub(crate) system_identifier: Option<u64>,
+}
+
+impl CatchUp {
+    /// Writes the notes, beside what the replica serves, trying again until it
+    /// has. It then waits for the replica to end, as no loop of one returns.
+    pub(crate) async fn run(self) {
+        let mut open = false;
+        let mut wait = FIRST_RETRY;
+        while let Err(why) = self.pass(&mut open).await {
+            tracing::warn!(
+                error = %why,
+                "not every note is written; trying again in {} s",
+                wait.as_secs()
+            );
+            sleep(wait).await;
+            wait = (wait * 2).min(LAST_RETRY);
         }
-        for key in history {
-            self.note_key(&key.row.key_id, rows, keks, false).await?;
-        }
+        std::future::pending::<()>().await;
+    }
+
+    /// One try, where the database owns the bucket. `open` is set while a
+    /// revocation has no note, so that the end of that is said once.
+    async fn pass(&self, open: &mut bool) -> Result<(), Unnoted> {
+        // What this try has written, so that it ends whatever the listing
+        // shows.
+        let mut written = HashSet::new();
+        // Read again after writing: a revocation made meanwhile may have left
+        // no note.
+        while self.pass_once(open, &mut written).await? {}
         Ok(())
     }
 
-    /// Says so where the bucket holds a retirement of the key that `history`
-    /// have as current: their database is from before it.
-    pub(crate) async fn warn_of_a_retired_key(&self, history: &[KeyHistory]) {
-        for key in history.iter().filter(|key| key.retired_at.is_none()) {
-            match self.key_note(&key.row.key_id).await {
-                Ok(Some((Some(note), _))) if note.retired_at_ms.is_some() => tracing::warn!(
-                    key_id = %key.row.key_id,
-                    "the signing key this database holds as current was retired: the database \
-                     is from before that, restored or rewound"
-                ),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "the signing key's note could not be read");
+    /// Writes what the database calls for as it is read now, and answers
+    /// whether any revocation lacked its note.
+    async fn pass_once(
+        &self,
+        open: &mut bool,
+        written: &mut HashSet<String>,
+    ) -> Result<bool, Unnoted> {
+        let record = self
+            .kept
+            .bucket
+            .get(&self.record_key, None)
+            .await?
+            .and_then(|(body, _)| owner::parse_record(&body));
+        let (history, tokens, owns) = self
+            .pool
+            .read(async |client| {
+                let history = db::keys::history(client).await?;
+                let tokens = db::tokens::all(client).await?;
+                // Read after the record, so a beat between the two is no lag.
+                let found = meta::read(client, self.system_identifier)
+                    .await?
+                    .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?;
+                Ok((
+                    history,
+                    tokens,
+                    owns(record.as_ref(), &found.row, &self.here),
+                ))
+            })
+            .await?;
+        if let Err(why) = owns {
+            tracing::info!("no note is written: {why}");
+            for key in history.iter().filter(|key| key.retired_at.is_none()) {
+                let held = self.kept.key_note(&key.row.key_id).await?;
+                if matches!(held, Some((Some(note), _)) if note.retired_at_ms.is_some()) {
+                    warn_of_a_retired_key(&key.row.key_id);
                 }
             }
+            return Ok(false);
         }
+        let wrote = self.note_tokens(&tokens, open, written).await?;
+        for key in &history {
+            let key_id = &key.row.key_id;
+            let taken_back = self
+                .kept
+                .note_key(key_id, &self.pool, &self.keks, false)
+                .await?;
+            if taken_back {
+                warn_of_a_retired_key(key_id);
+            }
+        }
+        Ok(wrote)
+    }
+
+    /// Notes the revoked tokens of `tokens` that have none, [`AT_ONCE`] at a
+    /// time, and answers whether there was one. One that has expired needs
+    /// none: a restored row still says when.
+    async fn note_tokens(
+        &self,
+        tokens: &[TokenRow],
+        open: &mut bool,
+        written: &mut HashSet<String>,
+    ) -> Result<bool, Unnoted> {
+        let noted = self.kept.revoked_tokens().await?;
+        let now = system_time(self.clock.now_ms());
+        let missing: Vec<(String, SystemTime)> = tokens
+            .iter()
+            .filter(|token| token.expires_at.is_none_or(|at| at > now))
+            .filter(|token| !noted.contains(&token.token_id) && !written.contains(&token.token_id))
+            .filter_map(|token| Some((token.token_id.clone(), token.revoked_at?)))
+            .collect();
+        let mut left = missing.len();
+        if left == 0 {
+            if std::mem::take(open) {
+                tracing::info!(
+                    "every revocation in the database has its note: a restore can no longer \
+                     bring those tokens back"
+                );
+            }
+            return Ok(false);
+        }
+        if !std::mem::replace(open, true) {
+            tracing::warn!(
+                token_count = left,
+                "revocations in the database have no note in the bucket yet: until they do, \
+                 restoring the database to before one of them brings its token back"
+            );
+        }
+        let writes = missing.into_iter().map(|(token_id, revoked_at)| {
+            let kept = self.kept.clone();
+            async move {
+                let noted = kept.note_token(&token_id, revoked_at).await;
+                noted.map(|()| token_id)
+            }
+        });
+        let mut writes = stream::iter(writes).buffer_unordered(AT_ONCE);
+        while let Some(noted) = writes.next().await {
+            match noted {
+                Ok(token_id) => written.insert(token_id),
+                Err(error) => {
+                    tracing::warn!(token_count = left, "revocations still have no note");
+                    return Err(error.into());
+                }
+            };
+            left -= 1;
+        }
+        Ok(true)
+    }
+}
+
+fn warn_of_a_retired_key(key_id: &str) {
+    tracing::warn!(
+        key_id = %key_id,
+        "the signing key this database holds as current was retired: the database is from \
+         before that, restored or rewound"
+    );
+}
+
+/// What to do about a record that names `recorded` where a configuration
+/// names `configured`, both in
+/// [`BucketConfig::home`](crate::config::BucketConfig)'s form.
+pub(crate) fn home_advice(recorded: &str, configured: &str) -> String {
+    match (recorded.split_once('/'), configured.split_once('/')) {
+        (Some((address, bucket)), Some((_, ours))) if bucket == ours => {
+            format!("If both addresses reach one bucket, set bucket.instance = {address:?}")
+        }
+        _ => "The bucket's name or the prefix differs: these are a copy of the store's files, \
+              or the store was moved, for which docs/store-server.md has the steps"
+            .to_owned(),
     }
 }
 

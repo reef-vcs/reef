@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
 use crate::db::{self, Database, DbError, Pool, commit, meta, migrate};
-use crate::kept::{self, Kept};
+use crate::kept::{CatchUp, Kept};
 use crate::keys::Keks;
 use crate::ledger::{Ledger, LedgerError};
 use crate::owner::record::{DbIdentity, Here, OwnerRecord, Row};
@@ -116,7 +116,7 @@ pub(crate) async fn read_record(
 /// files are reached by another address, or are a copy.
 pub(crate) fn check_home(record: &OwnerRecord, home: &str) -> Result<(), StartError> {
     match &record.home {
-        Some(recorded) if recorded != home => Err(StartError::OtherHome {
+        Some(recorded) if !record.home_is(home) => Err(StartError::OtherHome {
             recorded: recorded.clone(),
             configured: home.to_owned(),
         }),
@@ -164,65 +164,6 @@ async fn whose_bucket(
         check_home(record, &here.home)?;
     }
     Ok((record, here))
-}
-
-/// At start, before anything is served: the ids of the tokens the bucket
-/// holds revocations of, where a list that cannot be read starts nothing. Then
-/// writes the notes the database calls for and the bucket lacks.
-async fn read_notes(
-    pool: &Pool,
-    kept: &Kept,
-    record: Option<&OwnerRecord>,
-    here: &Here,
-    keks: &Keks,
-    config: &Config,
-) -> Result<Arc<HashSet<String>>, BucketError> {
-    let noted = kept.revoked_tokens().await?;
-    write_missing_notes(pool, kept, record, here, &noted, keks, config).await;
-    Ok(Arc::new(noted))
-}
-
-/// Writes the notes that this database's revocations and keys call for and the
-/// bucket lacks, where the database owns the bucket. A command may
-/// have failed to write one, and an older build writes none. What fails here
-/// is tried again at the next start.
-async fn write_missing_notes(
-    pool: &Pool,
-    kept: &Kept,
-    record: Option<&OwnerRecord>,
-    here: &Here,
-    noted: &HashSet<String>,
-    keks: &Keks,
-    config: &Config,
-) {
-    let read = pool.read(async |client| {
-        let history = db::keys::history(client).await?;
-        let tokens = db::tokens::all(client).await?;
-        // Read after `record`, so a beat between the two is no lag.
-        let found = meta::read(client, config.ownership.system_identifier)
-            .await?
-            .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?;
-        Ok((history, tokens, kept::owns(record, &found.row, here)))
-    });
-    let (history, tokens, owns) = match read.await {
-        Ok(read) => read,
-        Err(error) => {
-            tracing::warn!(error = %error, "no note was written: the database could not be read");
-            return;
-        }
-    };
-    kept.warn_of_a_retired_key(&history).await;
-    if let Err(why) = owns {
-        tracing::info!("no note is written: {why}");
-        return;
-    }
-    if let Err(error) = kept.catch_up(&tokens, noted, &history, pool, keks).await {
-        tracing::warn!(
-            error = %error,
-            "a note of a revocation or a key could not be written; restoring the database to \
-             before it would undo it. The next start tries again"
-        );
-    }
 }
 
 /// A replica's loop ended, which none does by itself.
@@ -377,8 +318,10 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
+        // Before anything is served: a list that cannot be read starts nothing.
         let kept = Kept::new(bucket.clone(), prefix.clone());
-        let noted = read_notes(&pool, &kept, record.as_ref(), &here, &keks, config).await?;
+        let noted = Arc::new(kept.revoked_tokens().await?);
+        let keks = Arc::new(keks);
         let record_key = record_key(&prefix)?;
         let ledger = Ledger::new(
             pool.clone(),
@@ -391,6 +334,18 @@ impl Store {
         if knobs.background {
             loops.spawn(heartbeat_loop(owner.clone(), knobs));
             loops.spawn(poll_loop(owner.clone(), knobs.poll));
+            // Beside what is served: an older store has a note to write for
+            // each token it ever revoked.
+            let catch_up = CatchUp {
+                kept: kept.clone(),
+                pool: pool.clone(),
+                record_key: record_key.clone(),
+                here: here.clone(),
+                keks: keks.clone(),
+                clock: clock.clone(),
+                system_identifier: config.ownership.system_identifier,
+            };
+            loops.spawn(catch_up.run());
         }
         Ok(Self {
             replica: Arc::new(Replica {
@@ -402,7 +357,7 @@ impl Store {
                 authorizer,
                 bucket,
                 record_key,
-                keks: Arc::new(keks),
+                keks,
                 database,
                 kept,
                 noted,

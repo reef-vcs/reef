@@ -5,7 +5,7 @@ use reef_error::{Classify, ErrorKind};
 use crate::bucket::{BucketError, ProbeError};
 use crate::config::ConfigError;
 use crate::db::{DbError, migrate};
-use crate::kept::Unnoted;
+use crate::kept::{Unnoted, home_advice};
 use crate::keys::KeyError;
 use crate::tls::TlsError;
 
@@ -115,10 +115,10 @@ pub enum StartError {
     /// does.
     #[error(
         "the ownership record says the store's files are at {recorded:?}, and this configuration \
-         reaches them as {configured:?}. If both name one bucket, set bucket.instance = \
-         {recorded:?}. If this is a copy of the files, do not serve from it: the store's own \
+         names {configured:?}. {advice}. Do not serve from a copy of the files: the store's own \
          database would write the copy, and the files it was made from would lack what the \
-         database names"
+         database names",
+        advice = home_advice(recorded, configured)
     )]
     OtherHome {
         /// The record's `home`.

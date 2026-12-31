@@ -102,7 +102,12 @@ pub(crate) struct Here {
 impl OwnerRecord {
     /// Whether it names the database and the bucket of `here`.
     pub(crate) fn names(&self, here: &Here) -> bool {
-        self.identity == here.identity && self.home.as_ref().is_none_or(|home| *home == here.home)
+        self.identity == here.identity && self.home_is(&here.home)
+    }
+
+    /// Whether it calls its bucket `home`, or by no name at all.
+    pub(crate) fn home_is(&self, home: &str) -> bool {
+        self.home.as_ref().is_none_or(|recorded| recorded == home)
     }
 
     /// Whether `row` came from the database the record names, and holds the
