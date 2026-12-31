@@ -1494,6 +1494,9 @@ pub mod error {
     /// `ResetStorePosition` on a repository with no `store_remotes` row of
     /// that name (R4.01, ADR 0127 decision 13; the brief's decision 4).
     pub const NOT_FOLLOWING_A_STORE: &str = "NOT_FOLLOWING_A_STORE";
+    /// A `Backup` that finished without some repositories, which its
+    /// manifest lists in `missing`. Metadata: `manifest_path`.
+    pub const BACKUP_PARTIAL: &str = "BACKUP_PARTIAL";
 
     /// A status with `code` and `message` whose details carry `detail`.
     pub fn status(code: tonic::Code, message: String, detail: &v1::ErrorDetail) -> tonic::Status {

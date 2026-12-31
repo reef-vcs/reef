@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Installs or removes the self-hosted macOS runner that CI's macOS legs use when the repository
-# variable MACOS_RUNNER is `self-hosted` (see the `plan` job in .github/workflows/ci.yml).
+# Installs or removes the self-hosted macOS runner that CI's macOS jobs use when the repository
+# variable MACOS_RUNNER is `self-hosted`: on pushes to main, manual runs, and the pull requests
+# that need macOS (see the `plan` job in .github/workflows/ci.yml).
 #
 #   sudo scripts/mac-runner.sh install [TOKEN]   TOKEN from: gh api -X POST repos/reef-vcs/reef/actions/runners/registration-token --jq .token
 #   sudo scripts/mac-runner.sh uninstall TOKEN   TOKEN from: gh api -X POST repos/reef-vcs/reef/actions/runners/remove-token --jq .token

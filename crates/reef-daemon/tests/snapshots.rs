@@ -13,7 +13,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{GIT_ONLY, SyntheticRepo, TestBackend, TestDaemon, op_id, test_settings};
 use jj_lib::backend::CommitId;
@@ -264,14 +264,9 @@ async fn write_is_snapshotted_within_debounce() {
 async fn burst_coalesces() {
     for backend in TestBackend::ALL {
         backend.announce();
-        // At the shipped pacing. A workspace's snapshots start at least
-        // `min_interval` apart, and the notify debounce is per path, not a
-        // quiet time, so a burst of new files is snapshotted about once per
-        // `min_interval` for as long as it lasts: the fixture's 100 ms gave 4
-        // and 5 for bursts of 0.7 and 1.2 s on CI. At the shipped 1 s, a third
-        // snapshot starts no earlier than 3 s after create, by when the last
-        // path's event (at most the burst's 1.5 s plus `debounce`) is in, so
-        // three hold for any burst this test allows.
+        // At the shipped pacing: a workspace's snapshots start at least
+        // `min_interval` apart, so how many a burst may take follows from
+        // how long it really took.
         let shipped = reef_daemon::config::WatcherSection::default();
         let (debounce, min_interval) = (shipped.debounce, shipped.min_interval);
         let (daemon, repo) = fixture_with_on(backend, |config| {
@@ -279,16 +274,16 @@ async fn burst_coalesces() {
             config.file.watcher.min_interval = min_interval;
         })
         .await;
+        let created = SystemTime::now();
         let ws = create(&daemon, &repo, None).await;
-        let begun = Instant::now();
         for i in 0..1000 {
             write(&ws, &format!("burst/{}/{i}.txt", i % 10), "x\n");
+            // Spread over two `min_interval`s at least, so snapshots that
+            // were not paced would come close together.
+            if i % 100 == 99 {
+                tokio::time::sleep(min_interval / 5).await;
+            }
         }
-        let burst = begun.elapsed();
-        assert!(
-            burst < Duration::from_millis(1500),
-            "the burst took {burst:?}"
-        );
         let (d, r, w) = (&daemon, &repo, &ws);
         wait_for(
             Duration::from_secs(20),
@@ -302,11 +297,18 @@ async fn burst_coalesces() {
         // Long enough for another snapshot to have started, were one coming.
         tokio::time::sleep(debounce + min_interval * 2).await;
         let ops = snapshot_ops(&repo.root, &ws).await;
-        assert!(
-            (1..=3).contains(&ops.len()),
-            "{} snapshot operations for a burst written in {burst:?}",
-            ops.len()
-        );
+        assert_ne!(ops.len(), 0);
+        let mut previous = created;
+        // The log is newest first.
+        for op in ops.iter().rev() {
+            let gap = op.start.duration_since(previous).unwrap_or_default();
+            assert!(
+                gap >= min_interval,
+                "a snapshot {gap:?} after the one before it (or the create), of {}",
+                ops.len()
+            );
+            previous = op.start;
+        }
     }
 }
 
