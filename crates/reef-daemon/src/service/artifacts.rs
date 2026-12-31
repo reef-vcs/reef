@@ -10,7 +10,9 @@
 //! received reach the size, hashes them without the lock and commits them
 //! under it: the repository checked again, the rename, then the row.
 //! A chunk that finds stored bytes and no partial upload takes the lock, so
-//! it waits for the commit's row. Nothing here records an operation.
+//! it waits for the commit's row. Each call runs in a task of its own, so
+//! one that is reset still does what it began before its lock is free.
+//! Nothing here records an operation.
 //!
 //! A read streams from the blocking pool through a channel of a few
 //! messages. A read of the whole artifact hashes what it sends and ends in
@@ -34,6 +36,7 @@ use reef_lib::error::{Classify, ErrorKind};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::Instrument as _;
 
 use crate::artifacts::{AppendError, ArtifactBytes, CommitError, Digest, Holder, MAX_CHUNK};
 use crate::daemon::AppState;
@@ -704,12 +707,11 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-#[tonic::async_trait]
-impl ArtifactService for ArtifactsHandler {
-    type ReadArtifactStream = ReadStream;
-
-    #[tracing::instrument(skip_all, fields(repo))]
-    async fn upload_artifact(
+impl ArtifactsHandler {
+    /// One `UploadArtifact` call, run to its end by
+    /// [`ArtifactService::upload_artifact`]'s task.
+    #[expect(clippy::too_many_lines, reason = "one call's steps, in order")]
+    async fn upload(
         &self,
         request: Request<UploadArtifactRequest>,
     ) -> Result<Response<UploadArtifactResponse>, Status> {
@@ -827,6 +829,25 @@ impl ArtifactService for ArtifactsHandler {
             .commit(repo, &digest, size, bytes, agent, remote_token_id, received)
             .await?;
         Ok(Response::new(response))
+    }
+}
+
+#[tonic::async_trait]
+impl ArtifactService for ArtifactsHandler {
+    type ReadArtifactStream = ReadStream;
+
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn upload_artifact(
+        &self,
+        request: Request<UploadArtifactRequest>,
+    ) -> Result<Response<UploadArtifactResponse>, Status> {
+        // Its own task: a request that is reset must not free the artifact
+        // lock while a removal or a rename under it is still to come.
+        let handler = ArtifactsHandler::new(Arc::clone(&self.state));
+        let task_span = tracing::Span::current();
+        tokio::spawn(async move { handler.upload(request).await }.instrument(task_span))
+            .await
+            .map_err(|error| task(&error))?
     }
 
     #[tracing::instrument(skip_all, fields(repo))]

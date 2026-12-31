@@ -35,14 +35,24 @@ use super::store::{AppendError, ArtifactBytes, CommitError};
 /// How many mutexes appends are spread over.
 const STRIPES: usize = 32;
 
-/// Run inside every commit, between making the partial upload read-only and
-/// renaming it: a test pauses there.
+/// Where a test can pause a store.
 #[cfg(any(test, feature = "testing"))]
-pub type CommitHold = std::sync::Arc<dyn Fn() + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreStep {
+    /// A commit, between making the partial upload read-only and renaming
+    /// it.
+    Commit,
+    /// A removal, before the stored file is unlinked.
+    Remove,
+}
 
-/// The [`CommitHold`] that the stores sharing it run, when one is set.
+/// Run at each [`StoreStep`]: a test pauses there.
 #[cfg(any(test, feature = "testing"))]
-pub(super) type CommitHolds = std::sync::Arc<Mutex<Option<CommitHold>>>;
+pub type StoreHold = std::sync::Arc<dyn Fn(StoreStep) + Send + Sync>;
+
+/// The [`StoreHold`] that the stores sharing it run, when one is set.
+#[cfg(any(test, feature = "testing"))]
+pub(super) type StoreHolds = std::sync::Arc<Mutex<Option<StoreHold>>>;
 
 /// The store of one repository's artifacts, rooted at its `artifacts/`
 /// directory.
@@ -50,7 +60,7 @@ pub struct LocalArtifacts {
     dir: PathBuf,
     stripes: [Mutex<()>; STRIPES],
     #[cfg(any(test, feature = "testing"))]
-    commit_holds: CommitHolds,
+    holds: StoreHolds,
 }
 
 impl std::fmt::Debug for LocalArtifacts {
@@ -68,15 +78,28 @@ impl LocalArtifacts {
             dir,
             stripes: std::array::from_fn(|_| Mutex::new(())),
             #[cfg(any(test, feature = "testing"))]
-            commit_holds: CommitHolds::default(),
+            holds: StoreHolds::default(),
         }
     }
 
     /// This store, running the holds set on `holds`.
     #[cfg(any(test, feature = "testing"))]
-    pub(super) fn holding(mut self, holds: &CommitHolds) -> LocalArtifacts {
-        self.commit_holds = CommitHolds::clone(holds);
+    pub(super) fn holding(mut self, holds: &StoreHolds) -> LocalArtifacts {
+        self.holds = StoreHolds::clone(holds);
         self
+    }
+
+    /// Runs the test hold, if any, at `step`.
+    #[cfg(any(test, feature = "testing"))]
+    fn hold(&self, step: StoreStep) {
+        let hold = self
+            .holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            hold(step);
+        }
     }
 
     /// Where stored bytes of `digest` live.
@@ -244,16 +267,7 @@ impl ArtifactBytes for LocalArtifacts {
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
         #[cfg(any(test, feature = "testing"))]
-        {
-            let hold = self
-                .commit_holds
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if let Some(hold) = hold {
-                hold();
-            }
-        }
+        self.hold(StoreStep::Commit);
         let fan = self.make_dirs(&["sha256", &digest.as_str()[..2]])?;
         fs::rename(&path, self.stored_path(digest))?;
         sync_dir(&fan)?;
@@ -283,6 +297,8 @@ impl ArtifactBytes for LocalArtifacts {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        #[cfg(any(test, feature = "testing"))]
+        self.hold(StoreStep::Remove);
         match fs::remove_file(&path) {
             Ok(()) => Ok(allocated),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),

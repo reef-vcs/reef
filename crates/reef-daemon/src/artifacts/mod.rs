@@ -27,6 +27,11 @@
 //! deletes, so a client never hears "stored" for bytes GC is deleting.
 //! Appends, hashing, and a stored-digest check that finds no row do not
 //! take it.
+//!
+//! Work on the blocking pool goes on when its caller is dropped, so an
+//! upload, GC and a quarantine each hold the lock in a task that no client
+//! can cancel. `ForgetRepository` holds it in its request, and has deleted
+//! the rows and renamed the files away before a reset can end it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,9 +46,9 @@ pub mod local;
 pub mod retention;
 pub mod store;
 
-#[cfg(any(test, feature = "testing"))]
-pub use local::CommitHold;
 pub use local::LocalArtifacts;
+#[cfg(any(test, feature = "testing"))]
+pub use local::{StoreHold, StoreStep};
 pub use store::{AppendError, ArtifactBytes, CommitError};
 
 /// The largest chunk an upload sends, and a read returns, in one message:
@@ -153,7 +158,7 @@ pub struct Artifacts {
     stores: Mutex<HashMap<RepoId, Arc<dyn ArtifactBytes>>>,
     locks: Mutex<HashMap<RepoId, Arc<ArtifactLock>>>,
     #[cfg(any(test, feature = "testing"))]
-    commit_holds: local::CommitHolds,
+    store_holds: local::StoreHolds,
 }
 
 impl fmt::Debug for Artifacts {
@@ -172,15 +177,15 @@ impl Artifacts {
             stores: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "testing"))]
-            commit_holds: local::CommitHolds::default(),
+            store_holds: local::StoreHolds::default(),
         }
     }
 
-    /// Sets or clears the hold every repository's commits run.
+    /// Sets or clears the hold every repository's store runs.
     #[cfg(any(test, feature = "testing"))]
-    pub fn set_commit_hold(&self, hold: Option<CommitHold>) {
+    pub fn set_store_hold(&self, hold: Option<StoreHold>) {
         *self
-            .commit_holds
+            .store_holds
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hold;
     }
@@ -196,7 +201,7 @@ impl Artifacts {
         Arc::clone(stores.entry(repo).or_insert_with(|| {
             let store = LocalArtifacts::new(self.dir(repo));
             #[cfg(any(test, feature = "testing"))]
-            let store = store.holding(&self.commit_holds);
+            let store = store.holding(&self.store_holds);
             Arc::new(store)
         }))
     }
