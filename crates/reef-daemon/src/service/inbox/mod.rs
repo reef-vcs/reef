@@ -21,6 +21,7 @@ use reef_lib::error::{Classify, ErrorKind};
 use tonic::{Request, Response, Status};
 
 use crate::daemon::AppState;
+use crate::db::Db;
 use crate::db::inbox::DigestBase;
 use crate::error::status;
 use crate::inbox::{self, Sources};
@@ -150,7 +151,7 @@ async fn read_section(
     workspaces: Result<Vec<v1::Workspace>, Status>,
 ) -> Result<v1::InboxSection, Status> {
     let buckets = buckets(state, repo, workspaces?).await?;
-    let landed = digest(state, repo, viewer, from, None).await?;
+    let landed = digest(state, repo, viewer, from, None, state.executor.now()).await?;
     let mut needs_you_now: Vec<v1::InboxItem> = buckets
         .needs_you_now
         .into_iter()
@@ -224,17 +225,18 @@ pub(crate) async fn buckets(
 }
 
 /// `repo`'s digest for `viewer`: from `from` (`GetInbox`'s `digest_from`),
-/// else the viewer's mark, else a day ago. The newest landings' subjects
-/// come from `subjects` when the caller holds them (a board's), and are
-/// read otherwise.
+/// else the viewer's mark, else a day before `now`. The newest landings'
+/// subjects come from `subjects` when the caller holds them (a board's), and
+/// are read otherwise.
 pub(crate) async fn digest(
     state: &Arc<AppState>,
     repo: RepoId,
     viewer: &Viewer,
     from: Option<i64>,
     subjects: Option<&HashMap<String, String>>,
+    now: Timestamp,
 ) -> Result<v1::LandedDigest, Status> {
-    let (base, base_seen) = base(state, repo, viewer, from)?;
+    let (base, base_seen) = base(&state.db, repo, viewer, from, now)?;
     let landed = state
         .db
         .landed_since(repo, base, inbox::DIGEST_NEWEST)
@@ -247,6 +249,44 @@ pub(crate) async fn digest(
         &read
     };
     Ok(inbox::digest(base, base_seen, landed, subjects))
+}
+
+/// How long a digest with no mark stands with no event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    /// When it was read.
+    from: Timestamp,
+    /// When its oldest landing turns a day old; `None` when it counts none.
+    pub(crate) until: Option<Timestamp>,
+}
+
+impl Window {
+    /// Whether the digest still stands at `now`: not from `until` on, nor
+    /// once the clock has gone back.
+    pub(crate) fn holds(&self, now: Timestamp) -> bool {
+        self.from <= now && self.until.is_none_or(|until| now < until)
+    }
+}
+
+/// The window of `repo`'s `digest`, read at `now` with no kept base; `None`
+/// for one from a mark, which the clock does not move.
+pub(crate) fn window(
+    db: &Db,
+    repo: RepoId,
+    digest: &v1::LandedDigest,
+    now: Timestamp,
+) -> Result<Option<Window>, Status> {
+    if digest.from_mark {
+        return Ok(None);
+    }
+    let from_seq = i64::try_from(digest.from_seq).unwrap_or(i64::MAX);
+    let oldest = db
+        .oldest_since_first_landing(repo, from_seq)
+        .map_err(status)?;
+    Ok(Some(Window {
+        from: now,
+        until: oldest.map(|at| Timestamp(at.0.saturating_add(inbox::DIGEST_DEFAULT_MS))),
+    }))
 }
 
 /// `repo`'s newest landed changes, newest first: every viewer's newest
@@ -267,19 +307,20 @@ pub(crate) fn newest_landed(
 }
 
 /// Where `repo`'s digest starts, and since when: the page's kept base
-/// `from`, else the viewer's mark, else the newest transition a day ago.
+/// `from`, else the viewer's mark, else the newest transition a day before
+/// `now`.
 fn base(
-    state: &AppState,
+    db: &Db,
     repo: RepoId,
     viewer: &Viewer,
     from: Option<i64>,
+    now: Timestamp,
 ) -> Result<(DigestBase, Timestamp), Status> {
-    let db = &state.db;
     let mark = match viewer {
         Viewer::Identity(id) => db.inbox_marks(id, &[repo]).map_err(status)?.remove(&repo),
         Viewer::Nobody => None,
     };
-    let default_since = Timestamp(Timestamp::now().0 - inbox::DIGEST_DEFAULT_MS);
+    let default_since = Timestamp(now.0 - inbox::DIGEST_DEFAULT_MS);
     Ok(match (from, mark) {
         (Some(seq), Some(mark)) if seq == mark.seq => (
             DigestBase {
@@ -665,6 +706,52 @@ impl InboxService for InboxHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::lifecycle::tests::{pending, state_of};
+    use crate::db::repositories::tests::repo;
+
+    // #732: a landing is out of the day at exactly a day, where the window
+    // ends, and a read there gives a window that ends later. The third
+    // landing's time is from a clock set back.
+    #[test]
+    fn a_days_digest_moves_exactly_when_its_window_ends() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        let day = inbox::DIGEST_DEFAULT_MS;
+        for (n, at) in [(1, 10_000), (2, 12_000), (3, 11_000)] {
+            let id = format!("trn_{n:016x}");
+            let row = pending(record.id, &id, &format!("{n:032x}"), "queued", "landed");
+            db.insert_pending_transition(&row).unwrap();
+            db.commit_transition(record.id, &id, "op", Timestamp(at), &state_of(&row))
+                .unwrap()
+                .unwrap();
+        }
+        let read = |now: i64| {
+            let now = Timestamp(now);
+            let (base, since) = base(&db, record.id, &Viewer::Nobody, None, now).unwrap();
+            let landed = db
+                .landed_since(record.id, base, inbox::DIGEST_NEWEST)
+                .unwrap();
+            let digest = inbox::digest(base, since, landed, &HashMap::new());
+            let window = window(&db, record.id, &digest, now).unwrap().unwrap();
+            (digest.count, window)
+        };
+
+        for (now, count, until) in [
+            (day + 9_999, 3, Some(day + 10_000)),
+            (day + 10_000, 2, Some(day + 11_000)),
+            (day + 11_000, 0, None),
+        ] {
+            let (counted, window) = read(now);
+            assert_eq!((counted, window.until), (count, until.map(Timestamp)));
+            assert!(window.holds(Timestamp(now)));
+            assert!(!window.holds(Timestamp(now - 1)), "a clock set back");
+            if let Some(until) = until {
+                assert!(window.holds(Timestamp(until - 1)));
+                assert!(!window.holds(Timestamp(until)));
+            }
+        }
+    }
 
     #[test]
     fn an_errors_message_is_cut_between_characters() {

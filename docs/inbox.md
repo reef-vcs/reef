@@ -20,7 +20,7 @@ The inbox is where a person running a fleet of agents sees what needs them. It i
 
 **Watching** holds what is in flight: every other open proposal, with where the automatic service has it (a failed check or a rule its agent fixes is here, since the daemon tells the agent; so is a proposal held by its agent's or the repository's spent budget, which reopens by itself), every instruction pending, delivered or running, and every pair of active workspaces whose changes change the same file, as the map's ["Same files"](map.md#same-files) names them, linking to the map at their first shared file; a pair is not announced.
 
-**Landed since you last looked** is a digest per repository: how many changes landed, who proposed them, and the newest ten. It counts from your mark, or with none, from a day ago.
+**Landed since you last looked** is a digest per repository: how many changes landed, who proposed them, and the newest ten. It counts from your mark, or with none, from a day ago. A live view with no mark drops a landing from the count as it turns a day old.
 
 **One item per escalation.** An escalated conflict puts two things in front of a person: its question, and the assignment that waits on the answer. The inbox shows one. The open question is the item, with its answer box, and it is worded as help with what to build; the blocked assignment is the item only once the question is withdrawn or expires, worded "A conflict whose sides want different behavior" ([conflicts](conflicts.md#what-to-build-or-how)).
 
