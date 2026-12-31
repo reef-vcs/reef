@@ -399,6 +399,7 @@ async fn the_writer_sees_who_is_built_on_its_change() {
         .await
         .unwrap();
     let row = f.row(&f.w1).await;
+    assert!(!row.workspaces_above_unread, "{row:#?}");
     assert!(row.workspaces_above.is_empty(), "{row:#?}");
     assert_eq!(row.workspaces_above_count, 0);
 }
@@ -628,6 +629,94 @@ async fn a_forgotten_workspace_nothing_places_is_said_to_be_unread() {
             );
         }
     }
+}
+
+/// Releases `ws` as a lapsed lease does: with a final snapshot, unforced.
+async fn release(f: &Fixture, ws: &Workspace) {
+    f.daemon
+        .client
+        .release_workspace(&f.repo.id, &ws.id, true, false)
+        .await
+        .unwrap();
+}
+
+async fn abandon(f: &Fixture, workspace: &str, revision: &str) {
+    f.daemon
+        .client
+        .abandon_change(AbandonChangeRequest {
+            repo: f.repo.id.clone(),
+            workspace: workspace.to_owned(),
+            revision: revision.to_owned(),
+            ..AbandonChangeRequest::default()
+        })
+        .await
+        .unwrap();
+}
+
+/// `ws`'s answer: whether who is above was unread, and how many are.
+async fn above(f: &Fixture, ws: &Workspace) -> (bool, u32) {
+    let row = f.row(ws).await;
+    (row.workspaces_above_unread, row.workspaces_above_count)
+}
+
+// #771: jj abandons an empty change when its workspace is forgotten. The
+// row's hidden commit still shows it was built on the writer's change, until a
+// write below leaves it behind; then nothing shows that it was not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_forgotten_before_its_first_write_is_never_answered_as_nobody() {
+    let f = fixture().await;
+    let start = create_workspace_request::Start::NewOn(f.row(&f.w1).await.commit_id);
+    let w3 = create(&f.daemon, &f.repo, BOB, Some(start)).await;
+    forget_jj_workspace(&f.repo.root, &w3).await;
+    assert_eq!(above(&f, &f.w1).await, (false, 2));
+
+    write(&f.w1, "x.txt", "v2\n");
+    snapshot(&f.daemon, &f.repo, &f.w1).await;
+    assert_eq!(above(&f, &f.w1).await, (true, 0));
+    let status = status_of(&f, &f.w1).await.workspace.unwrap();
+    assert!(status.workspaces_above_unread, "{status:#?}");
+
+    release(&f, &w3).await;
+    assert_eq!(above(&f, &f.w1).await, (false, 1));
+}
+
+// #771: the same for a forgotten workspace whose change is then abandoned, on
+// either side of the comparison.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_workspace_with_an_abandoned_change_is_never_answered_as_nobody() {
+    for upper in [true, false] {
+        let f = fixture().await;
+        let forgotten = if upper { &f.w2 } else { &f.w1 };
+        let commit = f.row(forgotten).await.commit_id;
+        forget_jj_workspace(&f.repo.root, forgotten).await;
+        abandon(&f, "", &commit).await;
+        // An abandon of the writer's change moves W2 off it.
+        let after = if upper {
+            assert_eq!(above(&f, &f.w1).await, (false, 1));
+            write(&f.w1, "x.txt", "v2\n");
+            snapshot(&f.daemon, &f.repo, &f.w1).await;
+            above(&f, &f.w1).await
+        } else {
+            above(&f, &f.w1).await
+        };
+        assert_eq!(after, (true, 0), "upper {upper}");
+    }
+}
+
+// #771: an active workspace whose change is abandoned gets a new one in the
+// view, so it can still be placed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_change_of_an_active_workspace_leaves_nothing_unread() {
+    let f = fixture().await;
+    abandon(&f, &f.w2.id, "@").await;
+    assert_eq!(above(&f, &f.w1).await, (false, 1), "upper");
+    write(&f.w1, "x.txt", "v2\n");
+    snapshot(&f.daemon, &f.repo, &f.w1).await;
+    assert_eq!(above(&f, &f.w1).await, (false, 1), "after a write");
+
+    abandon(&f, &f.w1.id, "@").await;
+    assert_eq!(above(&f, &f.w1).await, (false, 0), "lower");
+    assert_eq!(above(&f, &f.w2).await, (false, 0), "lower, from above");
 }
 
 // 5

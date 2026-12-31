@@ -117,7 +117,7 @@ async fn above(
         built_on(state, &handle, head, record, &others)
             .await?
             .map_err(|unplaced| {
-                format!("the view knows neither the commit nor the change of workspace {unplaced}")
+                format!("the view cannot tell whether workspace {unplaced} is built on the change")
             })?
     };
     let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
@@ -136,7 +136,10 @@ async fn above(
 }
 
 /// The rows of `others` built on `record`'s change as `head` shows them, or
-/// the first workspace `head` cannot place.
+/// the first one `head` cannot tell about. A descendant is built on it
+/// whichever commits were compared. Any other row is known not to be only
+/// when `head` shows both sides ([`Commits::shown`]): a write rebases what it
+/// shows, and leaves a hidden commit behind.
 async fn built_on(
     state: &Arc<AppState>,
     handle: &RepoHandle,
@@ -151,24 +154,15 @@ async fn built_on(
         .run(handle, move || async move {
             let mut descendants = Vec::new();
             let this = commits_of(&head, &record).await?;
-            if this.is_empty() {
-                return Ok(Err(record.id));
-            }
             for row in others.iter() {
                 if stop.requested() {
                     return Err(ReadError::Cancelled.into());
                 }
                 let commits = commits_of(&head, row).await?;
-                if commits.is_empty() {
+                if descends(&head, &commits.ids, &this.ids).await? {
+                    descendants.push(row.clone());
+                } else if !(this.shown && commits.shown) {
                     return Ok(Err(row.id));
-                }
-                'this: for below in &this {
-                    for commit in &commits {
-                        if revset::is_ancestor(&head, below, commit).await? {
-                            descendants.push(row.clone());
-                            break 'this;
-                        }
-                    }
                 }
             }
             Ok(Ok(descendants))
@@ -176,18 +170,46 @@ async fn built_on(
         .await?
 }
 
-/// The commits `row`'s workspace is on in `head`; empty when `head` cannot
-/// tell. The view's working-copy commit comes first, not the row's (#738): a
-/// row names the commit from before a rebase until its workspace follows,
-/// and may be newer than `head`. A workspace the view has no working copy
-/// for (`jj workspace forget`) never follows, so its change's visible
-/// commits are asked next (#771), and its row's commit last.
+/// Whether any of `commits` descends from any of `below`.
+async fn descends(
+    head: &ReadonlyRepo,
+    commits: &[CommitIdHex],
+    below: &[CommitIdHex],
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    for below in below {
+        for commit in commits {
+            if revset::is_ancestor(head, below, commit).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The commits a workspace is on, as far as a view tells.
+struct Commits {
+    /// None when the view knows neither the workspace's commit nor its change.
+    ids: Vec<CommitIdHex>,
+    /// The view shows them as its working copy or its change. Otherwise `ids`
+    /// holds only the row's commit, which no later write moves.
+    shown: bool,
+}
+
+/// The commits `row`'s workspace is on in `head`. The view's working-copy
+/// commit comes first, not the row's (#738): a row names the commit from
+/// before a rebase until its workspace follows, and may be newer than `head`.
+/// A workspace the view has no working copy for (`jj workspace forget`) never
+/// follows, so its change's visible commits are asked next (#771), and its
+/// row's commit last.
 async fn commits_of(
     head: &ReadonlyRepo,
     row: &WorkspaceRecord,
-) -> Result<Vec<CommitIdHex>, Box<dyn Error + Send + Sync>> {
+) -> Result<Commits, Box<dyn Error + Send + Sync>> {
     if let Some(commit) = view_wc_commit(head, &row.id.jj_workspace_name()) {
-        return Ok(vec![commit]);
+        return Ok(Commits {
+            ids: vec![commit],
+            shown: true,
+        });
     }
     let recorded = row.commit_id.parse::<CommitIdHex>()?;
     let change = (row.change_id.parse::<ChangeIdHex>()?, recorded.clone());
@@ -197,10 +219,16 @@ async fn commits_of(
         .flat_map(|state| state.visible)
         .collect::<Vec<_>>();
     if !visible.is_empty() {
-        return Ok(visible);
+        return Ok(Commits {
+            ids: visible,
+            shown: true,
+        });
     }
     let known = revset::has_commit(head, &recorded).await?;
-    Ok(known.then_some(recorded).into_iter().collect())
+    Ok(Commits {
+        ids: known.then_some(recorded).into_iter().collect(),
+        shown: false,
+    })
 }
 
 /// The workspaces a write moved, as its answer names them.
