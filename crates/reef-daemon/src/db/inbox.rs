@@ -83,6 +83,13 @@ pub struct Landed {
 /// Agents a digest counts by name.
 const BY_AGENT: usize = 10;
 
+/// The landings of repository `?1` after transition `?2` that are landed still.
+const LANDED_AFTER: &str = "FROM lifecycle_transitions t
+     JOIN lifecycle l ON l.repo_id = t.repo_id AND l.change_id = t.change_id
+         AND l.transition_id = t.id
+     WHERE t.repo_id = ?1 AND t.status = 'committed' AND t.to_state = 'landed'
+         AND t.seq > ?2";
+
 impl Db {
     /// `identity`'s marks on `repos`.
     pub fn inbox_marks(
@@ -165,11 +172,7 @@ impl Db {
         limit: usize,
     ) -> Result<Landed, DbError> {
         let seq = base.seq;
-        let landed = "FROM lifecycle_transitions t
-             JOIN lifecycle l ON l.repo_id = t.repo_id AND l.change_id = t.change_id
-                 AND l.transition_id = t.id
-             WHERE t.repo_id = ?1 AND t.status = 'committed' AND t.to_state = 'landed'
-                 AND t.seq > ?2";
+        let landed = LANDED_AFTER;
         self.with(|conn| {
             let (count, through): (i64, Option<i64>) = conn.query_row(
                 &format!("SELECT count(*), max(t.seq) {landed}"),
@@ -210,6 +213,28 @@ impl Db {
                 newest,
                 through_seq: through,
             })
+        })
+    }
+
+    /// The earliest time recorded for `repo`'s committed transitions from the
+    /// first landing [`Db::landed_since`] counts after transition `seq` on;
+    /// `None` when it counts none. A digest with no mark counts that landing
+    /// until this time is a day old: then [`Db::transition_seq_at`] passes it.
+    pub fn oldest_since_first_landing(
+        &self,
+        repo: RepoId,
+        seq: i64,
+    ) -> Result<Option<Timestamp>, DbError> {
+        self.with(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT min(recorded_at) FROM lifecycle_transitions
+                     WHERE repo_id = ?1 AND status = 'committed'
+                         AND seq >= (SELECT min(t.seq) {LANDED_AFTER})"
+                ),
+                params![repo, seq],
+                |row| row.get::<_, Option<i64>>(0).map(|at| at.map(Timestamp)),
+            )
         })
     }
 

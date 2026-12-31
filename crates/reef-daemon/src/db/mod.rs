@@ -54,7 +54,7 @@ mod provenance;
 pub(crate) mod push;
 mod reclaims;
 mod remote_tokens;
-mod repositories;
+pub(crate) mod repositories;
 mod reverts;
 mod stores;
 mod touches;

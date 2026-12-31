@@ -7,6 +7,12 @@
 //! a slow client misses intermediate states, never the latest (ADR 0037
 //! decisions 8 and 9). The frames one difference is cut into wait here, at
 //! most one inbox's worth.
+//!
+//! A digest with no mark starts a day ago, and a landing passing out of that
+//! day records nothing, so the stream also wakes when the oldest one it
+//! counts turns a day old (#732). A timer does not see a machine's sleep or
+//! a clock being set, so each pass checks every such digest against the
+//! clock, and the keepalive bounds how late the stream sees those.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -19,12 +25,17 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::Viewer;
 use super::watch::{Board, Watch};
+use super::{Viewer, Window};
 use crate::daemon::AppState;
 use crate::inbox::board::{self, RepoBoard};
-use crate::model::RepoId;
+use crate::model::{RepoId, Timestamp};
 use crate::subscribe::Slot;
+
+/// The least time between a read and the next one a day's edge wakes the
+/// stream for, so landings that turn a day old close together are read
+/// together.
+const EDGE_SPACING: Duration = Duration::from_secs(1);
 
 /// One frame, or the error that ends the stream.
 pub(crate) type Frame = Result<WatchInboxResponse, Status>;
@@ -85,6 +96,8 @@ struct Sent {
     board: Arc<RepoBoard>,
     landed: v1::LandedDigest,
     listed: bool,
+    /// `None` for a digest the clock does not move.
+    window: Option<Window>,
 }
 
 struct Session {
@@ -128,9 +141,16 @@ impl Session {
         let mut first = true;
         // The board the frames in hand were cut from held the first inbox.
         let mut whole = false;
+        let mut read = Instant::now();
         loop {
             let mut keepalive = false;
             if self.frames.is_empty() && !marks_moved && !first {
+                let edge = self
+                    .sent
+                    .values()
+                    .filter_map(|sent| sent.window?.until)
+                    .min()
+                    .map(|at| edge_wake(at, self.state.executor.now(), read));
                 tokio::select! {
                     biased;
                     () = self.state.shutdown.cancelled() => return Err(shutting_down()),
@@ -146,6 +166,7 @@ impl Session {
                         }
                         marks_moved = true;
                     }
+                    () = tokio::time::sleep_until(edge.unwrap_or(read)), if edge.is_some() => {}
                     () = tokio::time::sleep_until(last_frame + self.keepalive) => keepalive = true,
                 }
             }
@@ -163,6 +184,7 @@ impl Session {
                 self.marks.borrow_and_update();
                 let board = Arc::clone(&self.watch.board.borrow_and_update());
                 whole = self.complete(&board);
+                read = Instant::now();
                 let changes = self.changes(&board, std::mem::take(&mut marks_moved)).await;
                 self.frames = board::frames(changes).into();
             }
@@ -196,11 +218,36 @@ impl Session {
                 .is_ok_and(|registered| missing.iter().all(|repo| !registered.contains(repo)))
     }
 
+    /// `repo`'s digest at `at` for this stream's viewer, with the window it
+    /// stands in.
+    async fn digest(
+        &self,
+        repo: RepoId,
+        board: &RepoBoard,
+        at: Timestamp,
+    ) -> Result<(v1::LandedDigest, Option<Window>), Status> {
+        #[cfg(feature = "testing")]
+        self.state.inbox.digest_read(repo);
+        let landed = super::digest(
+            &self.state,
+            repo,
+            &self.viewer,
+            None,
+            Some(&board.subjects),
+            at,
+        )
+        .await?;
+        let window = super::window(&self.state.db, repo, &landed, at)?;
+        Ok((landed, window))
+    }
+
     /// Every followed repository's change since what this stream sent:
-    /// its items and keys, and its digest when `marks_moved` or its board
-    /// did. Sent state moves to `board` as each change is built.
+    /// its items and keys, and its digest when `marks_moved`, its board did
+    /// or the digest's window ended. Sent state moves to `board` as each
+    /// change is built.
     async fn changes(&mut self, board: &Board, marks_moved: bool) -> Vec<v1::InboxSectionChange> {
         let mut changes = Vec::new();
+        let at = self.state.executor.now();
         for (repo, now) in &board.repos {
             if self
                 .named
@@ -213,24 +260,24 @@ impl Session {
             // A digest that failed is read again on the next pass (a
             // keepalive's at the latest), not only when the board moves.
             if !marks_moved
-                && sent
-                    .is_some_and(|sent| sent.board.rev == now.rev && sent.board.error == now.error)
+                && sent.is_some_and(|sent| {
+                    sent.board.rev == now.rev
+                        && sent.board.error == now.error
+                        && sent.window.is_none_or(|window| window.holds(at))
+                })
             {
                 continue;
             }
             let (items, left) = board::diff(sent.map(|sent| &*sent.board), now);
-            #[cfg(feature = "testing")]
-            self.state.inbox.digest_read(*repo);
-            let (landed, digest_error) =
-                match super::digest(&self.state, *repo, &self.viewer, None, Some(&now.subjects))
-                    .await
-                {
-                    Ok(landed) => (landed, None),
-                    Err(error) => (
-                        sent.map(|sent| sent.landed.clone()).unwrap_or_default(),
-                        Some(super::inbox_error(&error)),
-                    ),
-                };
+            let digest = self.digest(*repo, now, at).await;
+            let (landed, window, digest_error) = match digest {
+                Ok((landed, window)) => (landed, window, None),
+                Err(error) => (
+                    sent.map(|sent| sent.landed.clone()).unwrap_or_default(),
+                    None,
+                    Some(super::inbox_error(&error)),
+                ),
+            };
             let error = now.error.clone().or(digest_error);
             let listed = sent.is_some_and(|sent| sent.listed);
             let listing = if !listed && now.read {
@@ -274,6 +321,7 @@ impl Session {
                     board: held,
                     landed,
                     listed: listed || now.read,
+                    window,
                 },
             );
         }
@@ -295,6 +343,13 @@ impl Session {
         }
         changes
     }
+}
+
+/// When to wake for a day's edge at `edge`, `wall` being the time now and
+/// `read` when the stream last read.
+fn edge_wake(edge: Timestamp, wall: Timestamp, read: Instant) -> Instant {
+    let left = Duration::from_millis(edge.0.saturating_sub(wall.0).max(0).unsigned_abs());
+    (Instant::now() + left).max(read + EDGE_SPACING)
 }
 
 #[cfg(test)]
@@ -329,6 +384,16 @@ mod tests {
             repos: BTreeMap::from([(repo, Arc::new(repo_board))]),
             ready: true,
         })
+    }
+
+    // #732: standing on the edge, or past it, a stream does not spin.
+    #[tokio::test(start_paused = true)]
+    async fn a_days_edge_wakes_a_stream_no_sooner_than_the_spacing() {
+        let read = Instant::now();
+        let wake = |edge| edge_wake(Timestamp(edge), Timestamp(50_000), read) - read;
+        assert_eq!(wake(50_000), EDGE_SPACING);
+        assert_eq!(wake(20_000), EDGE_SPACING);
+        assert_eq!(wake(80_000), Duration::from_secs(30));
     }
 
     // ADR 0037 decisions 8 and 9 for the inbox: a client that reads nothing

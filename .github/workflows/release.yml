@@ -231,7 +231,8 @@ jobs:
     name: build ${{ matrix.target }}
     needs: [check-version, web]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # On a tag, which builds without a cache, the Intel Mac build runs past 45 minutes.
+    timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
