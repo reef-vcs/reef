@@ -30,12 +30,17 @@ impl Drop for Served {
 
 impl Served {
     pub(crate) async fn start(store: &TestStore) -> Self {
+        Self::start_logging(store, "info").await
+    }
+
+    /// [`Self::start`], logging what `filter` lets through.
+    pub(crate) async fn start_logging(store: &TestStore, filter: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_reef-store"))
             .arg("--config")
             .arg(store.config_file())
             .arg("serve")
             .env_remove("RUST_LOG")
-            .env_remove("REEF_LOG")
+            .env("REEF_LOG", filter)
             .env_remove("REEF_LOG_FORMAT")
             .stderr(Stdio::piped())
             .spawn()

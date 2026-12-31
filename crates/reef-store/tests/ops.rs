@@ -17,6 +17,7 @@ use reef_store::testing::{Knobs, Timings};
 use reef_store::{Seams, Server, ServerHandle};
 use support::TestServices;
 use support::client;
+use support::serve::Served;
 use support::store::{BY_HAND, TestStore, until};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -276,15 +277,18 @@ async fn one_address_holds_few_ops_connections_and_not_for_long() {
 
 /// Every replica loses its notice connection with the database, so what comes
 /// back with it must not wait out a long retry: readiness waits for it. The
-/// retry has no setting, so this takes the outage's real time.
+/// retry has no setting, so this takes an outage's real time, and judges the
+/// retry by how often it was tried. Each wait is from half to all of its
+/// length, so in 10 s a retry that doubles to 30 s is tried 7 times at most,
+/// and one that doubles to 1 s 12 times at least.
 #[tokio::test(flavor = "multi_thread")]
 async fn readiness_returns_soon_after_a_long_outage() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let store = TestStore::start(&services).await;
-    let server = serve(&store, Seams::default()).await;
-    let ops = server.ops_addr();
+    let server = Served::start_logging(&store, "info,reef_store::subscribe=debug").await;
+    let ops = server.ops;
     until_ready(ops, true).await;
     let admin = store.admin().await;
     let database = store.name();
@@ -303,8 +307,14 @@ async fn readiness_returns_soon_after_a_long_outage() {
         .unwrap();
     until_ready(ops, false).await;
 
-    // Past the sixth doubling, so that the next is 12 s off.
-    tokio::time::sleep(Duration::from_secs(13)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let tries = server
+        .logged(|event| {
+            let said = event["message"].as_str().unwrap_or_default();
+            said.ends_with("cannot listen for notices")
+        })
+        .len();
+    assert!(tries >= 9, "only {tries} tries in 10 s");
     admin
         .batch_execute(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true"))
         .await
@@ -314,7 +324,6 @@ async fn readiness_returns_soon_after_a_long_outage() {
 
     let took = back.elapsed();
     assert!(took < Duration::from_secs(6), "ready only after {took:?}");
-    server.shutdown().await;
 }
 
 /// The value of the series `name` as the port gives it, labels included.

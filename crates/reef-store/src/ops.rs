@@ -29,6 +29,7 @@ use crate::bucket::Key;
 use crate::config::Config;
 use crate::db::{Session, migrate};
 use crate::limits::{Admission, Slots};
+use crate::listener::{ACCEPT_BACKOFF, only_its_own};
 use crate::metrics::{Metrics, Now};
 use crate::store::Replica;
 use crate::subscribe::feed::Notices;
@@ -238,9 +239,14 @@ pub(crate) async fn serve(listener: TcpListener, ops: Arc<Ops>, tls: Option<TlsA
     let held = Slots::new(CONNECTIONS);
     let by_address = Slots::new(PER_ADDRESS);
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            sleep(Duration::from_millis(100)).await;
-            continue;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                if !only_its_own(&error) {
+                    sleep(ACCEPT_BACKOFF).await;
+                }
+                continue;
+            }
         };
         let address = crate::limits::address_of(peer.ip()).to_string();
         let (Some(all), Some(own)) = (held.take(""), by_address.take(&address)) else {

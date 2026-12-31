@@ -45,7 +45,7 @@ const OTHER_DESCRIPTORS: u64 = 256;
 /// The fewest connections a server is started with.
 const FEWEST_CONNECTIONS: u64 = 16;
 /// How long accepting waits after it failed, unless [`only_its_own`] failed.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Between two warnings that accepting fails.
 const WARN_EVERY: Duration = Duration::from_secs(10);
 /// How long looking the listener's host name up may take.
@@ -136,11 +136,11 @@ fn not_here(error: &io::Error) -> bool {
 /// Whether `error` is the failure of one connection. Accepting goes on at once
 /// after such a one: waiting would let a peer that resets its connections hold
 /// up everyone's. Any other, as no file descriptor left, would only come back.
-fn only_its_own(error: &io::Error) -> bool {
+pub(crate) fn only_its_own(error: &io::Error) -> bool {
     match error.raw_os_error().map(Errno::from_raw) {
         Some(errno) => matches!(
             errno,
-            Errno::ECONNABORTED | Errno::ECONNRESET | Errno::EINTR | Errno::EPERM | Errno::EPROTO
+            Errno::ECONNABORTED | Errno::ECONNRESET | Errno::EINTR | Errno::EPROTO
         ),
         // The standard library's own, for a peer gone before it was named.
         None => error.kind() == io::ErrorKind::InvalidInput,
@@ -461,6 +461,8 @@ mod tests {
             Errno::ENOBUFS,
             Errno::ENOMEM,
             Errno::EINVAL,
+            // What a sandbox that forbids `accept` answers every time.
+            Errno::EPERM,
         ] {
             assert!(!only_its_own(&of(errno)), "{errno}");
         }
