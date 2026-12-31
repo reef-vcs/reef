@@ -9,6 +9,11 @@
 //! its chunk on the blocking pool without the lock, and, once the bytes
 //! received reach the size, hashes them without the lock and commits them
 //! under it: the repository checked again, the rename, then the row.
+//! A chunk that finds stored bytes and no partial upload takes the lock, so
+//! it waits for the commit's row. Each call runs in a task of its own, so
+//! one that is reset still does what it began before its lock is free.
+//! Shutdown does not wait for a reset call's task, so a removal slower than
+//! a restart and the next upload can delete what that upload stored.
 //! Nothing here records an operation.
 //!
 //! A read streams from the blocking pool through a channel of a few
@@ -33,6 +38,7 @@ use reef_lib::error::{Classify, ErrorKind};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::Instrument as _;
 
 use crate::artifacts::{AppendError, ArtifactBytes, CommitError, Digest, Holder, MAX_CHUNK};
 use crate::daemon::AppState;
@@ -426,7 +432,11 @@ impl ArtifactsHandler {
         digest: &Digest,
         received: u64,
     ) -> Result<UploadArtifactResponse, Status> {
-        if let Some(row) = self.stored_now(repo, digest).await? {
+        // A commit that moved the partial upload holds the lock until its
+        // row is recorded.
+        let lock = self.state.artifacts.lock(repo);
+        let _held = lock.acquire(Holder::Upload).await;
+        if let Some(row) = self.stored_held(repo, digest).await? {
             return self.stored(&row, false);
         }
         Ok(UploadArtifactResponse {
@@ -699,12 +709,11 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-#[tonic::async_trait]
-impl ArtifactService for ArtifactsHandler {
-    type ReadArtifactStream = ReadStream;
-
-    #[tracing::instrument(skip_all, fields(repo))]
-    async fn upload_artifact(
+impl ArtifactsHandler {
+    /// One `UploadArtifact` call, run to its end by
+    /// [`ArtifactService::upload_artifact`]'s task.
+    #[expect(clippy::too_many_lines, reason = "one call's steps, in order")]
+    async fn upload(
         &self,
         request: Request<UploadArtifactRequest>,
     ) -> Result<Response<UploadArtifactResponse>, Status> {
@@ -755,14 +764,33 @@ impl ArtifactService for ArtifactsHandler {
         }
         let bytes = state.artifacts.bytes(repo);
         let probe = offset == 0 && data.is_empty();
-        let received = {
-            let (bytes, digest) = (Arc::clone(&bytes), digest.clone());
-            if probe {
-                blocking(move || bytes.received(&digest, size).map_err(AppendError::from)).await?
-            } else {
-                blocking(move || bytes.append(&digest, size, offset, &data)).await?
-            }
+        let data = Arc::new(data);
+        let append = || {
+            let (bytes, digest, data) = (Arc::clone(&bytes), digest.clone(), Arc::clone(&data));
+            blocking(move || bytes.append(&digest, size, offset, &data))
         };
+        let mut received = if probe {
+            let (bytes, digest) = (Arc::clone(&bytes), digest.clone());
+            blocking(move || bytes.received(&digest, size).map_err(AppendError::from)).await?
+        } else {
+            append().await?
+        };
+        if matches!(received, Err(AppendError::Stored)) {
+            // A commit holds the lock from its rename until its row is
+            // recorded.
+            let lock = state.artifacts.lock(repo);
+            let _held = lock.acquire(Holder::Upload).await;
+            if let Some(row) = self.stored_held(repo, &digest).await? {
+                return Ok(Response::new(self.stored(&row, false)?));
+            }
+            // No row names these bytes, so a commit stopped before it
+            // recorded one. They go, and the upload starts over.
+            let (bytes, digest) = (Arc::clone(&bytes), digest.clone());
+            blocking(move || bytes.remove(&digest))
+                .await?
+                .map_err(|error| self.io_status(repo, error))?;
+            received = append().await?;
+        }
         let received = match received {
             Ok(received) => received,
             Err(AppendError::Offset { received }) => {
@@ -786,6 +814,11 @@ impl ArtifactService for ArtifactsHandler {
                 }));
             }
             Err(AppendError::Io(error)) => return Err(self.io_status(repo, error)),
+            // Only a commit stores bytes, and none ran while the lock was
+            // held.
+            Err(error @ AppendError::Stored) => {
+                return Err(status(ArtifactError::Io(io::Error::other(error))));
+            }
         };
         if received < size {
             return Ok(Response::new(UploadArtifactResponse {
@@ -798,6 +831,30 @@ impl ArtifactService for ArtifactsHandler {
             .commit(repo, &digest, size, bytes, agent, remote_token_id, received)
             .await?;
         Ok(Response::new(response))
+    }
+}
+
+#[tonic::async_trait]
+impl ArtifactService for ArtifactsHandler {
+    type ReadArtifactStream = ReadStream;
+
+    #[tracing::instrument(skip_all, fields(repo))]
+    async fn upload_artifact(
+        &self,
+        mut request: Request<UploadArtifactRequest>,
+    ) -> Result<Response<UploadArtifactResponse>, Status> {
+        // Its own task: a request that is reset must not free the artifact
+        // lock while a removal or a rename under it is still to come. The
+        // task holds the token's request slot (#614).
+        let slot = super::take_slot(&mut request);
+        let handler = ArtifactsHandler::new(Arc::clone(&self.state));
+        let work = async move {
+            let _slot = slot;
+            handler.upload(request).await
+        };
+        tokio::spawn(work.instrument(tracing::Span::current()))
+            .await
+            .map_err(|error| task(&error))?
     }
 
     #[tracing::instrument(skip_all, fields(repo))]
@@ -845,8 +902,11 @@ impl ArtifactService for ArtifactsHandler {
     #[tracing::instrument(skip_all, fields(repo))]
     async fn read_artifact(
         &self,
-        request: Request<ReadArtifactRequest>,
+        mut request: Request<ReadArtifactRequest>,
     ) -> Result<Response<Self::ReadArtifactStream>, Status> {
+        // The reading task below holds the token's slots: a quarantine goes
+        // on after a reset (#614).
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let repo = self
             .state
@@ -929,6 +989,7 @@ impl ArtifactService for ArtifactsHandler {
         let state = Arc::clone(&self.state);
         let stored_at = row.stored_at;
         crate::old_ids::spawn(async move {
+            let _slot = slot;
             let (key, sender) = (digest.clone(), tx.clone());
             let damaged = tokio::task::spawn_blocking(move || {
                 stream_bytes(reader, key, artifact, offset, length, whole, &sender)
