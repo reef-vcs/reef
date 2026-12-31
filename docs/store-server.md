@@ -54,7 +54,7 @@ The limits below count by the client's address. A balancer that forwards TCP hid
 trusted_proxies = ["10.0.0.5", "10.0.0.6"]
 ```
 
-- List each balancer's exact address. Do not list a subnet's hosts or a pod network: anything on the list can claim to be any client.
+- List each balancer's exact address. Do not list a subnet's hosts or a pod network: anything on the list can claim to be any client. `0.0.0.0` and `::` match no balancer, and the store does not start with either.
 - A connection from a listed address has to start with the header within 5 s, or it is closed. Version 1 is refused, which closes every connection from a balancer that sends it (HAProxy's `send-proxy`, AWS Classic ELB). With HAProxy, use `send-proxy-v2`.
 - A header from any other address is not read. The connection is closed, because a header is no TLS.
 - A balancer's health check that sends a `LOCAL` header is served as the balancer itself. A bare TCP check sends no header and is refused. Check `/readyz` on the ops port instead.
@@ -70,6 +70,7 @@ Each replica applies these on its own.
 | **256 handshakes at once, 64 per address**, waiting ones included | One address takes at most 64. It takes four addresses or more to hold all 256. | New connections wait for a place. One that waits 10 s is closed. | A handshake ends or reaches 10 s |
 | **5 s for a PROXY header** | A listed balancer only | Nothing | The connection closes |
 | **30 s to show a live token** | Any connection | Nothing | The connection closes |
+| **8 requests and 32 KiB read with no live token** | Any connection | Nothing | A live token among what was read, at once: the rest is then read. With none, the connection closes within about 2 s. |
 | **32 calls in flight per token** | Whoever holds the token | Other tokens are not affected. That token's next call is refused. | A call ends, within 30 s |
 | **32 writes in flight per repository**. Today the one write is `CreateRepository`, counted by the name asked for. | Tokens that may write | Writes to other repositories go on. The next write to that one is refused. | A call ends, within 30 s |
 | **16 writes committing at once**, half of `database.max_connections`, 2 s to get a place | Calls that write, from any tokens | Reads go on. A write that waits 2 s is answered `UNAVAILABLE` with `cause` `writes_waiting`, as when a synchronous standby has stopped answering. | A commit is answered |
@@ -78,6 +79,8 @@ Each replica applies these on its own.
 | **30 s per call**, 1,100 streams per connection | | | |
 
 A call refused at a limit is `RESOURCE_EXHAUSTED` with metadata `limit` and `retry_after_ms`.
+
+**Before a token.** A connection is read only so far until it shows a live token, because the memory it can make the server hold grows with its requests more than with its bytes. A client with a good token notices nothing, however much it sends as it connects. A client with a dead one is answered for its first 8 calls on a connection, and later ones fail as the connection closes. A new connection fares the same while the tokens are too old to judge one. Measured on macOS, 4,096 connections with no token, sending what cost the most, held under 1 GiB of the server's memory. That leaves out the kernel's socket buffers: what a connection sends past its allowance waits there until it is closed, about 2 MiB each on macOS, and the store does not set how much. A connection that has shown a live token has no such allowance. Whoever holds a token can make each of theirs cost about 22 MiB, so hand tokens out with that in mind.
 
 An IPv6 client counts by its first 64 bits, the prefix one host usually holds all of. Counted one address at a time, one host would have no limit. Whoever holds a shorter prefix, such as a /48, has many of these and many limits. An IPv4 address written as IPv6 (`::ffff:203.0.113.7`) counts as the IPv4 address.
 
@@ -93,7 +96,7 @@ In backoff:
 
 A backoff protects no secret. It saves handshakes and log lines. So it slows an address and does not shut it out: a client that keeps retrying with an expired token once every three seconds takes one connection in three, and a neighbor behind the same address gets in within a few tries.
 
-**What a backoff and the per-address limits do not stop.** A machine that opens connections as fast as it can takes every one of those places, and the address's 64 handshakes and 256 connections. While it goes on, new connections from the same address mostly fail. Open ones work, and other addresses are not affected. To end it:
+**What a backoff and the per-address limits do not stop.** A machine that shares an address with others can keep them out on purpose. It needs no high rate: in backoff the address gets one new connection a second, so about one connection a second, timed to take that one, can hold out a neighbor with no connection open, one with a valid token included. Out of backoff it takes more, enough to hold the address's 64 handshakes or its 256 connections. While it goes on, new connections from the address mostly fail. Open ones work, and other addresses are not affected. To end it:
 
 1. Find the address in the log: `refusing at a bound` and `an address is in backoff` carry it. An IPv6 one is shown as its /64.
 2. Stop that machine, or block it at the firewall or the balancer.
@@ -162,7 +165,7 @@ No label names a repository, a token or an address.
 | a rate of `reef_store_rpc_requests_total{code="Unavailable"}` or `{code="DeadlineExceeded"}` | the database or the bucket is failing or slow |
 | `reef_store_resource_refusals_total{limit="connections"}` rises | the replica is full: add a replica, or find who holds the connections |
 | `reef_store_resource_refusals_total` rises for another `limit` | one token, repository or address is at its limit |
-| `reef_store_backoff_addresses > 0` for long, or `reef_store_auth_refusals_total` rises | a client has a bad or expired token, or somebody is trying tokens |
+| `reef_store_backoff_addresses > 0` for long, or `reef_store_auth_refusals_total` rises | a client has a bad or expired token, or somebody is trying tokens, or keeping out the others at that address, which [takes no high rate](#backoff) |
 | `reef_store_proxy_refusals_total` rises | a balancer is not sending version 2, or a listed address is not a balancer; the log names the address |
 | `reef_store_db_pool_connections{state="waiting"} > 0` for long | the database is slow, or the pool is too small |
 | `rate(reef_store_feed_connections_total)` stays above zero | the notice connection keeps dropping |

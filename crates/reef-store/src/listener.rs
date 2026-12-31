@@ -9,7 +9,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -28,6 +28,7 @@ use crate::limits::{Admission, Caps, Peer, Slot};
 use crate::metrics::Metrics;
 use crate::proxy;
 use crate::store::StartError;
+use crate::unproven::Share;
 
 /// How many handshakes may be under way at once.
 pub(crate) const MAX_HANDSHAKES: usize = 256;
@@ -43,7 +44,7 @@ pub(crate) const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const OTHER_DESCRIPTORS: u64 = 256;
 /// The fewest connections a server is started with.
 const FEWEST_CONNECTIONS: u64 = 16;
-/// How long accepting waits after it failed, as with no file descriptor left.
+/// How long accepting waits after it failed, unless [`only_its_own`] failed.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Between two warnings that accepting fails.
 const WARN_EVERY: Duration = Duration::from_secs(10);
@@ -132,6 +133,20 @@ fn not_here(error: &io::Error) -> bool {
             .is_some_and(|code| Errno::from_raw(code) == Errno::EAFNOSUPPORT)
 }
 
+/// Whether `error` is the failure of one connection. Accepting goes on at once
+/// after such a one: waiting would let a peer that resets its connections hold
+/// up everyone's. Any other, as no file descriptor left, would only come back.
+fn only_its_own(error: &io::Error) -> bool {
+    match error.raw_os_error().map(Errno::from_raw) {
+        Some(errno) => matches!(
+            errno,
+            Errno::ECONNABORTED | Errno::ECONNRESET | Errno::EINTR | Errno::EPERM | Errno::EPROTO
+        ),
+        // The standard library's own, for a peer gone before it was named.
+        None => error.kind() == io::ErrorKind::InvalidInput,
+    }
+}
+
 /// Listens on every one of `addresses`, so that no other process can take the
 /// name's other address. A port of 0 is chosen once, for the first. An address
 /// this machine does not have is left out, with a warning, where another is
@@ -196,7 +211,15 @@ async fn bind_each<L>(
 pub(crate) struct Conn {
     stream: TlsStream<TcpStream>,
     ended: Pin<Box<WaitForCancellationFutureOwned>>,
+    /// Until it shows a live token.
+    unproven: Option<Unproven>,
     slot: Slot,
+}
+
+/// What is left to read of a connection, and the wait for its live token.
+struct Unproven {
+    share: Share,
+    proven: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl Connected for Conn {
@@ -227,7 +250,27 @@ impl AsyncRead for Conn {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.ended(cx)?;
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let this = &mut *self;
+        if let Some(unproven) = &mut this.unproven {
+            if unproven.proven.as_mut().poll(cx).is_pending() {
+                let room = unproven.share.room();
+                if room == 0 {
+                    // Woken by the live token, or by the end, which this
+                    // brings on.
+                    this.slot.full();
+                    return Poll::Pending;
+                }
+                let mut part = [0; 4096];
+                let room = room.min(part.len()).min(buf.remaining());
+                let mut read = ReadBuf::new(&mut part[..room]);
+                ready!(Pin::new(&mut this.stream).poll_read(cx, &mut read))?;
+                unproven.share.count(read.filled());
+                buf.put_slice(read.filled());
+                return Poll::Ready(Ok(()));
+            }
+            this.unproven = None;
+        }
+        Pin::new(&mut this.stream).poll_read(cx, buf)
     }
 }
 
@@ -293,6 +336,10 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
+            Err(error) if only_its_own(&error) => {
+                tracing::debug!(error = %error, "a connection was lost as it was accepted");
+                continue;
+            }
             Err(error) => {
                 if warned_at.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
                     tracing::warn!(error = %error, "accepting a connection failed; backing off");
@@ -354,9 +401,14 @@ async fn connect(stream: TcpStream, slot: Slot, end: CancellationToken, intake: 
         Ok(Some(Ok(stream))) => {
             slot.handshaken();
             let ended = Box::pin(end.cancelled_owned());
+            let unproven = Some(Unproven {
+                share: Share::default(),
+                proven: Box::pin(slot.proven().cancelled_owned()),
+            });
             let conn = Conn {
                 stream,
                 ended,
+                unproven,
                 slot,
             };
             let _ = intake.connections.send(Ok(conn)).await;
@@ -394,6 +446,24 @@ mod tests {
             }
         })
         .await
+    }
+
+    #[test]
+    fn accepting_waits_only_after_what_would_come_back() {
+        let of = |errno: Errno| io::Error::from_raw_os_error(errno as i32);
+        for errno in [Errno::ECONNABORTED, Errno::ECONNRESET, Errno::EPROTO] {
+            assert!(only_its_own(&of(errno)), "{errno}");
+        }
+        assert!(only_its_own(&io::ErrorKind::InvalidInput.into()));
+        for errno in [
+            Errno::EMFILE,
+            Errno::ENFILE,
+            Errno::ENOBUFS,
+            Errno::ENOMEM,
+            Errno::EINVAL,
+        ] {
+            assert!(!only_its_own(&of(errno)), "{errno}");
+        }
     }
 
     /// Each connection needs a descriptor, and so do the sessions the tokens

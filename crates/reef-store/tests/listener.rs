@@ -29,6 +29,7 @@ use support::TestServices;
 use support::balancer::{self, Balancer};
 use support::client;
 use support::control::ServerControl;
+use support::http2;
 use support::serve::Served;
 use support::store::{BY_HAND, TestStore, until};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
@@ -1046,6 +1047,79 @@ async fn an_unauthenticated_connection_is_closed_after_30_s() {
     server.shutdown().await;
 }
 
+/// Enough answers to have stopped.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// What a connection costs before it has shown a live token is what was read
+/// of it: its first 8 requests and 32 KiB, and no more until it shows one.
+/// One that fills that and shows none is closed, long before its 30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_showed_no_token_is_read_no_further_than_its_share() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let clock = Arc::new(ManualClock::default());
+    let control = ServerControl {
+        clock: clock.clone(),
+    };
+    let mut seams = Seams::default();
+    seams.clock = clock;
+    let server = serve(&store.config, seams).await;
+    // A path no service declares, which is refused without counting toward
+    // the address's backoff.
+    let small = http2::Request {
+        path: "/a/b",
+        token: None,
+        padding: 0,
+    };
+    let large = http2::Request {
+        padding: 8 * 1024,
+        ..small
+    };
+
+    let mut within = http2::Connection::open(server.api_addr(), &server.pin()).await;
+    within.send(&small, 8).await;
+    assert_eq!(within.answered(SETTLED).await, 8);
+    let mut many = http2::Connection::open(server.api_addr(), &server.pin()).await;
+    many.send(&small, 200).await;
+    assert_eq!(many.answered(SETTLED).await, 8, "requests");
+    let mut big = http2::Connection::open(server.api_addr(), &server.pin()).await;
+    big.send(&large, 10).await;
+    assert_eq!(big.answered(SETTLED).await, 3, "of 8 KiB each");
+
+    assert!(control.advance_clock(Duration::from_secs(2)));
+    assert!(many.ends(AT_ONCE).await, "left open, read no further");
+    assert!(big.ends(AT_ONCE).await, "left open, read no further");
+    assert!(!within.ends(A_WHILE).await, "closed before its 30 s");
+    server.shutdown().await;
+}
+
+/// A client may send all it has before its token is judged, more than a
+/// connection that shows none is read of. Once one is judged live the rest is
+/// read, and every request is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_behind_a_live_token_is_all_answered() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(&store.config, Seams::default()).await;
+    server_reads_the_token(&server, &token).await;
+    let call = http2::Request {
+        path: INFO,
+        token: Some(&token),
+        padding: 512,
+    };
+
+    let mut burst = http2::Connection::open(server.api_addr(), &server.pin()).await;
+    burst.send(&call, 500).await;
+
+    assert_eq!(burst.answered(SETTLED).await, 500);
+    server.shutdown().await;
+}
+
 /// A revoked token keeps nothing: not a call, on a connection it opened while
 /// it was live, and not the connection for long, however full the table is.
 #[tokio::test(flavor = "multi_thread")]
@@ -1088,13 +1162,22 @@ async fn a_full_table_does_not_keep_a_revoked_token() {
     server.shutdown().await;
 }
 
-/// Sends `count` calls with a token nobody has.
+/// Sends `count` calls with a token nobody has on `channel`, which is read no
+/// further than 8 of them.
 async fn guess(channel: &Channel, count: usize) {
     for _ in 0..count {
         let refused = client::store_info(channel, "reef_0000000000000000_guess")
             .await
             .expect_err("no such token");
         assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+}
+
+/// `count` refused calls from `address`, over as many connections as they take.
+async fn guesses(address: SocketAddr, pin: &str, count: usize) {
+    for first in (0..count).step_by(8) {
+        let channel = client::connect(address, pin).await.unwrap();
+        guess(&channel, 8.min(count - first)).await;
     }
 }
 
@@ -1118,12 +1201,11 @@ async fn a_shared_address_with_a_live_token_is_never_backed_off() {
     server_reads_the_token_at(shared.address, &pin, &token).await;
     let good = client::connect(shared.address, &pin).await.unwrap();
     client::store_info(&good, &token).await.unwrap();
-    let bad = client::connect(shared.address, &pin).await.unwrap();
 
     // Long past the ten minutes an idle token vouches for: the open connection
     // still does.
     for _ in 0..3 {
-        guess(&bad, 20).await;
+        guesses(shared.address, &pin, 20).await;
         clock.advance(Duration::from_mins(20));
         client::store_info(&good, &token)
             .await
@@ -1132,7 +1214,7 @@ async fn a_shared_address_with_a_live_token_is_never_backed_off() {
             answers(shared.address, &pin, &token).await,
             "a new connection"
         );
-        guess(&bad, 20).await;
+        guesses(shared.address, &pin, 20).await;
         assert!(
             answers(shared.address, &pin, &token).await,
             "a new connection"
@@ -1160,9 +1242,8 @@ async fn an_address_with_no_live_token_backs_off() {
     let guessing = Balancer::of(server.api_addr(), "203.0.113.7").await;
     let another = Balancer::of(server.api_addr(), "203.0.113.8").await;
     server_reads_the_token_at(another.address, &pin, &token).await;
-    let channel = client::connect(guessing.address, &pin).await.unwrap();
 
-    guess(&channel, 10).await;
+    guesses(guessing.address, &pin, 10).await;
 
     // The one new connection of this second.
     let mut trial = quiet(guessing.address, &pin).await.unwrap();
@@ -1282,7 +1363,7 @@ async fn a_revoked_token_is_refused_from_a_backed_off_address() {
     clock.advance(Duration::from_mins(11));
     let open = client::connect(shared.address, &pin).await.unwrap();
 
-    guess(&open, 10).await;
+    guesses(shared.address, &pin, 10).await;
 
     // This second's one new connection, after which the next is closed.
     let _trial = quiet(shared.address, &pin).await.unwrap();

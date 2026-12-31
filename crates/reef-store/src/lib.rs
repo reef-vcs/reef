@@ -34,6 +34,7 @@ pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod tls;
+mod unproven;
 
 pub use admin::{
     Initialized, NewToken, Rotated, TokenInfo, create_token, init, list_tokens, migrate, pin,

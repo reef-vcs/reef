@@ -389,6 +389,18 @@ impl Config {
                 return Err(invalid(key, "is at least 1"));
             }
         }
+        // Peers are matched by exact address, and none has this one.
+        if self
+            .listen
+            .trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical().is_unspecified())
+        {
+            return Err(invalid(
+                "listen.trusted_proxies",
+                "names each balancer by the address it connects from; 0.0.0.0 and :: match none",
+            ));
+        }
         self.tls.validate()?;
         self.database.validate()?;
         self.bucket.validate()?;
@@ -860,6 +872,15 @@ mod tests {
         );
         for block in &blocks[1..] {
             Config::parse(block).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_names_no_peer_is_refused() {
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            let mut config = valid();
+            config.listen.trusted_proxies = vec![unspecified.parse().unwrap()];
+            assert_eq!(refused(&config), "listen.trusted_proxies", "{unspecified}");
         }
     }
 

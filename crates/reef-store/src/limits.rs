@@ -31,8 +31,9 @@ const BACKOFF: Duration = Duration::from_secs(60);
 /// neighbour behind the same address gets in within a few tries, and can end
 /// the backoff with a live token.
 const PLACE_EVERY: Duration = Duration::from_secs(1);
-/// How long a connection refused a token in backoff is left for the refusal to
-/// reach its client.
+/// How long a connection to be closed, for a token refused in backoff or for
+/// filling what is read of it with no live one, is left: the answers it has
+/// reach its client, and a live token among what was read is judged.
 const LINGER: Duration = Duration::from_secs(1);
 /// The most addresses remembered that hold no connection.
 const TRACKED: usize = 10_000;
@@ -121,9 +122,12 @@ struct Connection {
     unproven_since: Option<Duration>,
     /// The token it showed last.
     token: Option<String>,
-    /// When it was refused a token while its address was in backoff.
-    refused_at: Option<Duration>,
+    /// Since when it is to be closed, unless it shows a live token: it was
+    /// refused one while its address was in backoff, or it is read no further.
+    doomed_at: Option<Duration>,
     end: CancellationToken,
+    /// Cancelled once it has shown a live token.
+    proven: CancellationToken,
 }
 
 #[derive(Default)]
@@ -185,8 +189,9 @@ impl Admission {
                 address: None,
                 unproven_since: None,
                 token: None,
-                refused_at: None,
+                doomed_at: None,
                 end,
+                proven: CancellationToken::new(),
             },
         );
         Some(Slot {
@@ -196,8 +201,9 @@ impl Admission {
     }
 
     /// Closes each connection that has shown no live token for
-    /// [`UNPROVEN_FOR`], and each refused one in backoff. One whose token `live` no longer answers for is back
-    /// to showing none. Returns how many were closed.
+    /// [`UNPROVEN_FOR`], and each to be closed for [`LINGER`]. One whose token
+    /// `live` no longer answers for is back to showing none. Returns how many
+    /// were closed.
     pub(crate) fn sweep(&self, live: impl Fn(&str) -> bool) -> usize {
         let now = self.clock.boot_now();
         let mut closed = 0;
@@ -220,7 +226,7 @@ impl Admission {
             };
             let expired =
                 connection.token.is_none() && past(connection.unproven_since, UNPROVEN_FOR);
-            if (expired || past(connection.refused_at, LINGER)) && !connection.end.is_cancelled() {
+            if (expired || past(connection.doomed_at, LINGER)) && !connection.end.is_cancelled() {
                 connection.end.cancel();
                 closed += 1;
             }
@@ -296,6 +302,25 @@ impl Slot {
         }
     }
 
+    /// Cancelled once the connection has shown a live token.
+    pub(crate) fn proven(&self) -> CancellationToken {
+        let state = self.admission.state();
+        let connection = state.connections.get(&self.id);
+        connection.map(|c| c.proven.clone()).unwrap_or_default()
+    }
+
+    /// It is read no further while it shows no live token, and one that shows
+    /// none is closed: what it goes on to send would wait in the kernel.
+    pub(crate) fn full(&self) {
+        let now = self.admission.clock.boot_now();
+        let mut state = self.admission.state();
+        if let Some(connection) = state.connections.get_mut(&self.id)
+            && connection.token.is_none()
+        {
+            connection.doomed_at.get_or_insert(now);
+        }
+    }
+
     /// What a request on the connection tells the limits.
     pub(crate) fn peer(&self) -> Peer {
         let state = self.admission.state();
@@ -351,7 +376,8 @@ impl Peer {
             ..
         } = &mut *state;
         let newly = connections.get_mut(&self.id).is_some_and(|connection| {
-            connection.refused_at = None;
+            connection.doomed_at = None;
+            connection.proven.cancel();
             connection.token.replace(token_id.to_owned()).is_none()
         });
         let Some(address) = addresses.get_mut(&ip) else {
@@ -387,7 +413,7 @@ impl Peer {
             address.refusals = 0;
         }
         if let Some(connection) = state.connections.get_mut(&self.id) {
-            connection.refused_at.get_or_insert(now);
+            connection.doomed_at.get_or_insert(now);
         }
         (!backed_off).then_some(ip)
     }
