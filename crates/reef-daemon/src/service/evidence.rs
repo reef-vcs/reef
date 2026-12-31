@@ -1224,3 +1224,34 @@ impl EvidenceService for EvidenceHandler {
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose columns were changed behind the daemon reaches this check, so it too
+    /// counts an old tree id for `gitTree` payloads only.
+    #[test]
+    fn an_old_tree_id_names_git_tree_payloads_only() {
+        let filter = EvidenceFilter {
+            tree_id: Some("now".to_owned()),
+            tree_git_ids: vec!["old".to_owned()],
+            ..EvidenceFilter::default()
+        };
+        let matches = |digest: &str| {
+            let index = Index {
+                tree_id: "old".to_owned(),
+                digest: digest.to_owned(),
+                kind: "test".to_owned(),
+                result: Outcome::Pass,
+                target: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                artifacts: Vec::new(),
+            };
+            payload_matches(&filter, &index, "key")
+        };
+        assert!(matches(reef_evidence::statement::GIT_TREE));
+        assert!(!matches(reef_evidence::statement::REEF_TREE));
+    }
+}

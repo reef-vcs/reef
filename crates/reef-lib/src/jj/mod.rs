@@ -28,6 +28,7 @@ pub mod gc;
 pub mod git;
 pub mod git_check;
 mod git_tree;
+pub use git_tree::CheckLimit;
 pub mod history;
 pub mod ignore;
 pub mod land;
@@ -94,7 +95,7 @@ pub use jj_lib::settings::UserSettings;
 pub use jj_lib::working_copy::WorkingCopyStateError;
 pub use workspace::{
     CheckoutSummary, CheckoutTreeError, CreateWorkspaceError, ForgetWorkspaceError,
-    MovePointerError, PointerMove, ResolveError, Resolved, ResolvedFrom, StartPoint,
+    MovePointerError, PointerMove, ResolveError, Resolved, StartPoint,
 };
 
 #[cfg(test)]

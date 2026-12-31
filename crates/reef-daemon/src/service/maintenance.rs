@@ -116,7 +116,7 @@ impl MaintenanceService for MaintenanceHandler {
             };
             gc::run(&state, repo, request.dry_run).await.map_err(status)
         };
-        let reports = tokio::spawn(task.instrument(tracing::Span::current()))
+        let reports = crate::old_ids::spawn(task.instrument(tracing::Span::current()))
             .await
             .map_err(|error| Status::internal(format!("the GC task failed: {error}")))??;
         Ok(Response::new(CollectGarbageResponse {
@@ -144,14 +144,14 @@ impl MaintenanceService for MaintenanceHandler {
         // Its own task: a client that disconnects does not cut the backup
         // between pausing a repository thread and resuming it, or leave a
         // manifest half written.
-        let job = tokio::spawn(
+        let job = crate::old_ids::spawn(
             async move {
                 let _maintenance = maintenance;
                 backup::run(&state, &dest, repo, progress).await
             }
             .instrument(tracing::Span::current()),
         );
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             while let Some(step) = steps.recv().await {
                 // A client with no room misses a step; the last message is
                 // sent with `send`, waiting for room.
@@ -189,7 +189,7 @@ impl MaintenanceService for MaintenanceHandler {
         // Its own task: a client that stops waiting must not leave the
         // threads paused without a token anyone knows; the auto-resume
         // still ends it.
-        let quiesced = tokio::spawn(
+        let quiesced = crate::old_ids::spawn(
             async move { quiesce::quiesce(&state, repo, max).await }
                 .instrument(tracing::Span::current()),
         )

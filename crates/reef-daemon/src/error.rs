@@ -26,7 +26,7 @@ use reef_lib::jj::conflict::ConflictError;
 use reef_lib::jj::diff::{EntryKind, PathError};
 use reef_lib::jj::files::{EditError, EditProblem, FileError};
 use reef_lib::jj::oplog::OpLookupError;
-use reef_lib::jj::revset::RevisionError;
+use reef_lib::jj::revset::{OldId, RevisionError};
 use reef_lib::jj::rewrite::RewriteError;
 use reef_lib::jj::undo::UndoError;
 use tonic::{Code, Status};
@@ -253,6 +253,10 @@ fn revision_reason(error: &RevisionError) -> Option<(&'static str, BTreeMap<Stri
         RevisionError::Parse { .. } => (reason::INVALID_REVSET, BTreeMap::new()),
         RevisionError::NotFound { revision, .. } | RevisionError::Empty { revision } => (
             reason::REVISION_NOT_FOUND,
+            meta(&[("revision", revision.clone())]),
+        ),
+        RevisionError::CheckLimit { revision } => (
+            reason::OLD_ID_CHECK_UNFINISHED,
             meta(&[("revision", revision.clone())]),
         ),
         RevisionError::AmbiguousPrefix { prefix, .. } => (
@@ -1058,10 +1062,20 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
 fn revision_advice(error: &RevisionError) -> Option<Advice> {
     match error {
         RevisionError::NotFound {
-            old_id_prefix: true,
+            old: Some(OldId::Partial),
             ..
         } => Some(Advice::hint(
             "Give all of the old commit id: 40 hex digits, or 64 in a SHA-256 repository.",
+        )),
+        RevisionError::NotFound {
+            old: Some(OldId::Moved(now)),
+            ..
+        } => Some(Advice::hint(format!(
+            "Use {} in place of the old id.",
+            now.as_str()
+        ))),
+        RevisionError::CheckLimit { .. } => Some(Advice::hint(
+            "Run the same command again: what was checked is kept, and the next run goes on from there.",
         )),
         RevisionError::NotFound { candidates, .. } if !candidates.is_empty() => Some(Advice::hint(
             format!("Did you mean {}?", candidates.join(", ")),

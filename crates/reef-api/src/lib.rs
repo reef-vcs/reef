@@ -65,8 +65,8 @@ pub mod store {
 }
 
 /// The revision of `reef.api.v1` this build serves. It increases by one with
-/// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
-/// grows (ADR 0029). `GetDaemonStatus` reports it.
+/// every change to the schema, or to what a call answers beside it (response
+/// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
 pub const API_REVISION: u32 = 84;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
@@ -455,6 +455,10 @@ pub mod error {
     pub const REVISION_REQUIRED: &str = "REVISION_REQUIRED";
     /// A revision that names no commit. Metadata: `revision`.
     pub const REVISION_NOT_FOUND: &str = "REVISION_NOT_FOUND";
+    /// Checking whether a git commit id from before the repository moved to
+    /// the Reef backend is a commit stopped at what one call may hash (ADR
+    /// 0128 decision 15). The same call again goes on. Metadata: `revision`.
+    pub const OLD_ID_CHECK_UNFINISHED: &str = "OLD_ID_CHECK_UNFINISHED";
     /// A commit or change id prefix shared by several. Metadata: `prefix`.
     pub const AMBIGUOUS_ID_PREFIX: &str = "AMBIGUOUS_ID_PREFIX";
     /// A revision that names several commits where one is required: a

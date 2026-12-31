@@ -141,7 +141,7 @@ impl InboxWatch {
                 Arc::clone(&self.reads),
                 Arc::clone(&self.shared),
             );
-            tokio::spawn(async move {
+            crate::old_ids::spawn(async move {
                 let ran = AssertUnwindSafe(run(state, tx, stop, reads))
                     .catch_unwind()
                     .await;

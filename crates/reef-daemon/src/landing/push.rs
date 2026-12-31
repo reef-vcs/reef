@@ -265,7 +265,7 @@ pub(crate) fn wake(state: &Arc<AppState>, repo: RepoId, destination: &str, trigg
 
 fn spawn(state: &Arc<AppState>, key: Key, trigger: Trigger) {
     let weak = Arc::downgrade(state);
-    tokio::spawn(run(weak, key, trigger));
+    crate::old_ids::spawn(run(weak, key, trigger));
 }
 
 async fn run(weak: Weak<AppState>, key: Key, trigger: Trigger) {
@@ -1154,7 +1154,7 @@ fn schedule(state: &Arc<AppState>, repo: RepoId, destination: &str, at: Timestam
     let weak = Arc::downgrade(state);
     let shutdown = state.shutdown.clone();
     let wait = Duration::from_millis(u64::try_from(at.0 - Timestamp::now().0).unwrap_or(0));
-    tokio::spawn(async move {
+    crate::old_ids::spawn(async move {
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = shutdown.cancelled() => return,

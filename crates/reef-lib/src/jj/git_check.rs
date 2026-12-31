@@ -3,7 +3,7 @@
 //! what `git_map` pairs a git id with.
 //!
 //! Only `git_map` pairs a git id with a Reef object. `git_claims` says what to check, and the
-//! migrator's record is never read here.
+//! migrator's record only refuses: a claim of an id it converted to another object.
 
 use gix::bstr::{BStr, ByteSlice as _};
 use jj_lib::backend::{BackendError, ChangeId, Commit, CommitId, Signature};
@@ -12,9 +12,9 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use reef_objects::git::{GitHash, commit_id, hex, origin_signature, origin_tree};
 use reef_objects::{Object, ObjectId, decode};
-use reef_pack::{MapKind, Recorded};
+use reef_pack::{GitMap, MapKind, Recorded};
 
-use super::git_tree::computed_tree_id;
+use super::git_tree::{CheckLimit, Computed, computed_tree_id};
 use super::reef_backend::{ReefBackend, reef_commit_to_jj};
 
 /// What jj writes to git for an empty name or email.
@@ -24,7 +24,8 @@ const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
 /// committer, to the whole second jj reads from git; the same message; `parents` as its
 /// parents (none for a child of the root commit); `tree` as its tree; its signature, or none;
 /// and `change_id` as its change id. `parents` and `tree` are git's ids for `commit`'s own
-/// parents and tree. A conflicted commit is no pair, and the caller does not ask about one.
+/// parents and tree. A conflicted commit is no pair: an origin with jj's `jj:trees` header is
+/// one's, and its `tree` names only what git shows for the conflict.
 ///
 /// `change_id` is what the caller knows of the git commit, never `commit`'s own: jj's
 /// recorded id, or without one ADR 0130's. The predecessors are not checked, since a git
@@ -47,7 +48,8 @@ pub(crate) fn commit_matches_origin(
     };
     let signed = origin_signature(kind, origin);
     let signature = commit.secure_sig.as_ref();
-    parsed.tree().as_bytes() == tree
+    parsed.extra_headers().find("jj:trees").is_none()
+        && parsed.tree().as_bytes() == tree
         && parsed.parents().eq(parents.iter().copied())
         && parsed.author().is_ok_and(|by| matches(by, &commit.author))
         && parsed
@@ -76,10 +78,15 @@ fn matches(git: gix::actor::SignatureRef<'_>, jj: &Signature) -> bool {
 }
 
 /// The git ids, in hex, of the Reef tree `tree` (hex): those `git_map` pairs it with. When
-/// there are none and the repository pairs git trees at all, git's id is computed from the
-/// tree's content and recorded (ADR 0128 decision 16). None for a git-backed repository, for a
-/// conflicted tree's key, and for a tree git cannot encode.
-pub async fn tree_git_ids(repo: &ReadonlyRepo, tree: &str) -> Result<Vec<String>, BackendError> {
+/// there are none, git's id is computed from the tree's content and recorded (ADR 0128
+/// decision 16), but only while one of `named`, the git tree ids the caller would compare it
+/// with, is paired with no tree: a paired id already says which tree it names. None for a
+/// git-backed repository, for a conflicted tree's key, and for a tree git cannot encode.
+pub async fn tree_git_ids(
+    repo: &ReadonlyRepo,
+    tree: &str,
+    named: &[String],
+) -> Result<Vec<String>, BackendError> {
     let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
         return Ok(Vec::new());
     };
@@ -89,13 +96,23 @@ pub async fn tree_git_ids(repo: &ReadonlyRepo, tree: &str) -> Result<Vec<String>
     let map = backend.cache().git_map();
     let mut ids = map.to_git(MapKind::Tree, &tree).map_err(other)?;
     if ids.is_empty()
+        && any_unpaired(&map, named)?
         && let Some(hash) = map.id_len(MapKind::Tree).map_err(other)?.and_then(hash_of)
     {
-        computed_tree_id(backend, tree, hash).await?;
+        computed_tree_id(backend, tree, hash, &mut CheckLimit { ..CheckLimit::NONE }).await?;
         backend.cache().flush().map_err(other)?;
         ids = map.to_git(MapKind::Tree, &tree).map_err(other)?;
     }
     Ok(ids.iter().map(|id| hex(id)).collect())
+}
+
+fn any_unpaired(map: &GitMap<'_>, named: &[String]) -> Result<bool, BackendError> {
+    for id in named.iter().filter_map(|id| git_id_bytes(id)) {
+        if map.to_reef(MapKind::Tree, &id).map_err(other)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The Reef commit (hex) that `git_map` pairs the git commit id `git` (hex) with: what a read
@@ -141,35 +158,74 @@ pub(crate) fn holds_git_commits(repo: &ReadonlyRepo) -> Result<bool, BackendErro
     Ok(len.map_err(other)?.is_some())
 }
 
+/// What [`commit_for_git_id`] found.
+pub(crate) enum Lookup {
+    Found(CommitId),
+    Missing,
+    /// The call hashed all its [`CheckLimit`] allows before it could tell.
+    OverLimit,
+}
+
+/// What one lookup may still do.
+struct Call {
+    /// Whether a claim may still have its trees computed.
+    slot: bool,
+    left: CheckLimit,
+}
+
+/// Whether a claim is a pair, as far as this call can tell.
+#[derive(PartialEq, Eq)]
+enum Verdict {
+    Passes,
+    Fails,
+    OverLimit,
+}
+
 /// The commit the git commit `git_id` is here: `git_map`'s, else the first of its claims that
 /// passes ADR 0128 decision 15's check, which is then recorded. Claims are checked in a fixed
 /// order: commits `trunk()` reaches, then any bookmark's, then the rest, by id within each.
 ///
-/// A call computes git's id of one snapshot at most, however many claims name `git_id`. The id
-/// is recorded, so a later call goes on to a claim on another snapshot.
+/// A call computes git's ids for one claim's snapshots at most, its tree and its parents'
+/// trees, however many claims name `git_id`, and hashes no more than `limit`. What it computes
+/// is recorded, so a later call goes on from there. A claim with a tree git cannot encode, or
+/// with an object that is not here, leaves the turn to the next one.
 pub(crate) async fn commit_for_git_id(
     repo: &ReadonlyRepo,
     git_id: &[u8],
-) -> Result<Option<CommitId>, BackendError> {
+    limit: CheckLimit,
+) -> Result<Lookup, BackendError> {
+    let found = |id: Option<CommitId>| id.map_or(Lookup::Missing, Lookup::Found);
     let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
-        return Ok(None);
+        return Ok(Lookup::Missing);
     };
     let Some(hash) = hash_of(git_id.len()) else {
-        return Ok(None);
+        return Ok(Lookup::Missing);
     };
     let map = backend.cache().git_map();
     if let Some(reef) = map.to_reef(MapKind::Commit, git_id).map_err(other)? {
-        return indexed(repo, &reef).await;
+        return Ok(found(indexed(repo, &reef).await?));
     }
-    let claims = map.claims(MapKind::Commit, git_id).map_err(other)?;
+    let mut claims = map.claims(MapKind::Commit, git_id).map_err(other)?;
     // An id nothing here names costs the two lookups above and no more.
     if claims.is_empty() {
-        return Ok(None);
+        return Ok(Lookup::Missing);
     }
-    let mut budget = 1;
+    let converted = backend.cache().converted_to(MapKind::Commit, git_id);
+    if let Some(converted) = converted.map_err(other)? {
+        claims.retain(|claim| *claim == converted);
+    }
+    let mut call = Call {
+        slot: true,
+        left: limit,
+    };
     for reef in in_checking_order(repo, claims).await? {
-        if !claim_passes(backend, hash, git_id, reef, &mut budget).await? {
-            continue;
+        match claim_passes(backend, hash, git_id, reef, &mut call).await? {
+            Verdict::Passes => {}
+            Verdict::Fails => continue,
+            Verdict::OverLimit => {
+                backend.cache().flush().map_err(other)?;
+                return Ok(Lookup::OverLimit);
+            }
         }
         let kept = match map
             .record_checked(MapKind::Commit, git_id, &reef)
@@ -179,11 +235,11 @@ pub(crate) async fn commit_for_git_id(
             Recorded::RefusedSecond { kept } => kept,
         };
         backend.cache().flush().map_err(other)?;
-        return indexed(repo, &kept).await;
+        return Ok(found(indexed(repo, &kept).await?));
     }
     // What was computed of a claim that failed is kept, so the next call skips it.
     backend.cache().flush().map_err(other)?;
-    Ok(None)
+    Ok(Lookup::Missing)
 }
 
 /// `reef` as a commit of this view's index, if it is one.
@@ -236,83 +292,113 @@ async fn in_checking_order(
 }
 
 /// Whether the claimed commit `reef` is the git commit `git_id`. Everything read from the
-/// commit and its parents is compared first; git's id of the tree, which needs the tree's
-/// files, last, and only while `budget` allows computing one.
+/// commit and its parents is compared first; git's ids of its tree and its parents' trees,
+/// which need those trees' files, last. The parents' are checked too because the commit's own
+/// diff is made against them, and a parent's origin is as easy to copy as the commit's.
 async fn claim_passes(
     backend: &ReefBackend,
     hash: GitHash,
     git_id: &[u8],
     reef: ObjectId,
-    budget: &mut u32,
-) -> Result<bool, BackendError> {
+    call: &mut Call,
+) -> Result<Verdict, BackendError> {
     let Some(bytes) = object(backend, reef, "commit").await? else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     let Ok(Object::Commit(commit)) = decode(&bytes) else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     let origin = commit.git_origin;
     let [tree] = commit.trees.as_slice() else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     if origin.is_empty() || commit_id(hash, origin).ok().as_deref() != Some(git_id) {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     }
     let Ok(git_tree) = origin_tree(origin) else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     let gix_hash = match hash {
         GitHash::Sha1 => gix::hash::Kind::Sha1,
         GitHash::Sha256 => gix::hash::Kind::Sha256,
     };
     let Ok(parsed) = gix::objs::CommitRef::from_bytes(origin, gix_hash) else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     // ADR 0130's: a repository on Reef keeps none of jj's record of a git commit's change id.
     let change_id = extract_change_id_from_commit(&parsed)
         .unwrap_or_else(|| synthetic_change_id_from_git_commit_id(&CommitId::from_bytes(git_id)));
+    // Each tree with the git id its commit's origin names.
+    let mut trees = vec![(*tree, git_tree.clone())];
     let mut parents = Vec::new();
     // An origin with no parent matches a commit whose one parent is the root.
     if !(commit.parents.len() == 1 && commit.parents[0].as_bytes().iter().all(|b| *b == 0)) {
         for parent in &commit.parents {
             let Some(bytes) = object(backend, *parent, "commit").await? else {
-                return Ok(false);
+                return Ok(Verdict::Fails);
             };
             let Ok(Object::Commit(parent)) = decode(&bytes) else {
-                return Ok(false);
+                return Ok(Verdict::Fails);
             };
             if parent.git_origin.is_empty() {
-                return Ok(false);
+                return Ok(Verdict::Fails);
             }
             let Ok(id) = commit_id(hash, parent.git_origin) else {
-                return Ok(false);
+                return Ok(Verdict::Fails);
             };
             let Ok(id) = gix::ObjectId::try_from(id.as_slice()) else {
-                return Ok(false);
+                return Ok(Verdict::Fails);
             };
             parents.push(id);
+            let [tree] = parent.trees.as_slice() else {
+                return Ok(Verdict::Fails);
+            };
+            let Ok(git_tree) = origin_tree(parent.git_origin) else {
+                return Ok(Verdict::Fails);
+            };
+            trees.push((*tree, git_tree));
         }
     }
     let Ok(jj) = reef_commit_to_jj(&commit, &bytes) else {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     };
     if !commit_matches_origin(origin, gix_hash, &jj, &change_id, &parents, &git_tree) {
-        return Ok(false);
+        return Ok(Verdict::Fails);
     }
-    let mut computed: Vec<Vec<u8>> = backend
-        .cache()
-        .git_map()
-        .to_git(MapKind::Tree, tree)
-        .map_err(other)?;
-    computed.retain(|id| id.len() == hash.id_len());
-    if computed.is_empty() {
-        if *budget == 0 {
-            return Ok(false);
+    // What is known costs nothing, and refuses before anything is hashed.
+    let map = backend.cache().git_map();
+    let mut unknown = Vec::new();
+    for (tree, named) in trees {
+        let mut known = map.to_git(MapKind::Tree, &tree).map_err(other)?;
+        known.retain(|id| id.len() == hash.id_len());
+        if known.is_empty() {
+            if map.is_unencodable(&tree, hash.id_len()).map_err(other)? {
+                return Ok(Verdict::Fails);
+            }
+            unknown.push((tree, named));
+        } else if !known.contains(&named) {
+            return Ok(Verdict::Fails);
         }
-        *budget -= 1;
-        computed.extend(computed_tree_id(backend, *tree, hash).await?);
     }
-    Ok(computed.contains(&git_tree))
+    if unknown.is_empty() {
+        return Ok(Verdict::Passes);
+    }
+    if !call.slot {
+        return Ok(Verdict::Fails);
+    }
+    for (tree, named) in unknown {
+        match computed_tree_id(backend, tree, hash, &mut call.left).await? {
+            Computed::Id(id) => {
+                call.slot = false;
+                if id != named {
+                    return Ok(Verdict::Fails);
+                }
+            }
+            Computed::Unencodable | Computed::Unread => return Ok(Verdict::Fails),
+            Computed::OverLimit => return Ok(Verdict::OverLimit),
+        }
+    }
+    Ok(Verdict::Passes)
 }
 
 /// The object `id`, or `None` when it is not here: a claim may name what never was.
@@ -408,6 +494,26 @@ mod tests {
         let mut copy = commit();
         copy.change_id = ChangeId::new(vec![8; 16]);
         assert!(!pairs(&plain, &copy), "another change id");
+
+        let mut copy = commit();
+        copy.description = "n\n".to_owned();
+        assert!(!pairs(&plain, &copy), "another message");
+        assert!(
+            !commit_matches_origin(
+                &plain,
+                gix::hash::Kind::Sha1,
+                &commit(),
+                &ChangeId::new(vec![7; 16]),
+                &[id(TREE)],
+                id(TREE).as_bytes(),
+            ),
+            "another parent"
+        );
+        let conflicted = origin(&format!("jj:trees {TREE} {TREE} {TREE}\n"));
+        assert!(
+            !pairs(&conflicted, &commit()),
+            "a conflicted commit's origin"
+        );
 
         let mut copy = commit();
         copy.author.timestamp.timestamp = MillisSinceEpoch(1_700_000_000_001);

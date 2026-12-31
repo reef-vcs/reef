@@ -928,7 +928,7 @@ impl ArtifactService for ArtifactsHandler {
         let (tx, rx) = mpsc::channel(READ_BUFFER);
         let state = Arc::clone(&self.state);
         let stored_at = row.stored_at;
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             let (key, sender) = (digest.clone(), tx.clone());
             let damaged = tokio::task::spawn_blocking(move || {
                 stream_bytes(reader, key, artifact, offset, length, whole, &sender)

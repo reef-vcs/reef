@@ -5,21 +5,25 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::objs::Write as _;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use jj_lib::ref_name::RefName;
 use jj_lib::repo::{Repo as _, RepoLoader};
-use reef_lib::jj::git_check::tree_git_ids;
+use reef_lib::jj::git_check::{checked_commit, checked_tree, tree_git_ids};
 use reef_lib::jj::migrate::{MigrateOptions, STAGING_DIR, migrate};
-use reef_lib::jj::revset::RevisionError;
+use reef_lib::jj::revset::{
+    OldId, RESOLVED_FROM_GIT, RevisionError, RevsetScope, resolve_revision_within,
+};
 use reef_lib::jj::settings::{Identity, user_settings};
 use reef_lib::jj::{
-    NoSources, OpKind, OpMeta, Repo, Resolved, ResolvedFrom, UserSettings, store_factories,
+    CheckLimit, NoSources, OpKind, OpMeta, Repo, Resolved, UserSettings, store_factories,
 };
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Tree, decode};
-use reef_pack::{MapKind, ObjectCache};
+use reef_pack::{Converted, MapKind, MigrationRecord, ObjectCache};
 use reef_testing::git::{blob, commit_tree, raw_tree};
 
 fn settings() -> UserSettings {
@@ -38,25 +42,28 @@ struct Migrated {
     root: PathBuf,
     main: String,
     change: String,
+    /// A conflicted commit as jj writes one to git: its `tree` is what git shows, here
+    /// `main`'s, and its conflict is in the `jj:trees` header.
+    conflict: String,
 }
 
 fn git_id(hex: &str) -> gix::ObjectId {
     gix::ObjectId::from_hex(hex.as_bytes()).unwrap()
 }
 
-/// A commit with a `change-id` header whose value is none.
-fn bad_header_commit(root: &Path, tree: &str, parent: &str) -> String {
+/// A commit on `refs/heads/{branch}` with `header` after its committer line.
+fn headered_commit(root: &Path, branch: &str, tree: &str, parent: &str, header: &str) -> String {
     let repo = gix::open(root).unwrap();
     let by = "Reef Test <reef-test@example.com> 1700000000 +0100";
     let body = format!(
-        "tree {tree}\nparent {parent}\nauthor {by}\ncommitter {by}\nchange-id not-one\n\nbad\n"
+        "tree {tree}\nparent {parent}\nauthor {by}\ncommitter {by}\n{header}\n\n{branch}\n"
     );
     let id = repo
         .objects
         .write_buf(gix::object::Kind::Commit, body.as_bytes())
         .unwrap();
     // The ref file, not `Repository::reference`: its reflog takes the machine's git identity.
-    std::fs::write(root.join(".git/refs/heads/change"), format!("{id}\n")).unwrap();
+    std::fs::write(root.join(".git/refs/heads").join(branch), format!("{id}\n")).unwrap();
     id.to_string()
 }
 
@@ -78,11 +85,15 @@ async fn migrated() -> Migrated {
     );
     let main = commit_tree(&root, "refs/heads/main", &tree, None);
     let edited = blob(&root, b"edited\n");
+    let shown = tree;
     let tree = raw_tree(
         &root,
         &[("100644", b"file", &edited), ("040000", b"padded", &inner)],
     );
-    let change = bad_header_commit(&root, &tree, &main);
+    // A `change-id` header whose value is none.
+    let change = headered_commit(&root, "change", &tree, &main, "change-id not-one");
+    let terms = format!("jj:trees {tree} {shown} {inner}");
+    let conflict = headered_commit(&root, "conflict", &shown, &main, &terms);
     let mut repo = Repo::init_in_git_repo(&root, &settings(), None)
         .await
         .unwrap();
@@ -104,6 +115,7 @@ async fn migrated() -> Migrated {
         root,
         main,
         change,
+        conflict,
     }
 }
 
@@ -124,6 +136,24 @@ impl Migrated {
             .await
     }
 
+    async fn head(&self) -> Arc<reef_lib::jj::ReadonlyRepo> {
+        let factories = store_factories(Arc::new(NoSources));
+        let loader =
+            RepoLoader::init_from_file_system(&settings(), &self.root.join(".jj/repo"), &factories)
+                .unwrap();
+        loader.load_at_head(None).await.unwrap()
+    }
+
+    /// [`Migrated::resolve`], and whether it was through an old id.
+    async fn resolve_noting(&self, revision: &str) -> (Resolved, bool) {
+        let old = Arc::new(AtomicBool::new(false));
+        let found = RESOLVED_FROM_GIT
+            .scope(Arc::clone(&old), self.resolve(revision))
+            .await
+            .unwrap();
+        (found, old.load(Ordering::Relaxed))
+    }
+
     /// The Reef commit `git_map` pairs `git` with.
     fn paired(&self, git: &str) -> Option<ObjectId> {
         self.cache()
@@ -133,8 +163,14 @@ impl Migrated {
     }
 
     /// Leaves this machine as one that holds the objects and checked none of them, as a
-    /// clone would: no pair of `kinds` in `git_map`.
+    /// clone would: no pair of `kinds` in `git_map`, and no migrator's record.
     fn forget(&self, kinds: &[MapKind]) {
+        std::fs::remove_file(self.store().join("migration.sqlite3")).ok();
+        self.unpair(kinds);
+    }
+
+    /// Takes the pairs of `kinds` out of `git_map`, and keeps the record.
+    fn unpair(&self, kinds: &[MapKind]) {
         let conn = rusqlite::Connection::open(self.store().join("index.sqlite3")).unwrap();
         for kind in kinds {
             conn.execute("DELETE FROM git_map WHERE kind = ?1", [*kind as u8])
@@ -147,6 +183,45 @@ impl Migrated {
             .git_map()
             .record_claim(MapKind::Commit, git_id(git).as_bytes(), &reef)
             .unwrap();
+    }
+
+    /// Takes away the claim that `reef` is some git commit.
+    fn drop_claim(&self, reef: ObjectId) {
+        let conn = rusqlite::Connection::open(self.store().join("index.sqlite3")).unwrap();
+        conn.execute(
+            "DELETE FROM git_claims WHERE reef_id = ?1",
+            [reef.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+
+    fn commit(&self, id: ObjectId, read: impl FnOnce(&Commit<'_>)) {
+        let bytes = self.cache().get(&id).unwrap().unwrap();
+        let Ok(Object::Commit(commit)) = decode(&bytes) else {
+            panic!("{} is no commit", id.hex());
+        };
+        read(&commit);
+    }
+
+    /// The one tree of the commit `id`.
+    fn tree_of(&self, id: ObjectId) -> ObjectId {
+        let mut tree = None;
+        self.commit(id, |commit| tree = Some(commit.trees[0]));
+        tree.unwrap()
+    }
+
+    async fn bookmark(&self, name: &str, at: ObjectId) {
+        let factories = store_factories(Arc::new(NoSources));
+        let loader =
+            RepoLoader::init_from_file_system(&settings(), &self.root.join(".jj/repo"), &factories)
+                .unwrap();
+        let repo = loader.load_at_head(None).await.unwrap();
+        let mut tx = repo.start_transaction();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(name),
+            RefTarget::normal(CommitId::from_bytes(at.as_bytes())),
+        );
+        tx.commit("a bookmark").await.unwrap();
     }
 
     /// Adds, as a visible head, a copy of the commit `of` with `edit` applied, as a peer
@@ -203,6 +278,24 @@ impl Migrated {
         id
     }
 
+    /// Stores a tree git cannot encode here: a submodule named by a SHA-256 id in a SHA-1
+    /// repository.
+    fn unencodable_tree(&self) -> ObjectId {
+        let cache = self.cache();
+        let mut encoding = Vec::new();
+        Object::Tree(Tree {
+            entries: vec![Entry {
+                name: "sub",
+                value: EntryValue::GitSubmodule(&[3; 32]),
+                git_mode: None,
+            }],
+        })
+        .encode(&mut encoding);
+        let id = cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+        id
+    }
+
     fn git_ids_of_tree(&self, tree: ObjectId) -> usize {
         self.cache()
             .git_map()
@@ -213,13 +306,7 @@ impl Migrated {
 }
 
 fn not_found(error: &RevisionError) -> bool {
-    matches!(
-        error,
-        RevisionError::NotFound {
-            old_id_prefix: false,
-            ..
-        }
-    )
+    matches!(error, RevisionError::NotFound { old: None, .. })
 }
 
 mod resolve {
@@ -229,15 +316,15 @@ mod resolve {
     async fn an_old_id_resolves_from_git() {
         let repo = migrated().await;
         for old in [&repo.main, &repo.change] {
-            let found = repo.resolve(old).await.unwrap();
-            assert_eq!(found.resolved_from, Some(ResolvedFrom::Git));
+            let (found, from_git) = repo.resolve_noting(old).await;
+            assert!(from_git);
             assert_eq!(
                 found.commit_id.as_str(),
                 repo.paired(old).unwrap().hex(),
                 "{old}"
             );
-            let now = repo.resolve(found.commit_id.as_str()).await.unwrap();
-            assert_eq!(now.resolved_from, None);
+            let (now, from_git) = repo.resolve_noting(found.commit_id.as_str()).await;
+            assert!(!from_git);
             assert_eq!(now.change_id, found.change_id);
         }
         // A prefix never resolves, and says why.
@@ -247,7 +334,7 @@ mod resolve {
                 matches!(
                     error,
                     RevisionError::NotFound {
-                        old_id_prefix: true,
+                        old: Some(OldId::Partial),
                         ..
                     }
                 ),
@@ -255,11 +342,9 @@ mod resolve {
             );
             assert!(error.to_string().contains("only in full"), "{error}");
         }
-        // Only a whole revision is looked up, and a name that is no hex is no prefix.
-        for other in [format!("{}-", repo.change), "no-such-bookmark".to_owned()] {
-            let error = repo.resolve(&other).await.unwrap_err();
-            assert!(not_found(&error), "{error:?}");
-        }
+        // A name that is no hex is no prefix.
+        let error = repo.resolve("no-such-bookmark").await.unwrap_err();
+        assert!(not_found(&error), "{error:?}");
         let error = repo.resolve(&"0f".repeat(20)).await.unwrap_err();
         assert!(not_found(&error), "{error:?}");
     }
@@ -274,9 +359,9 @@ mod resolve {
             .git_map()
             .record_checked(MapKind::Commit, change.as_bytes(), &main)
             .unwrap();
-        let found = repo.resolve(&change.hex()).await.unwrap();
+        let (found, from_git) = repo.resolve_noting(&change.hex()).await;
         assert_eq!(found.commit_id.as_str(), change.hex());
-        assert_eq!(found.resolved_from, None);
+        assert!(!from_git);
     }
 
     #[tokio::test]
@@ -295,9 +380,9 @@ mod resolve {
         // `change`'s origin has a header that is no change id, and `main`'s none.
         for (old, reef) in [(&repo.change, change), (&repo.main, main)] {
             assert_eq!(repo.paired(old), None);
-            let found = repo.resolve(old).await.unwrap();
+            let (found, from_git) = repo.resolve_noting(old).await;
             assert_eq!(found.commit_id.as_str(), reef.hex());
-            assert_eq!(found.resolved_from, Some(ResolvedFrom::Git));
+            assert!(from_git);
             assert_eq!(repo.paired(old), Some(reef), "the check was not kept");
         }
     }
@@ -407,6 +492,217 @@ mod resolve {
         assert_eq!(found.commit_id.as_str(), main.hex());
     }
 
+    #[tokio::test]
+    async fn a_conflicted_commits_old_id_is_no_peers_commit() {
+        let repo = migrated().await;
+        let real = repo
+            .cache()
+            .git_map()
+            .claims(MapKind::Commit, git_id(&repo.conflict).as_bytes())
+            .unwrap()[0];
+        // The peer's copy: the same origin, on an unconflicted commit of the shown tree.
+        let shown = repo.tree_of(repo.paired(&repo.main).unwrap());
+        let copy = repo
+            .add_copy(real, |commit| {
+                commit.trees = vec![shown];
+                commit.labels.clear();
+            })
+            .await;
+        repo.forget(&[MapKind::Commit]);
+        repo.claim(&repo.conflict, copy);
+        let found = repo.resolve(&repo.conflict).await;
+        assert!(found.is_err(), "{found:?}");
+        assert_eq!(repo.paired(&repo.conflict), None);
+    }
+
+    /// jj kept older conflicts in a table of its own, so the origin does not say. The
+    /// migrator's record does: it names the object the id was converted to.
+    #[tokio::test]
+    async fn the_record_naming_another_object_refuses_a_claim() {
+        let repo = migrated().await;
+        let main = repo.paired(&repo.main).unwrap();
+        let change = repo.paired(&repo.change).unwrap();
+        repo.unpair(&[MapKind::Commit]);
+        repo.claim(&repo.main, main);
+        let record = MigrationRecord::open(&repo.store()).unwrap();
+        let git = git_id(&repo.main);
+        let row = record
+            .get(MapKind::Commit, git.as_bytes())
+            .unwrap()
+            .unwrap();
+        record
+            .put(&[Converted {
+                reef_id: change,
+                checked: false,
+                ..row.clone()
+            }])
+            .unwrap();
+        let found = repo.resolve(&repo.main).await;
+        assert!(found.is_err(), "{found:?}");
+        // The record never grants: naming the claim's object only lets the check run.
+        record.put(&[row]).unwrap();
+        repo.resolve(&repo.main).await.unwrap();
+    }
+
+    /// A parent's `git_origin` is as easy to copy as the commit's, so its tree is checked
+    /// too: the commit's own diff is made against it.
+    #[tokio::test]
+    async fn a_copy_on_a_parent_that_lies_is_no_pair() {
+        let repo = migrated().await;
+        let main = repo.paired(&repo.main).unwrap();
+        let change = repo.paired(&repo.change).unwrap();
+        let junk = repo.junk_tree("one");
+        let liar = repo
+            .add_copy(main, |commit| commit.trees = vec![junk])
+            .await;
+        let parent = [liar];
+        let copy = repo
+            .add_copy(change, |commit| commit.parents = parent.to_vec())
+            .await;
+        repo.forget(&[MapKind::Commit]);
+        repo.drop_claim(change);
+        repo.claim(&repo.change, copy);
+        for _ in 0..3 {
+            let found = repo.resolve(&repo.change).await;
+            assert!(found.is_err(), "{found:?}");
+        }
+        assert_eq!(repo.paired(&repo.change), None);
+        repo.claim(&repo.change, change);
+        let found = repo.resolve(&repo.change).await.unwrap();
+        assert_eq!(found.commit_id.as_str(), change.hex());
+    }
+
+    /// The blocking claim is on a bookmark and checked before the real one.
+    #[tokio::test]
+    async fn a_tree_git_cannot_encode_is_passed_over() {
+        let repo = migrated().await;
+        let change = repo.paired(&repo.change).unwrap();
+        let bad = repo.unencodable_tree();
+        let mut n = 0u8;
+        let blocker = loop {
+            n += 1;
+            let other = ObjectId::of(&[n]);
+            let copy = repo
+                .add_copy(change, |commit| {
+                    commit.trees = vec![bad];
+                    commit.predecessors = vec![other];
+                })
+                .await;
+            if copy.as_bytes() < change.as_bytes() {
+                break copy;
+            }
+        };
+        repo.bookmark("blocker", blocker).await;
+        repo.forget(&[MapKind::Commit, MapKind::Tree]);
+        repo.claim(&repo.change, change);
+        let found = repo.resolve(&repo.change).await.unwrap();
+        assert_eq!(found.commit_id.as_str(), change.hex());
+        let remembered = repo.cache().git_map().is_unencodable(&bad, 20).unwrap();
+        assert!(remembered);
+    }
+
+    /// One call hashes only so much; what it hashed is kept, so the next goes on.
+    #[tokio::test]
+    async fn a_snapshot_over_the_limit_takes_more_calls() {
+        let repo = migrated().await;
+        let change = repo.paired(&repo.change).unwrap();
+        repo.forget(&[
+            MapKind::Commit,
+            MapKind::Tree,
+            MapKind::File,
+            MapKind::Symlink,
+        ]);
+        repo.claim(&repo.change, change);
+        let head = repo.head().await;
+        let scope = RevsetScope {
+            workspace: None,
+            user_email: "reef-test@example.com",
+            root: &repo.root,
+        };
+        let limit = CheckLimit {
+            files: 1,
+            ..CheckLimit::default()
+        };
+        let mut calls = 0;
+        let found = loop {
+            calls += 1;
+            assert!(calls < 10, "no call got further");
+            match resolve_revision_within(&head, &repo.change, &scope, limit).await {
+                Ok(found) => break found,
+                Err(RevisionError::CheckLimit { .. }) => {}
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_eq!(found.commit_id.as_str(), change.hex());
+        assert!(calls > 1);
+    }
+
+    #[tokio::test]
+    async fn an_uppercase_id_resolves_as_it_did_in_git() {
+        let repo = migrated().await;
+        let found = repo.resolve(&repo.change.to_uppercase()).await.unwrap();
+        assert_eq!(
+            found.commit_id.as_str(),
+            repo.paired(&repo.change).unwrap().hex()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_id_inside_a_revset_says_what_became_of_it() {
+        let repo = migrated().await;
+        let now = repo.paired(&repo.change).unwrap().hex();
+        let old = &repo.change;
+        for revset in [
+            format!("{old}-"),
+            format!("ancestors({old})"),
+            format!("({old}) | main"),
+            format!("{old}..main"),
+            format!("{}-", old.to_uppercase()),
+        ] {
+            let error = repo.resolve(&revset).await.unwrap_err().to_string();
+            assert!(error.contains("before the repository moved"), "{error}");
+            assert!(error.contains(&now), "{error}");
+        }
+        let error = repo.resolve(&format!("{}-", &old[..12])).await.unwrap_err();
+        assert!(error.to_string().contains("only in full"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_claim_for_another_id_is_no_pair() {
+        let repo = migrated().await;
+        let main = repo.paired(&repo.main).unwrap();
+        let other = "0f".repeat(20);
+        repo.claim(&other, main);
+        let found = repo.resolve(&other).await;
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    /// What grants reads `git_map` alone, also where the claim would pass.
+    #[tokio::test]
+    async fn a_claim_grants_nothing() {
+        let repo = migrated().await;
+        let main = repo.paired(&repo.main).unwrap();
+        let tree = repo.tree_of(main);
+        let git_tree = repo
+            .cache()
+            .git_map()
+            .to_git(MapKind::Tree, &tree)
+            .unwrap()
+            .remove(0);
+        let git_tree_hex = gix::ObjectId::try_from(git_tree.as_slice())
+            .unwrap()
+            .to_string();
+        repo.forget(&[MapKind::Commit, MapKind::Tree]);
+        repo.claim(&repo.main, main);
+        repo.cache()
+            .git_map()
+            .record_claim(MapKind::Tree, &git_tree, &tree)
+            .unwrap();
+        let head = repo.head().await;
+        assert_eq!(checked_commit(&head, &repo.main).unwrap(), None);
+        assert_eq!(checked_tree(&head, &git_tree_hex).unwrap(), None);
+    }
+
     /// Decision 16: a machine without a tree's row computes it before it counts evidence.
     #[tokio::test]
     async fn an_unpaired_tree_is_computed_when_asked() {
@@ -419,7 +715,8 @@ mod resolve {
         let commit = CommitId::from_bytes(repo.paired(&repo.main).unwrap().as_bytes());
         let tree = head.store().get_commit_async(&commit).await.unwrap();
         let tree = tree.tree_ids().as_resolved().unwrap().hex();
-        let checked = tree_git_ids(&head, &tree).await.unwrap();
+        let unpaired = ["0f".repeat(20)];
+        let checked = tree_git_ids(&head, &tree, &unpaired).await.unwrap();
         assert_eq!(checked.len(), 1, "{checked:?}");
 
         // Another repository's pair is left, to say which hash git uses here.
@@ -432,7 +729,14 @@ mod resolve {
         .unwrap();
         drop(conn);
         assert_eq!(repo.git_ids_of_tree(reef), 0);
-        assert_eq!(tree_git_ids(&head, &tree).await.unwrap(), checked);
+        // Nothing to compare it with, so nothing is computed.
+        let unasked = tree_git_ids(&head, &tree, &[]).await.unwrap();
+        assert_eq!(unasked, Vec::<String>::new());
+        assert_eq!(repo.git_ids_of_tree(reef), 0);
+        assert_eq!(
+            tree_git_ids(&head, &tree, &unpaired).await.unwrap(),
+            checked
+        );
         assert_eq!(repo.git_ids_of_tree(reef), 1, "the pair was not kept");
     }
 

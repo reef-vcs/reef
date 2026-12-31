@@ -55,6 +55,16 @@ CREATE TABLE git_claims (
 ) WITHOUT ROWID;
 ";
 
+/// The trees git cannot encode, by the length of the ids it would have. Made on every open, so
+/// an index written before it gains it; an older build leaves it alone.
+const UNENCODABLE: &str = "
+CREATE TABLE IF NOT EXISTS git_unencodable (
+  reef_id  BLOB NOT NULL,
+  id_len   INTEGER NOT NULL,
+  PRIMARY KEY (reef_id, id_len)
+) WITHOUT ROWID;
+";
+
 /// One connection to `index.sqlite3`, shared under a mutex.
 #[derive(Debug)]
 pub(crate) struct Index {
@@ -77,7 +87,10 @@ impl Index {
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        if let Err(error) = conn.execute_batch(SCHEMA) {
+        if let Err(error) = conn
+            .execute_batch(SCHEMA)
+            .and_then(|()| conn.execute_batch(UNENCODABLE))
+        {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(error.into());
         }
@@ -120,6 +133,7 @@ impl Index {
                 "index application_id {application_id:#x}, user_version {user_version}"
             )));
         }
+        conn.execute_batch(UNENCODABLE)?;
         Ok(Index {
             path,
             conn: Mutex::new(conn),

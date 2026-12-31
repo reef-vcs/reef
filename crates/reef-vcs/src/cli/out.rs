@@ -90,6 +90,16 @@ impl Out {
         Arc::clone(&self.from_git)
     }
 
+    /// Says once, after a command, that a revision it named was an old id: a
+    /// result in text, or a JSON list, has no place for it.
+    pub(crate) fn note_git_id(&self) {
+        if self.from_git.load(Ordering::Relaxed) {
+            self.note(
+                "note: a revision named here is a git commit id from before the repository moved to Reef",
+            );
+        }
+    }
+
     /// The format in effect.
     pub(crate) fn mode(&self) -> Output {
         self.mode

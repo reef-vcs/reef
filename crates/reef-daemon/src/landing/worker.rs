@@ -66,7 +66,7 @@ pub(crate) fn wake(state: &Arc<AppState>, repo: RepoId) {
         return;
     }
     let weak = Arc::downgrade(state);
-    tokio::spawn(run(weak, repo));
+    crate::old_ids::spawn(run(weak, repo));
 }
 
 async fn run(weak: Weak<AppState>, repo: RepoId) {

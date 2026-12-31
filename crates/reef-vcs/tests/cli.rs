@@ -5550,6 +5550,18 @@ mod resolve {
             let again = json(&run(reef_at(&daemon, &root), &["-o", output, "show", now]).await);
             assert_eq!(again.get("resolved_from"), None, "{again}");
         }
+        // Said once on stderr, also where the result has no place for it.
+        for args in [
+            &["-o", "text", "show", &old] as &[&str],
+            &["-o", "json", "file", "list", "-r", &old],
+        ] {
+            let output = run(reef_at(&daemon, &root), args).await;
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(stderr.matches("git commit id").count(), 1, "{stderr}");
+        }
+        let output = run(reef_at(&daemon, &root), &["show", "@-"]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stderr.contains("git commit id"), "{stderr}");
         let refused = failed(
             &run(reef_at(&daemon, &root), &["show", &old[..12]]).await,
             3,

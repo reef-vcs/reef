@@ -3,7 +3,8 @@
 //! beside the store, in `migration.sqlite3`.
 //!
 //! It grants nothing. Only `git_map` pairs a git id with a Reef object, so no reader may treat
-//! a row here, checked or not, as evidence about an id. A row is a memo: it commits after the
+//! a row here, checked or not, as evidence about an id. A reader may refuse by it: a claim
+//! that a git id is some other object than the one converted. A row is a memo: it commits after the
 //! object it names is durable, and like a `git_map` row it says nothing about whether the
 //! object is still here.
 
@@ -13,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use reef_objects::ObjectId;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::cache::{CacheError, sync_dir};
+use crate::cache::{CacheError, ObjectCache, sync_dir};
 use crate::gitmap::MapKind;
 use crate::index;
 
@@ -115,6 +116,36 @@ impl MigrationRecord {
         }
         transaction.commit()?;
         Ok(())
+    }
+}
+
+impl ObjectCache {
+    /// The Reef object the migrator converted the git object `git_id` of `kind` to, from the
+    /// record beside this cache; `None` where no migration wrote one. It grants nothing: see
+    /// the module.
+    pub fn converted_to(
+        &self,
+        kind: MapKind,
+        git_id: &[u8],
+    ) -> Result<Option<ObjectId>, CacheError> {
+        let path = self.dir.join(FILE);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let reef_id: Option<Vec<u8>> = index::connect(&path)?
+            .query_row(
+                "SELECT reef_id FROM converted WHERE kind = ?1 AND git_id = ?2",
+                params![kind.as_u8(), git_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        reef_id
+            .map(|id| {
+                ObjectId::from_bytes(&id).map_err(|_| {
+                    CacheError::Corrupt("a migration record id is not 32 bytes".to_owned())
+                })
+            })
+            .transpose()
     }
 }
 

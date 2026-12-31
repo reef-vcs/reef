@@ -740,13 +740,15 @@ pub(crate) fn main() -> ExitCode {
     if background {
         runtime.shutdown_background();
     }
-    match result {
+    let code = match result {
         Ok(code) => code,
         Err(error) => {
             out.error(&error);
             ExitCode::from(error.exit_code())
         }
-    }
+    };
+    out.note_git_id();
+    code
 }
 
 /// The running daemon could not serve the command (`incompatible`, a

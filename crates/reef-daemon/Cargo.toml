@@ -144,6 +144,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 reef-testing.workspace = true
 reef-pack = { workspace = true, features = ["testing"] }   # tests/gc.rs reopens mid-scan through AfterLocalInsert
+reef-objects.workspace = true    # tests/old_ids.rs stores what a peer could send
 gix = { workspace = true, features = ["excludes"] }   # tests/workspaces.rs asks git's own ignore stack about `.jj` (R1.25)
 pollster.workspace = true
 tokio = { workspace = true, features = ["test-util"] }   # paused clocks in subscription tests (R2.09)

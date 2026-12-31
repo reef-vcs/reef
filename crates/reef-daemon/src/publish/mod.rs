@@ -747,7 +747,7 @@ pub(crate) async fn push_and_record(
         let state = Arc::clone(state);
         let plan = plan.clone();
         let lock = Arc::clone(&lock);
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             let _guard = guard;
             let pushing = {
                 let plan = plan.clone();

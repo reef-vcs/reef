@@ -642,6 +642,17 @@ impl Db {
         })
     }
 
+    /// The git tree ids `repo`'s `gitTree` evidence names.
+    pub fn git_tree_ids(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
+        self.with(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT tree_id FROM evidence WHERE repo_id = ?1 AND digest = 'gitTree'",
+            )?
+            .query_map(params![repo], |row| row.get(0))?
+            .collect()
+        })
+    }
+
     /// At most `limit` of `repo`'s evidence matching `filter`, newest added
     /// first (then by id), after `cursor` (the `(added_at, id)` of the last
     /// one of the previous page).
@@ -1170,5 +1181,31 @@ pub(crate) mod tests {
             .map(|found| found.row.id)
             .collect();
         assert_eq!(ids, ["e08", "e06"]);
+    }
+
+    /// An old tree id counts only for `gitTree` evidence: another kind of digest under the
+    /// same text names something else (ADR 0128 decision 16).
+    #[test]
+    fn an_old_tree_id_names_git_tree_evidence_only() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        for (id, digest) in [("e1", "gitTree"), ("e2", "reefTree")] {
+            let mut evidence = row(record.id, id, 100);
+            digest.clone_into(&mut evidence.digest);
+            db.insert_evidence(&key("k1"), &evidence, None).unwrap();
+        }
+        let filter = EvidenceFilter {
+            tree_id: Some("now".into()),
+            tree_git_ids: vec!["t1".into()],
+            ..EvidenceFilter::default()
+        };
+        let ids: Vec<String> = db
+            .list_evidence(record.id, &filter, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|found| found.row.id)
+            .collect();
+        assert_eq!(ids, ["e1"]);
     }
 }
