@@ -104,7 +104,7 @@ pub enum StorePushError {
     },
     /// The daemon's record of the URL and pin the remote was made for is gone or unreadable.
     #[error(
-        "nothing was sent: the URL and pin {0:?} was made for are missing or damaged in the daemon's database"
+        "nothing was sent: the URL and pin {0:?} was made for are missing or damaged in the daemon's database; no command repairs this yet"
     )]
     NoEndpoint(String),
     /// The token is for another URL or pin than the remote was made for.

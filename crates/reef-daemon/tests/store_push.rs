@@ -540,10 +540,10 @@ async fn a_bookmark_moves_as_a_git_push_would_let_it() {
 
     let sideways = fixture.commit("main", Some(base), &[("b", "other")]).await;
     let refused = fixture.push(&store, "main").await.unwrap_err();
-    assert!(
-        matches!(refused, StorePushError::Bookmark(_)),
-        "{refused:?}"
-    );
+    let StorePushError::Bookmark(why) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.to_string().contains("force"), "{why}");
     assert_eq!(store.bookmarks().await, [("main".to_owned(), rewritten)]);
 
     let forced = StorePushTarget::Bookmark {
@@ -1445,6 +1445,10 @@ async fn a_remote_without_a_readable_endpoint_is_its_own_error() {
 
         assert!(
             error.to_string().contains("missing or damaged"),
+            "{damage}: {error}"
+        );
+        assert!(
+            error.to_string().contains("no command repairs this yet"),
             "{damage}: {error}"
         );
         assert_eq!(error.kind(), ErrorKind::Internal);

@@ -358,7 +358,10 @@ pub enum PushError {
     },
     /// The branch holds another change's commit, or the local bookmark is
     /// elsewhere.
-    #[error("branch {branch:?} holds commit {}, which is not part of this change", foreign.commit)]
+    #[error(
+        "branch {branch:?} holds commit {}, which is not part of this change; only force moves it",
+        foreign.commit
+    )]
     Diverged {
         /// The branch.
         branch: String,

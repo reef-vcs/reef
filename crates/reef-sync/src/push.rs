@@ -73,9 +73,9 @@ pub trait PushHost: Send + Sync {
     /// The store has no bookmark of this push's under these ids any more.
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError>;
 
-    /// Clears the cache's `on_store` marks, under the lock that covers the
-    /// caller's marking: the store lacks an object a mark said it held. The
-    /// objects are walked again, marks ignored, only after this returns.
+    /// Clears the cache's `on_store` marks: the store lacks an object a mark
+    /// said it held. The objects are walked again, marks ignored, only after
+    /// this returns.
     fn clear_marks(&self) -> Result<(), BoxError>;
 
     /// An id for a new staging bookmark.
@@ -111,8 +111,8 @@ pub struct Pushed {
     pub epoch: u64,
     /// The objects the ref reaches that no mark covered, each after what it
     /// references. The store holds them all, as of that answer: the caller
-    /// may mark them `on_store`, if it is still at `epoch`, under the lock
-    /// that covers its clearing.
+    /// may mark them `on_store`, if it is still at `epoch` and nothing else
+    /// has cleared the marks since before this push.
     ///
     /// One narrow case lists objects that are gone: the answer was lost, and
     /// before the log was read another writer moved the ref away and the
