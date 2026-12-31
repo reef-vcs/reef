@@ -1381,11 +1381,31 @@ pub mod error {
     pub const GIT_NOT_FOUND: &str = "GIT_NOT_FOUND";
     /// The push failed for another reason (#258). Metadata: `git_stderr`.
     pub const GIT_PUSH_FAILED: &str = "GIT_PUSH_FAILED";
-    /// The push did not finish within `[publish] timeout` (#258); a
-    /// successful push is still recorded when git exits.
+    /// The push did not finish within `[publish] timeout` (#258) and git was
+    /// ended. A push already sent may still be applied by the server; a
+    /// later push or fetch that finds it records it. Metadata, for a push
+    /// already sent: as `PUSH_OUTCOME_UNKNOWN`.
     pub const PUBLISH_TIMEOUT: &str = "PUBLISH_TIMEOUT";
     /// Another publish of the same branch is still pushing (#258).
     pub const PUBLISH_IN_PROGRESS: &str = "PUBLISH_IN_PROGRESS";
+    /// Git did not say what became of a push, and the branch does not show
+    /// it: the server may still be applying it (R4.14). Also that the remote
+    /// took the push and Reef could not record it, with `git_remote` and
+    /// `branch` alone. Metadata:
+    /// `git_remote`, `branch`, `commit_id`, `remote_commit_id` when the
+    /// branch could be read and is there, and `git_stderr` or `remote_reason` when there
+    /// is one.
+    pub const PUSH_OUTCOME_UNKNOWN: &str = "PUSH_OUTCOME_UNKNOWN";
+    /// Git held more than `[git] memory_limit`, or wrote more than any
+    /// fetch or push does, and was ended (R4.14). A push already sent may
+    /// still be applied, as with `PUBLISH_TIMEOUT`. Metadata:
+    /// `memory_limit` or `output_limit`, and for a push already sent as
+    /// `PUSH_OUTCOME_UNKNOWN`.
+    pub const GIT_MEMORY_LIMIT: &str = "GIT_MEMORY_LIMIT";
+    /// The daemon cannot run the `reef` its git runs under, or that `reef`
+    /// cannot write its report, so git was not started (R4.14). Metadata:
+    /// `program`.
+    pub const GIT_GUARD_UNAVAILABLE: &str = "GIT_GUARD_UNAVAILABLE";
     /// `PushLanded` on a destination whose policy has no `[landing] push`
     /// (R3.17). Metadata: `destination`.
     pub const DESTINATION_NOT_PUSHED: &str = "DESTINATION_NOT_PUSHED";
@@ -1401,7 +1421,8 @@ pub mod error {
     pub const CHANGE_QUEUED: &str = "CHANGE_QUEUED";
     /// The fetch failed for another reason (#259). Metadata: `git_stderr`.
     pub const GIT_FETCH_FAILED: &str = "GIT_FETCH_FAILED";
-    /// The fetch did not finish within `[fetch] timeout` (#259).
+    /// The fetch did not finish within `[fetch] timeout` (#259), or within a
+    /// landing batch's shorter wait.
     pub const FETCH_TIMEOUT: &str = "FETCH_TIMEOUT";
     /// Another fetch from the same remote is still running (#259).
     pub const FETCH_IN_PROGRESS: &str = "FETCH_IN_PROGRESS";

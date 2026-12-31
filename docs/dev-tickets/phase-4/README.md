@@ -42,7 +42,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | R4.11 | not yet briefed (Landing service on the store) | L | R4.07, R3.14 | R4.12, R4.19 |
 | R4.12 | not yet briefed (Federation) | L | R4.11 | R6.02 |
 | R4.13 | not yet briefed (Hosted web UI) | M | R4.09, R3.33, R3.40 | none listed |
-| R4.14 | not yet briefed (Git wire protocol hardening via gitoxide) | L | R3.17 | R4.16 |
+| R4.14 | not yet briefed (Harden git fetch and push, and work without a git program) | L | R3.17 | R4.16 |
 | R4.15 | not yet briefed (Deterministic change IDs on import) | S | R1.25 | none listed |
 | R4.16 | not yet briefed (Clean export of landed history) | L | R4.14, R3.16 | none listed |
 | R4.17 | not yet briefed (Signing and release engineering) | M | R1.28, R2.05, R3.39 | R6.01 |

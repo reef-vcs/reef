@@ -798,47 +798,32 @@ async fn timeout() {
         description: "Slow".to_owned(),
         ..request(&ws)
     };
-    let error = fx.publish(publish.clone()).await.unwrap_err();
+    let error = fx.publish(publish).await.unwrap_err();
     assert_eq!(
         reason(&error),
         (Code::Unavailable, "PUBLISH_TIMEOUT".to_owned())
     );
-    // The push goes on and holds its branch.
-    let error = fx
-        .publish(PublishChangeRequest {
-            description: String::new(),
-            ..publish
+    // Git was ended with what it started: the `sleep` that would have pushed
+    // is gone, and nothing reaches the remote or the operation log later.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let heads = git(
+        &fx.remote,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    assert_eq!(heads, "refs/heads/main");
+    let listed = fx
+        .client()
+        .list_operations_page(ListOperationsRequest {
+            repo: fx.repo.id.clone(),
+            filter: Some(OperationFilter {
+                kinds: vec![OperationKind::Publish.into()],
+                ..OperationFilter::default()
+            }),
+            ..ListOperationsRequest::default()
         })
         .await
-        .unwrap_err();
-    assert_eq!(
-        reason(&error),
-        (Code::Unavailable, "PUBLISH_IN_PROGRESS".to_owned())
-    );
-    // When git exits, the push is recorded.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let listed = fx
-            .client()
-            .list_operations_page(ListOperationsRequest {
-                repo: fx.repo.id.clone(),
-                filter: Some(OperationFilter {
-                    kinds: vec![OperationKind::Publish.into()],
-                    ..OperationFilter::default()
-                }),
-                ..ListOperationsRequest::default()
-            })
-            .await
-            .unwrap();
-        if !listed.operations.is_empty() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the late push was never recorded"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+        .unwrap();
+    assert!(listed.operations.is_empty(), "{:?}", listed.operations);
 }
 
 // 5

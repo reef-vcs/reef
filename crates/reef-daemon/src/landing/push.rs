@@ -652,16 +652,13 @@ async fn push_and_follow(
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let lock = publish::lock_for((repo, remote.to_owned(), destination.to_owned()));
-        let guard = match publish::acquire(
-            &lock,
-            &(remote.to_owned(), destination.to_owned()),
-            deadline,
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(error) => return failed(state, row, &error),
-        };
+        let guard =
+            match publish::acquire(lock, &(remote.to_owned(), destination.to_owned()), deadline)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(error) => return failed(state, row, &error),
+            };
         // Planned again under the lock: another push of the branch may have
         // run meanwhile.
         let planned = match plan(state, repo, destination, remote).await {
@@ -680,21 +677,16 @@ async fn push_and_follow(
             meta,
             timeout,
         };
-        match publish::push_and_record(
-            state,
-            target,
-            push_plan,
-            planned.readonly,
-            (lock, guard),
-            deadline,
-        )
-        .await
+        match publish::push_and_record(state, target, push_plan, planned.readonly, guard, deadline)
+            .await
         {
             Ok((_, recorded, _)) => {
                 let op = recorded.op_id.map(|id| id.to_string());
                 return pushed(state, row, &planned.plan, op).await;
             }
-            Err(PublishError::Push(PushError::Moved { .. })) if !fetched => {
+            Err(error)
+                if !fetched && matches!(error.push_error(), Some(PushError::Moved { .. })) =>
+            {
                 fetched = true;
                 if let Err(error) = fetch_destination(state, repo, destination, remote, None).await
                 {
@@ -926,9 +918,14 @@ fn failed(
         .repository(row.repo_id)
         .map(|record| record.root)
         .unwrap_or_default();
-    let context = publish::Context::new(state, root, &row.destination);
+    let context = publish::Context::new(state, root, &row.destination).of_landing();
     let message = ErrorChain(error).to_string();
     let (reason, advice) = match error {
+        // Neither says the remote lacks the push.
+        PublishError::Unrecorded { .. } | PublishError::Panicked => (
+            reef_api::error::PUSH_OUTCOME_UNKNOWN,
+            Advice::hint(unrecorded_hint(error, row)),
+        ),
         PublishError::Push(PushError::DestinationNotFound(_)) => (
             reef_api::error::DESTINATION_NOT_FOUND,
             Advice {
@@ -939,12 +936,14 @@ fn failed(
         // Someone else keeps writing the branch: Reef fetched and planned
         // again, and the remote moved once more (publish's hint about
         // `--force` does not apply here).
-        PublishError::Push(PushError::Moved { .. }) => (
+        _ if matches!(error.push_error(), Some(PushError::Moved { .. })) => (
             reef_api::error::BRANCH_MOVED,
             Advice {
                 hint: format!(
-                    "{}/{} moved again while Reef pushed; it tries again (`reef landing push` tries now).",
-                    row.git_remote, row.branch
+                    "{}/{} moved again while Reef pushed; it tries again (`reef landing push` tries now).{}",
+                    row.git_remote,
+                    row.branch,
+                    error.unchecked_note()
                 ),
                 next: Vec::new(),
             },
@@ -987,22 +986,7 @@ fn failed(
     } else {
         row.git_stderr = None;
     }
-    let wait = match error {
-        PublishError::Push(
-            PushError::Git {
-                failure: GitFailure::Auth,
-                ..
-            }
-            | PushError::GitNotFound(_),
-        ) => Some(MAX_RETRY),
-        PublishError::Push(PushError::Git { .. } | PushError::Moved { .. })
-        | PublishError::Timeout(_)
-        | PublishError::InProgress { .. } => Some(backoff(row.attempts + 1)),
-        other if matches!(other.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
-            Some(backoff(row.attempts + 1))
-        }
-        _ => None,
-    };
+    let wait = retry_wait(error, row.attempts);
     let now = Timestamp::now();
     row.attempts = row.attempts.saturating_add(1);
     row.failing_since.get_or_insert(now);
@@ -1025,6 +1009,49 @@ fn failed(
     }
     tracing::info!(repo = %row.repo_id, destination = %row.destination, reason, state = %row.state, error = %message, "landed history not pushed");
     Ok(())
+}
+
+/// The hint of a push nothing could be written down about.
+fn unrecorded_hint(error: &PublishError, row: &DestinationPushRow) -> String {
+    let what = match error {
+        PublishError::Unrecorded { remote, branch, .. } => {
+            format!("{remote}/{branch} took the push, but Reef could not record it")
+        }
+        _ => format!(
+            "{}/{} may or may not have the push",
+            row.git_remote, row.branch
+        ),
+    };
+    format!("{what}; it tries again by itself (`reef landing push` tries now).")
+}
+
+/// How long after `attempts` failures a landing push that failed with `error`
+/// is tried again; `None` when a person must act.
+fn retry_wait(error: &PublishError, attempts: u32) -> Option<Duration> {
+    match error {
+        PublishError::Push(
+            PushError::Git {
+                failure: GitFailure::Auth,
+                ..
+            }
+            | PushError::GitNotFound(_),
+        ) => Some(MAX_RETRY),
+        _ if matches!(
+            error.push_error(),
+            Some(PushError::Git { .. } | PushError::Moved { .. } | PushError::OutcomeUnknown(_))
+        ) =>
+        {
+            Some(backoff(attempts + 1))
+        }
+        PublishError::Timeout { .. }
+        | PublishError::InProgress { .. }
+        | PublishError::Unrecorded { .. }
+        | PublishError::Panicked => Some(backoff(attempts + 1)),
+        other if matches!(other.kind(), ErrorKind::Unavailable | ErrorKind::Internal) => {
+            Some(backoff(attempts + 1))
+        }
+        _ => None,
+    }
 }
 
 /// A fetch the push needed failed: `retrying` with backoff, never a push
