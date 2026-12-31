@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::stream::{self, StreamExt as _};
 use hyper::body::Bytes;
+use jiff::Timestamp;
 use reef_error::{Classify, ErrorKind};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
@@ -19,7 +20,6 @@ use crate::auth::is_token_id;
 use crate::bucket::{BucketError, Client, Condition, Key, List, Put};
 use crate::clock::Clock;
 use crate::db::keys::KeyHistory;
-use crate::db::tokens::TokenRow;
 use crate::db::{self, DbError, Pool, meta};
 use crate::keys::Keks;
 use crate::owner;
@@ -353,43 +353,59 @@ impl CatchUp {
     pub(crate) async fn run(self) {
         let mut open = false;
         let mut wait = FIRST_RETRY;
-        while let Err(why) = self.pass(&mut open).await {
-            tracing::warn!(
-                error = %why,
-                "not every note is written; trying again in {} s",
-                wait.as_secs()
-            );
+        loop {
+            match self.pass(&mut open).await {
+                Ok(before) => {
+                    if let Some(before) = before {
+                        tracing::info!(
+                            "every revocation made before {before} has its note: a restore can \
+                             no longer bring those tokens back"
+                        );
+                    }
+                    break;
+                }
+                Err(why) => tracing::warn!(
+                    error = %why,
+                    "not every note is written; trying again in {} s",
+                    wait.as_secs()
+                ),
+            }
             sleep(wait).await;
             wait = (wait * 2).min(LAST_RETRY);
         }
         std::future::pending::<()>().await;
     }
 
-    /// One try, where the database owns the bucket. `open` is set while a
-    /// revocation has no note, so that the end of that is said once.
-    async fn pass(&self, open: &mut bool) -> Result<(), Unnoted> {
+    /// One try. Answers the time before which every revocation the database
+    /// holds has its note, or `None` for a database that does not own the
+    /// bucket. `open` is set once a revocation has lacked its note.
+    async fn pass(&self, open: &mut bool) -> Result<Option<Timestamp>, Unnoted> {
         // What this try has written, so that it ends whatever the listing
         // shows.
         let mut written = HashSet::new();
-        // Read again after writing: a revocation made meanwhile may have left
-        // no note.
-        while self.pass_once(open, &mut written).await? {}
-        Ok(())
+        // Looked at again after writing: a revocation made meanwhile may have
+        // left no note.
+        loop {
+            match self.look(open, &mut written).await? {
+                Look::Wrote => {}
+                Look::Complete(before) => return Ok(Some(before)),
+                Look::NotOurs => return Ok(None),
+            }
+        }
     }
 
-    /// Writes what the database calls for as it is read now, and answers
-    /// whether any revocation lacked its note.
-    async fn pass_once(
-        &self,
-        open: &mut bool,
-        written: &mut HashSet<String>,
-    ) -> Result<bool, Unnoted> {
+    /// Writes what the database calls for as it is read now.
+    async fn look(&self, open: &mut bool, written: &mut HashSet<String>) -> Result<Look, Unnoted> {
         let record = self
             .kept
             .bucket
             .get(&self.record_key, None)
             .await?
             .and_then(|(body, _)| owner::parse_record(&body));
+        // Before the table, so that a revocation made while the list is read
+        // is seen.
+        let noted = self.kept.revoked_tokens().await?;
+        let before = Timestamp::from_millisecond(self.clock.now_ms()).unwrap_or_default();
         let (history, tokens, owns) = self
             .pool
             .read(async |client| {
@@ -406,6 +422,14 @@ impl CatchUp {
                 ))
             })
             .await?;
+        // One that has expired needs no note: a restored row still says when.
+        let now = system_time(self.clock.now_ms());
+        let missing: Vec<(String, SystemTime)> = tokens
+            .iter()
+            .filter(|token| token.expires_at.is_none_or(|at| at > now))
+            .filter(|token| !noted.contains(&token.token_id) && !written.contains(&token.token_id))
+            .filter_map(|token| Some((token.token_id.clone(), token.revoked_at?)))
+            .collect();
         if let Err(why) = owns {
             tracing::info!("no note is written: {why}");
             for key in history.iter().filter(|key| key.retired_at.is_none()) {
@@ -414,56 +438,53 @@ impl CatchUp {
                     warn_of_a_retired_key(&key.row.key_id);
                 }
             }
-            return Ok(false);
+            // Ownership lost halfway may come back, and the rest is then due.
+            return if *open && !missing.is_empty() {
+                Err(why.into())
+            } else {
+                Ok(Look::NotOurs)
+            };
         }
-        let wrote = self.note_tokens(&tokens, open, written).await?;
-        for key in &history {
-            let key_id = &key.row.key_id;
-            let taken_back = self
-                .kept
-                .note_key(key_id, &self.pool, &self.keks, false)
-                .await?;
-            if taken_back {
-                warn_of_a_retired_key(key_id);
-            }
-        }
-        Ok(wrote)
-    }
-
-    /// Notes the revoked tokens of `tokens` that have none, [`AT_ONCE`] at a
-    /// time, and answers whether there was one. One that has expired needs
-    /// none: a restored row still says when.
-    async fn note_tokens(
-        &self,
-        tokens: &[TokenRow],
-        open: &mut bool,
-        written: &mut HashSet<String>,
-    ) -> Result<bool, Unnoted> {
-        let noted = self.kept.revoked_tokens().await?;
-        let now = system_time(self.clock.now_ms());
-        let missing: Vec<(String, SystemTime)> = tokens
-            .iter()
-            .filter(|token| token.expires_at.is_none_or(|at| at > now))
-            .filter(|token| !noted.contains(&token.token_id) && !written.contains(&token.token_id))
-            .filter_map(|token| Some((token.token_id.clone(), token.revoked_at?)))
-            .collect();
-        let mut left = missing.len();
-        if left == 0 {
-            if std::mem::take(open) {
-                tracing::info!(
-                    "every revocation in the database has its note: a restore can no longer \
-                     bring those tokens back"
-                );
-            }
-            return Ok(false);
-        }
-        if !std::mem::replace(open, true) {
+        let wrote = !missing.is_empty();
+        if wrote && !std::mem::replace(open, true) {
             tracing::warn!(
-                token_count = left,
+                token_count = missing.len(),
                 "revocations in the database have no note in the bucket yet: until they do, \
                  restoring the database to before one of them brings its token back"
             );
         }
+        // Each is tried, so that one the bucket refuses holds up no other.
+        let tokens = self.note_tokens(missing, written).await;
+        let mut keys = Ok(());
+        for key in &history {
+            let key_id = &key.row.key_id;
+            match self
+                .kept
+                .note_key(key_id, &self.pool, &self.keks, false)
+                .await
+            {
+                Ok(true) => warn_of_a_retired_key(key_id),
+                Ok(false) => {}
+                Err(error) => keys = keys.and(Err(error)),
+            }
+        }
+        tokens?;
+        keys?;
+        Ok(if wrote {
+            Look::Wrote
+        } else {
+            Look::Complete(before)
+        })
+    }
+
+    /// Notes the revocations of `missing`, [`AT_ONCE`] at a time, and answers
+    /// the first failure once each has been tried.
+    async fn note_tokens(
+        &self,
+        missing: Vec<(String, SystemTime)>,
+        written: &mut HashSet<String>,
+    ) -> Result<(), Unnoted> {
+        let mut left = missing.len();
         let writes = missing.into_iter().map(|(token_id, revoked_at)| {
             let kept = self.kept.clone();
             async move {
@@ -472,18 +493,31 @@ impl CatchUp {
             }
         });
         let mut writes = stream::iter(writes).buffer_unordered(AT_ONCE);
+        let mut refused = Ok(());
         while let Some(noted) = writes.next().await {
             match noted {
-                Ok(token_id) => written.insert(token_id),
-                Err(error) => {
-                    tracing::warn!(token_count = left, "revocations still have no note");
-                    return Err(error.into());
+                Ok(token_id) => {
+                    written.insert(token_id);
+                    left -= 1;
                 }
-            };
-            left -= 1;
+                Err(error) => refused = refused.and(Err(error)),
+            }
         }
-        Ok(true)
+        if refused.is_err() {
+            tracing::warn!(token_count = left, "revocations still have no note");
+        }
+        Ok(refused?)
     }
+}
+
+/// What one look at the database found.
+enum Look {
+    /// It does not own the bucket, and nothing is due.
+    NotOurs,
+    /// Some revocation lacked its note, and each has it now.
+    Wrote,
+    /// None did, of those made before this time.
+    Complete(Timestamp),
 }
 
 fn warn_of_a_retired_key(key_id: &str) {

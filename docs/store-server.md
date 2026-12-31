@@ -58,15 +58,15 @@ A database put back to an earlier moment has forgotten what was done after it. S
 
 `token list` reads the database, so it shows a token that is refused only for its note as `live`. The log names it: `refusing tokens that were revoked and that the database holds as live`.
 
-**Notes that are missing.** A replica writes the notes its database calls for and the bucket lacks, while it serves. An older store has none, so the first start with this build writes one for every revoked token that has not expired. Until they are written, **restoring the database to before one of those revocations brings its token back**. That is the one gap, and the log says when it is closed:
+**Notes that are missing.** A replica writes the notes its database calls for and the bucket lacks, while it serves. An older store has none, so the first start with this build writes one for every revoked token that has not expired. Until they are written, **restoring the database to before one of those revocations brings its token back**. That is the one gap, and the log says when it is closed. A replica that owns the bucket says so once after each start, also when nothing was missing:
 
 | Log line | |
 | --- | --- |
 | `revocations in the database have no note in the bucket yet` | the gap is open, with how many in `token_count` |
-| `revocations still have no note` | a try failed, with how many are left; the replica tries again |
-| `every revocation in the database has its note` | closed, for what the database held when the line was written |
+| `revocations still have no note` | a try failed, with how many are left; the replica tries again, also after it has lost the bucket and got it back |
+| `every revocation made before` a time `has its note` | closed, for the revocations made before that time |
 
-A revocation made while the notes are written is written by its own `token revoke`. Where that exits 1, the replica notes it before the last line; after the line, at its next start.
+A revocation made while the notes are written is written by its own `token revoke`. Where that exits 1 and it was made after the time in the last line, the replica notes it at its next start.
 
 After `key rewrap`, keep the old KEK listed until the command has succeeded.
 
@@ -97,14 +97,17 @@ instance = "s3.internal:443"   # any name with no `/`
 
 A record that already holds an address takes no other, so set `instance` to the one the error message shows. `instance` stands for the address alone: another bucket name or prefix is refused all the same.
 
-**To move a store to a bucket with another name or prefix**, or to record a new address for it:
+**To move a store to a bucket with another name or prefix:**
 
-1. Stop every replica, and run no `reef-store` command until step 4.
+1. Stop every replica, and run no `reef-store` command until step 5.
 2. Copy every object under the prefix to the new place.
 3. In the copy, take the `"home"` field out of `{prefix}meta/owner`, and change nothing else. The record then names no place, and the next owner's first beat writes the new one.
-4. Point every replica and command host at the new place, and start them.
+4. Delete `{prefix}meta/owner` from the old place. A replica left pointed there then writes nothing and is not ready, and `init` refuses it. Without this it would take the old files for the store's.
+5. Point every replica and command host at the new place, and start them.
 
-Never leave a replica on the old place, and never take `home` out while one runs: the two would be written as one.
+To record a new address for the same bucket there is nothing to copy or delete: with every replica stopped, take `home` out of the record itself (step 3), then start them.
+
+Never take `home` out while a replica runs: two places would be written as one.
 
 ## Behind a load balancer
 

@@ -183,7 +183,8 @@ mod tests {
             .collect();
         for text in [
             "an address is in backoff",
-            "every revocation in the database has its note",
+            "every revocation made before",
+            "has its note",
             "refusing at a bound",
             "refusing tokens that were revoked",
             "refusing tokens that were revoked and that the database holds as live",

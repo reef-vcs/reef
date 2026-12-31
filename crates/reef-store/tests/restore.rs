@@ -293,6 +293,18 @@ async fn serve_refuses_a_copy_of_the_stores_files() {
         .expect("a home");
     let body = Bytes::from(record.to_string());
     store.s3.put(&at, body, Condition::None).await.unwrap();
+    store.s3.delete(&store.key("meta/owner")).await.unwrap();
+    // A replica left on the old place gets no lease there.
+    let left = Store::open_with(
+        &store.config,
+        store.s3.clone(),
+        Arc::new(SystemClock),
+        BY_HAND,
+    );
+    let left = left.await.unwrap();
+    assert_eq!(left.hooks().beat().await, "not_owner");
+    assert!(!left.hooks().is_owner_valid());
+    drop(left);
 
     let _moved = Served::on(&under_another_prefix).await;
 
@@ -358,22 +370,34 @@ enum Request {
 struct Gate {
     inner: Arc<S3Bucket>,
     of: Request,
+    /// Only those for a key that ends so; empty for every one.
+    only: String,
     pass: watch::Receiver<Pass>,
 }
 
 impl Gate {
     fn new(store: &TestStore, of: Request, now: Pass) -> (watch::Sender<Pass>, Arc<Self>) {
+        Self::for_key(store, of, now, "")
+    }
+
+    fn for_key(
+        store: &TestStore,
+        of: Request,
+        now: Pass,
+        only: &str,
+    ) -> (watch::Sender<Pass>, Arc<Self>) {
         let (says, pass) = watch::channel(now);
         let gate = Self {
             inner: store.s3.clone(),
             of,
+            only: only.to_owned(),
             pass,
         };
         (says, Arc::new(gate))
     }
 
     async fn through(&self, request: Request, key: &str) -> Result<(), BucketError> {
-        if request != self.of || !key.contains("meta/kept/token/") {
+        if request != self.of || !key.contains("meta/kept/token/") || !key.ends_with(&self.only) {
             return Ok(());
         }
         let mut pass = self.pass.clone();
@@ -508,17 +532,101 @@ async fn a_replica_serves_while_it_writes_the_notes_it_lacks() {
         log.says("revocations still have no note token_count=1") && log.says("trying again in")
     })
     .await;
-    assert!(!log.says("every revocation in the database has its note"));
+    assert!(!log.says("every revocation made before"));
 
     bucket_takes.send(Pass::Taken).unwrap();
 
     until("the gap is said to be closed", async || {
-        log.says("every revocation in the database has its note")
+        log.says("every revocation made before")
     })
     .await;
     let noted = notes(&store).await;
     assert!(noted.contains(&format!("token/{leaver_id}")), "{noted:?}");
     assert!(!noted.contains(&format!("token/{expired}")), "{noted:?}");
+}
+
+/// A note that the bucket refuses for good holds up no other: not the later
+/// tokens', and not the signing key's.
+#[tokio::test]
+async fn one_refused_note_holds_up_no_other() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    // More than are written at once, the refused one the oldest.
+    store
+        .as_the_store()
+        .await
+        .batch_execute(
+            "INSERT INTO tokens (token_id, secret_digest, scope, label, created_at, revoked_at)
+             SELECT lpad(to_hex(n), 16, '0'), sha256(int4send(n)), 'read', 'old',
+                    now() + make_interval(secs => n), now()
+             FROM generate_series(1, 40) n",
+        )
+        .await
+        .unwrap();
+    let oldest = format!("{:016x}", 1);
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (bucket_takes, gate) = Gate::for_key(&store, Request::Put, Pass::Refused, &oldest);
+    let mut seams = Seams::default();
+    seams.bucket = Some(gate);
+    let _server = Server::start(&store.config, seams).await.unwrap();
+
+    until("every other note is written", async || {
+        let noted = notes(&store).await;
+        let tokens = noted.iter().filter(|name| name.starts_with("token/"));
+        tokens.count() == 39 && noted.iter().any(|name| name.starts_with("key/"))
+    })
+    .await;
+    until("the one that is left is said", async || {
+        log.says("revocations still have no note token_count=1")
+    })
+    .await;
+    assert!(!log.says("every revocation made before"));
+
+    bucket_takes.send(Pass::Taken).unwrap();
+
+    until("the last one is written", async || {
+        log.says("every revocation made before")
+    })
+    .await;
+    assert!(notes(&store).await.contains(&format!("token/{oldest}")));
+}
+
+/// A replica that stops owning the bucket with notes still missing writes the
+/// rest once it owns it again.
+#[tokio::test]
+async fn the_rest_of_the_notes_is_written_once_the_bucket_is_owned_again() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let (_, id) = new_token(&store.config, "read");
+    revoke_without_a_note(&store, &id);
+    let log = Log::default();
+    let _collecting = log.collect();
+    let (bucket_takes, gate) = Gate::new(&store, Request::Put, Pass::Refused);
+    let mut seams = Seams::default();
+    seams.bucket = Some(gate);
+    let _server = Server::start(&store.config, seams).await.unwrap();
+    until("a try fails", async || log.says("trying again in")).await;
+    let ours = store.record().await;
+    let mut theirs = ours.clone();
+    theirs["home"] = "files.internal:443/another/".into();
+    put(&store, "meta/owner", &theirs.to_string()).await;
+    until("the bucket is not owned", async || {
+        log.says("no note is written")
+    })
+    .await;
+
+    put(&store, "meta/owner", &ours.to_string()).await;
+    bucket_takes.send(Pass::Taken).unwrap();
+
+    until("the rest is written", async || {
+        notes(&store).await.contains(&format!("token/{id}"))
+    })
+    .await;
 }
 
 /// A command that revokes while the notes are written, and cannot write its
@@ -547,7 +655,7 @@ async fn a_revocation_made_while_notes_are_written_is_not_left_out() {
     bucket_takes.send(Pass::Taken).unwrap();
 
     until("the gap is said to be closed", async || {
-        log.says("every revocation in the database has its note")
+        log.says("every revocation made before")
     })
     .await;
     let noted = notes(&store).await;
@@ -632,8 +740,15 @@ async fn a_replica_moves_the_notes_off_a_kek_that_is_gone() {
     unnoted(reef_store::rewrap_keys(&store.config, Some(bucket)).await);
     store.config.signing.kek_files = vec![next];
 
-    let _served = Served::start(&store).await;
+    let served = Served::start(&store).await;
 
+    // No token was revoked, and the line is said all the same.
+    served
+        .logs("nothing is missing", |event| {
+            let message = event["message"].as_str().unwrap_or_default();
+            message.starts_with("every revocation made before")
+        })
+        .await;
     for (key_id, kek_id, _) in signing_keys(&store).await {
         until("the note is moved", async || {
             key_note(&store, &key_id).await["kek_id"] == kek_id.as_str()
