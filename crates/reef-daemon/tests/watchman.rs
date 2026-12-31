@@ -30,6 +30,7 @@ use reef_api::v1::{
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::{Config, WatcherBackend};
 use reef_daemon::model::WorkspaceId;
+use reef_daemon::testing::TestDir;
 use reef_daemon::watcher::watchman::WatchmanWatcher;
 use reef_daemon::workspace::SnapshotSpec;
 use reef_lib::error::ErrorKind;
@@ -275,7 +276,7 @@ async fn scan_is_narrowed() {
 /// sorted, on a `preset` repository, from a `reef-daemon` binary with
 /// `backend` and no automatic snapshots.
 async fn scan_ms_after_one_change(preset: Preset, backend: WatcherBackend) -> Vec<u64> {
-    let tmp = common::short_tempdir();
+    let tmp = TestDir::create();
     let state = tmp.path().join("state");
     let config = tmp.path().join("config.toml");
     std::fs::write(

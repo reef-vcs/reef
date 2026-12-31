@@ -88,6 +88,7 @@ pub(crate) struct Script {
     pub(crate) create_repository: On<v1::CreateRepositoryRequest, v1::CreateRepositoryResponse>,
     pub(crate) get_repository: On<v1::GetRepositoryRequest, v1::GetRepositoryResponse>,
     pub(crate) check_objects: On<v1::CheckObjectsRequest, v1::CheckObjectsResponse>,
+    pub(crate) confirm_objects: On<v1::ConfirmObjectsRequest, v1::ConfirmObjectsResponse>,
     pub(crate) put_objects: On<v1::PutObjectsRequest, v1::PutObjectsResponse>,
     pub(crate) list_refs: On<v1::ListRefsRequest, v1::ListRefsResponse>,
     pub(crate) update_refs: On<v1::UpdateRefsRequest, v1::UpdateRefsResponse>,
@@ -113,6 +114,7 @@ impl Default for Script {
             create_repository: unscripted(),
             get_repository: Box::new(|_| ok(repository(1))),
             check_objects: unscripted(),
+            confirm_objects: unscripted(),
             put_objects: unscripted(),
             list_refs: unscripted(),
             update_refs: unscripted(),
@@ -205,6 +207,12 @@ impl ObjectService for Answering {
         check_objects,
         v1::CheckObjectsRequest,
         v1::CheckObjectsResponse
+    );
+    unary!(
+        confirm_objects,
+        confirm_objects,
+        v1::ConfirmObjectsRequest,
+        v1::ConfirmObjectsResponse
     );
     unary!(
         put_objects,

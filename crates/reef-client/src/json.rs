@@ -579,15 +579,16 @@ pub struct Workspace {
     pub base_move: Option<BaseMove>,
     /// The other active workspaces built on this workspace's change (#424),
     /// at most 10, newest first: what editing or abandoning it moves.
-    /// Absent when there are none.
+    /// Absent when there are none. A list of workspaces never carries it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workspaces_above: Vec<WorkspaceAbove>,
-    /// Such workspaces, in all; absent when none.
+    /// Such workspaces, in all; absent when none. A list of workspaces
+    /// never carries it.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub workspaces_above_count: u32,
     /// Who is built on its change could not be read (#738):
     /// `workspaces_above` is then absent, which does not mean none. Absent
-    /// when false.
+    /// when false. A list of workspaces never carries it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub workspaces_above_unread: bool,
     /// With attention `store-missing`: the stores its commit's `reef.toml`
@@ -4882,6 +4883,9 @@ pub struct ErrorDocument {
 pub struct Restored {
     /// The repositories restored.
     pub repos: Vec<RestoredRepo>,
+    /// The repositories the backup has no copy of, left as they were.
+    #[serde(default)]
+    pub missing: Vec<crate::backup::MissingRepo>,
     /// Active workspaces kept, rematerialized when the daemon starts.
     pub workspaces_kept: u64,
     /// Leases extended so their owners can come back.
@@ -4895,6 +4899,10 @@ pub struct Restored {
     /// what they lead to.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Files of the backup that are damaged and were not restored: the repository's own
+    /// were kept.
+    #[serde(default)]
+    pub damaged: Vec<String>,
 }
 
 /// One repository `reef restore` restored.
@@ -4904,6 +4912,12 @@ pub struct RestoredRepo {
     pub id: String,
     /// Its `.jj/repo`.
     pub jj_repo_path: String,
+    /// Git data it uses that the backup does not hold, which must be where it was.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// The repository whose `.git` it uses, when the backup holds that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_in: Option<String>,
 }
 
 #[cfg(test)]

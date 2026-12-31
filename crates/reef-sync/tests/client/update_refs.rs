@@ -1,7 +1,5 @@
 //! An `UpdateRefs` with no usable answer is settled from the store's log.
 
-use std::time::Duration;
-
 use reef_api::store::v1;
 use reef_objects::ObjectId;
 use reef_store_testing::MemoryStore;
@@ -24,7 +22,7 @@ enum Fault {
 }
 
 /// Runs `update` with its first request faulted, and `after` run by another
-/// client while this one waits the second its failed answer asked for.
+/// client once this one, its failed answer's wait over, asks the store again.
 async fn faulted_then(
     fixture: &Fixture,
     fault: Fault,
@@ -36,14 +34,17 @@ async fn faulted_then(
         Fault::AnswerLost => fixture.memory.lose_answer(UPDATE),
         Fault::NotSent => fixture.memory.refuse_call(UPDATE),
     }
+    let (held, release) = fixture.memory.hold_call(UPDATE + 1);
     let first = update.to_vec();
     let repository = fixture.repository.clone();
     let call = tokio::spawn(async move { repository.update_refs(&first, "", "").await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    held.await.expect("the call after the faulted one");
+    // The other client's calls cross a socket, which a paused clock outruns.
+    tokio::time::resume();
     if !after.is_empty() {
         apply(&other, after).await;
     }
-    assert!(!call.is_finished(), "the other client ran during the wait");
+    release.send(()).ok();
     call.await
         .expect("joined")
         .map(|updated| updated.operation.map(|operation| operation.sequence))

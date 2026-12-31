@@ -4,9 +4,10 @@
 //!
 //! The brief's test configuration: `lease.default = 2s`, `max = 10s`,
 //! `grace = 1s`, `restart_grace = 3s`, `tick = 500ms`, on the `small`
-//! preset. `grace_revives` raises `grace` to 5 s for itself: it wakes 1 s
-//! into the grace, leaving 4 s to renew and at least 2.8 s of margin
-//! after its final check.
+//! preset. A create can take longer than such a lease (its wait for the
+//! first file event alone is 10 s), so the tests of heartbeats use leases
+//! of an hour, and `grace_revives` moves the expiry instead of waiting for
+//! it.
 
 #![allow(
     clippy::unwrap_used,
@@ -32,7 +33,9 @@ use reef_daemon::client::json::duration_millis;
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::daemon::Daemon;
 use reef_daemon::error::detail_of;
-use reef_daemon::model::{LeaseEnd, ReclaimReason, ReclaimRecord, WorkspaceId, WorkspaceState};
+use reef_daemon::model::{
+    LeaseEnd, ReclaimReason, ReclaimRecord, Timestamp, WorkspaceId, WorkspaceState,
+};
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::oplog::OpEntry;
 use reef_lib::jj::{CommitIdHex, OpKind, OpMeta, Repo};
@@ -41,10 +44,9 @@ use reef_testing::synth::Preset;
 const OWNER: &str = "tester@host";
 const LENGTH: Duration = Duration::from_secs(2);
 const GRACE: Duration = Duration::from_secs(1);
-/// The grace `grace_revives` needs: it wakes 1 s into the grace, leaving
-/// 4 s to renew, and checks 200 ms past the grace with at least 2.8 s
-/// left on the renewed lease.
-const REVIVES_GRACE: Duration = Duration::from_secs(5);
+/// A lease no test outlives.
+const HOUR: Duration = Duration::from_hours(1);
+const HOUR_MS: u32 = 3_600_000;
 const RESTART_GRACE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(500);
 /// How long a test waits for a reclaim it expects: length, grace, and a
@@ -131,7 +133,7 @@ fn millis(time: Option<&prost_types::Timestamp>) -> i64 {
 }
 
 fn now_ms() -> i64 {
-    reef_daemon::model::Timestamp::now().0
+    Timestamp::now().0
 }
 
 /// The kind an RPC failed with, checking the status code and that the
@@ -238,11 +240,13 @@ fn state_dir_of(daemon: &TestDaemon, repo: &SyntheticRepo, ws: &Workspace) -> st
 // 1
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_extends() {
-    let (daemon, repo) = fixture().await;
-    // The maximum, not the 2 s default: with every test starting at once a
-    // loaded runner can take longer than the default's 3 s to send the
-    // heartbeat, and expiry is not what this test checks.
-    let ws = create_with(&daemon, &repo, 10_000).await;
+    let (daemon, repo) = fixture_with(|config| {
+        configure(config);
+        config.file.lease.max = HOUR;
+    })
+    .await;
+    // Expiry is not what this test checks.
+    let ws = create_with(&daemon, &repo, HOUR_MS.into()).await;
     let issued = ws.lease.clone().unwrap();
     assert_eq!(issued.state(), LeaseState::Active);
     assert_eq!(
@@ -278,7 +282,7 @@ async fn heartbeat_extends() {
     assert!(heartbeat_at >= millis(issued.issued_at.as_ref()) + 900);
     assert_eq!(
         millis(lease.expires_at.as_ref()) - heartbeat_at,
-        10_000,
+        i64::from(HOUR_MS),
         "now plus the length"
     );
     // By the time between issue and heartbeat: about 1 s, more on a busy
@@ -380,20 +384,26 @@ async fn expiry_with_a_gone_repository_says_it_waits() {
 async fn grace_revives() {
     let (daemon, repo) = fixture_with(|config| {
         configure(config);
-        config.file.lease.grace = REVIVES_GRACE;
+        let lease = &mut config.file.lease;
+        lease.default = HOUR;
+        lease.max = HOUR;
+        lease.grace = HOUR;
     })
     .await;
     let ws = create(&daemon, &repo).await;
-    let expires_at = millis(ws.lease.as_ref().unwrap().expires_at.as_ref());
-    // A second into the grace, so a slow machine still heartbeats inside
-    // it with 4 s left. A create slower than the lease (a loaded machine)
-    // is in the grace already: no wait.
-    let wait = u64::try_from(expires_at + 1_000 - now_ms()).unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let state = daemon.handle.state();
+    // Lapsed a second ago, so in its grace for the hour.
+    let lapsed = Timestamp(now_ms() - 1_000);
+    state
+        .db
+        .touch_lease(lease_id(&ws).parse().unwrap(), lapsed, lapsed)
+        .unwrap();
     assert_eq!(
         inspect(&daemon.client, &ws).await.lease.unwrap().state(),
         LeaseState::InGrace
     );
+    assert_eq!(state.manager.leases().tick_once().await.unwrap(), []);
+
     let before = now_ms();
     let beat = daemon
         .client
@@ -402,9 +412,8 @@ async fn grace_revives() {
         .unwrap();
     let after = now_ms();
     // The renew extends by the lease's own length (`now + record.length`),
-    // not the fixture's grace, with the daemon's clock between the RPC's
-    // send and its return.
-    let length = i64::try_from(LENGTH.as_millis()).unwrap();
+    // with the daemon's clock between the RPC's send and its return.
+    let length = i64::from(HOUR_MS);
     let renewed_expires = millis(beat.lease.unwrap().expires_at.as_ref());
     assert!(
         before + length <= renewed_expires && renewed_expires <= after + length,
@@ -413,22 +422,9 @@ async fn grace_revives() {
         after + length
     );
 
-    // Check 200 ms after the unrenewed lease's grace ends (`expires_at +
-    // 5 s`), still at least 2.8 s before the renewed lease's grace ends
-    // (`renew time + 2 s + 5 s`, at least 8 s after `expires_at`). A renew
-    // that did nothing is expired by the clock; a renewed lease still has
-    // that margin.
-    let check_at = expires_at + i64::try_from(REVIVES_GRACE.as_millis()).unwrap() + 200;
-    let wait = u64::try_from(check_at - now_ms()).unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(wait)).await;
     let inspected = inspect(&daemon.client, &ws).await;
     assert_eq!(inspected.state(), v1::WorkspaceState::Active);
-    let lease = inspected.lease.unwrap();
-    assert!(
-        matches!(lease.state(), LeaseState::Active | LeaseState::InGrace),
-        "{:?}",
-        lease.state()
-    );
+    assert_eq!(inspected.lease.unwrap().state(), LeaseState::Active);
     assert!(Path::new(&ws.path).is_dir());
     assert_eq!(reclaims_of(&daemon, &ws), Vec::<ReclaimRecord>::new());
 }
