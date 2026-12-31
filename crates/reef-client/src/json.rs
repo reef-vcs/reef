@@ -4898,6 +4898,10 @@ pub struct Restored {
     /// what they lead to.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Files of the backup that are damaged and were not restored: the repository's own
+    /// were kept.
+    #[serde(default)]
+    pub damaged: Vec<String>,
 }
 
 /// One repository `reef restore` restored.

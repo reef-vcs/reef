@@ -77,7 +77,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
-use std::io::{self, Read as _};
+use std::io::{self, BufRead as _, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -1476,10 +1476,10 @@ pub enum Existing {
     /// Keep it: content-addressed files are the same.
     Keep,
     /// For the files of a live git `objects` directory. A loose object, and a pack with its
-    /// index, is replaced unless it has the source's bytes: the name fixes what it holds,
-    /// and a length alone would keep one that a power cut or a bad block left wrong at the
-    /// right size. Any other file may rightly differ (alternates, an index of the packs), so
-    /// it is replaced only when it is how the source's begins, as a copy cut off leaves it.
+    /// index, is replaced when it has not the source's bytes and the source's hold what the
+    /// name says: a power cut or a bad block can leave either copy wrong, at any length. Any
+    /// other file may rightly differ (alternates, an index of the packs), so it is replaced
+    /// only when it is how the source's begins, as a copy cut off leaves it.
     Repair,
 }
 
@@ -1490,7 +1490,18 @@ pub fn copy_tree_with(
     skip: &[&str],
     existing: Existing,
 ) -> io::Result<(u64, u64)> {
-    walk_copy(src, dst, skip, &[], existing, true)
+    walk_copy(src, dst, skip, &[], existing, true).map(|copied| (copied.files, copied.bytes))
+}
+
+/// What a tree copy did.
+#[derive(Debug, Default)]
+pub(crate) struct Copied {
+    /// The files and bytes copied.
+    pub files: u64,
+    pub bytes: u64,
+    /// The files, by their path below the source, that [`Existing::Repair`] left in the
+    /// source: they differ from the destination's and do not hold what their names say.
+    pub damaged: Vec<PathBuf>,
 }
 
 /// [`copy_tree_with`], also leaving out the paths below `src` in `kept`.
@@ -1503,7 +1514,7 @@ pub(crate) fn walk_copy(
     kept: &[&Path],
     existing: Existing,
     write: bool,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<Copied> {
     tree_copy(None, src, dst, skip, kept, existing, write).map_err(|error| match error {
         CopyError::Source(_, error) | CopyError::Dest(error) => error,
     })
@@ -1517,13 +1528,15 @@ fn copy_from(
     skip: &[&str],
     existing: Existing,
 ) -> Result<(u64, u64), Failure> {
-    tree_copy(Some(backup), src, dst, skip, &[], existing, true).map_err(|error| match error {
-        CopyError::Source(path, error) => unreadable(&path, error),
-        CopyError::Dest(source) => Failure::Backup(BackupError::Io {
-            path: dst.to_owned(),
-            source,
-        }),
-    })
+    tree_copy(Some(backup), src, dst, skip, &[], existing, true)
+        .map(|copied| (copied.files, copied.bytes))
+        .map_err(|error| match error {
+            CopyError::Source(path, error) => unreadable(&path, error),
+            CopyError::Dest(source) => Failure::Backup(BackupError::Io {
+                path: dst.to_owned(),
+                source,
+            }),
+        })
 }
 
 /// Which side of a tree copy failed, and the source path when it was that one.
@@ -1574,21 +1587,86 @@ fn at_fault(path: &Path, metadata: &Metadata) -> bool {
             .is_err()
 }
 
-/// Whether the name of the file at `path`, below a git `objects` directory, fixes its
-/// bytes: a loose object, or a pack or its index.
-fn named_by_content(path: &Path) -> bool {
-    let hex = |name: &str| name.bytes().all(|byte| byte.is_ascii_hexdigit());
+/// What the name of a file below a git `objects` directory says of its bytes.
+#[derive(Clone, Copy)]
+enum Named {
+    /// A loose object: the hash of what it inflates to.
+    Loose(gix::ObjectId),
+    /// A pack or one of its indexes: it ends with the hash of the rest.
+    Trailed(gix::hash::Kind),
+}
+
+/// What the name of the file at `path`, below `objects`, says, if it fixes the bytes.
+fn named_by_content(path: &Path) -> Option<Named> {
     let mut names = path.iter().map(|name| name.to_str().unwrap_or_default());
+    let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).ok();
     match (names.next(), names.next(), names.next()) {
         (Some("pack"), Some(name), None) => {
-            name.starts_with("pack-")
-                && Path::new(name)
-                    .extension()
-                    .is_some_and(|it| it == "pack" || it == "idx" || it == "rev")
+            let (hex, extension) = name.strip_prefix("pack-")?.split_once('.')?;
+            matches!(extension, "pack" | "idx" | "rev").then_some(Named::Trailed(id(hex)?.kind()))
         }
-        (Some(directory), Some(name), None) => directory.len() == 2 && hex(directory) && hex(name),
-        _ => false,
+        (Some(directory), Some(name), None) if directory.len() == 2 => {
+            id(&format!("{directory}{name}")).map(Named::Loose)
+        }
+        _ => None,
     }
+}
+
+/// Whether the file at `path` holds what its name says. One that cannot be read does not.
+fn intact(path: &Path, named: Named) -> bool {
+    let check = || -> io::Result<bool> {
+        let mut file = io::BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
+        match named {
+            Named::Loose(id) => {
+                let mut hasher = gix::hash::hasher(id.kind());
+                let mut inflate = gix::zlib::Decompress::new();
+                let mut out = vec![0; 64 * 1024];
+                loop {
+                    let (read, written) = (inflate.total_in(), inflate.total_out());
+                    let status = inflate
+                        .decompress(file.fill_buf()?, &mut out, gix::zlib::FlushDecompress::None)
+                        .map_err(io::Error::other)?;
+                    let read =
+                        usize::try_from(inflate.total_in() - read).map_err(io::Error::other)?;
+                    let written =
+                        usize::try_from(inflate.total_out() - written).map_err(io::Error::other)?;
+                    hasher.update(&out[..written]);
+                    file.consume(read);
+                    if status == gix::zlib::Status::StreamEnd {
+                        let found = hasher.try_finalize().map_err(io::Error::other)?;
+                        return Ok(file.fill_buf()?.is_empty() && found == id);
+                    }
+                    // Cut off: nothing left to read, and the stream has not ended.
+                    if read == 0 && written == 0 {
+                        return Ok(false);
+                    }
+                }
+            }
+            Named::Trailed(kind) => {
+                let length = file.get_ref().metadata()?.len();
+                let Some(mut rest) = length.checked_sub(kind.len_in_bytes() as u64) else {
+                    return Ok(false);
+                };
+                let mut hasher = gix::hash::hasher(kind);
+                while rest > 0 {
+                    let buffer = file.fill_buf()?;
+                    if buffer.is_empty() {
+                        return Ok(false);
+                    }
+                    let take =
+                        usize::try_from(rest).map_or(buffer.len(), |rest| rest.min(buffer.len()));
+                    hasher.update(&buffer[..take]);
+                    file.consume(take);
+                    rest -= take as u64;
+                }
+                let mut trailer = vec![0; kind.len_in_bytes()];
+                file.read_exact(&mut trailer)?;
+                let found = hasher.try_finalize().map_err(io::Error::other)?;
+                Ok(found.as_bytes() == trailer)
+            }
+        }
+    };
+    check().unwrap_or(false)
 }
 
 /// Whether `live`, the file a restore found where it has `from`, is to stay
@@ -1659,7 +1737,7 @@ fn tree_copy(
     kept: &[&Path],
     existing: Existing,
     write: bool,
-) -> Result<(u64, u64), CopyError> {
+) -> Result<Copied, CopyError> {
     use CopyError::{Dest, Source};
     let live = below.is_some();
     // Walked as given, a linked `src` would be recreated as a link at `dst`,
@@ -1672,7 +1750,7 @@ fn tree_copy(
                 && error.kind() == io::ErrorKind::NotFound
                 && fs::symlink_metadata(src).is_err() =>
         {
-            return Ok((0, 0));
+            return Ok(Copied::default());
         }
         Err(error) => return Err(Source(src.to_owned(), error)),
     };
@@ -1702,8 +1780,7 @@ fn tree_copy(
         let path = error.path().unwrap_or(&src).to_owned();
         Source(path, io::Error::from(error))
     };
-    let mut files = 0;
-    let mut bytes = 0;
+    let mut copied = Copied::default();
     let walk = walkdir::WalkDir::new(&src)
         .follow_links(false)
         .sort_by_file_name()
@@ -1761,7 +1838,17 @@ fn tree_copy(
             let keep = match existing {
                 Existing::Replace => false,
                 Existing::Keep => true,
-                Existing::Repair => !write || stays(entry.path(), &to, named_by_content(below_src)),
+                Existing::Repair if !write => true,
+                Existing::Repair => {
+                    let named = named_by_content(below_src);
+                    let mut keep = stays(entry.path(), &to, named.is_some());
+                    // Only a file that differs pays for the check.
+                    if !keep && named.is_some_and(|named| !intact(entry.path(), named)) {
+                        copied.damaged.push(below_src.to_owned());
+                        keep = true;
+                    }
+                    keep
+                }
             };
             if keep {
                 continue;
@@ -1796,7 +1883,7 @@ fn tree_copy(
         // destination itself in a backup, a leftover of an earlier attempt in a restore.
         remove_if_there(&at).map_err(Dest)?;
         let written = (|| {
-            let copied = if file_type.is_symlink() {
+            let size = if file_type.is_symlink() {
                 match fs::read_link(entry.path()) {
                     Ok(target) => std::os::unix::fs::symlink(target, &at).map_err(Dest)?,
                     Err(error) if live && error.kind() == io::ErrorKind::NotFound => {
@@ -1807,7 +1894,7 @@ fn tree_copy(
                 None
             } else {
                 match fs::copy(entry.path(), &at) {
-                    Ok(copied) => Some(copied),
+                    Ok(size) => Some(size),
                     Err(error) if live && source_vanished(entry.path(), &error) => {
                         return Ok(None);
                     }
@@ -1819,12 +1906,12 @@ fn tree_copy(
             if !live {
                 fs::rename(&at, &to).map_err(Dest)?;
             }
-            Ok(copied)
+            Ok(size)
         })();
         match written {
-            Ok(Some(copied)) => {
-                files += 1;
-                bytes += copied;
+            Ok(Some(size)) => {
+                copied.files += 1;
+                copied.bytes += size;
             }
             Ok(None) => {}
             Err(error) => {
@@ -1843,7 +1930,7 @@ fn tree_copy(
         );
         return Err(Source(src.clone(), gone));
     }
-    Ok((files, bytes))
+    Ok(copied)
 }
 
 /// `path` with its symlinks resolved. What does not exist yet is kept as

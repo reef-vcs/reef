@@ -13,7 +13,7 @@ section: Fixed
 - `reef backup` leaves out sockets, FIFOs and devices, so a colocated repository with git's fsmonitor running is backed up (#746).
 - `reef restore` over a repository whose operation heads cannot be read names the damaged or missing file and suggests `--force`, saying for a colocated repository that the branches in `.git` go back too (#746).
 - A backup or a restore fails, or lists the repository as not copied, when a directory it reads goes away while it is read, as with a drive that is pulled out, instead of reporting success with part of it (#746).
-- `reef restore` writes each file of a live git directory beside its name and renames it, and replaces a loose object, pack or index there that differs from the backup's, so a restore run again after a full disk or a kill leaves whole files (#746).
+- `reef restore` writes each file of a live git directory under a temporary name and renames it, and replaces a loose object, pack or index there that differs from the backup's, so a restore run again after a full disk or a kill leaves whole files. A damaged file of the backup never goes over yours: `reef restore` keeps yours and names the backup's (#746).
 - A restore that fails before it replaces anything removes what it staged (#746).
 - A backup of both workspaces of a colocated repository says the git directory is in it: the second's entry has `git_in` in place of `left_out`. `reef restore` refuses `--root` for a repository that would not find its git directory from there (#773).
 - `reef backup` names what `.git/config`, `.git/modules` and `.git/lfs` link to outside the repository (#746).

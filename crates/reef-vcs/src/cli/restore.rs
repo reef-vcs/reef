@@ -60,8 +60,13 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         advice: None,
     })?;
     let count = restored.repos.len();
+    let but = match restored.damaged.len() {
+        0 => String::new(),
+        1 => ", all but 1 damaged file of the backup".to_owned(),
+        files => format!(", all but {files} damaged files of the backup"),
+    };
     let note = format!(
-        "restored the database and {count} {} from {}; {} active workspaces kept, rematerialized when the daemon starts",
+        "restored the database and {count} {} from {}{but}; {} active workspaces kept, rematerialized when the daemon starts",
         if count == 1 {
             "repository"
         } else {
@@ -71,6 +76,11 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         restored.workspaces_kept
     );
     out.done(&restored, &note)?;
+    for path in &restored.damaged {
+        out.error_line(&format!(
+            "warning: {path} is damaged and was not restored: the repository's own file was kept. Check it with `git fsck`, and take a new backup"
+        ));
+    }
     for repo in &restored.missing {
         out.error_line(&format!(
             "warning: repository {} at {} is not in the backup and was not restored: {}",

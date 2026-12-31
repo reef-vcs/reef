@@ -154,6 +154,9 @@ pub struct RestoreReport {
     /// The restored repositories that use another entry's git directory
     /// ([`RepoManifest::git_in`]): each one's id and that entry's.
     pub git_in: Vec<(RepoId, String)>,
+    /// Files of the backup that do not hold what their names say, and were not restored:
+    /// the repository's own were kept.
+    pub damaged: Vec<PathBuf>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -567,6 +570,7 @@ fn report(
             .iter()
             .filter_map(|target| Some((target.id, target.entry.git_in.clone()?)))
             .collect(),
+        damaged: applied.damaged.clone(),
         replaced,
         workspaces_kept: u64::try_from(applied.workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(applied.leases_extended).unwrap_or(u64::MAX),
@@ -634,6 +638,7 @@ struct Applied {
     workspaces_kept: usize,
     leases_extended: usize,
     default_workspace_recreated: bool,
+    damaged: Vec<PathBuf>,
 }
 
 /// Steps 4 and 5. What is renamed aside goes on `replaced` as it happens, and
@@ -651,8 +656,9 @@ fn apply(
     restored: &mut usize,
 ) -> Result<Applied, RestoreError> {
     let mut default_workspace_recreated = false;
+    let mut damaged = Vec::new();
     for (target, staged) in targets.iter().zip(staged) {
-        swap_repo(src, target, staged, stamp, replaced)?;
+        damaged.extend(swap_repo(src, target, staged, stamp, replaced)?);
         if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
             pollster::block_on(Repo::recreate_default_working_copy(
                 &target.root,
@@ -682,6 +688,7 @@ fn apply(
         workspaces_kept,
         leases_extended,
         default_workspace_recreated,
+        damaged,
     })
 }
 
@@ -1241,14 +1248,14 @@ fn copy_as_is(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Step 4 for one repository: each staged copy renamed into place, a live
 /// `.jj/repo` or artifacts directory renamed aside (onto `replaced`) first;
-/// then a colocated repository's `.git`.
+/// then a colocated repository's `.git`. Returns [`RestoreReport::damaged`]'s part.
 fn swap_repo(
     src: &Path,
     target: &Target<'_>,
     staged: &Staged,
     stamp: u128,
     replaced: &mut Vec<PathBuf>,
-) -> Result<(), RestoreError> {
+) -> Result<Vec<PathBuf>, RestoreError> {
     let mut swap = |from: &Path, to: &Path| -> Result<(), RestoreError> {
         // A link to nothing is in the way too.
         if fs::symlink_metadata(to).is_ok() {
@@ -1264,12 +1271,14 @@ fn swap_repo(
     if let Some(artifacts) = &staged.artifacts {
         swap(artifacts, &target.artifacts)?;
     }
+    let mut damaged = Vec::new();
     if target.entry.colocated {
         let git = target.root.join(".git");
-        restore_git(&repo_dir(src, target.id), &git, &target.kept, true).map_err(io_at(&git))?;
+        damaged = restore_git(&repo_dir(src, target.id), &git, &target.kept, true)
+            .map_err(io_at(&git))?;
     }
     tracing::debug!(repo = %target.id, path = %target.jj.display(), "repository restored");
-    Ok(())
+    Ok(damaged)
 }
 
 /// A colocated repository's `.git` from `held`, its backup directory:
@@ -1278,8 +1287,9 @@ fn swap_repo(
 /// none removed) and everything else of the copy (loose refs, `packed-refs`,
 /// `HEAD`, `config`) written over, except the links in `kept`. Loose refs the
 /// copy lacks are left alone; a ref only in the live `packed-refs` is replaced
-/// with the copy's file. Without `write`, nothing is changed.
-fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Result<()> {
+/// with the copy's file. Without `write`, nothing is changed. Returns the copy's files
+/// that are damaged ([`Existing::Repair`]) and so not restored.
+fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Result<Vec<PathBuf>> {
     let from = held.join("git");
     #[cfg(feature = "testing")]
     if write {
@@ -1287,7 +1297,7 @@ fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Res
     }
     // A backup gone by now copies nothing here: the restore looks for it again at its end.
     if !from.is_dir() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let kept: Vec<&Path> = kept
         .iter()
@@ -1295,12 +1305,13 @@ fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Res
         .collect();
     if !to.exists() {
         walk_copy(&from, to, &[], &kept, Existing::Replace, write)?;
-        return Ok(());
+        return Ok(Vec::new());
     }
     // `kept` names paths below `from`, none of them below `objects`: matched
     // there, a kept `info` would also leave out `objects/info`.
-    walk_copy(
-        &from.join("objects"),
+    let objects = from.join("objects");
+    let copied = walk_copy(
+        &objects,
         &to.join("objects"),
         &[],
         &[],
@@ -1308,7 +1319,8 @@ fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Res
         write,
     )?;
     walk_copy(&from, to, &["objects"], &kept, Existing::Replace, write)?;
-    Ok(())
+    let damaged = copied.damaged.iter().map(|path| objects.join(path));
+    Ok(damaged.collect())
 }
 
 fn parse_rfc3339(text: &str) -> Option<Timestamp> {

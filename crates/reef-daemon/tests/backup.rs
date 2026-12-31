@@ -3272,6 +3272,73 @@ async fn a_restore_over_damaged_objects_leaves_the_backup_s() {
     git(&root, &["fsck", "--full", "--strict"]);
 }
 
+/// The backup's copy can be the damaged one: it never goes over the file the repository has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_keeps_the_file_whose_backup_copy_is_damaged() {
+    type Damage = fn(&mut Vec<u8>);
+    let (daemon, root) = colocated().await;
+    let (repo, _) = register_with_work(&daemon, &root).await;
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    std::fs::write(root.join("loose"), "a loose object\n").unwrap();
+    git(&root, &["hash-object", "-w", "loose"]);
+    let dest = daemon.tmp.path().join("backup");
+    backup(&daemon, &dest, "").await;
+    let stopped = daemon.stop_keeping().await;
+    let held = dest.join("repos").join(&repo).join("git/objects");
+    let whole = contents_of(&held);
+    let named: Vec<&PathBuf> = whole
+        .keys()
+        .filter(|path| !path.starts_with("info"))
+        .collect();
+    let extension = |wanted: &str| {
+        let is_wanted = |path: &&PathBuf| path.extension().is_some_and(|it| it == wanted);
+        named.iter().any(is_wanted)
+    };
+    assert!(extension("pack") && extension("idx"), "{named:?}");
+    assert!(
+        named.iter().any(|path| !path.starts_with("pack")),
+        "{named:?}"
+    );
+    let objects = root.join(".git/objects");
+    let before = contents_of(&objects);
+
+    let damages: [(&str, Damage); 4] = [
+        ("wrong bytes", |bytes| {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0xff;
+        }),
+        ("empty", |bytes| bytes.clear()),
+        ("cut off", |bytes| bytes.truncate(bytes.len() / 2)),
+        // A loose object then still inflates to what its name says.
+        ("a byte short", |bytes| bytes.truncate(bytes.len() - 1)),
+    ];
+    for (how, damage) in damages {
+        for path in &named {
+            let mut bytes = whole[*path].clone();
+            damage(&mut bytes);
+            std::fs::remove_file(held.join(path)).unwrap();
+            std::fs::write(held.join(path), bytes).unwrap();
+        }
+        let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+        opts.force = true;
+        let report = run_restore(&dest, opts).await.unwrap();
+        let after = contents_of(&objects);
+        let named_damaged: BTreeSet<&Path> = report.damaged.iter().map(PathBuf::as_path).collect();
+        let expected: Vec<PathBuf> = named.iter().map(|path| held.join(path)).collect();
+        assert_eq!(
+            named_damaged,
+            expected.iter().map(PathBuf::as_path).collect(),
+            "{how}"
+        );
+        let overwritten: Vec<&&PathBuf> = named
+            .iter()
+            .filter(|path| after.get(**path) != before.get(**path))
+            .collect();
+        assert!(overwritten.is_empty(), "{how}: {overwritten:?}");
+        git(&root, &["fsck", "--full", "--strict"]);
+    }
+}
+
 /// The entries of `dir` that a restore staged.
 fn staged_in(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
