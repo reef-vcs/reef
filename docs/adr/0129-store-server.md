@@ -848,7 +848,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - At most 4,096 connections per replica, and 256 per address (an IPv4 address or an IPv6 /64), counted before TLS.
       - At most 256 handshakes at once, each with a 10 s timeout.
       - A connection that makes no authenticated request within 30 s of its handshake is closed (0049 decision 11).
-      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused.
+      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused. *(Replaced: see the amendment of 2026-12-30, PR 2c-2.)*
       - Because an address that showed a live token never enters backoff, an unauthenticated client behind a shared NAT or load balancer cannot lock out the clients beside it. Deployments behind an L4 load balancer configure PROXY protocol, or the per-address caps apply to the balancer.
       - HTTP/2: `max_concurrent_streams(1100)` (decision 9), with keepalive interval 30 s and timeout 20 s, as the daemon's remote router (`server.rs:239-241`).
       - `accept_http1` and `GrpcWebLayer` are R4.13's.
@@ -1239,4 +1239,29 @@ The tokens and the signing key are read on a notice and every 5 s, and a read th
 **The ledger's mark (decision 8).** It is set after each window of positions, as well as at the end, so that a call that is cut off keeps what it keyed. Each window's mark is set only while the lease that window was read under lasts.
 
 **What an error repeats.** At most 256 bytes of a caller's own text, with its control characters escaped. A message travels encoded in a trailer several times over, and a 4 MiB repository reference was answered with 95 MB.
+
+## Amendment, 2026-12-30 (R4.02 PR 2c-2): the listener's bounds and the ops port
+
+**Backoff slows an address down and does not shut it out (decision 13).** Decision 13 closes every new connection of an address in backoff, for 60 s doubling to an hour. A client behind the address that had shown no token in the last 10 minutes could then not connect to show one. It took no attacker: one machine behind an office address that kept retrying with an expired token shut out everybody who opened a laptop after ten quiet minutes, for up to an hour. Decision 13 promises that this cannot happen, and "per-address backoff alone" was rejected for this reason.
+
+A token's secret is 32 random bytes (43 characters, 256 bits), so backoff protects nothing from guessing. It saves handshakes and log lines. So:
+
+- in backoff an address gets **one new connection a second**, and its others are closed before TLS;
+- a connection refused a token while its address is in backoff is closed about a second later, after the refusal has reached its client;
+- a live token on any connection of the address ends the backoff at once;
+- a backoff lasts 60 s and **does not double**. With new connections held to one a second however long it lasts, doubling saved at most the ten refusals that start the next one.
+
+One a second, and not one every two: a client retrying twenty times a minute then takes one place in three, and two such clients still leave a neighbor one in three. One handshake a second from an address costs the server nothing that matters.
+
+What remains is a neighbor that floods on purpose. It takes every place a second, as it can take the address's 256 connections and 64 handshakes. That lasts while the flood does. [store-server.md](../store-server.md#backoff) says how the operator ends it.
+
+**What else decision 13 needed.**
+
+- **Handshakes per address.** 256 under way at once, shared by all, let one address that opened 256 connections and sent nothing hold every slot, with everybody else waiting in the kernel's backlog. One address now has at most 64 under way or waiting, and accepting never waits: a connection over a bound is closed at once.
+- **Open files.** A replica with fewer descriptors than connections could be filled until it could open no connection to read its tokens over. It raises its own limit, and where that is not enough it takes fewer connections and lets no address hold more than a quarter of them.
+- **A revoked token's connections.** A connection that showed a token that has since been revoked or expired is back to having shown none, and closes 30 s later. Without this, a token could keep the connection table full after it was revoked.
+- **An open connection vouches.** An address with an open connection that showed a live token is not backed off, however long ago the token was last used.
+- **Per repository.** The only write served today is `CreateRepository`, counted by the name it asks for. The fetch streams' caps come with the fetch streams.
+
+**The layers, the ops port and readiness (decisions 13 and 14).** The metrics layer is outermost, so that a call refused for its token or its token's age is counted. The refusal counter and the per-token cap are one layer outside authentication. The ops port holds 64 connections, 8 per address, each for 10 s. Readiness also fails while the tokens are too old to judge one, since every call is refused then. It reads the database over a session of its own, so that a full pool does not take a replica out of service. The metrics of parts that do not exist yet come with those parts, and so do `reef_store_ledger_*`, `reef_store_db_transaction_seconds`, `reef_store_db_errors_total`, `reef_store_owner_generation` and `reef_store_epoch`.
 
