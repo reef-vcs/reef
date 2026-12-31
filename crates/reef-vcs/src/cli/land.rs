@@ -1855,8 +1855,9 @@ async fn push(ctx: &Ctx, args: PushArgs) -> Result<(), CliError> {
     Err(CliError::Precheck {
         kind,
         reason,
+        // "Not confirmed": a push that ran, now or earlier, may have arrived.
         message: format!(
-            "{} is not pushed to {}/{}: {}",
+            "{} is not confirmed on {}/{}: {}",
             push.destination,
             push.git_remote,
             push.branch,

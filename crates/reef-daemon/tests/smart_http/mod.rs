@@ -29,6 +29,9 @@ pub enum Mode {
     CutBeforeUpdate,
     /// An update is applied and its report never sent.
     CutAfterUpdate,
+    /// [`Mode::CutAfterUpdate`] once, and everything after is served. On a
+    /// kept connection, curl then sends the push again by itself.
+    LoseOneAnswer,
     /// [`Mode::CutAfterUpdate`], and nothing is answered after.
     CutAfterUpdateThenDown,
     /// [`Mode::CutAfterUpdate`], and the branch then moves to this commit.
@@ -62,6 +65,8 @@ struct State {
     stale: Option<PathBuf>,
     reads: u32,
     updates: u32,
+    /// Connections stay open for further requests, as real servers' do.
+    keep_alive: bool,
 }
 
 #[derive(Clone)]
@@ -84,7 +89,7 @@ impl SmartHttp {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let server = accepting.clone();
-                std::thread::spawn(move || server.handle(stream));
+                std::thread::spawn(move || server.handle(&stream));
             }
         });
         server
@@ -100,6 +105,11 @@ impl SmartHttp {
 
     pub fn set(&self, mode: Mode) {
         self.state.lock().unwrap().mode = mode;
+    }
+
+    /// Answers without closing the connection, from now on.
+    pub fn keep_alive(&self) {
+        self.state.lock().unwrap().keep_alive = true;
     }
 
     pub fn serve_reads_from(&self, stale: Option<PathBuf>) {
@@ -131,17 +141,23 @@ impl SmartHttp {
         }
     }
 
-    fn handle(&self, stream: TcpStream) {
+    fn handle(&self, stream: &TcpStream) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let Some(request) = Request::read(&mut reader) else {
-            return;
-        };
+        while let Some(request) = Request::read(&mut reader) {
+            if !self.answer(stream, &request) {
+                return;
+            }
+        }
+    }
+
+    /// Answers one request; whether the connection takes another.
+    fn answer(&self, stream: &TcpStream, request: &Request) -> bool {
         let advertise_read = request.query == "service=git-upload-pack";
         let update = request.method == "POST"
             && request.path.ends_with("/git-receive-pack")
             // git probes with a flush before a large push.
             && request.body.len() > 4;
-        let (mode, stale) = {
+        let (mode, stale, keep_alive) = {
             let mut state = self.state.lock().unwrap();
             state.reads += u32::from(advertise_read);
             state.updates += u32::from(update);
@@ -154,28 +170,44 @@ impl SmartHttp {
                     several => Mode::DropReads(several - 1),
                 };
             }
-            (mode, state.stale.clone())
+            (mode, state.stale.clone(), state.keep_alive)
         };
-        let mut out = stream;
+        let mut out = stream.try_clone().unwrap();
+        // Ends the connection, though the reader still holds it.
+        let close = |stream: &TcpStream| {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            false
+        };
         match &mode {
-            Mode::Down => return,
-            Mode::DropReads(left) if advertise_read && *left > 0 => return,
-            Mode::HangRead if advertise_read => return hang(out),
-            Mode::HangUpdate if update => return hang(out),
-            Mode::CutBeforeUpdate if update => return,
-            Mode::EndlessUpdate if update => return endless(out),
-            Mode::CutThenApply if update => {
-                drop(reader);
-                let _ = out.shutdown(std::net::Shutdown::Both);
-                request.backend(&self.root);
-                return;
+            Mode::Down => return close(stream),
+            Mode::DropReads(left) if advertise_read && *left > 0 => return close(stream),
+            Mode::HangRead if advertise_read => {
+                hang(out);
+                return close(stream);
             }
-            Mode::ReportWithoutTheRef if update => return report_without_the_ref(out),
+            Mode::HangUpdate if update => {
+                hang(out);
+                return close(stream);
+            }
+            Mode::CutBeforeUpdate if update => return close(stream),
+            Mode::EndlessUpdate if update => {
+                endless(out);
+                return close(stream);
+            }
+            Mode::CutThenApply if update => {
+                close(stream);
+                request.backend(&self.root, false);
+                return false;
+            }
+            Mode::ReportWithoutTheRef if update => {
+                report_without_the_ref(out);
+                return close(stream);
+            }
             Mode::Basic(expected) if request.authorization != format!("Basic {expected}") => {
                 let _ = out.write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
-                return;
+                return close(stream);
             }
             _ => {}
         }
@@ -183,20 +215,30 @@ impl SmartHttp {
         let root = stale
             .filter(|_| reading)
             .unwrap_or_else(|| self.root.clone());
-        let answer = request.backend(&root);
+        let answer = request.backend(&root, keep_alive);
         if update {
             match mode {
-                Mode::CutAfterUpdate => return,
-                Mode::CutAfterUpdateThenDown => return self.set(Mode::Down),
+                Mode::CutAfterUpdate => return close(stream),
+                Mode::LoseOneAnswer => {
+                    self.set(Mode::Serve);
+                    return close(stream);
+                }
+                Mode::CutAfterUpdateThenDown => {
+                    self.set(Mode::Down);
+                    return close(stream);
+                }
                 Mode::CutAfterUpdateThenMoved(commit) => {
                     self.move_to(&request.path, &commit);
-                    return;
+                    return close(stream);
                 }
-                Mode::HangAfterUpdate => return hang(out),
+                Mode::HangAfterUpdate => {
+                    hang(out);
+                    return close(stream);
+                }
                 _ => {}
             }
         }
-        let _ = out.write_all(&answer);
+        out.write_all(&answer).is_ok() && keep_alive || close(stream)
     }
 
     /// Points every branch but `main` of the pushed repository at `commit`.
@@ -320,7 +362,7 @@ impl Request {
     }
 
     /// `git http-backend`'s answer, as an HTTP response.
-    fn backend(&self, root: &Path) -> Vec<u8> {
+    fn backend(&self, root: &Path, keep_alive: bool) -> Vec<u8> {
         let mut child = Command::new("git")
             .arg("http-backend")
             .env("GIT_PROJECT_ROOT", root)
@@ -358,7 +400,14 @@ impl Request {
             }
         }
         let length = body.len().to_string();
-        answer.extend(["Content-Length: ", &length, "\r\nConnection: close\r\n\r\n"]);
+        let after = if keep_alive { "keep-alive" } else { "close" };
+        answer.extend([
+            "Content-Length: ",
+            &length,
+            "\r\nConnection: ",
+            after,
+            "\r\n\r\n",
+        ]);
         let mut answer = answer.into_bytes();
         answer.extend_from_slice(body);
         answer

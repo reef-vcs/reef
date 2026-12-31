@@ -642,8 +642,8 @@ fn available_cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
-/// The machine's memory in bytes: `hw.memsize` on macOS; on Linux the
-/// smaller of physical memory and the cgroup's `memory.max`.
+/// The memory the daemon may use, in bytes: `hw.memsize` on macOS; on Linux
+/// the smaller of physical memory and the limit [`cgroup_limit`] reads.
 pub(crate) fn machine_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -672,10 +672,7 @@ pub(crate) fn machine_memory() -> u64 {
             .ok()
             .and_then(|text| meminfo_total(&text))
             .unwrap_or(16 << 30);
-        let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .ok()
-            .and_then(|text| cgroup_max(&text));
-        cgroup.map_or(physical, |max| physical.min(max))
+        cgroup_limit(Path::new("/sys/fs/cgroup")).map_or(physical, |max| physical.min(max))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -691,16 +688,43 @@ fn meminfo_total(text: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// A cgroup v2 `memory.max`: a number of bytes, or `max` for none.
+/// The memory limit of the cgroup mounted at `root`, which in a container is
+/// the container's: v2's `memory.max` or v1's `memory.limit_in_bytes`. `None`
+/// for none: v2 writes `max`, v1 a number past any machine's memory. A limit
+/// on a cgroup below `root`, as a service's `MemoryMax` is, is not read.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn cgroup_max(text: &str) -> Option<u64> {
-    text.trim().parse().ok()
+fn cgroup_limit(root: &Path) -> Option<u64> {
+    ["memory.max", "memory/memory.limit_in_bytes"]
+        .iter()
+        .filter_map(|file| {
+            std::fs::read_to_string(root.join(file))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .min()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::BuildJobs;
+
+    #[test]
+    fn a_cgroup_limit_of_either_version_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(cgroup_limit(root.path()), None);
+        std::fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_limit(root.path()), None);
+        std::fs::write(root.path().join("memory.max"), "8589934592\n").unwrap();
+        assert_eq!(cgroup_limit(root.path()), Some(8 << 30));
+        std::fs::remove_file(root.path().join("memory.max")).unwrap();
+        std::fs::create_dir(root.path().join("memory")).unwrap();
+        let v1 = root.path().join("memory/memory.limit_in_bytes");
+        std::fs::write(v1, "2147483648\n").unwrap();
+        assert_eq!(cgroup_limit(root.path()), Some(2 << 30));
+    }
 
     #[test]
     fn jobs_auto() {
@@ -714,8 +738,6 @@ mod tests {
         assert_eq!(BuildJobs::Auto.resolve(8, 15 * gib + 600 * (gib >> 10)), 8);
         assert_eq!(BuildJobs::Count(5).resolve(64, 256 * gib), 5);
         assert_eq!(meminfo_total("MemTotal:       16384 kB\n"), Some(16 << 20));
-        assert_eq!(cgroup_max("8589934592\n"), Some(8 << 30));
-        assert_eq!(cgroup_max("max\n"), None);
         assert!(machine_memory() > 0);
     }
 

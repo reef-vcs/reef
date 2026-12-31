@@ -7,7 +7,9 @@
 //! deadline, at the memory limit, at the bound on what git writes, when the
 //! daemon cancels or dies, or on a signal. It says what it did, and what the
 //! system refused it, in the order's report file, so the daemon never has to
-//! read either out of git's text.
+//! read either out of git's text. What the daemon takes as proof is a line
+//! that is there, never one that is missing: a guard that cannot write its
+//! first line does not start git.
 //!
 //! A guard that is itself killed cannot do that, so the daemon does, from
 //! the same report ([`end_left_behind`]).
@@ -104,6 +106,10 @@ impl Refused {
 
 /// What a guard wrote to its report file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a line the report may hold, on its own"
+)]
 pub struct Report {
     /// A guard ran: false when the program the daemon started was not one.
     pub started: bool,
@@ -111,10 +117,14 @@ pub struct Report {
     pub ended: Option<Ended>,
     /// Why it could not start git, if it could not.
     pub no_git: Option<String>,
+    /// That it did not start git: it was ended first.
+    pub not_run: bool,
     /// The session the last git runs in.
     pub session: Option<u32>,
     /// That git is gone: it ended, or the guard ended it.
     pub done: bool,
+    /// That git ended by its own exit: what it printed is what it had to say.
+    pub exited: bool,
     /// What the system refused.
     pub refused: Vec<Refused>,
 }
@@ -132,11 +142,12 @@ impl Report {
                 ("ended", "output") => report.ended = Some(Ended::Output),
                 ("ended", _) => report.ended = Some(Ended::Cancelled),
                 ("no-git", why) => report.no_git = Some(why.to_owned()),
+                ("not-run", _) => report.not_run = true,
                 // A step runs git more than once on one report: an earlier
-                // run's `done` says nothing of this one.
+                // run's `done` and `exited` say nothing of this one.
                 ("session", id) => {
                     report.session = id.parse().ok();
-                    report.done = false;
+                    (report.done, report.exited) = (false, false);
                 }
                 ("refused", word) => {
                     let all = [Refused::List, Refused::Measure, Refused::Signal];
@@ -147,6 +158,7 @@ impl Report {
                     }
                 }
                 ("done", _) => report.done = true,
+                ("exited", _) => report.exited = true,
                 _ => {}
             }
         }
@@ -195,7 +207,12 @@ pub fn run() -> ExitCode {
         Ok(order) => order,
         Err(error) => return fail(&format!("{ENV} is not an order: {error}")),
     };
-    note(&order.report, "started");
+    if let Err(error) = note(&order.report, "started") {
+        return fail(&format!(
+            "reef cannot write its report {}, so it does not start git: {error}",
+            order.report.display()
+        ));
+    }
     #[allow(unsafe_code, reason = "installing a signal handler")]
     for name in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         // SAFETY: the handler only stores to an atomic.
@@ -207,7 +224,8 @@ pub fn run() -> ExitCode {
     // ended at once, so the daemon can say nothing was sent.
     let expired = (order.deadline_ms == 0).then_some(Ended::Deadline);
     if let Some(why) = stop_wanted(&order).or(expired) {
-        note(&order.report, &format!("ended {}", why.word()));
+        let _ = note(&order.report, "not-run");
+        let _ = note(&order.report, &format!("ended {}", why.word()));
         return fail("reef ended git before it started");
     }
     let mut command = Command::new(&order.git);
@@ -226,7 +244,7 @@ pub fn run() -> ExitCode {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            note(&order.report, &format!("no-git {error}"));
+            let _ = note(&order.report, &format!("no-git {error}"));
             return fail(&format!("cannot run {}: {error}", order.git.display()));
         }
     };
@@ -241,7 +259,7 @@ pub fn run() -> ExitCode {
     drop(done);
 
     let session = child.id();
-    note(&order.report, &format!("session {session}"));
+    let _ = note(&order.report, &format!("session {session}"));
     let mut refusals = Refusals::new(&order.report);
     let (status, ended) = watch(&order, &mut child, &written, &mut refusals);
     let gone = ended.is_none() || {
@@ -254,7 +272,7 @@ pub fn run() -> ExitCode {
         reap(&mut child)
     };
     if gone {
-        note(&order.report, "done");
+        let _ = note(&order.report, "done");
     }
     let until = Instant::now() + DRAIN;
     while drained
@@ -264,8 +282,12 @@ pub fn run() -> ExitCode {
     // One that wrote past the bound and exited between two looks.
     let ended =
         ended.or_else(|| (written.load(Ordering::Relaxed) > MOST_WRITTEN).then_some(Ended::Output));
+    // Not so for a git that something else killed.
+    if ended.is_none() && status.is_some_and(|status| status.code().is_some()) {
+        let _ = note(&order.report, "exited");
+    }
     if let Some(why) = ended {
-        note(&order.report, &format!("ended {}", why.word()));
+        let _ = note(&order.report, &format!("ended {}", why.word()));
         return fail(&format!(
             "reef ended git: {}",
             match why {
@@ -380,10 +402,9 @@ fn relay(
 }
 
 /// Appends `line` to the report.
-fn note(report: &Path, line: &str) {
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(report) {
-        let _ = writeln!(file, "{}", line.replace('\n', " "));
-    }
+fn note(report: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(report)?;
+    writeln!(file, "{}", line.replace('\n', " "))
 }
 
 /// `why` as git would print it, so jj keeps it in its error.
@@ -409,7 +430,7 @@ impl<'a> Refusals<'a> {
     fn note(&mut self, what: Refused) {
         if !self.noted.contains(&what) {
             self.noted.push(what);
-            note(self.report, &format!("refused {}", what.word()));
+            let _ = note(self.report, &format!("refused {}", what.word()));
         }
     }
 }
@@ -626,9 +647,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report");
         assert_eq!(Report::read(&path), Report::default());
-        note(&path, "started");
-        note(&path, "ended memory");
-        note(&path, "no-git it is not\nthere");
+        for line in ["started", "ended memory", "no-git it is not\nthere"] {
+            note(&path, line).unwrap();
+        }
         assert_eq!(
             Report::read(&path),
             Report {
@@ -638,5 +659,11 @@ mod tests {
                 ..Report::default()
             }
         );
+        // An earlier run's end says nothing of the next one.
+        for line in ["done", "exited", "session 7"] {
+            note(&path, line).unwrap();
+        }
+        let report = Report::read(&path);
+        assert!(!report.done && !report.exited, "{report:?}");
     }
 }

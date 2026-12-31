@@ -447,10 +447,18 @@ fn push_to_done(fixture: &Fixture, plan: &reef_lib::jj::push::PushPlan) {
     let runner = GitRunner::default();
     let head = fixture.head();
     let targets = outcome::push_targets(&head, "origin", &|_| None, &runner).unwrap();
-    let before = outcome::read_branch(&head, &targets, &plan.branch, &|_| None, &runner).unwrap();
+    let before =
+        outcome::read_branch(&head, &targets.read, &plan.branch, &|_| None, &runner).unwrap();
     assert!(before.is(plan.previous.as_ref().unwrap()), "{before}");
-    let pushed =
-        reef_lib::jj::push::push(&head, plan, &|_| None, &runner, &targets, || runner.clone());
+    let pushed = reef_lib::jj::push::push(
+        &head,
+        plan,
+        &|_| None,
+        &runner,
+        &targets,
+        || true,
+        || runner.clone(),
+    );
     assert!(matches!(pushed, PushOutcome::Done(_)), "{pushed:?}");
 }
 

@@ -18,7 +18,8 @@
 //! ends it at `[publish] timeout`. A push ends done, not done or unknown
 //! (`reef_lib::jj::outcome`). It is written down before git runs: a later
 //! push or fetch that finds its commit on the remote records it
-//! (`record_attempts`).
+//! (`record_attempts`). A refusal can answer a copy of the push sent a
+//! second time, so the branch is read once after it (`check_refusal`).
 
 pub mod hosts;
 
@@ -32,7 +33,7 @@ use futures::FutureExt as _;
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::log::{ChangeInfo, Describer};
-use reef_lib::jj::outcome::{self, PushOutcome, RemoteBranch, Seen, UnknownPush};
+use reef_lib::jj::outcome::{self, PushOutcome, PushTargets, RemoteBranch, Seen, UnknownPush};
 use reef_lib::jj::push::{
     self, GitFailure, PushError, PushMode, PushPlan, PushRequest, PushUpdate, Pushed, RecordedPush,
     Unpublishable,
@@ -97,6 +98,26 @@ pub enum PublishError {
     /// The guard git runs under did not run.
     #[error("cannot run git under its guard, {}", .0.display())]
     GuardUnavailable(PathBuf),
+    /// The remote, or git's lease, refused the push, and the branch could not
+    /// be read: a copy of the push sent before may have applied it. It stays
+    /// written down.
+    #[error("{cause}")]
+    Unchecked {
+        /// The refusal.
+        cause: PushError,
+        /// The sentence a hint adds: what could not be checked.
+        note: Box<str>,
+    },
+    /// The remote took the push, and writing that down failed. The push
+    /// stays in `push_attempts`, and a later push or fetch records it.
+    #[error("{at} took the push, and recording it failed")]
+    Unrecorded {
+        /// `<remote>/<branch>`.
+        at: String,
+        /// Why.
+        #[source]
+        cause: Box<PublishError>,
+    },
     /// The repository thread failed.
     #[error(transparent)]
     Thread(#[from] RepoThreadError),
@@ -114,17 +135,38 @@ pub enum PublishError {
 impl Classify for PublishError {
     fn kind(&self) -> ErrorKind {
         match self {
-            PublishError::Push(error) => error.kind(),
+            PublishError::Push(error) | PublishError::Unchecked { cause: error, .. } => {
+                error.kind()
+            }
             PublishError::Disabled | PublishError::RemoteDenied => ErrorKind::PermissionDenied,
             PublishError::IdentityUnset { .. } => ErrorKind::Conflict,
             PublishError::Timeout { .. }
             | PublishError::InProgress { .. }
             | PublishError::MemoryLimit { .. }
             | PublishError::GuardUnavailable(_) => ErrorKind::Unavailable,
+            PublishError::Unrecorded { cause, .. } => cause.kind(),
             PublishError::Thread(error) => error.kind(),
             PublishError::Manager(error) => error.kind(),
             PublishError::Db(error) => error.kind(),
             PublishError::Panicked => ErrorKind::Internal,
+        }
+    }
+}
+
+impl PublishError {
+    /// reef-lib's error, also of a refusal that could not be checked.
+    pub(crate) fn push_error(&self) -> Option<&PushError> {
+        match self {
+            PublishError::Push(error) | PublishError::Unchecked { cause: error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// What a hint adds when the branch could not be checked, else nothing.
+    pub(crate) fn unchecked_note(&self) -> &str {
+        match self {
+            PublishError::Unchecked { note, .. } => note,
+            _ => "",
         }
     }
 }
@@ -285,7 +327,7 @@ fn describe(error: &PublishError, context: &Context) -> Option<Described> {
             reason::GIT_GUARD_UNAVAILABLE,
             meta(&[("program", program.display().to_string())]),
             Advice {
-                hint: "Git runs under `reef`, which the daemon did not find or cannot run; after an upgrade or a moved install, restart the daemon. The next reef command starts it.".to_owned(),
+                hint: "Git runs under `reef`, which the daemon did not find or cannot run, or which cannot write under the state directory; after an upgrade or a moved install, restart the daemon. The next reef command starts it.".to_owned(),
                 next: argv(&["reef", "daemon", "stop"]),
             },
         ),
@@ -294,7 +336,12 @@ fn describe(error: &PublishError, context: &Context) -> Option<Described> {
             meta(&[("git_remote", remote.clone()), ("branch", branch.clone())]),
             hint("An earlier publish of this branch is still pushing; publish again when it ends.".to_owned()),
         ),
-        PublishError::Push(error) => return describe_push(error, context),
+        PublishError::Unrecorded { cause, .. } => return describe(cause, context),
+        PublishError::Push(cause) | PublishError::Unchecked { cause, .. } => {
+            let (reason, metadata, mut advice) = describe_push(cause, context)?;
+            advice.hint.push_str(error.unchecked_note());
+            return Some((reason, metadata, advice));
+        }
         _ => return None,
     })
 }
@@ -908,7 +955,13 @@ pub(crate) async fn push_and_record(
             })
         };
         let pushed = pushing.await.map_err(|_| PublishError::Panicked)??;
-        let (recorded, rows) = record(&state, &target, &plan).await?;
+        let (recorded, rows) =
+            record(&state, &target, &plan)
+                .await
+                .map_err(|cause| PublishError::Unrecorded {
+                    at: format!("{}/{}", plan.remote, plan.branch),
+                    cause: Box::new(cause),
+                })?;
         Ok((pushed, recorded, rows))
     });
     work.await.map_err(|_| PublishError::Panicked)?
@@ -928,6 +981,7 @@ fn push_guarded(
     let targets = outcome::push_targets(readonly, &plan.remote, &env, &local.runner)
         .map_err(|error| guarded(error, &local, timeout))?;
     let commit = plan.commit.to_string();
+    // An earlier push of this commit that may still apply.
     let open = state
         .db
         .push_attempts(repo, &plan.remote, &plan.branch)?
@@ -938,7 +992,8 @@ fn push_guarded(
         git_remote: plan.remote.clone(),
         branch: plan.branch.clone(),
         commit_id: commit.clone(),
-        record: plan.to_record(),
+        // Strings, booleans and unit variants: serializing does not fail.
+        record: serde_json::to_string(plan).unwrap_or_default(),
         started_at: Timestamp::now(),
     })?;
     let send = state.git.step(&state.config, deadline);
@@ -952,21 +1007,78 @@ fn push_guarded(
             .step(&state.config, deadline.max(Instant::now() + CONFIRM));
         read_back.insert(step).runner.clone()
     };
-    let outcome = match push::push(readonly, plan, &env, &send.runner, &targets, confirm) {
+    let exited = || send.exited();
+    let pushed = push::push(
+        readonly,
+        plan,
+        &env,
+        &send.runner,
+        &targets,
+        exited,
+        confirm,
+    );
+    let outcome = match pushed {
         // git's failure to run reads as any other one.
         PushOutcome::Unknown { cause, .. } if send.never_ran() => PushOutcome::NotDone(cause),
         outcome => outcome,
     };
-    // A push that changed nothing leaves nothing to look for, unless an
+    let (outcome, checked) = check_refusal(state, readonly, plan, &targets, outcome, open);
+    // A push that changed nothing leaves nothing to look for, unless it or an
     // earlier one of the same commit may have.
-    if matches!(outcome, PushOutcome::NotDone(_)) && !open {
+    if matches!(outcome, PushOutcome::NotDone(_)) && checked && !open {
         state
             .db
             .delete_push_attempt(repo, &plan.remote, &plan.branch, &commit)?;
     }
-    outcome
-        .into_result(plan)
-        .map_err(|error| guarded(error, &send, timeout))
+    outcome.into_result(plan).map_err(|cause| {
+        if checked {
+            guarded(cause, &send, timeout)
+        } else {
+            let note = format!(
+                " Reef could not check {}/{}: it keeps the push, and records it if a later push or fetch finds {} there.",
+                plan.remote, plan.branch, plan.commit
+            );
+            PublishError::Unchecked {
+                cause,
+                note: note.into(),
+            }
+        }
+    })
+}
+
+/// Reads the branch once after a refusal that a copy of the push sent before
+/// could explain: the remote's refusal, since curl sends a push again when its
+/// connection closes before the answer, and git's refused lease when an
+/// earlier push of the commit is `open`. At the pushed commit the push is
+/// done. Returns false when the branch could not be read; the refusal stands.
+/// Blocks on git.
+fn check_refusal(
+    state: &AppState,
+    readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
+    plan: &PushPlan,
+    targets: &PushTargets,
+    outcome: PushOutcome,
+    open: bool,
+) -> (PushOutcome, bool) {
+    let PushOutcome::NotDone(cause) = &outcome else {
+        return (outcome, true);
+    };
+    match cause.as_ref() {
+        PushError::RemoteRejected { .. } => {}
+        PushError::Moved { .. } if open => {}
+        _ => return (outcome, true),
+    }
+    let step = state
+        .git
+        .step(&state.config, Instant::now() + CHECK_REFUSAL);
+    match outcome::read_branch(readonly, &targets.read, &plan.branch, &env, &step.runner) {
+        Ok(held) if held.is(&plan.commit) => (PushOutcome::Done(Pushed::default()), true),
+        Ok(_) => (outcome, true),
+        Err(error) => {
+            tracing::info!(git_remote = %plan.remote, branch = %plan.branch, error = %ErrorChain(&error), "cannot check the branch after a refused push");
+            (outcome, false)
+        }
+    }
 }
 
 /// A push's failure, as what the guard says ended git when that is why, else
@@ -992,7 +1104,12 @@ fn guarded(error: PushError, step: &crate::git::Step, timeout: Duration) -> Publ
             push,
         },
         Stopped::Over(excess) => PublishError::MemoryLimit { excess, push },
-        Stopped::NoGuard(program) => PublishError::GuardUnavailable(program),
+        // No report of a push whose outcome is unknown says nothing: git may
+        // have run.
+        Stopped::NoGuard(program) => match push {
+            Some(push) => PushError::OutcomeUnknown(push).into(),
+            None => PublishError::GuardUnavailable(program),
+        },
         Stopped::NoGit(git) => PushError::GitNotFound(git).into(),
     }
 }
@@ -1024,7 +1141,7 @@ async fn settle(
             let local = state.git.step(&state.config, until);
             let targets = outcome::push_targets(&readonly, &remote, &env, &local.runner)?;
             let read = state.git.step(&state.config, until);
-            outcome::read_branch(&readonly, &targets, &branch, &env, &read.runner)
+            outcome::read_branch(&readonly, &targets.read, &branch, &env, &read.runner)
         })
         .await
         .map_err(|_| PublishError::Panicked)?
@@ -1071,7 +1188,7 @@ async fn record_attempts(
     let attempts = state.db.push_attempts(target.repo, remote, branch)?;
     let Some(plan) = attempts
         .iter()
-        .filter_map(|attempt| PushPlan::from_record(&attempt.record))
+        .filter_map(|attempt| serde_json::from_str::<PushPlan>(&attempt.record).ok())
         .find(|plan| held.is(&plan.commit))
     else {
         return Ok(());
@@ -1240,6 +1357,10 @@ async fn record(
 /// How long a read of the branch may take: after a push, past the request's
 /// deadline; before one, out of nobody's.
 const CONFIRM: Duration = Duration::from_secs(30);
+
+/// How long the read after a refusal may take. The push has its answer, so it
+/// waits less for this one.
+const CHECK_REFUSAL: Duration = Duration::from_secs(10);
 
 /// The process environment variable `name`.
 pub fn env(name: &str) -> Option<OsString> {

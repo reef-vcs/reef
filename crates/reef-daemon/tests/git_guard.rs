@@ -112,6 +112,21 @@ fn wait_for(path: &Path) {
     }
 }
 
+/// The daemon reads the report to say what happened, so without one git is
+/// not started.
+#[test]
+fn a_guard_that_cannot_write_its_report_starts_no_git() {
+    let mut guarded = Guarded::new();
+    guarded.order.report = guarded.tmp.path().join("gone/report");
+    let ran = guarded.tmp.path().join("ran");
+    let output = guarded
+        .command(&format!(": > '{}'", ran.display()))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert!(!ran.exists());
+}
+
 #[test]
 fn arguments_streams_and_exit_code_pass_through() {
     let guarded = Guarded::new();

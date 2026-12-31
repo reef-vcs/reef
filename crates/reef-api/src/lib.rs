@@ -1363,7 +1363,9 @@ pub mod error {
     /// Another publish of the same branch is still pushing (#258).
     pub const PUBLISH_IN_PROGRESS: &str = "PUBLISH_IN_PROGRESS";
     /// Git did not say what became of a push, and the branch does not show
-    /// it: the server may still be applying it (R4.14). Metadata:
+    /// it: the server may still be applying it (R4.14). On a landing push's
+    /// row, also that the remote took the push and Reef could not record it.
+    /// Metadata:
     /// `git_remote`, `branch`, `commit_id`, `remote_commit_id` when the
     /// branch could be read and is there, and `git_stderr` or `remote_reason` when there
     /// is one.
@@ -1374,8 +1376,9 @@ pub mod error {
     /// `memory_limit` or `output_limit`, and for a push already sent as
     /// `PUSH_OUTCOME_UNKNOWN`.
     pub const GIT_MEMORY_LIMIT: &str = "GIT_MEMORY_LIMIT";
-    /// The daemon cannot run the `reef` its git runs under (R4.14).
-    /// Metadata: `program`.
+    /// The daemon cannot run the `reef` its git runs under, or that `reef`
+    /// cannot write its report, so git was not started (R4.14). Metadata:
+    /// `program`.
     pub const GIT_GUARD_UNAVAILABLE: &str = "GIT_GUARD_UNAVAILABLE";
     /// `PushLanded` on a destination whose policy has no `[landing] push`
     /// (R3.17). Metadata: `destination`.

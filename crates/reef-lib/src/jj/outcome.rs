@@ -2,6 +2,7 @@
 //!
 //! git's own word on the ref settles it: updated or up to date is done,
 //! rejected is not done, and so is a push that never ran or never got in.
+//! Its words count only when it ran to its own end: not when it was ended.
 //! After any other end the branch is read from where the push goes
 //! ([`read_branch`]), and only one answer is safe: at the pushed commit,
 //! done. An unchanged branch says nothing, for a server goes on with a push
@@ -16,10 +17,9 @@ use std::sync::Arc;
 
 use jj_lib::git::GitSubprocessOptions;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
-use serde::{Deserialize, Serialize};
 
 use super::Repo;
-use super::push::{self, PushError, PushMode, PushPlan, PushUpdate, Pushed, RangeCommit};
+use super::push::{self, PushError, PushPlan, Pushed};
 use super::repo::CommitIdHex;
 
 /// How git is run for one step: the program in place of the configured git,
@@ -159,14 +159,24 @@ impl PushOutcome {
     }
 }
 
-/// What to give `ls-remote` to read everywhere a push of `remote` goes, one
-/// for each push URL. Runs git, but not the network.
+/// Everywhere a push of a remote goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushTargets {
+    /// What [`read_branch`] reads, one for each push URL: the remote's name,
+    /// which keeps its settings, unless the push goes elsewhere than the
+    /// fetch.
+    pub read: Vec<String>,
+    /// The push URL, as git rewrote it; `None` when there are several.
+    pub url: Option<String>,
+}
+
+/// Where a push of `remote` goes. Runs git, but not the network.
 pub fn push_targets(
     repo: &Arc<ReadonlyRepo>,
     remote: &str,
     env: &dyn Fn(&str) -> Option<OsString>,
     runner: &GitRunner,
-) -> Result<Vec<String>, PushError> {
+) -> Result<PushTargets, PushError> {
     let (options, git_dir) = git_for(repo, env, runner)?;
     let listed = git(&options, &git_dir, &["remote", "-v"])?;
     Ok(targets_of(&listed, remote))
@@ -186,7 +196,8 @@ fn git_for(
 }
 
 /// Reads `refs/heads/<branch>` from each of `targets`
-/// ([`push_targets`]), with the git, environment and credentials a push uses.
+/// ([`PushTargets::read`]), with the git, environment and credentials a push
+/// uses.
 /// Blocks on git.
 pub fn read_branch(
     repo: &Arc<ReadonlyRepo>,
@@ -214,9 +225,8 @@ pub fn read_branch(
         .map(RemoteBranch)
 }
 
-/// [`push_targets`] from `git remote -v`: the remote's name, which keeps its
-/// settings, unless its push URLs differ from its fetch URL.
-fn targets_of(listed: &str, remote: &str) -> Vec<String> {
+/// [`push_targets`] from `git remote -v`.
+fn targets_of(listed: &str, remote: &str) -> PushTargets {
     let urls = |kind: &str| -> Vec<&str> {
         listed
             .lines()
@@ -226,11 +236,17 @@ fn targets_of(listed: &str, remote: &str) -> Vec<String> {
             .collect()
     };
     let (fetched, pushed) = (urls(" (fetch)"), urls(" (push)"));
-    if pushed.is_empty() || pushed == fetched.iter().take(1).copied().collect::<Vec<_>>() {
+    let url = match pushed.as_slice() {
+        [only] => Some((*only).to_owned()),
+        _ => None,
+    };
+    let read = if pushed.is_empty() || pushed == fetched.iter().take(1).copied().collect::<Vec<_>>()
+    {
         vec![remote.to_owned()]
     } else {
         pushed.into_iter().map(str::to_owned).collect()
-    }
+    };
+    PushTargets { read, url }
 }
 
 /// Runs git as jj runs it, and returns its stdout.
@@ -262,6 +278,14 @@ fn git(options: &GitSubprocessOptions, git_dir: &Path, args: &[&str]) -> Result<
     })
 }
 
+impl Repo {
+    /// Whether `commit` is still in the repository's index.
+    pub async fn holds_commit(&self, commit: &CommitIdHex) -> bool {
+        let repo = self.readonly();
+        repo.index().has_id(&commit.to_id()).await.unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,99 +293,12 @@ mod tests {
     #[test]
     fn push_targets_follow_pushurl() {
         let same = "origin\t/r (fetch) [blob:none]\norigin\t/r (push)\nother\t/o (push)\n";
-        assert_eq!(targets_of(same, "origin"), ["origin"]);
+        let targets = targets_of(same, "origin");
+        assert_eq!(targets.read, ["origin"]);
+        assert_eq!(targets.url.as_deref(), Some("/r"));
         let apart = "origin\thttps://h/r (fetch)\norigin\tssh://h/r (push)\norigin\t/m (push)\n";
-        assert_eq!(targets_of(apart, "origin"), ["ssh://h/r", "/m"]);
-    }
-}
-
-/// What recording a push needs, as the daemon keeps it until the push is
-/// recorded ([`PushPlan::to_record`]).
-#[derive(Serialize, Deserialize)]
-struct Kept {
-    landing: bool,
-    forced: bool,
-    remote: String,
-    branch: String,
-    commit: String,
-    change: String,
-    local_before: Option<String>,
-    move_local: bool,
-    /// (commit, change), newest first.
-    range: Vec<(String, String)>,
-}
-
-impl PushPlan {
-    /// The plan as text, for a record made later than the push: a later push
-    /// or fetch that finds the commit on the remote makes it (R4.14).
-    pub fn to_record(&self) -> String {
-        let kept = Kept {
-            landing: self.mode == PushMode::Landing,
-            forced: self.local_forced || self.update == PushUpdate::Forced,
-            remote: self.remote.clone(),
-            branch: self.branch.clone(),
-            commit: self.commit.to_string(),
-            change: self.change.to_string(),
-            local_before: self.local_before.as_ref().map(ToString::to_string),
-            move_local: self.move_local,
-            range: self
-                .range
-                .iter()
-                .map(|one| (one.commit.to_string(), one.change.to_string()))
-                .collect(),
-        };
-        // Strings and booleans: serializing them does not fail.
-        serde_json::to_string(&kept).unwrap_or_default()
-    }
-
-    /// [`to_record`](Self::to_record) read back, with what
-    /// [`Repo::record_push`](super::Repo::record_push) reads; `None` for
-    /// text it did not write.
-    pub fn from_record(text: &str) -> Option<PushPlan> {
-        let kept: Kept = serde_json::from_str(text).ok()?;
-        Some(PushPlan {
-            mode: if kept.landing {
-                PushMode::Landing
-            } else {
-                PushMode::Publish
-            },
-            remote: kept.remote,
-            branch: kept.branch,
-            commit: kept.commit.parse().ok()?,
-            change: kept.change.parse().ok()?,
-            previous: None,
-            update: if kept.forced {
-                PushUpdate::Forced
-            } else {
-                PushUpdate::FastForward
-            },
-            range: kept
-                .range
-                .iter()
-                .map(|(commit, change)| {
-                    Some(RangeCommit {
-                        commit: commit.parse().ok()?,
-                        change: change.parse().ok()?,
-                    })
-                })
-                .collect::<Option<_>>()?,
-            move_local: kept.move_local,
-            local_before: match kept.local_before {
-                Some(id) => Some(id.parse().ok()?),
-                None => None,
-            },
-            local_forced: false,
-            description: String::new(),
-            base: None,
-            push_url: None,
-        })
-    }
-}
-
-impl Repo {
-    /// Whether `commit` is still in the repository's index.
-    pub async fn holds_commit(&self, commit: &CommitIdHex) -> bool {
-        let repo = self.readonly();
-        repo.index().has_id(&commit.to_id()).await.unwrap_or(false)
+        let targets = targets_of(apart, "origin");
+        assert_eq!(targets.read, ["ssh://h/r", "/m"]);
+        assert_eq!(targets.url, None);
     }
 }

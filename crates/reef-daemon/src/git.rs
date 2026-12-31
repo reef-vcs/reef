@@ -175,13 +175,18 @@ impl Step {
         git_guard::end_left_behind(&self.report);
     }
 
-    /// Whether git surely never ran: no guard ran, the guard could not start
-    /// it, or ended before it did.
+    /// Whether git surely never ran: the guard says it could not start it,
+    /// or ended before it did. No report is no answer.
     pub(crate) fn never_ran(&self) -> bool {
         let report = Report::read(&self.report);
-        !report.started
-            || report.no_git.is_some()
-            || (report.session.is_none() && report.ended.is_some())
+        report.no_git.is_some() || report.not_run
+    }
+
+    /// Whether git ran to its own end under the guard, so that what it
+    /// printed is its own account. Not so when the guard ended it, or was
+    /// killed, or left no report.
+    pub(crate) fn exited(&self) -> bool {
+        Report::read(&self.report).exited
     }
 
     /// After git failed: why, when the failure is not git's own. `None` also

@@ -186,7 +186,7 @@ impl Advise for FetchFailure {
                 "Git wrote more than any healthy fetch does: the remote sends without end.",
             )),
             FetchFailure::GuardUnavailable(_) => Some(Advice::hint(
-                "Git runs under `reef`, which the daemon did not find or cannot run; after an upgrade or a moved install, restart the daemon (`reef daemon stop`).",
+                "Git runs under `reef`, which the daemon did not find or cannot run, or which cannot write under the state directory; after an upgrade or a moved install, restart the daemon (`reef daemon stop`).",
             )),
             FetchFailure::InProgress(_) => Some(Advice::hint(
                 "An earlier fetch from this remote is still running; fetch again when it ends.",

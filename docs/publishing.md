@@ -85,21 +85,23 @@ A remote that refuses the push (a protected branch, a declined hook, no permissi
 
 ## What happened to a push
 
-A push ends in one of three ways, and a publish and a landing push use the same rule. Git's own word on the ref settles it. Without that word, only the branch holding the commit does:
+A push ends in one of three ways, and a publish and a landing push use the same rule. Git's own word on the ref settles it. Without that word, only the branch holding the commit does. Git's words count only when git ran to its own end: not when Reef ended it, or when the guard over it was killed or left no report.
 
 | Outcome | When | What Reef does |
 | --- | --- | --- |
 | done | git reported the branch updated or already up to date, or the branch is at the pushed commit | records the publish |
-| not done | git reported the ref rejected (one push URL), git never ran, or it could not connect or log in | reports why (`REMOTE_REJECTED`, `BRANCH_MOVED`, `GIT_UNREACHABLE`, `GIT_AUTH_FAILED`, …) |
+| not done | git reported the ref rejected (one push URL), git never ran, or its last `fatal:` line says it could not connect or log in, or it says there is no repository at the path of the one push URL | reports why (`REMOTE_REJECTED`, `BRANCH_MOVED`, `GIT_UNREACHABLE`, `GIT_AUTH_FAILED`, `GIT_PUSH_FAILED`, …) |
 | unknown | anything else: the branch is unchanged, holds another commit, or cannot be read | `PUSH_OUTCOME_UNKNOWN`, or `PUBLISH_TIMEOUT` or `GIT_MEMORY_LIMIT` when that ended git |
 
-**An unchanged branch is unknown, not "not done".** A server that has the push goes on without the client: it runs its hooks and updates the branch after Reef's git is gone, whether the deadline, the memory limit, a cancel, a killed guard, a dropped connection or git's own limit on a slow HTTPS transfer ended it. The error says the branch is unchanged so far. Fetch it later (the `next` command): once it holds the commit, the fetch records your push. Publishing again is safe, because the push still carries the lease: a branch that moved in the meantime is `BRANCH_MOVED`, and the earlier push is recorded.
+**An unchanged branch is unknown, not "not done".** A server that has the push goes on without the client: it runs its hooks and updates the branch after Reef's git is gone, whether the deadline, the memory limit, a cancel, a killed guard, a dropped connection or git's own limit on a slow HTTPS transfer ended it. The error says the branch is unchanged so far. Fetch it later (the `next` command): once it holds the commit, the fetch records your push. Publishing again is safe, because every push carries the lease. It is done if the branch holds the commit by then, `BRANCH_MOVED` if the branch moved since Reef last saw it, and `REMOTE_REJECTED` if the remote refuses it, as a remote may while it still applies the earlier push.
+
+**A refusal can answer a copy of the push.** curl sends a push again by itself when a connection it reused closes before the answer. If the server had applied the first copy, it refuses the second, since the branch has moved. So after a refusal by the remote, and after a refused lease for a commit an earlier push may have put there, Reef reads the branch once, within 10 seconds. At the pushed commit the push is done; otherwise it is refused, as git said. If the branch cannot be read, the push is still reported refused, the error says that Reef could not check, and Reef keeps the push written down so that a later push or fetch can record it. One case the read cannot see: a server that closes the connection while it is still applying the first copy, and refuses the second meanwhile.
 
 A remote with several push URLs is done when every one of them holds the commit. A rejection by one of them says nothing of the others, so it is unknown, never `REMOTE_REJECTED`.
 
-The **landing worker** tries again by itself, with a growing wait, after unknown, `PUBLISH_TIMEOUT` and `GIT_PUSH_FAILED`. A push the server did apply is then up to date, and is recorded as pushed. `reef landing push` tries now.
+The **landing worker** tries again by itself, with a growing wait, after unknown, `PUBLISH_TIMEOUT` and `GIT_PUSH_FAILED`. A push the server did apply is then up to date, and is recorded as pushed. `reef landing push` tries now. A push the remote took and Reef could not record, on a full disk say, shows on the destination's row as `PUSH_OUTCOME_UNKNOWN` and is tried again in the same way. A push the remote refused is not tried again until the next landing or `reef landing push`.
 
-Reef writes a push down before git runs, until a push of that branch is recorded (the newest 20 per branch); a push that was "not done" is forgotten at once. A later publish or fetch that finds that commit on the remote records the push then, as one of its own operations of kind `publish`. So an amend after a lost answer publishes over your own earlier commit, and the change does not end as `CHANGE_DIVERGENT`. A publish reads the branch before it pushes only while such a push is open; if that read fails, the push goes ahead. A fetch never waits for a publish: while one of the same branch is running, it leaves the recording to it.
+Reef writes a push down before git runs, until a push of that branch is recorded (the newest 20 per branch); a push that was "not done" is forgotten at once, unless it was refused and the branch could not be read. A later publish or fetch that finds that commit on the remote records the push then, as one of its own operations of kind `publish`. So an amend after a lost answer publishes over your own earlier commit, and the change does not end as `CHANGE_DIVERGENT`. A publish reads the branch before it pushes only while such a push is open; if that read fails, the push goes ahead. A fetch never waits for a publish: while one of the same branch is running, it leaves the recording to it.
 
 A replica that answers a read with the old value makes a push that arrived read as unknown. The next push still carries the lease, a forced push and a new branch included, and once the replica catches up, the earlier push is found and recorded.
 
@@ -108,17 +110,17 @@ A replica that answers a read with the old value makes a push that arrived read 
 The daemon starts git under a guard, a mode of the `reef` binary beside it (else the one on `PATH`). The guard gives git a session of its own and ends everything in it, helpers and ssh included, when:
 
 - the deadline passes: `[publish] timeout` or `[fetch] timeout`. The read after a push that did not settle has 30 seconds more.
-- git and what it started hold more than `[git] memory_limit`. The default is three quarters of the machine's memory (of its cgroup's limit, on Linux) in whole GiB, and never less than 4 GiB: it stops a runaway, not a large push. To make git itself hold less, set its own `pack.windowMemory` (`git config pack.windowMemory 1g`); Reef does not set it for you. The limit does not cover what git writes to disk, which only the deadline ends.
+- git and what it started hold more than `[git] memory_limit`. The default is three quarters of what the daemon may use: the machine's memory, or on Linux the limit of the cgroup mounted at `/sys/fs/cgroup` (`memory.max`, or `memory/memory.limit_in_bytes` for cgroup v1) where that is lower, which in a container is the container's. A limit on a cgroup below that one, such as a systemd service's `MemoryMax`, is not read: set `memory_limit` there. It stops a runaway, not a large push; a push of 3.9 GiB needs more than 4 GiB. To make git itself hold less, set its own `pack.windowMemory` (`git config pack.windowMemory 1g`); Reef does not set it for you. The limit does not cover what git writes to disk, which only the deadline ends.
 - git writes more than 64 MiB to the daemon, which no healthy fetch or push comes near (a push of 3.9 GiB wrote under 20 KiB, a fetch of 100,000 branches 15 MiB): the remote, or a hook on it, sends without end. The daemon is given no more than the bound.
 - the daemon stops, or dies.
 
 A guard that is itself killed ends nothing, so the daemon does: it ends the git that guard left before it reads the branch again. If the guard and the daemon are killed at the same moment, as a `SIGKILL` of every `reef` process does, git runs on until it ends by itself; fetch the branch to see what it did.
 
-A helper that leaves its own daemon behind on purpose stays, as without Reef: `git credential-cache`'s, or ssh's `ControlPersist` master.
+A helper that git started is ended with it when Reef ends git, `git credential-cache`'s daemon included. One that moves to a session of its own stays, such as ssh's `ControlPersist` master, and so does whatever a git that ends by itself leaves running.
 
 **A daemon inside a sandbox** may be refused the listing or measuring of processes, or signals. The memory limit is then off, and what git starts may outlive a timeout; the daemon says so once in its log. Git itself is still ended where the system allows it.
 
-The guard is the `reef` that is on disk when git starts, so an upgrade needs no restart. If `reef` is gone, or is older than the guard, publish and fetch answer `GIT_GUARD_UNAVAILABLE` and send nothing: restart the daemon (`reef daemon stop`).
+The guard is the `reef` that is on disk when git starts, so an upgrade needs no restart. The guard does not start git unless it can write its report under the state directory. If `reef` is gone, is older than the guard, or cannot write there, publish and fetch answer `GIT_GUARD_UNAVAILABLE` and send nothing: restart the daemon (`reef daemon stop`). A report that disappears while git runs leaves a push unknown.
 
 ## Credentials and failures
 
@@ -136,7 +138,7 @@ The push runs in the daemon's process, with your git configuration (credential h
 | `GIT_TOO_OLD` | precondition | git is older than jj needs (2.42) |
 | `GIT_PUSH_FAILED` | unavailable | anything else |
 | `PUBLISH_TIMEOUT` | unavailable | git was ended after `[publish] timeout`; a push already sent [may still be applied](#what-happened-to-a-push). Reef's lock on the branch is free at once |
-| `PUSH_OUTCOME_UNKNOWN` | unavailable | git did not say, and the branch does not show the commit: [the server may still be applying it](#what-happened-to-a-push) |
+| `PUSH_OUTCOME_UNKNOWN` | unavailable | git did not say, and the branch does not show the commit: [the server may still be applying it](#what-happened-to-a-push). On a landing push's row, also a push the remote took and Reef could not record |
 | `GIT_MEMORY_LIMIT` | unavailable | git passed `[git] memory_limit`, or wrote more than 64 MiB, and was ended; a push already sent [may still be applied](#what-happened-to-a-push) |
 | `GIT_GUARD_UNAVAILABLE` | unavailable | the daemon could not run the `reef` its git runs under |
 | `PUBLISH_IN_PROGRESS` | unavailable | a publish of the same branch is still pushing |

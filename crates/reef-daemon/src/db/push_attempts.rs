@@ -20,7 +20,7 @@ pub struct PushAttempt {
     pub branch: String,
     /// The commit pushed.
     pub commit_id: String,
-    /// What recording it needs (`PushPlan::to_record`).
+    /// What recording it needs: the `PushPlan` as JSON.
     pub record: String,
     /// When git was started.
     pub started_at: Timestamp,

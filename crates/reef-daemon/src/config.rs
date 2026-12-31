@@ -1197,9 +1197,9 @@ impl FetchSection {
 #[serde(deny_unknown_fields, default)]
 pub struct GitSection {
     /// The most memory git and what it starts may hold before all of it is
-    /// ended. Default three quarters of the machine's memory in whole GiB,
-    /// never less than 4 GiB: it stops a runaway, not a large push. At least
-    /// 64 MiB.
+    /// ended. Default three quarters of what the daemon may use: the
+    /// machine's memory, or on Linux its cgroup's limit where that is lower.
+    /// It stops a runaway, not a large push. At least 64 MiB.
     pub memory_limit: ByteSize,
 }
 
@@ -1211,9 +1211,9 @@ impl Default for GitSection {
     }
 }
 
-/// `[git] memory_limit` on a machine with `memory` bytes.
+/// `[git] memory_limit` when the daemon may use `memory` bytes.
 fn default_memory_limit(memory: u64) -> ByteSize {
-    ByteSize(((memory / 4 * 3) >> 30 << 30).max(4 << 30))
+    ByteSize((memory / 4 * 3) >> 20 << 20)
 }
 
 /// `[build] jobs`: how many jobs the machine runs at once for every
