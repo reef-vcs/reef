@@ -641,6 +641,10 @@ fn is_unregistered_path(error: &CliError) -> bool {
 /// Parses the command line, runs the command, and maps its failure to an
 /// exit code. Never panics on a daemon error.
 pub(crate) fn main() -> ExitCode {
+    // Git's own arguments follow, so before any parsing (R4.14).
+    if reef_client::git_guard::requested() {
+        return reef_client::git_guard::run();
+    }
     let args: Vec<OsString> = std::env::args_os().collect();
     let cli = match parse(&args) {
         Ok(cli) => cli,

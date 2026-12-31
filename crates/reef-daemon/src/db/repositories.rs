@@ -230,6 +230,7 @@ impl Db {
             tx.execute("DELETE FROM attestation_witnesses WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM store_remotes WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM destination_pushes WHERE repo_id = ?1", [id])?;
+            tx.execute("DELETE FROM push_attempts WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_trials WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batch_members WHERE repo_id = ?1", [id])?;
             tx.execute("DELETE FROM landing_batches WHERE repo_id = ?1", [id])?;
