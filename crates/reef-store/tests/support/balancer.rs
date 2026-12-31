@@ -3,6 +3,8 @@
 //! between the two ends, so a client still pins the store's key.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
@@ -10,6 +12,7 @@ use tokio::task::AbortHandle;
 
 pub(crate) struct Balancer {
     pub(crate) address: SocketAddr,
+    ended: Arc<AtomicUsize>,
     accept: AbortHandle,
 }
 
@@ -24,21 +27,37 @@ impl Balancer {
     pub(crate) async fn sending(server: SocketAddr, first: Vec<u8>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let count = ended.clone();
         let accept = tokio::spawn(async move {
             loop {
-                let (mut client, _) = listener.accept().await.unwrap();
-                let first = first.clone();
+                let (client, _) = listener.accept().await.unwrap();
+                let (first, count) = (first.clone(), count.clone());
                 tokio::spawn(async move {
                     let mut upstream = TcpStream::connect(server).await?;
                     upstream.write_all(&first).await?;
-                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = upstream.into_split();
+                    // Either end's close ends both.
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                        _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(())
                 });
             }
         });
         Self {
             address,
+            ended,
             accept: accept.abort_handle(),
         }
+    }
+
+    /// How many of its connections have ended.
+    pub(crate) fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
     }
 
     /// Forwards to `server` as the balancer of a client at `client`.

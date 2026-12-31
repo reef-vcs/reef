@@ -1123,6 +1123,211 @@ async fn a_full_table_does_not_keep_a_revoked_token() {
     server.shutdown().await;
 }
 
+/// Sends `count` calls with a token nobody has.
+async fn guess(channel: &Channel, count: usize) {
+    for _ in 0..count {
+        let refused = client::store_info(channel, "reef_0000000000000000_guess")
+            .await
+            .expect_err("no such token");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_address_with_a_live_token_is_never_backed_off() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: Duration::from_hours(100),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let pin = server.pin();
+    let shared = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    server_reads_the_token_at(shared.address, &pin, &token).await;
+    let good = client::connect(shared.address, &pin).await.unwrap();
+    client::store_info(&good, &token).await.unwrap();
+    let bad = client::connect(shared.address, &pin).await.unwrap();
+
+    // Long past the ten minutes an idle token vouches for: the open connection
+    // still does.
+    for _ in 0..3 {
+        guess(&bad, 20).await;
+        clock.advance(Duration::from_mins(20));
+        client::store_info(&good, &token)
+            .await
+            .expect("an old connection");
+        assert!(
+            answers(shared.address, &pin, &token).await,
+            "a new connection"
+        );
+        guess(&bad, 20).await;
+        assert!(
+            answers(shared.address, &pin, &token).await,
+            "a new connection"
+        );
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_with_no_live_token_backs_off() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: Duration::from_hours(100),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let pin = server.pin();
+    let guessing = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    let another = Balancer::of(server.api_addr(), "203.0.113.8").await;
+    server_reads_the_token_at(another.address, &pin, &token).await;
+    let channel = client::connect(guessing.address, &pin).await.unwrap();
+
+    guess(&channel, 10).await;
+
+    // The one new connection of this second.
+    let mut trial = quiet(guessing.address, &pin).await.unwrap();
+    client::connect(guessing.address, &pin)
+        .await
+        .expect_err("in backoff, closed before TLS");
+    assert!(answers(another.address, &pin, &token).await);
+    assert!(
+        !ends(&mut trial, A_WHILE).await,
+        "a silent one has its 30 s"
+    );
+    // The next second's, closed at its first refused token.
+    clock.advance(Duration::from_secs(1));
+    let watched = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    let trial = client::connect(watched.address, &pin).await.unwrap();
+    assert_eq!(watched.ended(), 0);
+    guess(&trial, 1).await;
+    until("it is closed for that", async || watched.ended() == 1).await;
+    // A minute after it began, any number connect.
+    clock.advance(Duration::from_mins(1));
+    let mut both = Vec::new();
+    for _ in 0..2 {
+        both.push(
+            client::connect(guessing.address, &pin)
+                .await
+                .expect("the backoff is over"),
+        );
+    }
+    server.shutdown().await;
+}
+
+/// One machine that keeps retrying with a token that no longer works does not
+/// shut its neighbours out, also one that has shown no token yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_client_that_retries_cannot_keep_a_neighbour_out() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: Duration::from_hours(100),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let pin = server.pin();
+    let shared = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    let elsewhere = Balancer::of(server.api_addr(), "203.0.113.8").await;
+    server_reads_the_token_at(elsewhere.address, &pin, &token).await;
+    // A new connection for each try, as a command run again makes.
+    let bad = async || {
+        let Ok(channel) = client::connect(shared.address, &pin).await else {
+            return;
+        };
+        let _ = client::store_info(&channel, "reef_0000000000000000_guess").await;
+    };
+    // Twenty a minute, for two minutes: long in backoff.
+    for _ in 0..40 {
+        bad().await;
+        clock.advance(Duration::from_secs(3));
+    }
+
+    for round in 0..5 {
+        // The neighbour tries just after the bad client, which is the worst
+        // time, and again a second on.
+        bad().await;
+        let mut got_in = answers(shared.address, &pin, &token).await;
+        for _ in 0..2 {
+            if got_in {
+                break;
+            }
+            clock.advance(Duration::from_secs(1));
+            got_in = answers(shared.address, &pin, &token).await;
+        }
+        assert!(got_in, "round {round}: the neighbour is shut out");
+        // Eleven quiet minutes, after which it is a stranger again.
+        clock.advance(Duration::from_mins(11));
+        for _ in 0..10 {
+            bad().await;
+            clock.advance(Duration::from_secs(3));
+        }
+    }
+    server.shutdown().await;
+}
+
+/// A revoked token vouches for its address no longer than any that stopped
+/// being used, and backoff changes nothing about what is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_token_is_refused_from_a_backed_off_address() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    behind_a_proxy(&mut store);
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: Duration::from_hours(100),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let pin = server.pin();
+    let shared = Balancer::of(server.api_addr(), "203.0.113.7").await;
+    server_reads_the_token_at(shared.address, &pin, &token).await;
+    revoke(&store.config, &token).await;
+    let first = client::connect(shared.address, &pin).await.unwrap();
+    until("the token is refused", async || {
+        refused_as_revoked(&first, &token).await
+    })
+    .await;
+    // Until its connections have stopped vouching, and ten minutes on.
+    sleep(Duration::from_secs(2)).await;
+    clock.advance(Duration::from_mins(11));
+    let open = client::connect(shared.address, &pin).await.unwrap();
+
+    guess(&open, 10).await;
+
+    // This second's one new connection, after which the next is closed.
+    let _trial = quiet(shared.address, &pin).await.unwrap();
+    client::connect(shared.address, &pin)
+        .await
+        .expect_err("in backoff: a revoked token vouches for nothing");
+    assert!(refused_as_revoked(&open, &token).await);
+    server.shutdown().await;
+}
+
 fn refused_at(result: Result<impl std::fmt::Debug, tonic::Status>, limit: &str) {
     let status = result.expect_err(limit);
     assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");

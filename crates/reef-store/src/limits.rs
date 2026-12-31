@@ -1,9 +1,10 @@
 //! Who may hold what (ADR 0129 decision 13): the connections of a replica and
-//! of an address, the close of a connection that shows no token, and the calls
-//! in flight.
+//! of an address, the backoff of an address that guesses tokens, the close of
+//! a connection that shows none, and the calls in flight.
 //!
-//! Nothing here judges a token. A full table closes connections and never lets
-//! a call through, so none of it can keep a revoked token working.
+//! Nothing here judges a token. A full table or a backed-off address closes
+//! connections and never lets a call through, so none of it can keep a revoked
+//! token working.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -16,6 +17,25 @@ use crate::clock::Clock;
 
 /// How long a connection may show no live token.
 pub(crate) const UNPROVEN_FOR: Duration = Duration::from_secs(30);
+/// This many refused tokens from an address, within [`FAILURE_WINDOW`], put it
+/// in backoff.
+const FAILURES: u32 = 10;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// How long after its last live token an address cannot be backed off.
+const GOOD_FOR: Duration = Duration::from_mins(10);
+/// How long a backoff lasts. It does not grow: what it saves is handshakes,
+/// and [`PLACE_EVERY`] bounds those however long it goes on.
+const BACKOFF: Duration = Duration::from_secs(60);
+/// In backoff, how often an address gets a new connection. A client that
+/// retries once every three seconds then takes one place in three, so a
+/// neighbour behind the same address gets in within a few tries, and can end
+/// the backoff with a live token.
+const PLACE_EVERY: Duration = Duration::from_secs(1);
+/// How long a connection refused a token in backoff is left for the refusal to
+/// reach its client.
+const LINGER: Duration = Duration::from_secs(1);
+/// The most addresses remembered that hold no connection.
+const TRACKED: usize = 10_000;
 
 /// An address as the limits count it: IPv4 whole, also when it arrives mapped
 /// into IPv6, and IPv6 by its /64, which one host usually holds all of.
@@ -39,6 +59,7 @@ pub(crate) struct Caps {
 /// Which bound closed a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
+    Backoff,
     PerAddress,
     Handshakes,
 }
@@ -46,6 +67,7 @@ pub(crate) enum Refusal {
 impl Refusal {
     pub(crate) fn limit(self) -> &'static str {
         match self {
+            Self::Backoff => "backoff",
             Self::PerAddress => "connections_per_address",
             Self::Handshakes => "handshakes_per_address",
         }
@@ -56,12 +78,39 @@ impl Refusal {
 struct Address {
     connections: usize,
     handshaking: usize,
+    /// Connections open now that showed a live token.
+    proven: usize,
+    live_at: Option<Duration>,
+    refusals: u32,
+    window_from: Duration,
+    refused_at: Option<Duration>,
+    /// The end of its backoff.
+    until: Duration,
+    /// In backoff, when it next gets a connection.
+    next_place: Duration,
 }
 
 impl Address {
+    /// Whether a live token works behind it, so that it is never backed off.
+    fn good(&self, now: Duration) -> bool {
+        self.proven > 0
+            || self
+                .live_at
+                .is_some_and(|at| now.saturating_sub(at) < GOOD_FOR)
+    }
+
+    fn backed_off(&self, now: Duration) -> bool {
+        now < self.until && !self.good(now)
+    }
+
     /// Whether forgetting it loses nothing.
-    fn idle(&self) -> bool {
+    fn idle(&self, now: Duration) -> bool {
         self.connections == 0
+            && !self.good(now)
+            && now >= self.until
+            && self
+                .refused_at
+                .is_none_or(|at| now.saturating_sub(at) >= FAILURE_WINDOW)
     }
 }
 
@@ -72,6 +121,8 @@ struct Connection {
     unproven_since: Option<Duration>,
     /// The token it showed last.
     token: Option<String>,
+    /// When it was refused a token while its address was in backoff.
+    refused_at: Option<Duration>,
     end: CancellationToken,
 }
 
@@ -80,6 +131,23 @@ struct State {
     next: u64,
     connections: HashMap<u64, Connection>,
     addresses: HashMap<IpAddr, Address>,
+}
+
+impl State {
+    fn address(&mut self, ip: IpAddr, now: Duration) -> &mut Address {
+        if self.addresses.len() >= TRACKED && !self.addresses.contains_key(&ip) {
+            let forgotten = self
+                .addresses
+                .iter()
+                .filter(|(_, address)| address.connections == 0)
+                .min_by_key(|(_, address)| (address.good(now), address.refused_at))
+                .map(|(ip, _)| *ip);
+            if let Some(forgotten) = forgotten {
+                self.addresses.remove(&forgotten);
+            }
+        }
+        self.addresses.entry(ip).or_default()
+    }
 }
 
 /// The connections of one replica.
@@ -117,6 +185,7 @@ impl Admission {
                 address: None,
                 unproven_since: None,
                 token: None,
+                refused_at: None,
                 end,
             },
         );
@@ -127,7 +196,7 @@ impl Admission {
     }
 
     /// Closes each connection that has shown no live token for
-    /// [`UNPROVEN_FOR`]. One whose token `live` no longer answers for is back
+    /// [`UNPROVEN_FOR`], and each refused one in backoff. One whose token `live` no longer answers for is back
     /// to showing none. Returns how many were closed.
     pub(crate) fn sweep(&self, live: impl Fn(&str) -> bool) -> usize {
         let now = self.clock.boot_now();
@@ -142,17 +211,21 @@ impl Admission {
             if connection.token.as_deref().is_some_and(|id| !live(id)) {
                 connection.token = None;
                 connection.unproven_since = Some(now);
+                if let Some(address) = connection.address.and_then(|ip| addresses.get_mut(&ip)) {
+                    address.proven = address.proven.saturating_sub(1);
+                }
             }
-            let expired = connection.token.is_none()
-                && connection
-                    .unproven_since
-                    .is_some_and(|since| now.saturating_sub(since) >= UNPROVEN_FOR);
-            if expired && !connection.end.is_cancelled() {
+            let past = |since: Option<Duration>, limit| {
+                since.is_some_and(|since| now.saturating_sub(since) >= limit)
+            };
+            let expired =
+                connection.token.is_none() && past(connection.unproven_since, UNPROVEN_FOR);
+            if (expired || past(connection.refused_at, LINGER)) && !connection.end.is_cancelled() {
                 connection.end.cancel();
                 closed += 1;
             }
         }
-        addresses.retain(|_, address| !address.idle());
+        addresses.retain(|_, address| !address.idle(now));
         closed
     }
 }
@@ -167,14 +240,21 @@ impl Slot {
     /// Counts the connection against `client`, its address once it is known.
     pub(crate) fn admit(&self, client: IpAddr) -> Result<(), Refusal> {
         let caps = self.admission.caps;
+        let now = self.admission.clock.boot_now();
         let ip = address_of(client);
         let mut state = self.admission.state();
-        let address = state.addresses.entry(ip).or_default();
+        let address = state.address(ip, now);
         if address.connections >= caps.per_address {
             return Err(Refusal::PerAddress);
         }
         if address.handshaking >= caps.handshaking_per_address {
             return Err(Refusal::Handshakes);
+        }
+        if address.backed_off(now) {
+            if now < address.next_place {
+                return Err(Refusal::Backoff);
+            }
+            address.next_place = now + PLACE_EVERY;
         }
         address.connections += 1;
         address.handshaking += 1;
@@ -204,9 +284,12 @@ impl Slot {
 
     /// What a request on the connection tells the limits.
     pub(crate) fn peer(&self) -> Peer {
+        let state = self.admission.state();
+        let address = state.connections.get(&self.id).and_then(|c| c.address);
         Peer {
             admission: Arc::clone(&self.admission),
             id: self.id,
+            address,
         }
     }
 }
@@ -227,6 +310,9 @@ impl Drop for Slot {
         if connection.unproven_since.is_none() {
             address.handshaking = address.handshaking.saturating_sub(1);
         }
+        if connection.token.is_some() {
+            address.proven = address.proven.saturating_sub(1);
+        }
     }
 }
 
@@ -235,15 +321,61 @@ impl Drop for Slot {
 pub(crate) struct Peer {
     admission: Arc<Admission>,
     id: u64,
+    address: Option<IpAddr>,
 }
 
 impl Peer {
-    /// A request showed the live token `token_id`: the connection stays open.
+    /// A request showed the live token `token_id`: the connection stays open,
+    /// and its address is not backed off.
     pub(crate) fn live(&self, token_id: &str) {
+        let now = self.admission.clock.boot_now();
+        let Some(ip) = self.address else { return };
         let mut state = self.admission.state();
-        if let Some(connection) = state.connections.get_mut(&self.id) {
-            connection.token = Some(token_id.to_owned());
+        let State {
+            connections,
+            addresses,
+            ..
+        } = &mut *state;
+        let newly = connections.get_mut(&self.id).is_some_and(|connection| {
+            connection.refused_at = None;
+            connection.token.replace(token_id.to_owned()).is_none()
+        });
+        let Some(address) = addresses.get_mut(&ip) else {
+            return;
+        };
+        if newly {
+            address.proven += 1;
         }
+        address.live_at = Some(now);
+        address.until = Duration::ZERO;
+        address.refusals = 0;
+    }
+
+    /// A request's token was refused. In backoff the connection is closed for
+    /// it. Answers the address, as it is counted, when this refusal began one.
+    pub(crate) fn refused(&self) -> Option<IpAddr> {
+        let now = self.admission.clock.boot_now();
+        let ip = self.address?;
+        let mut state = self.admission.state();
+        let address = state.address(ip, now);
+        let backed_off = address.backed_off(now);
+        if !backed_off {
+            if now.saturating_sub(address.window_from) >= FAILURE_WINDOW {
+                address.window_from = now;
+                address.refusals = 0;
+            }
+            address.refused_at = Some(now);
+            address.refusals = address.refusals.saturating_add(1);
+            if address.refusals < FAILURES || address.good(now) {
+                return None;
+            }
+            address.until = now + BACKOFF;
+            address.refusals = 0;
+        }
+        if let Some(connection) = state.connections.get_mut(&self.id) {
+            connection.refused_at.get_or_insert(now);
+        }
+        (!backed_off).then_some(ip)
     }
 }
 
@@ -336,6 +468,11 @@ mod tests {
         Ok((slot, peer))
     }
 
+    /// Whether any of `times` refusals began a backoff.
+    fn guess(peer: &Peer, times: u32) -> bool {
+        (0..times).fold(false, |began, _| peer.refused().is_some() | began)
+    }
+
     #[test]
     fn an_address_is_ipv4_whole_and_ipv6_by_its_prefix() {
         let of = |ip: &str| address_of(ip.parse().unwrap());
@@ -351,6 +488,72 @@ mod tests {
             Some(Refusal::PerAddress)
         );
         connect(&admission, "2001:db8:0:1::1").unwrap();
+    }
+
+    #[test]
+    fn a_backed_off_address_gets_one_new_connection_a_second() {
+        let (clock, admission) = admission(8);
+        let (slot, peer) = connect(&admission, "192.0.2.1").unwrap();
+        drop(slot);
+        assert!(!guess(&peer, 9));
+        assert!(guess(&peer, 1));
+        let refused = || connect(&admission, "192.0.2.1").err();
+        for _ in 0..3 {
+            let (_one, trial) = connect(&admission, "192.0.2.1").unwrap();
+            assert_eq!(refused(), Some(Refusal::Backoff));
+            connect(&admission, "192.0.2.2").unwrap();
+            // Refusals in backoff neither lengthen it nor start another.
+            assert!(!guess(&trial, 20));
+            clock.0.fetch_add(1, Ordering::Relaxed);
+        }
+        // A minute after it began it is over, however many came meanwhile.
+        clock.0.fetch_add(57, Ordering::Relaxed);
+        let _both = (
+            connect(&admission, "192.0.2.1").unwrap(),
+            connect(&admission, "192.0.2.1").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_live_token_ends_a_backoff_and_a_refused_one_ends_its_connection() {
+        let (clock, admission) = admission(8);
+        let (_old, peer) = connect(&admission, "192.0.2.1").unwrap();
+        assert!(guess(&peer, 10));
+        let end = CancellationToken::new();
+        let trial = admission.open(end.clone()).unwrap();
+        trial.admit("192.0.2.1".parse().unwrap()).unwrap();
+        trial.handshaken();
+        trial.peer().refused();
+        // Not before its client has had the answer.
+        admission.sweep(|_| true);
+        assert!(!end.is_cancelled());
+        clock.0.fetch_add(1, Ordering::Relaxed);
+        admission.sweep(|_| true);
+        assert!(end.is_cancelled());
+
+        let (_next, good) = connect(&admission, "192.0.2.1").unwrap();
+        good.live("one");
+        for _ in 0..3 {
+            connect(&admission, "192.0.2.1").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_live_token_keeps_its_address_out_of_backoff_while_it_is_live() {
+        let (clock, admission) = admission(8);
+        let (slot, peer) = connect(&admission, "192.0.2.1").unwrap();
+        peer.live("one");
+        let (_other, guesser) = connect(&admission, "192.0.2.1").unwrap();
+        // Long past the ten minutes: the open connection vouches.
+        clock.0.fetch_add(3 * 3600, Ordering::Relaxed);
+        assert!(!guess(&guesser, 30));
+
+        // Revoked: the connection vouches no longer, and ten minutes after the
+        // token last worked its address can be backed off. The one closed here
+        // is the guesser's, which never showed a token.
+        assert_eq!(admission.sweep(|id| id != "one"), 1);
+        assert!(guess(&guesser, 10));
+        drop(slot);
     }
 
     #[test]

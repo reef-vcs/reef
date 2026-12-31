@@ -1,5 +1,6 @@
 //! What each call's token tells the limits (ADR 0129 decision 13): whether the
-//! connection showed a live token, and how many calls the token has in flight.
+//! connection and its address showed a live token, and how many calls the
+//! token has in flight.
 //!
 //! It asks the authenticator what the auth layer asks next, so that it knows
 //! the answer without reading it back off a response.
@@ -74,16 +75,24 @@ where
                     state: TokenState::Unknown,
                 })
                 .and_then(|bearer| self.guard.authenticator.authenticate(bearer));
-            if let Ok(caller) = judged {
-                if let Some(peer) = peer {
-                    peer.live(&caller.token_id);
+            match judged {
+                Ok(caller) => {
+                    if let Some(peer) = peer {
+                        peer.live(&caller.token_id);
+                    }
+                    let Some(permit) = self.guard.calls.take(&caller.token_id) else {
+                        return Box::pin(async {
+                            Ok(busy("calls_per_token", RETRY_AFTER_MS).into_http())
+                        });
+                    };
+                    held = Some(permit);
                 }
-                let Some(permit) = self.guard.calls.take(&caller.token_id) else {
-                    return Box::pin(async {
-                        Ok(busy("calls_per_token", RETRY_AFTER_MS).into_http())
-                    });
-                };
-                held = Some(permit);
+                Err(AuthError::TokenInvalid { .. }) => {
+                    if let Some(address) = peer.and_then(Peer::refused) {
+                        tracing::warn!(address = %address, "an address is in backoff");
+                    }
+                }
+                Err(_) => {}
             }
         }
         // The service that was polled ready serves this request.
