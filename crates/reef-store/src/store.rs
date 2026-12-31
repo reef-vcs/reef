@@ -180,7 +180,7 @@ pub(crate) struct Replica {
     prefix: String,
     quota: QuotaConfig,
     assemblies: Semaphore,
-    walks: Semaphore,
+    walks: Arc<Semaphore>,
     pub(crate) metrics: StoreMetrics,
 }
 
@@ -336,7 +336,7 @@ impl Store {
                 prefix,
                 quota: config.quota,
                 assemblies: Semaphore::new(ASSEMBLIES),
-                walks: Semaphore::new(WALKS),
+                walks: Arc::new(Semaphore::new(WALKS)),
                 metrics,
             }),
             loops: Mutex::new(loops),

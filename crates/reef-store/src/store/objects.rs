@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use hyper::body::Bytes;
 use reef_api::store::auth::Caller;
@@ -15,18 +15,20 @@ use reef_api::store::v1;
 use reef_objects::ObjectId;
 use reef_store_core::closure::{ClosureWalk, Node};
 use reef_store_core::errors::{exhausted, unavailable, unavailable_cause};
-use reef_store_core::limits::RETAIN_FLOOR_MS;
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{
     Edge, Verified, batch_complete, inspect, ts, validate_check, validate_put,
 };
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 use tonic::Status;
 
 use super::access::Granted;
 use super::reader::ReadError;
-use super::write::Fault;
-use super::{RETRY_AFTER_MS, Replica, not_owner, system_time};
+use super::write::{Fault, retained_until_ms};
+use super::{RETRY_AFTER_MS, Replica, not_owner};
 use crate::bucket::{Attempts, BucketError, Condition};
+use crate::db::objects::Stored;
 use crate::db::{objects, usage};
 use crate::segment::{SegmentId, segment_key};
 
@@ -37,33 +39,49 @@ const WALK_BUDGET: usize = 10_000;
 /// their decoded edges while it walks, so the object budget alone would let one
 /// call hold 10,000 objects of 16 MiB. What is past it answers `PRESENT` too.
 const WALK_BYTES: u32 = 32 << 20;
-/// How far replicas' clocks may be apart. A writer records what it revives
-/// when it had expired by this much after now (ADR 0129 decision 10).
-const SKEW_MARGIN: Duration = Duration::from_mins(5);
+/// How long a call waits for one of the replica's places for a walk.
+const WALK_WAIT: Duration = Duration::from_secs(1);
 /// What a call that lost to another writer waits.
 pub(super) const CONTENDED_AFTER_MS: u64 = 100;
 
-/// The times one call writes with.
-#[derive(Clone, Copy)]
-pub(super) struct Times {
-    pub(super) now: SystemTime,
-    /// What the call keeps is kept until then, and it says so.
-    pub(super) until: SystemTime,
-    until_ms: i64,
-    /// A row that had expired by then may be in a collection under way.
-    pub(super) expired: SystemTime,
+/// What a walk holds between two reads, moved to the blocking pool and back.
+struct Walking {
+    walk: ClosureWalk,
+    /// The edges of objects the call put, which are decoded already.
+    decoded: HashMap<ObjectId, Vec<Edge>>,
+    bytes_left: u32,
+    /// Held by whatever holds the walk, so that a call given up leaves no
+    /// more walks at work than there are places.
+    _place: OwnedSemaphorePermit,
 }
 
-impl Times {
-    fn new(now_ms: i64, window: Duration) -> Self {
-        let window = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
-        let now = system_time(now_ms);
-        let until_ms = now_ms.saturating_add(window.max(RETAIN_FLOOR_MS));
-        Self {
-            now,
-            until: system_time(until_ms),
-            until_ms,
-            expired: now + SKEW_MARGIN,
+impl Walking {
+    /// Answers one round: what `ids` are, by their rows and the bytes `read`.
+    fn feed(
+        &mut self,
+        ids: Vec<ObjectId>,
+        rows: &HashMap<ObjectId, Stored>,
+        read: &HashMap<ObjectId, Arc<[u8]>>,
+    ) {
+        for id in ids {
+            // One that was not read completes nothing above it, as one the
+            // store lacks does.
+            let node = rows.get(&id).and_then(|row| {
+                let edges = if row.complete {
+                    None
+                } else {
+                    Some(match self.decoded.remove(&id) {
+                        Some(edges) => edges,
+                        None => inspect(read.get(&id)?).ok()?.1,
+                    })
+                };
+                Some(Node {
+                    facts: row.facts,
+                    complete: row.complete,
+                    edges,
+                })
+            });
+            self.walk.feed(id, node);
         }
     }
 }
@@ -107,15 +125,14 @@ impl Replica {
         let repo = self.writable(granted)?;
         let asked = validate_check(&request)?;
         let ids: Arc<[ObjectId]> = sorted(&asked).into();
-        let now_ms = self.clock.now_ms();
         // Extending is the read: what is answered present was there to be kept.
-        let (times, held) = self
-            .write_once(repo, move |tx| {
+        let (until_ms, held) = self
+            .write_once(repo, move |tx, times| {
                 let ids = ids.clone();
                 Box::pin(async move {
-                    let times = Times::new(now_ms, objects::retention(tx).await?);
-                    let held = objects::extend(tx, repo, &ids, times.until, times.expired).await?;
-                    Ok((times, held))
+                    let held =
+                        objects::extend(tx, repo, &ids, times.until(), times.expired()).await?;
+                    Ok((times.until_ms(), held))
                 })
             })
             .await?;
@@ -138,7 +155,7 @@ impl Replica {
             .collect();
         Ok(v1::CheckObjectsResponse {
             states,
-            retained_until: Some(ts(times.until_ms)),
+            retained_until: Some(ts(until_ms)),
         })
     }
 
@@ -164,7 +181,9 @@ impl Replica {
             self.metrics.refused(limit);
             return Err(exhausted(limit, RETRY_AFTER_MS));
         }
-        let times = Times::new(self.clock.now_ms(), window);
+        // Every transaction below reads the clock later, and keeps at least
+        // this long.
+        let until_ms = retained_until_ms(self.clock.now_ms(), window);
         let stripe = usage::stripe_of(&caller.token_id);
         let ids: Vec<Vec<u8>> = valid
             .wholes
@@ -172,20 +191,33 @@ impl Replica {
             .map(|object| object.id.as_bytes().to_vec())
             .collect();
         let asked: Vec<ObjectId> = valid.wholes.iter().map(|object| object.id).collect();
-        let edges: HashMap<ObjectId, Vec<Edge>> = valid
-            .wholes
+        let wholes: Vec<Arc<Verified>> = valid.wholes.into_iter().map(Arc::new).collect();
+        // The whole objects' edges, and each assembled one's while the walk
+        // could hold them: they are a fraction of a call's 3 MiB, and of its
+        // byte bound.
+        let mut decoded: HashMap<ObjectId, Vec<Edge>> = wholes
             .iter()
             .map(|object| (object.id, object.edges.clone()))
             .collect();
-        let mut complete = self.put_wholes(repo, stripe, times, valid.wholes).await?;
+        let mut decoded_bytes = 0_usize;
+        let mut complete = self.put_wholes(repo, stripe, wholes).await?;
         let mut parts = Vec::with_capacity(valid.parts.len());
         for part in valid.parts {
             let id = part.id;
+            let size = usize::try_from(part.size).unwrap_or(usize::MAX);
             let put = self
-                .put_part(repo, &caller.token_id, times, Arc::new(part))
+                .put_part(repo, &caller.token_id, Arc::new(part))
                 .await?;
             if let Some(found) = put.complete {
                 complete.insert(id, found);
+            }
+            // An assembled object is walked as it was decoded, not read back.
+            let mut put = put;
+            if let Some(object) = put.assembled.take()
+                && decoded_bytes.saturating_add(size) <= WALK_BYTES as usize
+            {
+                decoded_bytes += size;
+                decoded.insert(id, Arc::unwrap_or_clone(object).edges);
             }
             parts.push((id, put));
         }
@@ -195,7 +227,7 @@ impl Replica {
             .filter(|(_, complete)| !**complete)
             .map(|(id, _)| *id)
             .collect();
-        let whole = self.complete_closures(repo, &incomplete, edges).await?;
+        let whole = self.complete_closures(repo, &incomplete, decoded).await?;
         let state = |id: &ObjectId| {
             complete
                 .get(id)
@@ -220,7 +252,7 @@ impl Replica {
             ids,
             states,
             parts,
-            retained_until: Some(ts(times.until_ms)),
+            retained_until: Some(ts(until_ms)),
         })
     }
 
@@ -230,8 +262,7 @@ impl Replica {
         &self,
         repo: RepoId,
         stripe: i16,
-        times: Times,
-        mut wholes: Vec<Verified>,
+        mut wholes: Vec<Arc<Verified>>,
     ) -> Result<HashMap<ObjectId, bool>, Status> {
         wholes.sort_unstable_by_key(|object| object.id);
         wholes.dedup_by_key(|object| object.id);
@@ -246,22 +277,34 @@ impl Replica {
                 .read(async |client| objects::held(client, repo, &ids).await)
                 .await
                 .map_err(|error| self.failed(error))?;
-            let absent: Arc<[Verified]> = wholes
+            let absent: Arc<[Arc<Verified>]> = wholes
                 .iter()
                 .filter(|object| !held.contains(&object.id))
                 .cloned()
                 .collect();
+            let lacked = absent.clone();
+            let (bytes, below) = blocking(move || {
+                let new: HashSet<ObjectId> = lacked.iter().map(|object| object.id).collect();
+                let below: Vec<ObjectId> = lacked
+                    .iter()
+                    .flat_map(|object| &object.edges)
+                    .map(|edge| edge.id)
+                    .filter(|id| !new.contains(id))
+                    .collect();
+                let mut bytes = Vec::new();
+                for object in &*lacked {
+                    bytes.extend_from_slice(&object.encoding);
+                }
+                (bytes, sorted(&below))
+            })
+            .await?;
             let segment = if absent.is_empty() {
                 None
             } else {
-                let bytes: Vec<u8> = absent
-                    .iter()
-                    .flat_map(|object| object.encoding.iter().copied())
-                    .collect();
                 Some(self.write_segment(repo, Bytes::from(bytes)).await?)
             };
             let settled = self
-                .settle(repo, stripe, times, ids.clone(), absent, segment)
+                .settle(repo, stripe, ids.clone(), absent, below.into(), segment)
                 .await?;
             if let Some(complete) = settled {
                 return Ok(complete);
@@ -271,29 +314,24 @@ impl Replica {
     }
 
     /// Commits the rows of `absent`, whose bytes are in `segment`, and keeps
-    /// the call's other ids. `None` when one of those is no longer there.
+    /// the call's other ids. `below` are what `absent` names outside itself.
+    /// `None` when one of those other ids is no longer there.
     async fn settle(
         &self,
         repo: RepoId,
         stripe: i16,
-        times: Times,
         ids: Arc<[ObjectId]>,
-        absent: Arc<[Verified]>,
+        absent: Arc<[Arc<Verified>]>,
+        below: Arc<[ObjectId]>,
         segment: Option<SegmentId>,
     ) -> Result<Option<HashMap<ObjectId, bool>>, Status> {
         let stored = self
-            .write(repo, move |tx| {
-                let (ids, absent) = (ids.clone(), absent.clone());
+            .write(repo, move |tx, times| {
+                let (ids, absent, below) = (ids.clone(), absent.clone(), below.clone());
                 Box::pin(async move {
-                    let new: HashSet<ObjectId> = absent.iter().map(|object| object.id).collect();
-                    let below: Vec<ObjectId> = absent
-                        .iter()
-                        .flat_map(|object| &object.edges)
-                        .map(|edge| edge.id)
-                        .filter(|id| !new.contains(id))
-                        .collect();
-                    let known = objects::children(tx, repo, &sorted(&below), times.expired).await?;
-                    let flags = batch_complete(&absent, &known);
+                    let known = objects::children(tx, repo, &below, times.expired()).await?;
+                    let decided = absent.clone();
+                    let flags = blocking(move || batch_complete(&decided, &known)).await?;
                     let mut offset = 0_u32;
                     let rows: Vec<objects::New<'_>> = absent
                         .iter()
@@ -311,7 +349,7 @@ impl Replica {
                         .collect();
                     let inserted = match segment {
                         Some(segment) => {
-                            objects::insert(tx, repo, segment, &rows, times.until, times.now)
+                            objects::insert(tx, repo, segment, &rows, times.until(), times.now())
                                 .await?
                         }
                         None => HashSet::new(),
@@ -322,10 +360,20 @@ impl Replica {
                         .copied()
                         .collect();
                     let mut complete =
-                        objects::extend(tx, repo, &others, times.until, times.expired).await?;
+                        objects::extend(tx, repo, &others, times.until(), times.expired()).await?;
                     if complete.len() != others.len() {
                         return Err(Fault::Again);
                     }
+                    // Another call stored these first, perhaps before their
+                    // children were there. What this one inserts above them
+                    // is flagged by what it knows, so they are too.
+                    let lost: Vec<ObjectId> = rows
+                        .iter()
+                        .filter(|row| row.complete && !inserted.contains(&row.object.id))
+                        .map(|row| row.object.id)
+                        .collect();
+                    objects::set_complete(tx, repo, &lost).await?;
+                    complete.extend(lost.into_iter().map(|id| (id, true)));
                     let mut added = usage::Usage::default();
                     for row in rows.iter().filter(|row| inserted.contains(&row.object.id)) {
                         complete.insert(row.object.id, row.complete);
@@ -342,7 +390,7 @@ impl Replica {
                             segment,
                             inserted.len(),
                             added.bytes,
-                            times.now,
+                            times.now(),
                         )
                         .await?;
                     }
@@ -374,11 +422,11 @@ impl Replica {
     ) -> Result<SegmentId, Status> {
         let segment = SegmentId::random().ok_or_else(|| unavailable(RETRY_AFTER_MS))?;
         let held = self.owner.held().ok_or_else(not_owner)?;
-        let (length, now) = (bytes.len(), system_time(self.clock.now_ms()));
-        self.write_once(repo, move |tx| {
-            Box::pin(
-                async move { Ok(objects::pending_segment(tx, repo, segment, length, now).await?) },
-            )
+        let length = bytes.len();
+        self.write_once(repo, move |tx, times| {
+            Box::pin(async move {
+                Ok(objects::pending_segment(tx, repo, segment, length, times.now()).await?)
+            })
         })
         .await?;
         let key =
@@ -402,25 +450,31 @@ impl Replica {
     /// Marks and answers every incomplete object under `roots` whose closure
     /// is whole (ADR 0129 decision 6). The call has just extended the roots,
     /// so nothing under them can be collected while this reads, and it reads
-    /// with no transaction open. `edges` are those the call has decoded.
+    /// with no transaction open. `decoded` are the objects the call put. What
+    /// takes as long as the objects are wide runs on the blocking pool.
     pub(super) async fn complete_closures(
         &self,
         repo: RepoId,
         roots: &[ObjectId],
-        mut edges: HashMap<ObjectId, Vec<Edge>>,
+        decoded: HashMap<ObjectId, Vec<Edge>>,
     ) -> Result<HashSet<ObjectId>, Status> {
         if roots.is_empty() {
             return Ok(HashSet::new());
         }
-        // Never closed. Waited for within the call's deadline.
-        let _walking = self
-            .walks
-            .acquire()
-            .await
-            .map_err(|_| unavailable(RETRY_AFTER_MS))?;
-        let mut bytes_left = WALK_BYTES;
-        let mut walk = ClosureWalk::new(roots, Some(WALK_BUDGET));
-        while let Some(ids) = walk.wants() {
+        // With no place free in time, what was asked about answers as stored,
+        // which is true of each, and a later call may find one.
+        let Ok(place) = timeout(WALK_WAIT, self.walks.clone().acquire_owned()).await else {
+            return Ok(HashSet::new());
+        };
+        // Never closed.
+        let place = place.map_err(|_| unavailable(RETRY_AFTER_MS))?;
+        let mut walking = Walking {
+            walk: ClosureWalk::new(roots, Some(WALK_BUDGET)),
+            decoded,
+            bytes_left: WALK_BYTES,
+            _place: place,
+        };
+        while let Some(ids) = walking.walk.wants() {
             let rows = self
                 .reader
                 .rows(repo, &ids)
@@ -429,10 +483,10 @@ impl Replica {
             let mut unread = HashMap::new();
             for (id, row) in &rows {
                 if !row.complete
-                    && !edges.contains_key(id)
-                    && let Some(left) = bytes_left.checked_sub(row.size)
+                    && !walking.decoded.contains_key(id)
+                    && let Some(left) = walking.bytes_left.checked_sub(row.size)
                 {
-                    bytes_left = left;
+                    walking.bytes_left = left;
                     unread.insert(*id, *row);
                 }
             }
@@ -441,33 +495,18 @@ impl Replica {
                 .bytes(repo, &unread)
                 .await
                 .map_err(|error| self.unread(error))?;
-            for (id, bytes) in read {
-                if let Ok((_, found)) = inspect(&bytes) {
-                    edges.insert(id, found);
-                }
-            }
-            for id in ids {
-                // One that was not read completes nothing above it, as one
-                // the store lacks does.
-                let node = rows.get(&id).and_then(|row| {
-                    let edges = if row.complete {
-                        None
-                    } else {
-                        Some(edges.remove(&id)?)
-                    };
-                    Some(Node {
-                        facts: row.facts,
-                        complete: row.complete,
-                        edges,
-                    })
-                });
-                walk.feed(id, node);
-            }
+            walking = blocking(move || {
+                walking.feed(ids, &rows, &read);
+                walking
+            })
+            .await?;
         }
-        let whole: Arc<[ObjectId]> = sorted(&walk.whole()).into();
+        let whole: Arc<[ObjectId]> = blocking(move || sorted(&walking.walk.whole()))
+            .await?
+            .into();
         if !whole.is_empty() {
             let flagged = whole.clone();
-            self.write_once(repo, move |tx| {
+            self.write_once(repo, move |tx, _| {
                 let flagged = flagged.clone();
                 Box::pin(async move { Ok(objects::set_complete(tx, repo, &flagged).await?) })
             })
@@ -480,6 +519,10 @@ impl Replica {
         match error {
             ReadError::Db(error) => self.failed(error),
             ReadError::Bucket(error) => bucket_failed(&error),
+            ReadError::Task(error) => {
+                tracing::error!(error = %error, "hashing objects failed");
+                unavailable(RETRY_AFTER_MS)
+            }
         }
     }
 }
@@ -489,13 +532,13 @@ fn bucket_failed(error: &BucketError) -> Status {
     unavailable(RETRY_AFTER_MS)
 }
 
-/// `work` on the blocking pool: hashing and decoding take as long as the bytes
-/// are.
+/// `work` on the blocking pool: what takes as long as a caller's objects are
+/// large or wide is not done on the runtime's threads.
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Status> {
     tokio::task::spawn_blocking(work).await.map_err(|error| {
-        tracing::error!(error = %error, "verifying objects failed");
+        tracing::error!(error = %error, "work on the blocking pool failed");
         unavailable(RETRY_AFTER_MS)
     })
 }

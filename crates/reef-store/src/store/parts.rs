@@ -4,18 +4,89 @@
 use std::sync::Arc;
 
 use hyper::body::Bytes;
+use reef_objects::ObjectId;
 use reef_store_core::errors::{exhausted, unavailable};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{
     PartStep, ValidPart, Verified, batch_complete, part_step, verify_assembled,
 };
+use tokio_postgres::{GenericClient, Transaction};
 use tonic::Status;
 
-use super::objects::{CONTENDED_AFTER_MS, Times, blocking};
-use super::write::Fault;
+use super::objects::{CONTENDED_AFTER_MS, blocking};
+use super::write::{Fault, Times};
 use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Upload};
-use crate::db::usage;
+use crate::db::{DbError, usage};
+use crate::segment::SegmentId;
+
+/// A completed upload whose bytes are in `segment`, to be committed.
+struct Assembled<'a> {
+    upload: Upload<'a>,
+    verified: Arc<Verified>,
+    /// What the object names, sorted.
+    below: Arc<[ObjectId]>,
+    segment: SegmentId,
+    /// What the upload held when it was read.
+    held: u64,
+}
+
+impl Assembled<'_> {
+    /// The object's `complete` flag and what it added to the counters; `None`
+    /// when the upload is not as it was read, and the segment is left dead.
+    async fn commit(
+        self,
+        tx: &Transaction<'_>,
+        times: &Times,
+    ) -> Result<Option<(bool, usage::Usage)>, Fault> {
+        let Self {
+            upload,
+            verified,
+            below,
+            segment,
+            held,
+        } = self;
+        let (repo, id) = (upload.repo, upload.id);
+        let existing = upload.lock(tx).await?;
+        if existing.is_none_or(|partial| partial.received != held) {
+            objects::settle_segment(tx, repo, segment, 0, 0, times.now()).await?;
+            return Ok(None);
+        }
+        let known = objects::children(tx, repo, &below, times.expired()).await?;
+        let decided = verified.clone();
+        let computed =
+            blocking(move || batch_complete(std::slice::from_ref(&decided), &known) == [true])
+                .await?;
+        let mut complete = computed;
+        let row = objects::New {
+            object: &verified,
+            offset: 0,
+            complete,
+        };
+        let inserted =
+            objects::insert(tx, repo, segment, &[row], times.until(), times.now()).await?;
+        // Another caller's upload, or a whole object, got here first.
+        let mut added = usage::Usage::default();
+        if inserted.contains(&id) {
+            added.objects = 1;
+            added.bytes = i64::try_from(verified.encoding.len()).unwrap_or(i64::MAX);
+            added.edge_bytes =
+                i64::try_from(verified.edges.len() * reef_objects::ID_LEN).unwrap_or(i64::MAX);
+        } else {
+            let kept = objects::extend(tx, repo, &[id], times.until(), times.expired()).await?;
+            complete = *kept.get(&id).ok_or(Fault::Again)?;
+            if computed && !complete {
+                objects::set_complete(tx, repo, &[id]).await?;
+                complete = true;
+            }
+        }
+        objects::settle_segment(tx, repo, segment, inserted.len(), added.bytes, times.now())
+            .await?;
+        drop_upload(tx, upload).await?;
+        usage::add(tx, repo, usage::stripe_of(upload.token_id), added).await?;
+        Ok(Some((complete, added)))
+    }
+}
 
 /// What one part did.
 pub(super) struct Put {
@@ -23,6 +94,8 @@ pub(super) struct Put {
     pub(super) received: u64,
     /// The object's `complete` flag, once the store holds it.
     pub(super) complete: Option<bool>,
+    /// The object, where this call assembled and decoded it.
+    pub(super) assembled: Option<Arc<Verified>>,
 }
 
 /// What a part's first transaction found.
@@ -38,16 +111,15 @@ impl Replica {
         &self,
         repo: RepoId,
         token_id: &str,
-        times: Times,
         part: Arc<ValidPart>,
     ) -> Result<Put, Status> {
         let token_id: Arc<str> = token_id.into();
         // Again when another call of this caller moved the upload meanwhile.
         for _ in 0..3 {
-            match self.step(repo, &token_id, times, part.clone()).await? {
+            match self.step(repo, &token_id, part.clone()).await? {
                 Some(Stepped::Done(put)) => return Ok(put),
                 Some(Stepped::Assemble) => {
-                    if let Some(put) = self.assemble(repo, &token_id, times, &part).await? {
+                    if let Some(put) = self.assemble(repo, &token_id, &part).await? {
                         return Ok(put);
                     }
                 }
@@ -62,22 +134,23 @@ impl Replica {
         &self,
         repo: RepoId,
         token_id: &Arc<str>,
-        times: Times,
         part: Arc<ValidPart>,
     ) -> Result<Option<Stepped>, Status> {
         let token_id = token_id.clone();
-        self.write(repo, move |tx| {
+        self.write(repo, move |tx, times| {
             let (token_id, part) = (token_id.clone(), part.clone());
             Box::pin(async move {
                 let id = part.id;
                 // Held, whoever uploaded it: reporting it keeps it.
                 let held = objects::stored(tx, repo, &[id]).await?;
                 if let Some(row) = held.get(&id) {
-                    let kept = objects::extend(tx, repo, &[id], times.until, times.expired).await?;
+                    let kept =
+                        objects::extend(tx, repo, &[id], times.until(), times.expired()).await?;
                     let complete = *kept.get(&id).ok_or(Fault::Again)?;
                     return Ok(Stepped::Done(Put {
                         received: u64::from(row.size),
                         complete: Some(complete),
+                        assembled: None,
                     }));
                 }
                 let upload = Upload {
@@ -88,15 +161,16 @@ impl Replica {
                 let existing = upload.lock(tx).await?;
                 let received = match part_step(existing.as_ref(), &part)? {
                     PartStep::Probe { received } | PartStep::Ignore { received } => {
-                        upload.extend(tx, times.until).await?;
+                        upload.extend(tx, times.until()).await?;
                         received
                     }
                     PartStep::Append { received } => {
-                        if existing.is_none() && !upload.start(tx, part.size, times.until).await? {
+                        if existing.is_none() && !upload.start(tx, part.size, times.until()).await?
+                        {
                             return Err(Fault::Again);
                         }
                         upload
-                            .append(tx, part.offset, &part.data, times.until)
+                            .append(tx, part.offset, &part.data, times.until())
                             .await?;
                         let added = usage::Usage {
                             partial_bytes: i64::try_from(part.data.len()).unwrap_or(i64::MAX),
@@ -110,6 +184,7 @@ impl Replica {
                 Ok(Stepped::Done(Put {
                     received,
                     complete: None,
+                    assembled: None,
                 }))
             })
         })
@@ -123,7 +198,6 @@ impl Replica {
         &self,
         repo: RepoId,
         token_id: &Arc<str>,
-        times: Times,
         part: &Arc<ValidPart>,
     ) -> Result<Option<Put>, Status> {
         let Ok(_permit) = self.assemblies.try_acquire() else {
@@ -150,67 +224,38 @@ impl Replica {
                 return Err(refused);
             }
         };
+        let named = verified.clone();
+        let below: Arc<[ObjectId]> = blocking(move || {
+            let mut below: Vec<_> = named.edges.iter().map(|edge| edge.id).collect();
+            below.sort_unstable();
+            below.dedup();
+            below.into()
+        })
+        .await?;
         let segment = self
             .write_segment(repo, Bytes::from_owner(verified.encoding.clone()))
             .await?;
         let token_id = token_id.clone();
         let size = part.size;
+        let assembled = verified.clone();
         let committed = self
-            .write(repo, move |tx| {
-                let (token_id, verified) = (token_id.clone(), verified.clone());
+            .write(repo, move |tx, times| {
+                let (token_id, verified, below) =
+                    (token_id.clone(), verified.clone(), below.clone());
                 Box::pin(async move {
                     let upload = Upload {
                         repo,
                         token_id: &token_id,
                         id,
                     };
-                    let existing = upload.lock(tx).await?;
-                    if existing.is_none_or(|partial| partial.received != held) {
-                        objects::settle_segment(tx, repo, segment, 0, 0, times.now).await?;
-                        return Ok(None);
-                    }
-                    let mut below: Vec<_> = verified.edges.iter().map(|edge| edge.id).collect();
-                    below.sort_unstable();
-                    below.dedup();
-                    let known = objects::children(tx, repo, &below, times.expired).await?;
-                    let one: &[Verified] = std::slice::from_ref(&*verified);
-                    let mut complete = batch_complete(one, &known) == [true];
-                    let row = objects::New {
-                        object: &verified,
-                        offset: 0,
-                        complete,
-                    };
-                    let inserted =
-                        objects::insert(tx, repo, segment, &[row], times.until, times.now).await?;
-                    // Another caller's upload, or a whole object, got here first.
-                    let mut added = usage::Usage::default();
-                    if inserted.contains(&id) {
-                        added.objects = 1;
-                        added.bytes = i64::try_from(verified.encoding.len()).unwrap_or(i64::MAX);
-                        added.edge_bytes =
-                            i64::try_from(verified.edges.len() * reef_objects::ID_LEN)
-                                .unwrap_or(i64::MAX);
-                    } else {
-                        let kept =
-                            objects::extend(tx, repo, &[id], times.until, times.expired).await?;
-                        complete = *kept.get(&id).ok_or(Fault::Again)?;
-                    }
-                    objects::settle_segment(
-                        tx,
-                        repo,
+                    let assembled = Assembled {
+                        upload,
+                        verified,
+                        below,
                         segment,
-                        inserted.len(),
-                        added.bytes,
-                        times.now,
-                    )
-                    .await?;
-                    let deleted = upload.delete(tx).await?;
-                    let change = usage::Usage {
-                        partial_bytes: -i64::try_from(deleted).unwrap_or(i64::MAX),
-                        ..added
+                        held,
                     };
-                    usage::add(tx, repo, usage::stripe_of(&token_id), change).await?;
-                    Ok(Some((complete, added)))
+                    assembled.commit(tx, times).await
                 })
             })
             .await?;
@@ -219,19 +264,15 @@ impl Replica {
             Put {
                 received: size,
                 complete: Some(complete),
+                assembled: Some(assembled),
             }
         }))
     }
 
     /// Drops the caller's upload of `id`.
-    async fn discard(
-        &self,
-        repo: RepoId,
-        token_id: &Arc<str>,
-        id: reef_objects::ObjectId,
-    ) -> Result<(), Status> {
+    async fn discard(&self, repo: RepoId, token_id: &Arc<str>, id: ObjectId) -> Result<(), Status> {
         let token_id = token_id.clone();
-        self.write_once(repo, move |tx| {
+        self.write_once(repo, move |tx, _| {
             let token_id = token_id.clone();
             Box::pin(async move {
                 let upload = Upload {
@@ -239,15 +280,25 @@ impl Replica {
                     token_id: &token_id,
                     id,
                 };
-                let deleted = upload.delete(tx).await?;
-                let change = usage::Usage {
-                    partial_bytes: -i64::try_from(deleted).unwrap_or(i64::MAX),
-                    ..usage::Usage::default()
-                };
-                usage::add(tx, repo, usage::stripe_of(&token_id), change).await?;
-                Ok(())
+                Ok(drop_upload(tx, upload).await?)
             })
         })
         .await
     }
+}
+
+/// Removes `upload` and stops counting its bytes.
+async fn drop_upload(client: &impl GenericClient, upload: Upload<'_>) -> Result<(), DbError> {
+    let deleted = upload.delete(client).await?;
+    let change = usage::Usage {
+        partial_bytes: -i64::try_from(deleted).unwrap_or(i64::MAX),
+        ..usage::Usage::default()
+    };
+    usage::add(
+        client,
+        upload.repo,
+        usage::stripe_of(upload.token_id),
+        change,
+    )
+    .await
 }
