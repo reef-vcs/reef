@@ -73,7 +73,9 @@ server by the pin.
   again;
 - `key rewrap` reseals every signing key and the TLS identity under the first
   KEK, which every replica must already list. It names each retired key it
-  cannot open, moves the rest, and exits 2.
+  cannot open, moves the rest, and exits 2. For a KEK that leaked, list the new
+  one first on every replica, run `key rewrap`, then `key rotate`: the other
+  order puts the new signing key under the leaked KEK.
 
 Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 `auto`, `pretty` or `json`.

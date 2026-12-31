@@ -69,7 +69,8 @@ pub(crate) const READ_LIMIT: Duration = Duration::from_secs(5);
 /// a healthy replica inside the limit: a read takes at most 5 s and begins at
 /// most 5 + 1 s after the last began, or 10 + 1 where the signing key's read
 /// takes its whole limit in between, so the tokens held are under 11 s old, or
-/// under 16.
+/// under 16. A read that first lists the notes of revocations begins that much
+/// later, and a list that takes long has calls refused until it is in.
 pub(crate) const TOKENS_GOOD_FOR: Duration = Duration::from_secs(18);
 const _: () = assert!(
     NOTICE.as_secs() + TOKEN_POLL.as_secs() + READ_LIMIT.as_secs() + TOKENS_GOOD_FOR.as_secs() < 30
@@ -80,35 +81,44 @@ const _: () = assert!(
 #[derive(Default)]
 pub(crate) struct Tokens {
     read: RwLock<(Arc<HashMap<String, TokenRow>>, Duration)>,
-    /// The ids the bucket holds a revocation of, whatever the table says: a
-    /// restored database has forgotten those made after its point.
-    noted: Arc<HashSet<String>>,
+    /// Every id ever known to be revoked, from the notes in the bucket and
+    /// from each read of the table. A revocation is final, and a database put
+    /// back to before one has forgotten it, so this only grows.
+    revoked: RwLock<HashSet<String>>,
 }
 
 impl Tokens {
-    pub(crate) fn noted(noted: Arc<HashSet<String>>) -> Self {
-        Self {
-            noted,
-            ..Self::default()
-        }
+    /// Refuses the tokens of `ids` from now on, whatever the table says.
+    pub(crate) fn remember(&self, ids: impl IntoIterator<Item = String>) {
+        self.revoked
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(ids);
+    }
+
+    fn revoked(&self, id: &str) -> bool {
+        self.revoked
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 
     /// Why the token of `row` does not work at `now`, if it does not.
     fn ended(&self, row: &TokenRow, now: SystemTime) -> Option<TokenState> {
-        if self.noted.contains(&row.token_id) {
+        if self.revoked(&row.token_id) {
             Some(TokenState::Revoked)
         } else {
             state_of(row, now)
         }
     }
 
-    /// The ids of the tokens refused for their note alone: the table holds
-    /// them as ones that still work at `now`.
-    pub(crate) fn refused_by_note(&self, now: SystemTime) -> Vec<String> {
+    /// The ids of the tokens refused though the table holds them as ones that
+    /// work at `now`: it is from before their revocation.
+    pub(crate) fn forgotten(&self, now: SystemTime) -> Vec<String> {
         let mut ids: Vec<String> = self
             .rows()
             .values()
-            .filter(|row| self.noted.contains(&row.token_id) && state_of(row, now).is_none())
+            .filter(|row| self.revoked(&row.token_id) && state_of(row, now).is_none())
             .map(|row| row.token_id.clone())
             .collect();
         ids.sort();
@@ -117,6 +127,12 @@ impl Tokens {
 
     /// Takes what a read that began at `began` answered.
     pub(crate) fn replace(&self, rows: Vec<TokenRow>, began: Duration) {
+        // Before the rows can be judged by.
+        self.remember(
+            rows.iter()
+                .filter(|row| row.revoked_at.is_some())
+                .map(|row| row.token_id.clone()),
+        );
         let rows = rows
             .into_iter()
             .map(|row| (row.token_id.clone(), row))

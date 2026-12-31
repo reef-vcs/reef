@@ -340,7 +340,9 @@ async fn note_keys(
 ) -> Result<(), Unnoted> {
     let notes = owned_notes(config, bucket, session).await?;
     for key in db::keys::history(session).await? {
-        notes.note_key(&key, keks, reseal).await?;
+        notes
+            .note_key(&key.row.key_id, session, keks, reseal)
+            .await?;
     }
     Ok(())
 }

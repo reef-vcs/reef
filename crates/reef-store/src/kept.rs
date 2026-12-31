@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::is_token_id;
 use crate::bucket::{BucketError, Client, Condition, Key, List, Put};
-use crate::db::DbError;
 use crate::db::keys::KeyHistory;
 use crate::db::tokens::TokenRow;
+use crate::db::{self, DbError, Pool};
 use crate::keys::Keks;
 use crate::owner::record::{Here, OwnerRecord, Row};
 
@@ -173,7 +173,31 @@ impl KeyNote {
     }
 }
 
+/// Where a key's row is read again, as its note is written.
+pub(crate) trait KeyRows: Sync {
+    fn key_row(
+        &self,
+        key_id: &str,
+    ) -> impl Future<Output = Result<Option<KeyHistory>, DbError>> + Send;
+}
+
+/// A command's session.
+impl KeyRows for tokio_postgres::Client {
+    async fn key_row(&self, key_id: &str) -> Result<Option<KeyHistory>, DbError> {
+        db::keys::one(self, key_id).await
+    }
+}
+
+/// A replica's pool.
+impl KeyRows for Pool {
+    async fn key_row(&self, key_id: &str) -> Result<Option<KeyHistory>, DbError> {
+        self.read(async |client| db::keys::one(client, key_id).await)
+            .await
+    }
+}
+
 /// The notes of one store's bucket.
+#[derive(Clone)]
 pub(crate) struct Kept {
     bucket: Arc<Client>,
     prefix: String,
@@ -254,18 +278,26 @@ impl Kept {
         Ok(found.map(|(body, etag)| (serde_json::from_slice(&body).ok(), etag)))
     }
 
-    /// Writes the note of `key` where it has none, or one that
-    /// [`KeyNote::over`] replaces.
+    /// Writes the note of the key `key_id` where it has none, or one that
+    /// [`KeyNote::over`] replaces. The key's row is read from `rows` after the
+    /// note: a note written since then fails the `If-Match`, so an older row
+    /// never replaces a newer one.
     pub(crate) async fn note_key(
         &self,
-        key: &KeyHistory,
+        key_id: &str,
+        rows: &impl KeyRows,
         keks: &Keks,
         reseal: bool,
-    ) -> Result<(), BucketError> {
-        let at = self.key(&format!("key/{}", key.row.key_id))?;
+    ) -> Result<(), Unnoted> {
+        let at = self.key(&format!("key/{key_id}"))?;
         for _ in 0..NOTE_ROUNDS {
-            let row = KeyNote::of(key);
-            let (note, condition) = match self.key_note(&key.row.key_id).await? {
+            let held = self.key_note(key_id).await?;
+            // No row is ever deleted by the store: nothing to note.
+            let Some(key) = rows.key_row(key_id).await? else {
+                return Ok(());
+            };
+            let row = KeyNote::of(&key);
+            let (note, condition) = match held {
                 None => (row, Condition::IfNoneMatch),
                 Some((None, etag)) => (row, Condition::IfMatch(etag)),
                 Some((Some(held), etag)) => match KeyNote::over(&held, row, keks, reseal) {
@@ -281,7 +313,7 @@ impl Kept {
                 return Ok(());
             }
         }
-        Err(BucketError::Conflict)
+        Err(BucketError::Conflict.into())
     }
 
     /// Writes what notes `tokens` and `history` call for and the bucket lacks:
@@ -292,8 +324,9 @@ impl Kept {
         tokens: &[TokenRow],
         noted: &HashSet<String>,
         history: &[KeyHistory],
+        rows: &impl KeyRows,
         keks: &Keks,
-    ) -> Result<(), BucketError> {
+    ) -> Result<(), Unnoted> {
         for token in tokens {
             if let Some(revoked_at) = token.revoked_at
                 && !noted.contains(&token.token_id)
@@ -302,7 +335,7 @@ impl Kept {
             }
         }
         for key in history {
-            self.note_key(key, keks, false).await?;
+            self.note_key(&key.row.key_id, rows, keks, false).await?;
         }
         Ok(())
     }

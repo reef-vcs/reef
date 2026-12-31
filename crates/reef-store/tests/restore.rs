@@ -18,14 +18,16 @@ use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::bucket::{Bucket, Condition, Key, List};
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
-use reef_store::{StartError, Store};
+use reef_store::testing::{Knobs, Timings};
+use reef_store::{Seams, Server, ServerHandle, StartError, Store};
 use tokio::time::{Instant, sleep};
+use tonic::transport::Channel;
 
 use crate::support::TestServices;
 use crate::support::client;
 use crate::support::postgres::{OLD, Servers, session};
 use crate::support::serve::Served;
-use crate::support::store::{BY_HAND, CALLER, TestStore, cause, create_request};
+use crate::support::store::{BY_HAND, CALLER, TestStore, cause, create_request, until};
 
 mod support;
 
@@ -304,6 +306,251 @@ async fn a_token_revoked_after_the_recovery_point_stays_revoked() {
     assert_eq!(notes(&store).await, before);
 }
 
+/// A store on a Postgres of the test's own, backed up and ready for a
+/// recovery, with a token that stays and one that will be revoked.
+struct Recoverable {
+    store: TestStore,
+    keeper: String,
+    leaver: String,
+    leaver_id: String,
+    // Last, so that the store is dropped before its server is.
+    server: Servers,
+}
+
+impl Recoverable {
+    async fn new(services: TestServices) -> Option<Self> {
+        let Some(server) = Servers::primary() else {
+            assert!(
+                std::env::var("REEF_STORE_TESTS_REQUIRE_SERVICES").as_deref() != Ok("1"),
+                "no initdb: set PG_BIN"
+            );
+            println!("skipped: no initdb (PG_BIN unset)");
+            return None;
+        };
+        let mut store = TestStore::new(&services.on_socket(server.dir(), OLD)).await;
+        // Its database goes with its server.
+        store.leave_database();
+        store.init().await;
+        let (keeper, _) = new_token(&store.config, "read");
+        let (leaver, leaver_id) = new_token(&store.config, "read");
+        server.back_up();
+        Some(Self {
+            store,
+            keeper,
+            leaver,
+            leaver_id,
+            server,
+        })
+    }
+
+    async fn superuser(&self) -> tokio_postgres::Client {
+        session(&self.server.superuser(OLD, self.store.name())).await
+    }
+
+    async fn mark_the_point(&self) {
+        self.superuser()
+            .await
+            .batch_execute("SELECT pg_create_restore_point('before_the_revocation')")
+            .await
+            .unwrap();
+    }
+
+    fn revoke(&self) {
+        let revoked = reef_store(&self.store.config, &["token", "revoke", &self.leaver_id]);
+        assert!(revoked.status.success(), "{}", stderr(&revoked));
+    }
+
+    fn recover(&self) {
+        tokio::task::block_in_place(|| self.server.recover_to("before_the_revocation"));
+    }
+}
+
+/// A server in this process, which goes on running while the database under it
+/// is recovered. It beats once, as it starts.
+struct Running {
+    server: ServerHandle,
+    channel: Channel,
+}
+
+impl Running {
+    async fn start(config: &Config, bucket: Arc<dyn Bucket>) -> Self {
+        let timings = Timings {
+            replica: Knobs {
+                beat: Duration::from_secs(3600),
+                ..Knobs::default()
+            },
+            token_poll: Duration::from_secs(1),
+            token_age_limit: Duration::from_secs(4),
+            ..Timings::default()
+        };
+        let mut seams = Seams::default().with_timings(timings);
+        seams.bucket = Some(bucket);
+        let server = Server::start(config, seams).await.unwrap();
+        let channel = client::connect(server.api_addr(), &server.pin())
+            .await
+            .unwrap();
+        Self { server, channel }
+    }
+
+    /// Waits until this server has read the database as it is now: it answers
+    /// a token made just now.
+    async fn reads(&self, config: &Config) {
+        let (made, _) = new_token(config, "read");
+        until("the server reads the database", async || {
+            client::store_info(&self.channel, &made).await.is_ok()
+        })
+        .await;
+    }
+
+    async fn refuses_as_revoked(&self, token: &str) -> bool {
+        client::store_info(&self.channel, token)
+            .await
+            .is_err_and(|status| {
+                reef_api::error::detail(&status).is_some_and(|detail| {
+                    detail.metadata.get("state").is_some_and(|s| s == "revoked")
+                })
+            })
+    }
+}
+
+/// A replica that read a revocation goes on refusing the token when the
+/// database is recovered to before it, though its row still covers the
+/// ownership record, or though it holds no lease to judge the row by. The
+/// bucket was away from the command, so no note says it: only memory does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_replica_remembers_the_revocations_it_read() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(at) = Recoverable::new(services).await else {
+        return;
+    };
+    let owner = Running::start(&at.store.config, at.store.s3.clone()).await;
+    until("the owner beats", async || at.store.generation().await == 2).await;
+    let mut elsewhere = at.store.config.clone();
+    elsewhere.ownership.instance = Some("elsewhere".to_owned());
+    let bystander = Running::start(&elsewhere, at.store.s3.clone()).await;
+    // After the last beat, so the recovered row covers the record.
+    at.mark_the_point().await;
+    let mut away = at.store.config.clone();
+    away.bucket.endpoint = "http://127.0.0.1:1".to_owned();
+    let revoked = reef_store(&away, &["token", "revoke", &at.leaver_id]);
+    assert_eq!(revoked.status.code(), Some(1), "{}", stderr(&revoked));
+    let noted = notes(&at.store).await;
+    assert!(
+        !noted.contains(&format!("token/{}", at.leaver_id)),
+        "{noted:?}"
+    );
+    for replica in [&owner, &bystander] {
+        until("the revocation is read", async || {
+            replica.refuses_as_revoked(&at.leaver).await
+        })
+        .await;
+    }
+
+    at.recover();
+
+    for replica in [&owner, &bystander] {
+        replica.reads(&at.store.config).await;
+    }
+    assert!(owner.server.store().hooks().is_owner_valid());
+    let refused = (
+        owner.refuses_as_revoked(&at.leaver).await,
+        bystander.refuses_as_revoked(&at.leaver).await,
+    );
+    assert_eq!(refused, (true, true), "(the owner, one with no lease)");
+}
+
+/// A replica that lost its connections before a revocation never read it. It
+/// lists the notes again when its notices come back, and judges no token by a
+/// later read until it has: where the list cannot be read, it refuses all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_replica_lists_the_notes_again_when_its_notices_come_back() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let Some(at) = Recoverable::new(services).await else {
+        return;
+    };
+    // The replicas log in through a role that the test can shut out. That it
+    // was shut out is after the restore point, so the recovery lets it in.
+    let role = format!("{}_replica", at.store.name());
+    at.superuser()
+        .await
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN IN ROLE {owner};
+             ALTER ROLE {role} SET role = {owner}",
+            owner = at.store.name()
+        ))
+        .await
+        .unwrap();
+    let mut config = at.store.config.clone();
+    config.database.url = config.database.url.replace(
+        &format!("user={}", at.store.name()),
+        &format!("user={role}"),
+    );
+    assert_ne!(config.database.url, at.store.config.database.url);
+    let listing = Running::start(&config, at.store.s3.clone()).await;
+    let faults = at.store.faults();
+    let unlisting = Running::start(&config, faults.clone()).await;
+    for replica in [&listing, &unlisting] {
+        client::store_info(&replica.channel, &at.leaver)
+            .await
+            .unwrap();
+    }
+    at.mark_the_point().await;
+    let superuser = at.superuser().await;
+    superuser
+        .batch_execute(&format!("ALTER ROLE {role} NOLOGIN"))
+        .await
+        .unwrap();
+    superuser
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&role],
+        )
+        .await
+        .unwrap();
+    at.revoke();
+    for _ in 0..10_000 {
+        faults.fail(KeyMatch::Meta, FailPoint::List);
+    }
+
+    at.recover();
+
+    listing.reads(&at.store.config).await;
+    assert!(
+        listing.refuses_as_revoked(&at.leaver).await,
+        "a revocation it never read was let back"
+    );
+    // Its last read, from before the revocation, ages out. The database is
+    // back, as the other replica shows, and this one takes nothing from it.
+    until(
+        "a replica that cannot list refuses every call",
+        async || {
+            client::store_info(&unlisting.channel, &at.keeper)
+                .await
+                .is_err()
+        },
+    )
+    .await;
+    for _ in 0..25 {
+        for token in [&at.keeper, &at.leaver] {
+            let refused = client::store_info(&unlisting.channel, token).await;
+            assert_eq!(cause(&refused.unwrap_err()), "tokens_unread");
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    faults.clear();
+
+    unlisting.reads(&at.store.config).await;
+    assert!(unlisting.refuses_as_revoked(&at.leaver).await);
+    client::store_info(&unlisting.channel, &at.keeper)
+        .await
+        .unwrap();
+}
+
 /// A revocation answers success only once its note is in the bucket. The
 /// database has it either way, and the note is written by the command run
 /// again or by the next replica to start.
@@ -438,6 +685,43 @@ async fn rotate_and_rewrap_keep_the_keys_notes() {
         let note = key_note(&store, key_id).await;
         assert_eq!(note["kek_id"], kek_id.as_str(), "{note}");
         assert_eq!(note["retired_at_ms"].is_null(), *current, "{note}");
+    }
+}
+
+/// A `rotate` held up as it writes its notes, on a host that lists only the old
+/// KEK, must not put back what a `rewrap` has moved since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_rotation_does_not_undo_a_rewraps_notes() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    let bucket = store.faults();
+    // Its first request under `meta/` reads the ownership record, and its
+    // second the note of the first key.
+    for wait in [0, 5] {
+        bucket.fail(KeyMatch::Meta, FailPoint::Stall(Duration::from_secs(wait)));
+    }
+    let config = store.config.clone();
+    let rotating = tokio::spawn(async move {
+        reef_store::rotate_key(&config, Some(bucket), &SystemClock, false).await
+    });
+    until("the key is rotated", async || {
+        signing_keys(&store).await.len() == 2
+    })
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let next = dir.path().join("next");
+    std::fs::write(&next, [7_u8; 32]).unwrap();
+    store.config.signing.kek_files.insert(0, next);
+    reef_store::rewrap_keys(&store.config, None).await.unwrap();
+    assert!(!rotating.is_finished(), "the rotation was not held up");
+
+    rotating.await.unwrap().unwrap();
+
+    for (key_id, kek_id, _) in signing_keys(&store).await {
+        assert_eq!(key_note(&store, &key_id).await["kek_id"], kek_id.as_str());
     }
 }
 

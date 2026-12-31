@@ -56,6 +56,18 @@ A database put back to an earlier moment has forgotten what was done after it. S
 
 After `key rewrap`, keep the old KEK listed until the command has succeeded.
 
+**If a KEK leaked**, the order matters:
+
+1. List the new KEK first in `signing.kek_files` on every replica, keep the old one after it, and restart them.
+2. Run `key rewrap`.
+3. Run `key rotate`.
+
+`rotate` seals the new signing key under the KEK of the one it retires, so run before `rewrap` it puts the new key under the leaked KEK. Old backups and old object versions stay readable with the leaked KEK until they expire, the store's TLS private key among them.
+
+**Stop every replica before you restore the database**, and start them again afterwards. A replica left running goes on refusing the tokens it knows were revoked, but it can also go on writing, where the restored database still holds the ownership record's last commit.
+
+A replica lists the notes again after it has lost its connection to Postgres. Where the bucket does not answer then, it refuses every call as `tokens_unread` until the bucket does.
+
 Whoever holds the bucket's credential can write a note and so revoke a token. Delete the note and restart the replicas. No note makes a token work again.
 
 ## One bucket, one name

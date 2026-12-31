@@ -216,7 +216,7 @@ async fn write_missing_notes(
         tracing::info!("no note is written: {why}");
         return;
     }
-    if let Err(error) = kept.catch_up(&tokens, noted, &history, keks).await {
+    if let Err(error) = kept.catch_up(&tokens, noted, &history, pool, keks).await {
         tracing::warn!(
             error = %error,
             "a note of a revocation or a key could not be written; restoring the database to \
@@ -261,8 +261,9 @@ pub(crate) struct Replica {
     pub(crate) keks: Arc<Keks>,
     /// What a listener needs of the database outside the pool.
     pub(crate) database: Database,
-    /// The tokens the bucket held notes of at start, which are refused
-    /// whatever the database says of them.
+    /// The bucket's notes, and the ids of the tokens it held them of at
+    /// start.
+    pub(crate) kept: Kept,
     pub(crate) noted: Arc<HashSet<String>>,
 }
 
@@ -376,15 +377,8 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
-        let noted = read_notes(
-            &pool,
-            &Kept::new(bucket.clone(), prefix.clone()),
-            record.as_ref(),
-            &here,
-            &keks,
-            config,
-        )
-        .await?;
+        let kept = Kept::new(bucket.clone(), prefix.clone());
+        let noted = read_notes(&pool, &kept, record.as_ref(), &here, &keks, config).await?;
         let record_key = record_key(&prefix)?;
         let ledger = Ledger::new(
             pool.clone(),
@@ -410,6 +404,7 @@ impl Store {
                 record_key,
                 keks: Arc::new(keks),
                 database,
+                kept,
                 noted,
             }),
             loops: Mutex::new(loops),
