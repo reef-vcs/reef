@@ -21,10 +21,17 @@
 //! has an [`ArtifactLock`], held by GC while it collects, by
 //! `ForgetRepository`, by an upload's commit (the rename and the row, after
 //! the bytes were hashed without it), by an upload's stored-digest answer
-//! when a stored row matches, and by a damaged read's quarantine while it
+//! when a stored row matches, by an upload that may be behind another
+//! commit (its chunk found stored bytes and no partial upload, or its
+//! partial upload moved), and by a damaged read's quarantine while it
 //! deletes, so a client never hears "stored" for bytes GC is deleting.
 //! Appends, hashing, and a stored-digest check that finds no row do not
 //! take it.
+//!
+//! Work on the blocking pool goes on when its caller is dropped, so an
+//! upload, GC and a quarantine each hold the lock in a task that no client
+//! can cancel. `ForgetRepository` holds it in its request, and has deleted
+//! the rows and renamed the files away before a reset can end it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -40,6 +47,8 @@ pub mod retention;
 pub mod store;
 
 pub use local::LocalArtifacts;
+#[cfg(any(test, feature = "testing"))]
+pub use local::{StoreHold, StoreStep};
 pub use store::{AppendError, ArtifactBytes, CommitError};
 
 /// The largest chunk an upload sends, and a read returns, in one message:
@@ -148,6 +157,8 @@ pub struct Artifacts {
     repos: PathBuf,
     stores: Mutex<HashMap<RepoId, Arc<dyn ArtifactBytes>>>,
     locks: Mutex<HashMap<RepoId, Arc<ArtifactLock>>>,
+    #[cfg(any(test, feature = "testing"))]
+    store_holds: local::StoreHolds,
 }
 
 impl fmt::Debug for Artifacts {
@@ -165,7 +176,18 @@ impl Artifacts {
             repos,
             stores: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "testing"))]
+            store_holds: local::StoreHolds::default(),
         }
+    }
+
+    /// Sets or clears the hold every repository's store runs.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_store_hold(&self, hold: Option<StoreHold>) {
+        *self
+            .store_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hold;
     }
 
     /// Where `repo`'s artifacts live: `<state>/repos/<id>/artifacts`.
@@ -176,11 +198,12 @@ impl Artifacts {
     /// `repo`'s store of bytes.
     pub fn bytes(&self, repo: RepoId) -> Arc<dyn ArtifactBytes> {
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            stores
-                .entry(repo)
-                .or_insert_with(|| Arc::new(LocalArtifacts::new(self.dir(repo)))),
-        )
+        Arc::clone(stores.entry(repo).or_insert_with(|| {
+            let store = LocalArtifacts::new(self.dir(repo));
+            #[cfg(any(test, feature = "testing"))]
+            let store = store.holding(&self.store_holds);
+            Arc::new(store)
+        }))
     }
 
     /// `repo`'s artifact lock.

@@ -23,6 +23,10 @@ pub enum AppendError {
         /// The bytes the partial upload holds.
         received: u64,
     },
+    /// There is no partial upload, and stored bytes of the digest have the
+    /// declared size. Nothing was written.
+    #[error("the artifact's bytes are stored already")]
+    Stored,
     /// The chunk reaches past the declared size.
     #[error("the chunk ends at byte {end}, past the artifact's size {size}")]
     Beyond {
@@ -69,9 +73,12 @@ pub trait ArtifactBytes: Send + Sync {
     /// for none.
     fn received(&self, digest: &Digest, size: u64) -> io::Result<u64>;
     /// Appends `data` to that partial upload at `offset`, which must equal
-    /// `received`; the bytes held after. Never creates the repository's own
-    /// directory: once the repository is forgotten, an append fails with
-    /// [`io::ErrorKind::NotFound`] rather than leave files behind.
+    /// `received`; the bytes held after. A complete partial upload takes no
+    /// bytes, and may be committing. With none, stored bytes of the digest
+    /// and size refuse the append ([`AppendError::Stored`]). Never creates
+    /// the repository's own directory: once the repository is forgotten, an
+    /// append fails with [`io::ErrorKind::NotFound`] rather than leave files
+    /// behind.
     fn append(
         &self,
         digest: &Digest,
