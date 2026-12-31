@@ -44,7 +44,9 @@ server by the pin.
   hears of both at once, and reads the tokens every 5 s besides. A revoked
   token stops working within 30 s whatever the database does: a replica whose
   last good read of the tokens is over 18 s old refuses every call as
-  `UNAVAILABLE`, `cause` `tokens_unread`, until it can read them. Where a
+  `UNAVAILABLE`, `cause` `tokens_unread`, until it can read them. A replica
+  with a lease does not take them from a database that lacks the ownership
+  record's last commit, as an old primary or a restored database does. Where a
   synchronous standby has stopped answering, `token revoke` waits for it and
   says so, and the token keeps working until then;
 - `pin` prints the SPKI pin of the certificate `serve` presents. For a

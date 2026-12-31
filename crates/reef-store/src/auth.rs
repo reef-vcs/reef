@@ -62,9 +62,10 @@ pub(crate) const READ_LIMIT: Duration = Duration::from_secs(5);
 /// This limit alone holds it, whatever the database does: a token is accepted
 /// only on a read begun less than 18 s ago, so either on one begun after its
 /// revocation, which refuses it, or for less than 18 s after it. The others keep
-/// a healthy replica well inside the limit: a read begins at most 5 + 1 s after
-/// the last began and takes at most 5, so the tokens held are under 11 s old, or
-/// under 17 where one read ran out of time.
+/// a healthy replica inside the limit: a read takes at most 5 s and begins at
+/// most 5 + 1 s after the last began, or 10 + 1 where the signing key's read
+/// takes its whole limit in between, so the tokens held are under 11 s old, or
+/// under 16.
 pub(crate) const TOKENS_GOOD_FOR: Duration = Duration::from_secs(18);
 const _: () = assert!(
     NOTICE.as_secs() + TOKEN_POLL.as_secs() + READ_LIMIT.as_secs() + TOKENS_GOOD_FOR.as_secs() < 30

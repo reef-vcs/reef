@@ -25,7 +25,7 @@ use reef_store_core::errors::repository_not_found;
 use reef_store_core::repository::name_taken;
 use support::TestServices;
 use support::client;
-use support::store::{TestStore, until};
+use support::store::{BY_HAND, TestStore, until};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
@@ -56,6 +56,7 @@ async fn a_generated_identity_is_shared_by_replicas() {
     assert_eq!(reef_store::pin(&store.config).await.unwrap(), pin);
     let token = client::token(&store.config, Scope::Read).await;
     for server in [&one, &other] {
+        server_reads_the_token(server, &token).await;
         let channel = client::connect(server.api_addr(), &pin).await.unwrap();
         client::store_info(&channel, &token).await.unwrap();
     }
@@ -529,8 +530,8 @@ async fn every_address_of_the_listen_name_is_served() {
     }
 }
 
-/// Postgres may have no slot left when a replica loses the connection it reads
-/// the tokens over, as after a restart under load. It reads over a pooled one.
+/// Postgres may have no slot left for the connection a replica reads the tokens
+/// over, as after a restart under load. It reads over a pooled one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_is_heard_with_no_free_connection_in_postgres() {
     let Some(services) = TestServices::from_env() else {
@@ -548,28 +549,10 @@ async fn a_revocation_is_heard_with_no_free_connection_in_postgres() {
         servers.push((server, channel));
     }
     let sql = store.sql().await;
-    let readers = "FROM pg_stat_activity
-         WHERE datname = current_database() AND application_name = 'reef-store-tokens'";
-    until("each replica has a connection to read over", async || {
-        sql.query_one(&format!("SELECT count(*) {readers}"), &[])
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
-            == 3
-    })
-    .await;
-
-    // No connection for the store from now on, and the readers' are gone. The
-    // pools keep theirs.
+    // No connection for the store from now on. The pools keep theirs.
     sql.batch_execute(&format!("ALTER ROLE {} CONNECTION LIMIT 0", store.name()))
         .await
         .unwrap();
-    sql.query(
-        &format!("SELECT pg_terminate_backend(pid, 5000) {readers}"),
-        &[],
-    )
-    .await
-    .unwrap();
     // By hand, as the command would need a connection too.
     sql.execute(
         "UPDATE tokens SET revoked_at = now() WHERE token_id = $1",
@@ -709,4 +692,110 @@ async fn a_call_accepted_before_the_tokens_grew_old_finishes() {
 
     let created = call.await.unwrap().expect("the call in flight finishes");
     assert_eq!(created.repository.unwrap().name, "held");
+}
+
+/// A server that stayed up when the database failed over answers with rows that
+/// lack the record's last commit, and with the tokens as they were. A read from
+/// such a row is not one the replica goes by.
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_are_not_read_beside_a_row_that_lacks_the_record() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let seams = Seams::default().with_timings(Timings {
+        token_poll: Duration::from_millis(500),
+        token_age_limit: Duration::from_secs(5),
+        ..Timings::default()
+    });
+    let server = serve(&store.config, seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    let sql = store.sql().await;
+
+    // The row as such a server has it: a generation before the record's.
+    let generation: i64 = sql
+        .query_one(
+            "WITH was AS (SELECT owner_generation FROM store_meta FOR UPDATE)
+             UPDATE store_meta SET owner_generation = 0 FROM was
+             RETURNING was.owner_generation",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    until("calls are refused", async || {
+        unavailable_for(&channel, &token).await.as_deref() == Some("tokens_unread")
+    })
+    .await;
+    sql.execute(
+        "UPDATE store_meta SET owner_generation = $1",
+        &[&generation],
+    )
+    .await
+    .unwrap();
+    until("a read works again", async || {
+        client::store_info(&channel, &token).await.is_ok()
+    })
+    .await;
+}
+
+/// A connection made before a read may be to a server that a failover has left.
+/// None is kept from one read to the next, and without a lease, which is what
+/// would judge a pooled one, only a new one is read over.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_lease_the_tokens_are_read_over_a_new_connection_only() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    // No loop renews the lease: it ends when the test's clock passes it.
+    let mut seams = Seams::default().with_timings(Timings {
+        replica: BY_HAND,
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    let sql = store.sql().await;
+    until("no connection is kept for the tokens", async || {
+        sql.query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND application_name = 'reef-store-tokens'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+            == 0
+    })
+    .await;
+
+    sql.batch_execute(&format!("ALTER ROLE {} CONNECTION LIMIT 0", store.name()))
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(31));
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        unavailable_for(&channel, &token).await.as_deref(),
+        Some("tokens_unread"),
+        "read over a pooled connection"
+    );
+
+    sql.batch_execute(&format!("ALTER ROLE {} CONNECTION LIMIT -1", store.name()))
+        .await
+        .unwrap();
+    until("a read over a new connection works", async || {
+        client::store_info(&channel, &token).await.is_ok()
+    })
+    .await;
 }

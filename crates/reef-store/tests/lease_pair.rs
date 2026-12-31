@@ -17,12 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::body::Bytes;
+use reef_api::store::auth::Scope;
 use reef_api::store::v1::GetRepositoryRequest;
-use reef_store::Store;
 use reef_store::bucket::Condition;
 use reef_store::clock::{Clock, SystemClock};
 use reef_store::testing::{Knobs, ManualClock};
+use reef_store::{Seams, Server, Store};
 use support::TestServices;
+use support::client;
 use support::postgres::{NEW, OLD, Servers, session};
 use support::store::{BY_HAND, CALLER, TestStore, add_operations, caller, create_request, until};
 use tokio::net::{TcpListener, UnixStream};
@@ -511,4 +513,75 @@ async fn run_5_a_replica_without_a_lease_blocks_nothing_on_the_new_primary() {
         .get(0);
     assert_eq!(blocked, None, "the new primary's repository is blocked");
     gets(&after, "r", 1).await.remove(0).unwrap().unwrap();
+}
+
+/// A replica that serves, with connections to the old primary, which stays up.
+/// One token is revoked on the new primary as soon as it is promoted, and one
+/// once the replica writes there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PG_BIN and the S3 server; see the README"]
+async fn run_6_a_token_revoked_on_the_new_primary_stops_within_30_s() {
+    let pair = Pair::start().await;
+    let config = &pair.store.config;
+    let admin = client::token(config, Scope::Admin).await;
+    let at_once = client::token(config, Scope::Read).await;
+    let later = client::token(config, Scope::Read).await;
+    let server = Server::start(config, Seams::default()).await.unwrap();
+    until("the replica is owner-valid", async || {
+        server.store().hooks().is_owner_valid()
+    })
+    .await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::create(&channel, &admin, "before").await.unwrap();
+    // Longer than the reading's interval, so that whatever it keeps of the old
+    // primary's is made by now.
+    sleep(Duration::from_secs(7)).await;
+    let revoke = async |token: &str| {
+        let id = token.split('_').nth(1).unwrap();
+        reef_store::revoke_token(config, &SystemClock, id)
+            .await
+            .unwrap();
+        Instant::now()
+    };
+    let answered = async |token: &str| client::store_info(&channel, token).await.is_ok();
+    pair.fail_over().await;
+    let promoted = Instant::now();
+    // Each token, when it was revoked and when it was last answered after that.
+    let mut tokens = [
+        (&at_once, Some(revoke(&at_once).await), 0.0),
+        (&later, None, 0.0),
+    ];
+    let mut tries = 0;
+    while tokens[1]
+        .1
+        .is_none_or(|revoked: Instant| revoked.elapsed() < Duration::from_secs(45))
+    {
+        for (token, revoked, last) in &mut tokens {
+            if let Some(revoked) = revoked
+                && answered(token).await
+            {
+                *last = revoked.elapsed().as_secs_f64();
+            }
+        }
+        if tokens[1].1.is_none() {
+            tries += 1;
+            let name = format!("after-{tries}");
+            let made = client::create(&channel, &admin, &name);
+            if matches!(timeout(Duration::from_secs(1), made).await, Ok(Ok(_))) {
+                let after = promoted.elapsed().as_secs_f64();
+                println!("the replica writes to the new primary {after:.1} s after the promotion");
+                tokens[1].1 = Some(revoke(&later).await);
+            }
+            assert!(promoted.elapsed() < Duration::from_secs(90), "no write");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    for ((_, _, last), when) in tokens.iter().zip(["at the promotion", "once it writes"]) {
+        println!("revoked {when}: last answered {last:.1} s later");
+    }
+    for (_, _, last) in tokens {
+        assert!(last < 30.0, "answered {last:.1} s after it was revoked");
+    }
 }

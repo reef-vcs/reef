@@ -234,6 +234,7 @@ fn keep_current(
     store.run_loop(feed::reload(Reload {
         database: replica.database.clone(),
         pool: replica.pool.clone(),
+        owner: replica.owner.clone(),
         keks: replica.keks.clone(),
         tokens,
         notices,
