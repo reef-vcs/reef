@@ -31,16 +31,20 @@ impl Layout {
             path: workspace_root.to_owned(),
             reason,
         };
-        if !std::fs::symlink_metadata(&repo_path).is_ok_and(|found| found.is_dir()) {
-            return Err(unsupported(
-                "`.jj/repo` is not a directory of its own: run this in the main workspace, and \
-                 replace a symlinked `.jj/repo` with the directory it names"
-                    .to_owned(),
-            ));
-        }
         // The swap renames the git repository there.
         let kept = workspace_root.join(".jj/repo.git-backend");
-        if std::fs::symlink_metadata(&kept).is_ok() {
+        let kept = std::fs::symlink_metadata(&kept).is_ok();
+        if !std::fs::symlink_metadata(&repo_path).is_ok_and(|found| found.is_dir()) {
+            let reason = if kept && std::fs::symlink_metadata(&repo_path).is_err() {
+                "`.jj/repo` is missing and `.jj/repo.git-backend` holds the git-backed \
+                 repository: rename it back to `.jj/repo`"
+            } else {
+                "`.jj/repo` is not a directory of its own: run this in the main workspace, and \
+                 replace a symlinked `.jj/repo` with the directory it names"
+            };
+            return Err(unsupported(reason.to_owned()));
+        }
+        if kept {
             return Err(unsupported(
                 "`.jj/repo.git-backend` is left from a restore or an unfinished migration: \
                  move it away"
@@ -303,10 +307,7 @@ fn missing_remedy(repo: &gix::Repository, git: &str, jj: &str) -> String {
         let filtered = section.value("partialclonefilter").is_some();
         if let Some(name) = name.filter(|_| filtered) {
             let name = quoted(&name.to_string()).into_owned();
-            fetch.push(format!(
-                "`{git} config --unset remote.{name}.partialclonefilter`, then \
-                 `{git} fetch --refetch {name}`"
-            ));
+            fetch.push(format!("`{git} fetch --refetch --no-filter -- {name}`"));
         }
     }
     let fetch = if fetch.is_empty() {
@@ -352,13 +353,23 @@ pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<Str
     Ok((tags, notes))
 }
 
+/// Copies the bytes of the file `from` into the new file `to`, and nothing else of it:
+/// `std::fs::copy` takes macOS file flags along, and a copy made immutable could not be
+/// removed again.
+pub(super) fn copy_contents(from: &Path, to: &Path) -> Result<()> {
+    let mut source = std::fs::File::open(from).map_err(io_at(from))?;
+    let mut copy = std::fs::File::create(to).map_err(io_at(to))?;
+    std::io::copy(&mut source, &mut copy).map_err(io_at(to))?;
+    Ok(())
+}
+
 /// Copies the files directly in `from` to `to`, leaving lock files behind.
 fn copy_files(from: &Path, to: &Path) -> Result<()> {
     for entry in std::fs::read_dir(from).map_err(io_at(from))? {
         let entry = entry.map_err(io_at(from))?;
         let path = entry.path();
         if path.is_file() && path.extension().is_none_or(|extension| extension != "lock") {
-            std::fs::copy(&path, to.join(entry.file_name())).map_err(io_at(&path))?;
+            copy_contents(&path, &to.join(entry.file_name()))?;
         }
     }
     Ok(())

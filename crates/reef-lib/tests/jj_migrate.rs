@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -386,6 +386,7 @@ async fn corpus(root: &Path) {
     git_history(root, &[]);
     write(root, "dir/nested/file", "nested\n");
     write(root, "run.sh", "#!/bin/sh\n");
+    write(root, ".env", "A=1\n");
     symlink("f.txt", root.join("link")).unwrap();
     write(
         root,
@@ -635,7 +636,7 @@ async fn unusual(dir: &Path, name: &str) -> PathBuf {
     let root = dir.join("repo");
     let upstream = dir.join("upstream");
     match name {
-        "shallow" | "partial clone" => {
+        "shallow" | "partial clone" | "partial clone of a dash remote" => {
             git_history(&upstream, &[]);
             git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
             let url = format!("file://{}", upstream.display());
@@ -697,6 +698,14 @@ async fn unusual(dir: &Path, name: &str) -> PathBuf {
         "workspace with no directory" => name_a_workspace(&root, "elsewhere").await,
         "a user's reef- workspace with no directory" => name_a_workspace(&root, "reef-mine").await,
         "a workspace name with a space" => name_a_workspace(&root, "odd name").await,
+        "a workspace name with a dash" => name_a_workspace(&root, "-x").await,
+        "partial clone of a dash remote" => {
+            git(
+                &root,
+                &["config", "--rename-section", "remote.origin", "remote.-up"],
+            );
+            git(&root, &["config", "extensions.partialclone", "-up"]);
+        }
         "working copy unreadable" => {
             std::fs::remove_file(root.join(".jj/working_copy/tree_state")).unwrap();
         }
@@ -1377,7 +1386,17 @@ async fn without_a_repository_beside_it_staging_is_kept() {
     let refused = run(root).await;
     assert!(matches!(refused, Err(MigrateError::Unsupported { .. })));
     assert_same_files(&before, &staging(root));
-    std::fs::rename(&moved, root.join(".jj/repo")).unwrap();
+    // The swap's first rename: the message names where the repository went.
+    let kept = root.join(".jj/repo.git-backend");
+    std::fs::rename(&moved, &kept).unwrap();
+    let message = run(root).await.unwrap_err().to_string();
+    assert!(message.contains("repo.git-backend"), "{message}");
+    assert!(
+        message.contains("rename it back to `.jj/repo`"),
+        "{message}"
+    );
+    assert_same_files(&before, &staging(root));
+    std::fs::rename(&kept, root.join(".jj/repo")).unwrap();
 
     // Gone while a run is under way: what the run made stays too.
     let cancel = AtomicBool::new(false);
@@ -1390,6 +1409,7 @@ async fn without_a_repository_beside_it_staging_is_kept() {
     .await;
     let message = failed.unwrap_err().to_string();
     assert!(message.contains("may be the only copy"), "{message}");
+    assert!(!message.contains("remove it"), "{message}");
     assert!(staging(root).join("store/reef/index.sqlite3").is_file());
 }
 
@@ -1616,9 +1636,15 @@ async fn a_tree_only_a_working_copy_names_is_converted() {
     import(root).await;
     let file = blob(root, b"not committed\n");
     let tree = raw_tree(root, &[("100644", b"dirty", &file)]);
+    // A conflicted working copy names several trees.
+    let trees = [
+        git(root, &["rev-parse", "HEAD^{tree}"]),
+        tree.clone(),
+        git(root, &["rev-parse", "HEAD~1^{tree}"]),
+    ];
     let path = root.join(".jj/working_copy/tree_state");
     let mut state = TreeState::decode(&*std::fs::read(&path).unwrap()).unwrap();
-    state.tree_ids = vec![oid(&tree)];
+    state.tree_ids = trees.iter().map(|id| oid(id)).collect();
     std::fs::write(&path, state.encode_to_vec()).unwrap();
 
     run(root).await.unwrap();
@@ -1788,6 +1814,8 @@ async fn the_printed_commands_work() {
         "another file's bytes",
         "missing commit",
         "a workspace name with a space",
+        "a workspace name with a dash",
+        "partial clone of a dash remote",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let spaced = dir.path().join("my repos");
@@ -1830,4 +1858,204 @@ async fn the_printed_commands_work() {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
     }
+}
+
+/// Runs a migration that `sql` damages `database` of, in staging, before the read-back.
+async fn run_damaged(root: &Path, database: &str, sql: &str) -> Result<Migrated, MigrateError> {
+    run_bounded(root, 0, &AtomicBool::new(false), &mut |progress| {
+        // The object cache has flushed by now.
+        if progress.step == Step::Operations && progress.done == progress.total {
+            let path = staging(root).join("store/reef").join(database);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+    })
+    .await
+}
+
+// The backend takes the sizes in every new tree from this table.
+#[tokio::test]
+async fn a_wrong_file_size_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+
+    let wrong = run_damaged(
+        root,
+        "index.sqlite3",
+        "UPDATE file_sizes SET size = size + 1",
+    )
+    .await;
+
+    assert!(matches!(wrong, Err(MigrateError::Differs(_))), "{wrong:?}");
+    assert!(!staging(root).exists());
+}
+
+#[tokio::test]
+async fn a_record_with_a_row_too_many_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+
+    let sql = "INSERT INTO converted VALUES (0, x'00', zeroblob(32), 0)";
+    let wrong = run_damaged(root, "migration.sqlite3", sql).await;
+
+    let message = wrong.unwrap_err().to_string();
+    assert!(message.contains("the record has"), "{message}");
+}
+
+#[tokio::test]
+async fn a_damaged_record_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+
+    // An index that says it holds what it does not, which no read by id looks at.
+    let sql = "CREATE INDEX by_reef ON converted(reef_id);
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET sql = 'CREATE INDEX by_reef ON converted(checked)'
+               WHERE name = 'by_reef';
+               PRAGMA writable_schema = RESET;";
+    let damaged = run_damaged(root, "migration.sqlite3", sql).await;
+
+    let Err(MigrateError::Cache(CacheError::Corrupt(found))) = &damaged else {
+        panic!("{damaged:?}");
+    };
+    assert!(found.starts_with("migration.sqlite3"), "{found}");
+}
+
+// With both there, the layout check is all that keeps staging.
+#[tokio::test]
+async fn a_kept_git_backend_keeps_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    run(root).await.unwrap();
+    std::fs::create_dir(root.join(".jj/repo.git-backend")).unwrap();
+    let before = snapshot(&staging(root));
+
+    let refused = run(root).await;
+
+    assert!(
+        matches!(refused, Err(MigrateError::Unsupported { .. })),
+        "{refused:?}"
+    );
+    assert_same_files(&before, &staging(root));
+}
+
+// A copy that took the flag along could not be removed, by this run or the next.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_immutable_source_file_does_not_block_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    write(root, ".jj/repo/config.toml", "\n");
+    let flag = |flag: &str, path: &Path| {
+        let status = Command::new("chflags")
+            .args([flag.as_ref(), path.as_os_str()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let extra = std::fs::read_dir(root.join(".jj/repo/store/extra/heads"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let sources = [root.join(".jj/repo/config.toml"), extra];
+    for path in &sources {
+        flag("uchg", path);
+    }
+
+    let first = run(root).await;
+    let second = run(root).await;
+
+    for path in &sources {
+        flag("nouchg", path);
+    }
+    // Staging the flag went to could not be cleaned up by the temporary directory.
+    let _ = Command::new("chflags")
+        .args(["-R".as_ref(), "nouchg".as_ref(), root.as_os_str()])
+        .status();
+    first.unwrap();
+    second.unwrap();
+}
+
+// A fetch that fails must leave the next run able to say how to fetch.
+#[tokio::test]
+async fn a_failed_fetch_keeps_the_advice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = unusual(dir.path(), "partial clone").await;
+    let config = dir.path().join("jj.toml");
+    std::fs::write(&config, "").unwrap();
+    let message = run(&root).await.unwrap_err().to_string();
+    std::fs::rename(dir.path().join("upstream"), dir.path().join("away")).unwrap();
+
+    for command in message.split('`').skip(1).step_by(2) {
+        if command.starts_with("git ") && !command.ends_with(" fsck") {
+            paste(command, &config);
+        }
+    }
+
+    let again = run(&root).await.unwrap_err().to_string();
+    assert!(again.contains("--refetch"), "{again}");
+}
+
+/// The bytes the files under `dir` have allocated.
+fn allocated(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| {
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                allocated(&entry.path())
+            } else {
+                metadata.blocks() * 512
+            }
+        })
+        .sum()
+}
+
+// Each operation takes two small files, and each file a whole block.
+#[tokio::test]
+async fn a_long_operation_log_stays_under_the_upper_figure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+    let source = loader(&root.join(".jj/repo"));
+    let heads = source.op_heads_store().get_op_heads().await.unwrap();
+    let head = source.load_operation(&heads[0]).await.unwrap();
+    let mut repo = source.load_at(&head).await.unwrap();
+    for n in 0..150 {
+        let commit = repo.view().heads().iter().next().unwrap().clone();
+        let commit = repo.store().get_commit_async(&commit).await.unwrap();
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .rewrite_commit(&commit)
+            .set_description(format!("edit {n}"))
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut().rebase_descendants().await.unwrap();
+        repo = tx.commit("describe").await.unwrap();
+    }
+    let estimate = estimate(root).unwrap();
+
+    run(root).await.unwrap();
+
+    let used = allocated(&staging(root));
+    assert!(
+        estimate.upper_free(0) >= used,
+        "{used} bytes in staging, over {estimate:?} = {}",
+        estimate.upper_free(0)
+    );
 }

@@ -24,7 +24,7 @@ use reef_pack::{Converted, MapKind, MigrationRecord, ObjectCache};
 use super::convert::{Map, git_hash};
 use super::operations::{Rewritten, map_predecessors, map_view};
 use super::plan::{Plan, git_id, is_reefs_own, tree_state_trees, view_commits, workspaces};
-use super::source::{Source, parse_tree};
+use super::source::{RawEntry, Source, parse_tree};
 use super::{MigrateError, Result, Step, Watch, io_at};
 use crate::jj::factories::{NoSources, store_factories};
 use crate::jj::fence::ReefWorkspaceStore;
@@ -349,6 +349,13 @@ impl Reader<'_> {
         };
         let data = self.source.read(git, Kind::Tree, String::new)?;
         let mut raw = parse_tree(&data, git)?;
+        // The converter read the tree with the same parser, so an entry it skips would be
+        // missing on both sides: every byte must be some entry's.
+        let id_len = self.source.hash.len_in_bytes();
+        let entry_len = |entry: &RawEntry<'_>| entry.mode.len() + entry.name.len() + id_len + 2;
+        if raw.iter().map(entry_len).sum::<usize>() != data.len() {
+            return Err(differs(format_args!("tree {git} is not read whole")));
+        }
         raw.sort_by_key(|entry| entry.name);
         if raw.len() != stored.entries.len() {
             return Err(differs(format_args!("tree {git} has other entries")));
@@ -451,6 +458,12 @@ impl Reader<'_> {
         let id = hasher.finish("a file").map_err(differs)?;
         if read != size || id != git.as_bytes() {
             return Err(differs(format_args!("file {git} holds other bytes")));
+        }
+        // The backend takes the sizes in new trees from here.
+        if self.cache.file_size(&reef)? != Some(size) {
+            return Err(differs(format_args!(
+                "file {git} has another size recorded"
+            )));
         }
         self.sizes.insert(reef, size);
         self.leaf(MapKind::File, reef, git, id)

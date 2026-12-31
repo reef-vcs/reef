@@ -11,7 +11,9 @@ mod staging;
 mod verify;
 
 use std::borrow::Cow;
+use std::fs::Metadata;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -80,8 +82,12 @@ pub struct SizeEstimate {
     pub git_raw: u64,
     /// How many objects git has.
     pub git_count: u64,
-    /// The bytes jj's operation store takes.
+    /// The bytes jj's operation store has allocated: two small files for each operation, and
+    /// each takes a whole block.
     pub op_store: u64,
+    /// The bytes jj's table of git extras has allocated, which a run copies while it
+    /// converts.
+    pub git_extras: u64,
     /// The free space on the repository's volume.
     pub free: u64,
 }
@@ -102,14 +108,16 @@ impl SizeEstimate {
     }
 
     /// The free space to warn below: every git object uncompressed and half as much again,
-    /// 1,000 bytes for each, the operation store and the floor. The half is for tree entries,
-    /// which hold a longer id than git's. It is under the typical figure where git's objects
-    /// barely compress.
+    /// 1,000 bytes for each, the operation store and half as much again, git's extras and the
+    /// floor. The halves are for tree entries and views, which hold longer ids than git's. It
+    /// is under the typical figure where git's objects barely compress.
     pub fn upper_free(&self, floor: u64) -> u64 {
         self.git_raw
             .saturating_add(self.git_raw / 2)
             .saturating_add(self.git_count.saturating_mul(PER_OBJECT))
             .saturating_add(self.op_store)
+            .saturating_add(self.op_store / 2)
+            .saturating_add(self.git_extras)
             .saturating_add(floor)
     }
 }
@@ -208,7 +216,7 @@ pub enum MigrateError {
     /// A workspace's working copy cannot be found or read.
     #[error(
         "workspace `{name}` {reason}: restore its directory, or run \
-         `{jj} workspace forget {}`; then migrate again",
+         `{jj} workspace forget -- {}`; then migrate again",
         quoted(name)
     )]
     Workspace {
@@ -234,12 +242,14 @@ pub enum MigrateError {
     #[error("migration cancelled")]
     Cancelled,
     /// A staging directory, an earlier run's or this failed run's own, is still there.
-    #[error("{} could not be removed ({why}): remove it, then migrate again", path.display())]
+    #[error("{}", leftover(path, why, *only_copy))]
     Leftover {
         /// The staging directory.
         path: PathBuf,
         /// Why it is still there.
         why: String,
+        /// `.jj/repo` is missing, so the directory must not be removed.
+        only_copy: bool,
         /// The failure of the run that was removing it, if a run had one.
         #[source]
         run: Option<Box<MigrateError>>,
@@ -323,6 +333,15 @@ impl Classify for MigrateError {
 }
 
 type Result<T, E = MigrateError> = std::result::Result<T, E>;
+
+fn leftover(path: &Path, why: &str, only_copy: bool) -> String {
+    let path = path.display();
+    if only_copy {
+        format!("{path} is kept ({why}): keep it, put `.jj/repo` back, then migrate again")
+    } else {
+        format!("{path} could not be removed ({why}): remove it, then migrate again")
+    }
+}
 
 /// `word` as a shell reads it back, quoted only when it must be.
 fn quoted(word: &str) -> Cow<'_, str> {
@@ -434,8 +453,13 @@ fn free_bytes(path: &Path) -> Result<u64> {
     Ok(u64::from(stat.blocks_available()).saturating_mul(u64::from(stat.fragment_size())))
 }
 
-/// The bytes of every file under `dir`, or 0 when there is no such directory.
-fn files_size(dir: &Path) -> Result<u64> {
+/// The bytes the file has allocated.
+fn allocated(metadata: &Metadata) -> u64 {
+    metadata.blocks().saturating_mul(512)
+}
+
+/// `measure` of every file under `dir`, added up, or 0 when there is no such directory.
+fn files_size(dir: &Path, measure: fn(&Metadata) -> u64) -> Result<u64> {
     let mut size = 0;
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -450,7 +474,7 @@ fn files_size(dir: &Path) -> Result<u64> {
             if metadata.is_dir() {
                 dirs.push(entry.path());
             } else {
-                size += metadata.len();
+                size += measure(&metadata);
             }
         }
     }
@@ -472,7 +496,7 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         if seen.contains(&dir) {
             continue;
         }
-        git_objects += files_size(&dir)?;
+        git_objects += files_size(&dir, Metadata::len)?;
         let alternates = dir.join("info/alternates");
         match std::fs::read_to_string(&alternates) {
             Ok(lines) => dirs.extend(
@@ -509,7 +533,8 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         git_objects,
         git_raw,
         git_count,
-        op_store: files_size(&layout.repo_path.join("op_store"))?,
+        op_store: files_size(&layout.repo_path.join("op_store"), allocated)?,
+        git_extras: files_size(&layout.repo_path.join("store/extra"), allocated)?,
         free: free_bytes(&layout.repo_path)?,
     })
 }
@@ -555,14 +580,18 @@ pub async fn migrate(
         Ok(migrated) => Ok(migrated),
         Err(error) => Err(match staging::remove(workspace_root) {
             Ok(()) => error,
-            Err(kept) => MigrateError::Leftover {
-                path: staging,
-                why: match kept {
-                    MigrateError::Leftover { why, .. } => why,
-                    other => other.to_string(),
-                },
-                run: Some(Box::new(error)),
-            },
+            Err(kept) => {
+                let (why, only_copy) = match kept {
+                    MigrateError::Leftover { why, only_copy, .. } => (why, only_copy),
+                    other => (other.to_string(), false),
+                };
+                MigrateError::Leftover {
+                    path: staging,
+                    why,
+                    only_copy,
+                    run: Some(Box::new(error)),
+                }
+            }
         }),
     }
 }
@@ -672,7 +701,7 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
     for entry in std::fs::read_dir(&submodules).map_err(io_at(&submodules))? {
         let entry = entry.map_err(io_at(&submodules))?;
         let to = staging.join("submodule_store").join(entry.file_name());
-        std::fs::copy(entry.path(), &to).map_err(io_at(&to))?;
+        source::copy_contents(&entry.path(), &to)?;
     }
     let mut not_carried = Vec::new();
     for entry in std::fs::read_dir(repo_path).map_err(io_at(repo_path))? {
@@ -688,7 +717,7 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
                     let target = std::fs::read_link(&from).map_err(io_at(&from))?;
                     std::os::unix::fs::symlink(target, &to).map_err(io_at(&to))?;
                 } else {
-                    std::fs::copy(&from, &to).map_err(io_at(&to))?;
+                    source::copy_contents(&from, &to)?;
                 }
             }
             _ => not_carried.push(entry.file_name().to_string_lossy().into_owned()),
