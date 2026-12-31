@@ -938,11 +938,10 @@ fn autostart_waits_while_the_lock_is_held() {
     lock.unlock().unwrap();
     let output = waiting.wait_with_output().unwrap();
     assert_eq!(json(&output), Value::Array(vec![]), "{}", stderr(&output));
-    assert!(
-        stderr(&output).starts_with("reef: started daemon (pid "),
-        "{}",
-        stderr(&output)
-    );
+    // It said what it waited for (#786).
+    let text = stderr(&output);
+    assert!(text.starts_with("reef: waiting up to "), "{text}");
+    assert!(text.contains("\nreef: started daemon (pid "), "{text}");
 }
 
 // 9

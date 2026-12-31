@@ -17,6 +17,11 @@
 //! lock and exits (#162). So while `<state>/daemon.lock` is held and the
 //! socket refuses, nothing is started until the holder answers or lets the
 //! lock go, and a started daemon that exits is checked for the same.
+//!
+//! A daemon that has stopped serving keeps the lock until the file work it
+//! began has ended, a large removal or a backup (#786). Its pid file is gone
+//! by then, so such a holder gets [`DRAIN_WAIT`], and the command says what
+//! it waits for.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -29,7 +34,7 @@ use reef_client::paths::ClientConfig;
 use reef_client::{Client, ClientError};
 use reef_error::{Advice, ErrorKind};
 
-use super::{CliError, Global, absolute};
+use super::{CliError, Global, Out, absolute};
 
 /// How long a started daemon gets to answer on its socket.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,11 +47,16 @@ const POLL: Duration = Duration::from_millis(100);
 /// or let it go before nothing is started: a shutdown's drain and hooks, as
 /// `reef daemon stop` allows them, or a start's migrations.
 const HOLDER_WAIT: Duration = Duration::from_secs(15);
+/// [`HOLDER_WAIT`] for a holder with no pid file: one finishing its file
+/// work after it stopped serving (#786), or still opening its database.
+pub(crate) const DRAIN_WAIT: Duration = Duration::from_mins(5);
+/// How long a wait for the lock's holder is silent.
+const QUIET_WAIT: Duration = Duration::from_secs(2);
 /// The daemon binary's name.
 pub(crate) const DAEMON_BIN: &str = "reef-daemon";
 /// The single-instance lock's name in the state directory (the daemon's
 /// `LOCK_FILE`), which its holder writes its pid into.
-const LOCK_FILE: &str = "daemon.lock";
+pub(crate) const LOCK_FILE: &str = "daemon.lock";
 
 /// A daemon that answers, once [`start`] is done.
 pub(crate) struct Started {
@@ -60,21 +70,26 @@ pub(crate) struct Started {
 }
 
 /// Starts a daemon for `config`'s socket and waits until it answers.
-pub(crate) async fn start(global: &Global, config: &ClientConfig) -> Result<Started, CliError> {
-    start_with(global, config, false).await
+pub(crate) async fn start(
+    global: &Global,
+    out: &Out,
+    config: &ClientConfig,
+) -> Result<Started, CliError> {
+    start_with(global, out, config, false).await
 }
 
 /// [`start`], with the remote listener on for this run when
 /// `serve_remote` (`reef-daemon --remote`, R2.08).
 pub(crate) async fn start_with(
     global: &Global,
+    out: &Out,
     config: &ClientConfig,
     serve_remote: bool,
 ) -> Result<Started, CliError> {
     let program = daemon_binary()?;
     let socket = &config.socket;
     // A daemon that answered while it was waited for is used, not replaced.
-    let mut child = if wait_for_holder(config).await? {
+    let mut child = if wait_for_holder(out, config).await? {
         None
     } else {
         let mut command = command(&program, global)?;
@@ -123,7 +138,7 @@ pub(crate) async fn start_with(
             if exited.is_some() {
                 // Losing the lock exits too: to another CLI's daemon, or
                 // to one that was starting before the lock was looked at.
-                if wait_for_holder(config).await? {
+                if wait_for_holder(out, config).await? {
                     // It answers; the next try connects.
                     child = None;
                     continue;
@@ -158,13 +173,14 @@ pub(crate) async fn start_with(
 /// Waits while a daemon holds `config`'s state directory's lock without
 /// answering on the socket: one starting up or shutting down (#162).
 /// Whether it answered; `false` when the lock is free, or freed meanwhile.
-async fn wait_for_holder(config: &ClientConfig) -> Result<bool, CliError> {
+async fn wait_for_holder(out: &Out, config: &ClientConfig) -> Result<bool, CliError> {
     let lock = config.state_dir.join(LOCK_FILE);
     if !lock_held(&lock) {
         return Ok(false);
     }
     tracing::debug!(lock = %lock.display(), "a daemon holds the lock but does not answer; waiting");
-    let deadline = Instant::now() + HOLDER_WAIT;
+    let begun = Instant::now();
+    let mut told = false;
     loop {
         if Client::connect(&config.socket).await.is_ok() {
             return Ok(true);
@@ -172,29 +188,80 @@ async fn wait_for_holder(config: &ClientConfig) -> Result<bool, CliError> {
         if !lock_held(&lock) {
             return Ok(false);
         }
-        if Instant::now() >= deadline {
-            let holder = std::fs::read_to_string(&lock)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok());
-            let who = holder.map_or_else(
-                || "reef-daemon".to_owned(),
-                |pid| format!("reef-daemon (pid {pid})"),
-            );
-            return Err(CliError::Refused {
-                kind: ErrorKind::Unavailable,
-                message: format!(
-                    "{who} holds {} but has not answered on {} within {}s; it may be starting or shutting down",
-                    lock.display(),
-                    config.socket.display(),
-                    HOLDER_WAIT.as_secs()
-                ),
-                advice: Some(Advice::hint(match holder {
-                    Some(pid) => format!("Retry in a moment; if it never answers or exits, stop it with `kill {pid}`."),
-                    None => "Retry in a moment; if it never answers or exits, stop the reef-daemon process.".to_owned(),
-                })),
-            });
+        let limit = if config.pid.exists() {
+            HOLDER_WAIT
+        } else {
+            DRAIN_WAIT
+        };
+        if begun.elapsed() >= limit {
+            return Err(holder_stayed(config, &lock, limit));
+        }
+        if !told && begun.elapsed() >= QUIET_WAIT {
+            told = true;
+            out.note(&waiting_for_holder(&lock, limit));
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The pid the lock's holder wrote in it.
+pub(crate) fn holder_pid(lock: &Path) -> Option<u32> {
+    std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// `reef-daemon`, with the pid the lock names.
+pub(crate) fn holder_name(pid: Option<u32>) -> String {
+    pid.map_or_else(
+        || "reef-daemon".to_owned(),
+        |pid| format!("reef-daemon (pid {pid})"),
+    )
+}
+
+/// What ends a holder that will not end by itself. Its handler for SIGTERM
+/// has had its one signal, or is not waited on yet, so only SIGKILL does.
+pub(crate) fn how_to_end(pid: Option<u32>) -> String {
+    let kill = pid.map_or_else(
+        || "kill the reef-daemon process with `kill -9`".to_owned(),
+        |pid| format!("`kill -9 {pid}`"),
+    );
+    format!("if a disk it works on went away, reconnect it, or {kill}")
+}
+
+/// The note a command prints while it waits for the lock's holder.
+fn waiting_for_holder(lock: &Path, limit: Duration) -> String {
+    let pid = holder_pid(lock);
+    let why = if limit == DRAIN_WAIT {
+        "finishing file work before it exits, or still starting"
+    } else {
+        "starting or shutting down"
+    };
+    format!(
+        "reef: waiting up to {}s for {}, which holds {} and does not answer: it is {why}; {}",
+        limit.as_secs(),
+        holder_name(pid),
+        lock.display(),
+        how_to_end(pid)
+    )
+}
+
+/// The refusal once the holder has had `limit`.
+fn holder_stayed(config: &ClientConfig, lock: &Path, limit: Duration) -> CliError {
+    let pid = holder_pid(lock);
+    CliError::Refused {
+        kind: ErrorKind::Unavailable,
+        message: format!(
+            "{} holds {} but has not answered on {} within {}s; it may be starting, shutting down, or finishing file work",
+            holder_name(pid),
+            lock.display(),
+            config.socket.display(),
+            limit.as_secs()
+        ),
+        advice: Some(Advice::hint(format!(
+            "Retry once it answers or has exited; {}.",
+            how_to_end(pid)
+        ))),
     }
 }
 
@@ -203,7 +270,7 @@ async fn wait_for_holder(config: &ClientConfig) -> Result<bool, CliError> {
 /// shared lock lasts only this call; a daemon whose start it overlaps loses
 /// the lock and exits, and its CLI finds this one's daemon by the same
 /// probe.
-fn lock_held(path: &Path) -> bool {
+pub(crate) fn lock_held(path: &Path) -> bool {
     match std::fs::File::open(path) {
         Ok(file) => matches!(
             file.try_lock_shared(),
