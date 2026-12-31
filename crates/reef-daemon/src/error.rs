@@ -25,6 +25,7 @@ use reef_lib::jj::annotate::AnnotateError;
 use reef_lib::jj::conflict::ConflictError;
 use reef_lib::jj::diff::{EntryKind, PathError};
 use reef_lib::jj::files::{EditError, EditProblem, FileError};
+use reef_lib::jj::migrate::MigrateError;
 use reef_lib::jj::oplog::OpLookupError;
 use reef_lib::jj::revset::RevisionError;
 use reef_lib::jj::rewrite::RewriteError;
@@ -39,6 +40,7 @@ use crate::identity::IdentityError;
 use crate::lease::LeaseError;
 use crate::maintenance::backup::{BackupError, ManifestError};
 use crate::maintenance::gc::GcRunError;
+use crate::maintenance::migrate::MigrateCheckError;
 use crate::maintenance::quiesce::QuiesceError;
 use crate::maintenance::restore::RestoreError;
 use crate::presence::PresenceError;
@@ -100,6 +102,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
         } else if let Some(error) = error.downcast_ref::<BackupError>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<QuiesceError>() {
+            error.advice()
+        } else if let Some(error) = error.downcast_ref::<MigrateCheckError>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<RestoreError>() {
             error.advice()
@@ -729,6 +733,8 @@ fn wrapped_db<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a DbError> {
         Some(db)
     } else if let Some(BackupError::Db(db)) = error.downcast_ref::<BackupError>() {
         Some(db)
+    } else if let Some(MigrateCheckError::Db(db)) = error.downcast_ref::<MigrateCheckError>() {
+        Some(db)
     } else if let Some(BaseCacheError::Db(db)) = error.downcast_ref::<BaseCacheError>() {
         Some(db)
     } else if let Some(ReindexError::Db(db)) = error.downcast_ref::<ReindexError>() {
@@ -815,6 +821,10 @@ fn reason_and_metadata(
         } else if let Some(error) = error.downcast_ref::<crate::push::PushError>() {
             let (reason, pairs) = error.reason();
             (!reason.is_empty()).then(|| (reason, meta(&pairs)))
+        } else if let Some(MigrateCheckError::Migrate(MigrateError::InProgress { .. })) =
+            error.downcast_ref::<MigrateCheckError>()
+        {
+            Some((reef_api::error::MIGRATION_IN_PROGRESS, BTreeMap::new()))
         } else if let Some(db) = wrapped_db(error) {
             db_reason(db)
         } else if let Some(error) = error.downcast_ref::<RevisionError>() {
@@ -1147,6 +1157,21 @@ pub fn unknown_method(path: &str) -> Status {
             ("daemon_version", VERSION.to_owned()),
             ("api_revision", reef_api::API_REVISION.to_string()),
         ],
+    )
+}
+
+/// The answer to a `MigrateRepository` action other than the check:
+/// `UNIMPLEMENTED`, reason `NOT_IMPLEMENTED`, metadata `method`.
+pub fn check_only() -> Status {
+    let message = format!(
+        "this daemon (reef {VERSION}) only checks whether a repository can migrate; no call \
+         migrates one yet"
+    );
+    unsupported(
+        message,
+        reef_api::error::NOT_IMPLEMENTED,
+        "Send MIGRATE_ACTION_CHECK (`reef repo migrate --check`).",
+        [("method", "MigrateRepository".to_owned())],
     )
 }
 

@@ -1004,7 +1004,10 @@ fn read_checkout(state_path: &Path) -> io::Result<Checkout> {
 /// `None` while another process holds it. The lock file is given the
 /// checkout's owner, as jj would have created it: a daemon running as root
 /// must not leave a file the user's `jj` cannot open, then or after a crash.
-fn lock_checkout(state_path: &Path, deadline: Instant) -> Result<Option<FileLock>, FileLockError> {
+pub(super) fn lock_checkout(
+    state_path: &Path,
+    deadline: Instant,
+) -> Result<Option<FileLock>, FileLockError> {
     use std::os::unix::fs::MetadataExt as _;
 
     let lock_path = state_path.join("working_copy.lock");

@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
 /// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 83;
+pub const API_REVISION: u32 = 84;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -327,6 +327,9 @@ pub const API_DIGESTS: &[&str] = &[
     "1bfdd66cacd5d5a4ee057be51c77fc3195f1d1ca0ecbcdcd0b2bb4d8563d9b11",
     // #738: `Workspace.workspaces_above_unread`.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
+    // `MigrateAction`, and `MigrateStep`.
+    "5654ae79599ffa626dfc414902979b32ca53a777f042a81b4a8fc67f350535c6",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -457,6 +460,8 @@ pub mod error {
     /// A declared RPC this daemon does not implement yet. Metadata:
     /// `method`.
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+    /// Another migration check holds the repository.
+    pub const MIGRATION_IN_PROGRESS: &str = "MIGRATION_IN_PROGRESS";
     /// A method this daemon does not know: the client is newer. Metadata:
     /// `method`, `daemon_version`, `api_revision`.
     pub const UNKNOWN_METHOD: &str = "UNKNOWN_METHOD";

@@ -973,6 +973,7 @@ async fn outputs_match_their_schemas() {
     let other_text = other.to_str().unwrap();
     script.json(&root, &["repo", "register", other_text]).await;
     script.json(&root, &["repo", "forget", other_text]).await;
+    script.both(&root, &["repo", "migrate", "--check"]).await;
     script.both(&root, &["store", "list"]).await;
     script.both(&root, &["daemon", "status"]).await;
     script.both(&root, &["ui", "--print"]).await;

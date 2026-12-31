@@ -1989,6 +1989,133 @@ impl From<&v1::BuildResult> for BuiltStore {
     }
 }
 
+/// What `MaintenanceService.MigrateRepository`'s check found
+/// (`reef repo migrate --check`). Experimental until R4.16, and no command
+/// migrates a repository yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MigrationCheck {
+    /// The repository.
+    pub repo_id: String,
+    /// Always true until R4.16: migration and its output may change.
+    pub experimental: bool,
+    /// Nothing was found that would stop a migration.
+    pub ready: bool,
+    /// The whole repository was converted and read back. False when a
+    /// blocker stopped the conversion or kept it from starting.
+    pub converted: bool,
+    /// What would stop a migration. The converter stops at its first
+    /// refusal, so there may be more behind it.
+    pub blockers: Vec<MigrationBlocker>,
+    /// What a migration would convert with a loss; `null` unless
+    /// `converted`.
+    pub losses: Option<MigrationLosses>,
+    /// Git refs, and `HEAD`, that jj has not imported: what only they reach
+    /// was not checked.
+    pub unimported_git_refs: Vec<String>,
+    /// What to know that stops nothing.
+    pub warnings: Vec<String>,
+    /// The free space on the repository's volume; 0 when a blocker came
+    /// first.
+    pub free_bytes: u64,
+    /// A check does not convert with less free space than this.
+    pub required_bytes: u64,
+    /// A check warns with less free space than this.
+    pub recommended_bytes: u64,
+    /// The command that is the next step, where there is one: `jj git
+    /// import` for refs not imported, else the first blocker's.
+    pub next: Option<String>,
+}
+
+/// One thing that would stop a migration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MigrationBlocker {
+    /// A stable code, such as `WORKSPACES_ACTIVE` or `GIT_REMOTES`.
+    pub reason: String,
+    /// What stands in the way, and the way out.
+    pub message: String,
+    /// The command that is the next step, where there is one.
+    pub next: Option<String>,
+}
+
+/// What a migration would convert with a loss. Each list holds at most its
+/// first 100 entries; its count has them all.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MigrationLosses {
+    /// Commits with a conflict, whose old git ids will not resolve.
+    pub conflicted_commits: u64,
+    /// Commits whose old git id will not resolve, conflicted ones included.
+    pub unresolved_commit_count: u64,
+    /// Those commits' git ids.
+    pub unresolved_commits: Vec<String>,
+    /// What being in that list means, in a sentence; `null` when it is
+    /// empty.
+    pub unresolved_commits_note: Option<String>,
+    /// Trees whose old git id will not resolve.
+    pub unresolved_tree_count: u64,
+    /// Those trees' git ids.
+    pub unresolved_trees: Vec<String>,
+    /// Annotated tags, whose message, tagger, and signature are not
+    /// converted.
+    pub annotated_tag_count: u64,
+    /// Their git refs.
+    pub annotated_tags: Vec<String>,
+    /// Note refs, which are not converted.
+    pub note_ref_count: u64,
+    /// Their git refs.
+    pub note_refs: Vec<String>,
+    /// Git LFS pointers: the content they stand for is not stored.
+    pub lfs_pointers: u64,
+    /// Entries of `.jj/repo` the converted repository would not have.
+    pub not_carried: Vec<String>,
+}
+
+const UNRESOLVED_COMMITS_NOTE: &str = "Reef cannot rebuild these commits exactly as git has \
+    them, so their old ids will stop working, and an export of history that includes them to \
+    a new git host, which Reef cannot do yet, would refuse them.";
+
+impl From<v1::MigrationCheck> for MigrationCheck {
+    fn from(check: v1::MigrationCheck) -> Self {
+        let some = |text: String| (!text.is_empty()).then_some(text);
+        let blockers: Vec<_> = check
+            .blockers
+            .into_iter()
+            .map(|blocker| MigrationBlocker {
+                reason: blocker.reason,
+                message: blocker.message,
+                next: some(blocker.next),
+            })
+            .collect();
+        Self {
+            repo_id: check.repo_id,
+            experimental: true,
+            ready: check.ready,
+            converted: check.converted,
+            next: some(check.next).or_else(|| blockers.iter().find_map(|b| b.next.clone())),
+            blockers,
+            losses: check.losses.map(|losses| MigrationLosses {
+                conflicted_commits: losses.conflicted_commits,
+                unresolved_commit_count: losses.unresolved_commit_count,
+                unresolved_commits: losses.unresolved_commits,
+                unresolved_commits_note: (losses.unresolved_commit_count > 0)
+                    .then(|| UNRESOLVED_COMMITS_NOTE.to_owned()),
+                unresolved_tree_count: losses.unresolved_tree_count,
+                unresolved_trees: losses.unresolved_trees,
+                annotated_tag_count: losses.annotated_tag_count,
+                annotated_tags: losses.annotated_tags,
+                note_ref_count: losses.note_ref_count,
+                note_refs: losses.note_refs,
+                lfs_pointers: losses.lfs_pointers,
+                not_carried: losses.not_carried,
+            }),
+            unimported_git_refs: check.unimported_git_refs,
+            warnings: check.warnings,
+            free_bytes: check.free_bytes,
+            required_bytes: check.required_bytes,
+            recommended_bytes: check.recommended_bytes,
+        }
+    }
+}
+
 /// One repository's report from `MaintenanceService.CollectGarbage`
 /// (R1.17).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]

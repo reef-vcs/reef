@@ -539,7 +539,7 @@ async fn check_workspaces(
         let users = view.wc_commit_ids.keys();
         names.extend(users.filter(|name| !is_reefs_own(name.as_str())).cloned());
     }
-    let wanted = workspaces(source, &source.root, names)?;
+    let wanted = workspaces(&source.layout.repo_path, &source.jj, &source.root, names)?;
     let map =
         ReefWorkspaceStore::load(&staging.join("workspace_store")).map_err(MigrateError::load)?;
     for (name, path) in &wanted {

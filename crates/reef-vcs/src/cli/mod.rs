@@ -838,7 +838,7 @@ fn local_only(command: &Command) -> Option<&'static str> {
         Command::Backup(_) => "backup",
         Command::Restore(_) => "restore",
         Command::Store(args) if args.is_build() => "store build",
-        Command::Repo(args) if args.is_admin() => "repo register and forget",
+        Command::Repo(args) if args.is_admin() => "repo register, forget and migrate",
         Command::Identity(args) if args.is_admin() => {
             "identity create, revoke, session revoke and authority rotate"
         }

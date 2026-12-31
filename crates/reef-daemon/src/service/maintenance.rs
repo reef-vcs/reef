@@ -4,14 +4,18 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::Stream;
 use reef_api::v1::maintenance_service_server::MaintenanceService;
+use reef_api::v1::migrate_repository_response::Event as MigrateEvent;
 use reef_api::v1::{
     self, BackupRequest, BackupResponse, BackupStep, CollectGarbageRequest, CollectGarbageResponse,
-    QuiesceRequest, QuiesceResponse, ResumeRequest, ResumeResponse,
+    MigrateRepositoryRequest, MigrateRepositoryResponse, QuiesceRequest, QuiesceResponse,
+    ResumeRequest, ResumeResponse,
 };
+use reef_lib::jj::migrate::{Progress, Step};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -19,15 +23,16 @@ use tracing::Instrument as _;
 
 use super::convert::{request_duration, timestamp};
 use crate::daemon::AppState;
-use crate::error::status;
+use crate::error::{check_only, status};
 use crate::maintenance::gc::{self, GcReport};
-use crate::maintenance::{Task, backup, quiesce};
+use crate::maintenance::{Task, backup, migrate, quiesce};
 use crate::model::RepoId;
 
 /// Progress messages buffered for a slow client; more are dropped.
 const PROGRESS_BUFFER: usize = 64;
 
 type BackupStream = Pin<Box<dyn Stream<Item = Result<BackupResponse, Status>> + Send>>;
+type MigrateStream = Pin<Box<dyn Stream<Item = Result<MigrateRepositoryResponse, Status>> + Send>>;
 
 /// Serves `MaintenanceService`.
 #[derive(Debug)]
@@ -87,9 +92,94 @@ impl MaintenanceHandler {
     }
 }
 
+/// A step of a check as the API reports it.
+fn progress_event(progress: Progress) -> MigrateRepositoryResponse {
+    let step = match progress.step {
+        Step::Objects => v1::MigrateStep::Objects,
+        Step::Operations => v1::MigrateStep::Operations,
+        Step::ReadBack => v1::MigrateStep::ReadBack,
+    };
+    MigrateRepositoryResponse {
+        event: Some(MigrateEvent::Progress(v1::MigrateProgress {
+            step: step.into(),
+            done: u64::try_from(progress.done).unwrap_or(u64::MAX),
+            total: u64::try_from(progress.total).unwrap_or(u64::MAX),
+        })),
+    }
+}
+
 #[tonic::async_trait]
 impl MaintenanceService for MaintenanceHandler {
     type BackupStream = BackupStream;
+    type MigrateRepositoryStream = MigrateStream;
+
+    #[tracing::instrument(skip_all, fields(repo = %request.get_ref().repo))]
+    async fn migrate_repository(
+        &self,
+        request: Request<MigrateRepositoryRequest>,
+    ) -> Result<Response<Self::MigrateRepositoryStream>, Status> {
+        let request = request.into_inner();
+        if request.action() != v1::MigrateAction::Check {
+            return Err(check_only());
+        }
+        let state = Arc::clone(&self.state);
+        let repo = state.manager.resolve_repo(&request.repo).map_err(status)?;
+        let handle = state
+            .repos
+            .get(repo.id)
+            .ok_or_else(|| status(quiesce::QuiesceError::RepoNotOpen(repo.id)))?;
+        let settings = handle
+            .call(|head| head.settings.clone())
+            .await
+            .map_err(status)?;
+        let maintenance = state
+            .maintenance
+            .try_acquire(Task::MigrateCheck)
+            .map_err(status)?;
+        let (events, stream) = mpsc::channel(PROGRESS_BUFFER);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = tokio::task::spawn_blocking({
+            let (state, cancel, events) = (Arc::clone(&state), Arc::clone(&cancel), events.clone());
+            let span = tracing::Span::current();
+            move || {
+                let _maintenance = maintenance;
+                let _span = span.entered();
+                // A client with no room misses a step; the result is sent
+                // with `send`, waiting for room.
+                let mut progress = |progress| {
+                    let _ = events.try_send(Ok(progress_event(progress)));
+                };
+                migrate::check(&state, &repo, &settings, &cancel, &mut progress)
+            }
+        });
+        tokio::spawn(async move {
+            let mut job = job;
+            let finished = tokio::select! {
+                finished = &mut job => finished,
+                // The client went away, or the daemon is stopping: the
+                // converter stops at its next check and removes staging.
+                () = async {
+                    tokio::select! {
+                        () = events.closed() => {}
+                        () = state.shutdown.cancelled() => {}
+                    }
+                } => {
+                    tracing::info!("cancelling the migration check");
+                    cancel.store(true, Ordering::Relaxed);
+                    job.await
+                }
+            };
+            let last = match finished {
+                Ok(Ok(check)) => Ok(MigrateRepositoryResponse {
+                    event: Some(MigrateEvent::Check(check)),
+                }),
+                Ok(Err(error)) => Err(status(error)),
+                Err(error) => Err(Status::internal(format!("the check task failed: {error}"))),
+            };
+            let _ = events.send(last).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(stream))))
+    }
 
     #[tracing::instrument(skip_all, fields(repo = %request.get_ref().repo, dry_run = request.get_ref().dry_run))]
     async fn collect_garbage(

@@ -1,12 +1,21 @@
-//! `reef repo register | list | forget`.
+//! `reef repo register | list | forget | migrate`.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
-use reef_api::v1::IfNotJj;
-use reef_client::json::Repository;
-use reef_error::ErrorKind;
+use reef_api::v1::migrate_repository_response::Event;
+use reef_api::v1::{IfNotJj, MigrateAction, MigrateStep};
+use reef_client::ClientError;
+use reef_client::json::{MigrationCheck, Repository, human_bytes};
+use reef_error::{Advice, ErrorKind};
 
+use super::out::{TextRender, block};
 use super::{CliError, Ctx, REGISTER_TIMEOUT, RepoArg, absolute};
+
+/// The check's deadline when `--timeout` is not given: it converts the whole
+/// repository, which takes minutes on a large one.
+const MIGRATE_TIMEOUT: Duration = Duration::from_hours(1);
 
 /// `reef repo`.
 #[derive(Debug, clap::Args)]
@@ -21,7 +30,7 @@ impl Args {
     pub(crate) fn is_admin(&self) -> bool {
         matches!(
             self.command,
-            RepoCommand::Register { .. } | RepoCommand::Forget { .. }
+            RepoCommand::Register { .. } | RepoCommand::Forget { .. } | RepoCommand::Migrate { .. }
         )
     }
 }
@@ -44,6 +53,23 @@ enum RepoCommand {
     /// List registered repositories.
     #[command(visible_alias = "ls")]
     List,
+    /// Say whether a repository can move to Reef's own format
+    /// (experimental).
+    ///
+    /// Experimental until R4.16: no command migrates one yet, and a migrated repository could not
+    /// publish or fetch with git. `--check` changes nothing: it converts into a staging directory,
+    /// reads that back, removes it, and says what stands in the way and what would be lost.
+    #[command(
+        after_help = "`jj` commands that snapshot wait while it runs.\n\nExample: reef repo migrate --check"
+    )]
+    Migrate {
+        /// Check only. Required: no command migrates yet.
+        #[arg(long)]
+        check: bool,
+        /// A repository id, id prefix, or path inside its root.
+        #[arg(default_value = ".")]
+        repo: String,
+    },
     /// Unregister a repository; refused while it has active workspaces.
     Forget {
         /// A repository id, id prefix, or path inside its root.
@@ -92,6 +118,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             let repos: Vec<Repository> = repos.iter().map(Repository::from).collect();
             ctx.out.list(&repos)
         }
+        RepoCommand::Migrate { check, repo } => migrate(ctx, check, &repo).await,
         RepoCommand::Forget { repo } => {
             let response = ctx
                 .call(ctx.client.forget_repository(&RepoArg::parse(&repo)?.text()))
@@ -104,6 +131,130 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             let note = format!("forgot {}", repo.id);
             ctx.out.done(&repo, &note)
         }
+    }
+}
+
+async fn migrate(ctx: &Ctx, check: bool, repo: &str) -> Result<(), CliError> {
+    if !check {
+        return Err(CliError::Refused {
+            kind: ErrorKind::Unsupported,
+            message: "no command migrates a repository yet (experimental until R4.16)".to_owned(),
+            advice: Some(Advice::run(
+                "`--check` says whether the repository could be migrated.",
+                ["reef", "repo", "migrate", "--check", repo],
+            )),
+        });
+    }
+    // Not `call_with_repo_within`, which registers an unregistered
+    // repository: a check changes nothing.
+    let repo = RepoArg::parse(repo)?.text();
+    let deadline = ctx.timeout_flag.unwrap_or(MIGRATE_TIMEOUT);
+    let found = ctx
+        .call_within(deadline, async {
+            let mut events = ctx
+                .client
+                .migrate_repository(&repo, MigrateAction::Check)
+                .await?;
+            while let Some(response) = events.message().await.map_err(ClientError::from)? {
+                match response.event {
+                    Some(Event::Progress(progress)) => ctx.out.note(&format!(
+                        "reef: {}: {}/{}",
+                        step_name(progress.step()),
+                        progress.done,
+                        progress.total
+                    )),
+                    Some(Event::Check(found)) => return Ok(Some(found)),
+                    None => {}
+                }
+            }
+            Ok(None)
+        })
+        .await?
+        .ok_or_else(|| missing("result of the check"))?;
+    ctx.out.object(&MigrationCheck::from(found))
+}
+
+fn step_name(step: MigrateStep) -> &'static str {
+    match step {
+        MigrateStep::Objects => "converting objects",
+        MigrateStep::Operations => "rewriting operations",
+        MigrateStep::ReadBack => "reading back",
+        MigrateStep::Unspecified => "checking",
+    }
+}
+
+impl TextRender for MigrationCheck {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        block(
+            w,
+            &[
+                ("repo", self.repo_id.clone()),
+                ("ready", if self.ready { "yes" } else { "no" }.to_owned()),
+                ("converted", self.converted.to_string()),
+                ("free", human_bytes(self.free_bytes)),
+                ("required", human_bytes(self.required_bytes)),
+            ],
+        )?;
+        for blocker in &self.blockers {
+            writeln!(w, "blocker {}: {}", blocker.reason, blocker.message)?;
+            if let Some(next) = &blocker.next {
+                writeln!(w, "  next: {next}")?;
+            }
+        }
+        if let Some(losses) = &self.losses {
+            let lost = [
+                ("conflicted commits", losses.conflicted_commits, &[][..]),
+                (
+                    "commits whose git id will not resolve",
+                    losses.unresolved_commit_count,
+                    &losses.unresolved_commits,
+                ),
+                (
+                    "trees whose git id will not resolve",
+                    losses.unresolved_tree_count,
+                    &losses.unresolved_trees,
+                ),
+                (
+                    "messages and signatures of annotated tags",
+                    losses.annotated_tag_count,
+                    &losses.annotated_tags,
+                ),
+                (
+                    "note refs left in git",
+                    losses.note_ref_count,
+                    &losses.note_refs,
+                ),
+                (
+                    "LFS pointers, whose content is not stored",
+                    losses.lfs_pointers,
+                    &[][..],
+                ),
+            ];
+            for (what, count, listed) in lost {
+                if count > 0 {
+                    writeln!(w, "loses: {what}: {count}")?;
+                    for item in listed {
+                        writeln!(w, "  {item}")?;
+                    }
+                }
+            }
+            if let Some(note) = &losses.unresolved_commits_note {
+                writeln!(w, "note: {note}")?;
+            }
+            for entry in &losses.not_carried {
+                writeln!(w, "loses: `.jj/repo/{entry}`")?;
+            }
+        }
+        for name in &self.unimported_git_refs {
+            writeln!(w, "not imported: {name}")?;
+        }
+        for warning in &self.warnings {
+            writeln!(w, "warning: {warning}")?;
+        }
+        writeln!(
+            w,
+            "experimental until R4.16; no command migrates a repository yet"
+        )
     }
 }
 

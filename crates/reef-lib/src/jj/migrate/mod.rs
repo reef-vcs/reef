@@ -3,6 +3,7 @@
 //! [`STAGING_DIR`], which no run reuses; the swap, the locks that keep the repository still
 //! across it, and the import of git's refs before it are the caller's.
 
+mod caller;
 mod convert;
 mod operations;
 mod plan;
@@ -33,6 +34,7 @@ use super::reef_backend::ReefBackend;
 use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
+pub use caller::{MigrationLock, Refusal, Survey, WorkingCopies, discard, hold, lock};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use staging::SYNCED;
@@ -227,6 +229,27 @@ pub enum MigrateError {
         /// `jj` naming the repository.
         jj: String,
     },
+    /// Another run holds the repository's [`MigrationLock`].
+    #[error(
+        "another migration check holds {}: try again when it finishes",
+        path.display()
+    )]
+    InProgress {
+        /// The `.jj` directory.
+        path: PathBuf,
+    },
+    /// A `jj` command holds a user's workspace.
+    #[error(
+        "workspace `{name}` at {} is locked by a `jj` command: wait for it to finish, then \
+         check again",
+        path.display()
+    )]
+    Busy {
+        /// The workspace's name.
+        name: String,
+        /// Its directory.
+        path: PathBuf,
+    },
     /// The staging repository does not say what the source says.
     #[error("the converted repository differs from its source: {0}")]
     Differs(String),
@@ -315,7 +338,9 @@ impl Classify for MigrateError {
             | Self::Unrepresentable { .. }
             | Self::Workspace { .. }
             | Self::Cancelled => ErrorKind::Conflict,
-            Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
+            Self::LowDiskSpace { .. } | Self::InProgress { .. } | Self::Busy { .. } => {
+                ErrorKind::Unavailable
+            }
             Self::Corrupt { .. } | Self::Differs(_) => ErrorKind::Internal,
             Self::Leftover { run, .. } => {
                 run.as_ref().map_or(ErrorKind::Conflict, |run| run.kind())
@@ -357,8 +382,9 @@ fn git_command(git_dir: &Path) -> String {
     format!("git --git-dir={}", quoted(&git_dir.to_string_lossy()))
 }
 
-/// `jj` on the repository whose main workspace is at `workspace_root`, likewise.
-fn jj_command(workspace_root: &Path) -> String {
+/// `jj` naming the repository whose main workspace is at `workspace_root`, quoted, to start
+/// a command to print.
+pub fn jj_command(workspace_root: &Path) -> String {
     let root = std::path::absolute(workspace_root).unwrap_or_else(|_| workspace_root.to_owned());
     format!("jj -R {}", quoted(&root.to_string_lossy()))
 }
