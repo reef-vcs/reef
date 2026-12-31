@@ -672,6 +672,21 @@ async fn land(client: &Client, repo: &str, revision: &str) -> Result<v1::Landing
         .map_err(|error| error.to_string())
 }
 
+async fn propose(client: &Client, repo: &str, revision: &str) -> Result<(), String> {
+    client
+        .transition_change(TransitionChangeRequest {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            to: State::Proposed.into(),
+            destination: "main".to_owned(),
+            actor: v1::TransitionActor::Agent.into(),
+            ..TransitionChangeRequest::default()
+        })
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
 async fn try_get(client: &Client, repo: &str, revision: &str) -> Result<v1::Change, String> {
     client
         .get_change(v1::GetChangeRequest {
@@ -710,8 +725,12 @@ mod peer {
             .unwrap();
         assert!(conflicted.conflict, "{conflicted:?}");
         let old = conflicted.commit_id.clone();
+        let refused = propose(client, repo, &old).await.unwrap_err();
+        assert!(refused.contains("has conflicts"), "{refused}");
 
         let fixture = migrate_stopped(fixture).await;
+        let landed = land(&fixture.daemon.client, &fixture.repo, &old).await;
+        assert!(landed.is_err(), "{landed:#?}");
         let old_id = old.clone();
         let fixture = offline(fixture, move |root, _| add_shown_copy(root, &old_id)).await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
@@ -730,11 +749,39 @@ mod peer {
             .await
             .unwrap()
             .items;
-        let real = listed
+        let ours_now: Vec<&v1::Change> = listed
             .iter()
             .filter_map(|entry| entry.change.as_ref())
-            .find(|change| change.conflict && change.change_id == conflicted.change_id)
+            .filter(|change| change.change_id == conflicted.change_id)
+            .collect();
+        let real = ours_now
+            .iter()
+            .find(|change| change.conflict)
             .expect("the converted commit");
+        let copy = ours_now
+            .iter()
+            .find(|change| !change.conflict)
+            .expect("the peer's commit");
+        // Alice signs off the tree git showed them, naming the old id.
+        let key = client
+            .issue_session_key("alice", Actor::Human, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        let digest = TreeDigest::reef(&copy.tree_id).unwrap();
+        let signoff = signed("signoff", &digest, &key);
+        let added = client
+            .add_evidence(AddEvidenceRequest {
+                repo: repo.to_owned(),
+                workspace: String::new(),
+                envelope: signoff.envelope,
+                public_key: signoff.public_key,
+                revision: old.clone(),
+            })
+            .await;
+        assert!(added.is_err(), "{added:#?}");
+        let proposed = propose(client, repo, &old).await;
+        assert!(proposed.is_err(), "{proposed:#?}");
         client
             .abandon_change(AbandonChangeRequest {
                 repo: repo.to_owned(),
@@ -745,8 +792,12 @@ mod peer {
             .unwrap();
         let found = try_get(client, repo, &old).await;
         assert!(found.is_err(), "{found:#?}");
+        let proposed = propose(client, repo, &old).await;
+        assert!(proposed.is_err(), "{proposed:#?}");
+        let main = get_change(client, repo, "main").await.commit_id;
         let landed = land(client, repo, &old).await;
         assert!(landed.is_err(), "{landed:#?}");
+        assert_eq!(get_change(client, repo, "main").await.commit_id, main);
         fixture.daemon.stop().await;
     }
 }
@@ -764,7 +815,7 @@ mod mark {
         let fixture = fixture(OPEN, Trees::Padded).await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
         let mut old = Vec::new();
-        for n in 0..10 {
+        for n in 0..11 {
             let file = format!("f{n}.txt");
             let change = commit_on(client, repo, &fixture.main, &[(file.as_str(), "x\n")]).await;
             old.push(change);
@@ -895,6 +946,20 @@ mod mark {
             wait_ms: 60_000,
             actor: v1::TransitionActor::Agent.into(),
             ..LandChangeRequest::default()
+        }));
+        let at = get_change(base, &repo(), &old[10].change_id).await;
+        let key = base
+            .issue_session_key("alice", Actor::Executor, None, "")
+            .await
+            .unwrap()
+            .signing_key;
+        let lint = signed("lint", &TreeDigest::reef(&at.tree_id).unwrap(), &key);
+        write!("evidence add", |c| c.add_evidence(AddEvidenceRequest {
+            repo: repo(),
+            workspace: String::new(),
+            envelope: lint.envelope.clone(),
+            public_key: lint.public_key.clone(),
+            revision: old[10].commit_id.clone(),
         }));
         let head = get_change(base, &repo(), "main").await.commit_id;
         write!("revert", |c| c.revert_change(RevertChangeRequest {

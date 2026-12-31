@@ -671,7 +671,10 @@ mod resolve {
     async fn a_claim_for_another_id_is_no_pair() {
         let repo = migrated().await;
         let main = repo.paired(&repo.main).unwrap();
-        let other = "0f".repeat(20);
+        // ADR 0130 derives a change id from the last 16 bytes of the git id, so this one
+        // has `main`'s, and only the origin's hash tells the two apart.
+        let first = if repo.main.starts_with('0') { "1" } else { "0" };
+        let other = format!("{first}{}", &repo.main[1..]);
         repo.claim(&other, main);
         let found = repo.resolve(&other).await;
         assert!(found.is_err(), "{found:?}");
