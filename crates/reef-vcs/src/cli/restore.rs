@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use reef_client::build::shell_quote;
 use reef_client::json::Restored;
 
 use super::out::Out;
@@ -109,6 +110,17 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
                 ));
             }
         }
+    }
+    for saved in &restored.saved_refs {
+        let git = shell_quote(&saved.git_dir);
+        let under = &saved.under;
+        out.error_line(&format!(
+            "warning: {} {} of {} that a restore moved or removed {} kept under {under}: `git --git-dir={git} for-each-ref {under}` lists them, and `git --git-dir={git} branch <new-name> <listed-ref>` brings a commit back. Reef never removes them: once you need none, `git --git-dir={git} for-each-ref --format='delete %(refname)' {under} | git --git-dir={git} update-ref --stdin` does",
+            saved.refs,
+            if saved.refs == 1 { "ref" } else { "refs" },
+            saved.git_dir,
+            if saved.refs == 1 { "is" } else { "are" },
+        ));
     }
     for warning in &restored.warnings {
         out.error_line(&format!("warning: {warning}"));

@@ -4907,6 +4907,20 @@ pub struct Restored {
     /// of their names; `warnings` says what can be done about each.
     #[serde(default)]
     pub not_restored: Vec<String>,
+    /// The refs that this restore and earlier ones moved or removed, and keep.
+    #[serde(default)]
+    pub saved_refs: Vec<SavedRefs>,
+}
+
+/// Refs that `reef restore` moved or removed in one git directory, and keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SavedRefs {
+    /// The git directory they are in.
+    pub git_dir: String,
+    /// `refs/reef/replaced/<time>`, one for each restore.
+    pub under: String,
+    /// How many are under it.
+    pub refs: u64,
 }
 
 /// One repository `reef restore` restored.

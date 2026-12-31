@@ -34,8 +34,9 @@
 //!    names and listed in the report: the way back from a `--force`. A
 //!    colocated repository's `.git` is created from the copy if missing;
 //!    otherwise the backup's objects are added (none removed) and its refs
-//!    written over. A damaged file of the backup is not copied, save a pack or
-//!    pack index where there is no other copy (#795).
+//!    written over, and what they named is kept under
+//!    `refs/reef/replaced/<nanos>/` (#757). A damaged file of the backup is not
+//!    copied, save a pack or pack index where there is no other copy (#795).
 //!    What a killed restore left is named, and left where it is.
 //!    With `--root` on a directory without a working copy, jj's `default`
 //!    working copy is recreated there and its files checked out.
@@ -88,6 +89,7 @@ use crate::model::{RepoId, Timestamp, WorkspaceState};
 
 mod git;
 
+pub use git::SavedRefs;
 use git::{GitRestored, restore_git};
 
 /// What to restore, and where.
@@ -165,6 +167,8 @@ pub struct RestoreReport {
     /// Damaged files of the backup that were not restored, though the repository has none of
     /// their names. `warnings` says what can be done about each.
     pub not_restored: Vec<PathBuf>,
+    /// The refs that this restore and earlier ones moved or removed, and keep.
+    pub saved_refs: Vec<SavedRefs>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -398,7 +402,7 @@ impl Advise for RestoreError {
             Self::LiveUnreadable {
                 colocated: true, ..
             } => Some(Advice::hint(
-                "--force replaces .jj/repo with the backup's copy and keeps the damaged one under a .replaced- name. The branches in .git go back to the backup's too, and no copy of the old ones is kept: copy .git first to keep them.",
+                "--force replaces .jj/repo with the backup's copy and keeps the damaged one under a .replaced- name. The branches in .git go back to the backup's too, and what they named is kept under refs/reef/replaced/.",
             )),
             Self::NotBackedUp(_) => Some(Advice::hint(
                 "An older backup that has it can restore it, along with that backup's database.",
@@ -417,7 +421,7 @@ impl Advise for RestoreError {
             )),
             Self::RootWithoutGit { .. } => Some(Advice::hint("Nothing was changed.")),
             Self::Unfinished { .. } => Some(Advice::hint(
-                "Some of the restore is in place and some is not. Fix what failed, then run the same restore again with --force. What was set aside stays where it is; no copy of a .git is set aside.",
+                "Some of the restore is in place and some is not. Fix what failed, then run the same restore again with --force. What was set aside stays where it is; no copy of a .git is set aside, but what its refs named is kept under refs/reef/replaced/.",
             )),
             Self::SchemaTooNew { .. } | Self::UnsupportedVersion { .. } => Some(Advice::hint(
                 "A newer reef took this backup; restore it with that version.",
@@ -582,6 +586,7 @@ fn report(
             .collect(),
         damaged: applied.git.damaged.clone(),
         not_restored: applied.git.not_restored.clone(),
+        saved_refs: applied.git.saved.clone(),
         replaced,
         workspaces_kept: u64::try_from(applied.workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(applied.leases_extended).unwrap_or(u64::MAX),
