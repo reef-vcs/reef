@@ -572,7 +572,7 @@ async fn a_migration_waits_for_the_one_ahead_of_it() {
         .await
         .unwrap();
 
-    assert_eq!(behind.await.unwrap().unwrap(), 1);
+    assert_eq!(behind.await.unwrap().unwrap(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

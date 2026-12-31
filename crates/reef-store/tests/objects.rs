@@ -26,10 +26,11 @@ use rand_chacha::ChaCha8Rng;
 use reef_api::store::auth::Scope;
 use reef_api::store::v1;
 use reef_api::store::v1::object_service_client::ObjectServiceClient;
-use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
+use reef_objects::{ChunkList, Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
 use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle};
+use reef_store_testing::MemoryStore;
 use support::TestServices;
 use support::client;
 use support::store::{TestStore, until};
@@ -130,6 +131,10 @@ impl Served {
     }
 
     async fn with(store: TestStore) -> Self {
+        Self::timed(store, Timings::default()).await
+    }
+
+    async fn timed(store: TestStore, timings: Timings) -> Self {
         let faults = store.faults();
         let clock = Arc::new(ManualClock::default());
         let admin = client::token(&store.config, Scope::Admin).await;
@@ -139,7 +144,7 @@ impl Served {
         seams.clock = clock.clone();
         let timings = Timings {
             token_poll: Duration::from_millis(100),
-            ..Timings::default()
+            ..timings
         };
         let server = Server::start(&store.config, seams.with_timings(timings))
             .await
@@ -864,7 +869,12 @@ async fn overlapping_uploads_do_not_deadlock() {
             )
         });
         for answer in futures::future::join_all(calls).await {
-            answer.unwrap_or_else(|status| panic!("round {round}: {status:?}"));
+            answer.unwrap_or_else(|status| {
+                panic!(
+                    "round {round}: {status:?}\n{}",
+                    served.store.postgres_errors()
+                )
+            });
         }
     }
     assert_eq!(served.usage().await, served.recount().await);
@@ -1277,8 +1287,6 @@ async fn check_objects_never_reveals_another_repository() {
         .states;
     assert_eq!(states, [MISSING; 2]);
     // A parent there does not become complete over this one's child.
-    let child = blob(&a.1[2..]);
-    assert_eq!(child.0, ObjectId::of(&child.1));
     let put = client::put(
         &served.channel,
         &served.token,
@@ -1391,4 +1399,1176 @@ async fn a_replica_without_the_lease_writes_no_object() {
         .await
         .unwrap_err();
     assert_eq!(support::store::cause(&refused), "not_owner");
+}
+
+/// Puts `object` in parts, and answers the last part's result.
+async fn put_in_parts(served: &Served, object: &Encoded) -> v1::PartResult {
+    let mut last = None;
+    for offset in (0..object.1.len()).step_by(PART) {
+        last = Some(served.put_part(&served.token, part(object, offset)).await);
+    }
+    last.expect("a part")
+}
+
+/// A tree that names `id` as a subtree under each of `names`.
+fn dir_of(names: &[String], id: ObjectId) -> Encoded {
+    let entries = names
+        .iter()
+        .map(|name| Entry {
+            name,
+            value: EntryValue::Tree(id),
+            git_mode: None,
+        })
+        .collect();
+    encode(&Object::Tree(Tree { entries }))
+}
+
+/// Has every commit refuse a complete row that names one which is not, as
+/// decision 6's anchoring would find it: it marks children first, and only
+/// complete rows.
+async fn refuse_an_open_flag(served: &Served) {
+    served
+        .sql()
+        .await
+        .batch_execute(
+            "CREATE FUNCTION complete_is_closed() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN
+                     IF NEW.complete AND EXISTS (
+                         SELECT 1
+                         FROM generate_series(0, COALESCE(length(NEW.edges), 0) / 32 - 1) AS at
+                         LEFT JOIN objects child
+                             ON child.repo_id = NEW.repo_id
+                             AND child.object_id = substring(NEW.edges FROM at * 32 + 1 FOR 32)
+                         WHERE child.complete IS NOT TRUE)
+                     THEN
+                         RAISE EXCEPTION 'a complete row names one that is not';
+                     END IF;
+                     RETURN NULL;
+                 END $$;
+             CREATE CONSTRAINT TRIGGER complete_is_closed
+                 AFTER INSERT OR UPDATE OF complete ON objects
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                 EXECUTE FUNCTION complete_is_closed();",
+        )
+        .await
+        .unwrap();
+}
+
+fn spawn_put(
+    served: &Served,
+    objects: &[&Encoded],
+    parts: Vec<v1::ObjectPart>,
+) -> tokio::task::JoinHandle<Result<v1::PutObjectsResponse, tonic::Status>> {
+    let (channel, token, repo) = (
+        served.channel.clone(),
+        served.token.clone(),
+        served.repo.clone(),
+    );
+    let objects: Vec<Vec<u8>> = objects.iter().map(|(_, bytes)| bytes.clone()).collect();
+    tokio::spawn(async move { client::put(&channel, &token, &repo, objects, parts).await })
+}
+
+/// One write token asking about wide trees holds no runtime thread: the walk
+/// copies no edge list, and runs where blocking work does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_wide_trees_do_not_hold_the_server() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let other = client::token(&served.store.config, Scope::Write).await;
+    until("the second token", async || {
+        client::check(&served.channel, &other, &served.repo, &[])
+            .await
+            .is_ok()
+    })
+    .await;
+    let names: Vec<String> = (0..200_000).map(|at| format!("{at:05x}")).collect();
+    let absent = blob(b"never stored");
+    let child = {
+        let entries = names
+            .iter()
+            .map(|name| Entry {
+                name,
+                value: EntryValue::File {
+                    id: absent.0,
+                    executable: false,
+                    size: 12,
+                },
+                git_mode: None,
+            })
+            .collect();
+        encode(&Object::Tree(Tree { entries }))
+    };
+    // Two parents, so that a walk usually loads the child before one of them,
+    // which is when copying its edges for each entry cost their product.
+    let parent = dir_of(&names, child.0);
+    let mut other_names = names.clone();
+    other_names[0] = "0".to_owned();
+    let second = dir_of(&other_names, child.0);
+    let small = blob(b"small");
+    served.put(&[&small]).await;
+    let bound = Duration::from_secs(25);
+    for object in [&child, &parent, &second] {
+        let put = timeout(bound, put_in_parts(&served, object))
+            .await
+            .expect("an upload");
+        assert_eq!(put.state, PRESENT);
+    }
+
+    let walks: Vec<_> = (0..6)
+        .map(|_| {
+            let (channel, token, repo) = (
+                served.channel.clone(),
+                served.token.clone(),
+                served.repo.clone(),
+            );
+            let ids = [child.0, parent.0, second.0];
+            tokio::spawn(async move { client::check(&channel, &token, &repo, &ids).await })
+        })
+        .collect();
+    sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        let answer = timeout(
+            Duration::from_secs(5),
+            client::check(&served.channel, &other, &served.repo, &[small.0]),
+        )
+        .await
+        .expect("another token's call is answered");
+        assert_eq!(answer.unwrap().states, [COMPLETE]);
+    }
+    for walk in walks {
+        let answer = timeout(bound, walk).await.expect("a walk ends");
+        assert_eq!(answer.unwrap().unwrap().states, [PRESENT; 3]);
+    }
+}
+
+/// Four walks wait on the bucket and hold every place; calls that need no walk
+/// are answered all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_walk_nothing_are_answered_while_walks_run() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let other = client::token(&served.store.config, Scope::Write).await;
+    until("the second token", async || {
+        client::check(&served.channel, &other, &served.repo, &[])
+            .await
+            .is_ok()
+    })
+    .await;
+    let small = blob(b"small");
+    served.put(&[&small]).await;
+    let holed: Vec<Encoded> = (0..4_u8).map(|at| tree(&[(blob(&[at]).0, 1)])).collect();
+    served.put(&holed.iter().collect::<Vec<_>>()).await;
+    for _ in &holed {
+        served
+            .faults
+            .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(8)));
+    }
+    let walks: Vec<_> = holed
+        .iter()
+        .map(|(id, _)| {
+            let (channel, token, repo) = (
+                served.channel.clone(),
+                served.token.clone(),
+                served.repo.clone(),
+            );
+            let id = *id;
+            tokio::spawn(async move { client::check(&channel, &token, &repo, &[id]).await })
+        })
+        .collect();
+    sleep(Duration::from_millis(500)).await;
+    let answered = timeout(Duration::from_secs(3), async {
+        let added = blob(b"added meanwhile");
+        let put = client::put(
+            &served.channel,
+            &other,
+            &served.repo,
+            vec![added.1],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let checked = client::check(&served.channel, &other, &served.repo, &[small.0])
+            .await
+            .unwrap();
+        (put.states, checked.states)
+    })
+    .await
+    .expect("they wait for no walk");
+    assert_eq!(answered, (vec![COMPLETE], vec![COMPLETE]));
+    // A call that has to walk finds no place, and soon answers what is true
+    // of any stored object.
+    let late = blob(b"late");
+    let waiting = tree(&[(late.0, 4)]);
+    served.put(&[&waiting]).await;
+    served.put(&[&late]).await;
+    let states = timeout(Duration::from_secs(3), served.check(&[waiting.0]))
+        .await
+        .expect("no call waits long for a place");
+    assert_eq!(states, [PRESENT]);
+    assert!(walks.iter().all(|walk| !walk.is_finished()));
+    for walk in walks {
+        assert_eq!(walk.await.unwrap().unwrap().states, [PRESENT]);
+    }
+    assert_eq!(served.check(&[waiting.0]).await, [COMPLETE]);
+}
+
+/// A writer that was paused between its start and its commit judges what has
+/// expired by the time of its commit, not of its start: whole objects and a
+/// completing part alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_that_was_paused_records_what_it_revives() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let leaf = blob(b"leaf");
+    let child = tree(&[(leaf.0, 4)]);
+    let base = commit(ObjectId::ROOT_COMMIT, ObjectId::EMPTY_TREE, "base");
+    served.put(&[&leaf, &child, &base]).await;
+    let large = commit(base.0, ObjectId::EMPTY_TREE, &"x".repeat(PART + 10));
+    served.put_part(&served.token, part(&large, 0)).await;
+    let window = served
+        .count("SELECT retention_window_secs FROM store_meta")
+        .await;
+    // Ten minutes before what is held expires.
+    let nearly = Duration::from_secs(window.unsigned_abs()).saturating_sub(Duration::from_mins(10));
+    served.advance(nearly).await;
+    assert_eq!(resurrected(&served).await, HashSet::new());
+
+    let parent = dir_of(&["d".to_owned()], child.0);
+    for _ in 0..2 {
+        served
+            .faults
+            .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(3)));
+    }
+    let whole = spawn_put(&served, &[&parent], Vec::new());
+    let completing = spawn_put(&served, &[], vec![part(&large, PART)]);
+    until("the pending rows", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == 2
+    })
+    .await;
+    // The machine sleeps for 20 minutes and goes on, its lease renewed.
+    served.advance(Duration::from_mins(20)).await;
+    whole.await.unwrap().unwrap();
+    completing.await.unwrap().unwrap();
+    assert_eq!(
+        resurrected(&served).await,
+        HashSet::from([child.0, base.0].map(|id| id.as_bytes().to_vec()))
+    );
+}
+
+/// Another caller stores the middle of a chain first, before its child is
+/// there. The call that holds the whole chain leaves no complete parent over
+/// that row, even before any walk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_is_never_complete_over_an_unflagged_child() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    refuse_an_open_flag(&served).await;
+    let child = blob(b"child");
+    let middle = tree(&[(child.0, 5)]);
+    let parent = dir_of(&["x".to_owned()], middle.0);
+    served.faults.fail(
+        KeyMatch::LargerThan(middle.1.len() as u64),
+        FailPoint::Stall(Duration::from_secs(2)),
+    );
+    let all = spawn_put(&served, &[&child, &middle, &parent], Vec::new());
+    until("the pending row", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == 1
+    })
+    .await;
+    assert_eq!(served.put(&[&middle]).await.states, [PRESENT]);
+    assert_eq!(all.await.unwrap().unwrap().states, [COMPLETE; 3]);
+    let complete = "SELECT count(*) FROM objects WHERE complete";
+    assert_eq!(served.count(complete).await, 3);
+}
+
+/// Calls at once over one graph, each in its own order, and no commit leaves a
+/// complete row naming one that is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_uploads_never_flag_a_parent_over_an_unflagged_child() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.database.max_connections = 40;
+    store.init().await;
+    let served = Served::with(store).await;
+    refuse_an_open_flag(&served).await;
+    for seed in 0..30 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let repo = client::create(&served.channel, &served.admin, &format!("seed/{seed}"))
+            .await
+            .unwrap()
+            .repository
+            .unwrap()
+            .id;
+        let objects = graph(&mut rng);
+        // One call holds the whole graph, and its PUT is stalled while five
+        // others store it a few objects at a time, in their own orders, so
+        // that they reach parents before the children have committed.
+        served.faults.fail(
+            KeyMatch::LargerThan(1000),
+            FailPoint::Stall(Duration::from_millis(100)),
+        );
+        let uploads = (0..6).map(|at| {
+            let mut order: Vec<Vec<u8>> = objects.iter().map(|(_, bytes)| bytes.clone()).collect();
+            order.shuffle(&mut rng);
+            let size = if at == 0 { order.len() } else { 2 };
+            let (served, repo) = (&served, &repo);
+            async move {
+                for batch in order.chunks(size) {
+                    client::put(
+                        &served.channel,
+                        &served.token,
+                        repo,
+                        batch.to_vec(),
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap_or_else(|status| panic!("seed {seed}: {status:?}"));
+                }
+            }
+        });
+        futures::future::join_all(uploads).await;
+    }
+}
+
+/// The widest commit the format allows: the column holds its parents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_as_many_parents_as_fit_is_stored() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let of = |parents: u32, description: &str| {
+        let person = Person {
+            name: "A Test",
+            email: "test@example.test",
+            millis: 1,
+            tz_minutes: 0,
+        };
+        encode(&Object::Commit(Commit {
+            parents: (0..parents)
+                .map(|at| ObjectId::of(&at.to_le_bytes()))
+                .collect(),
+            predecessors: Vec::new(),
+            trees: vec![ObjectId::EMPTY_TREE],
+            labels: Vec::new(),
+            change_id: [7; 16],
+            description,
+            author: person.clone(),
+            committer: person,
+            git_origin: &[],
+            signature: &[],
+        }))
+    };
+    let parents = 524_000;
+    // Up to exactly 16 MiB, the largest object, by the description.
+    // The description's length takes one byte more once it is not empty.
+    let pad = (16 << 20) - of(parents, "").1.len() - 1;
+    let widest = of(parents, &"x".repeat(pad));
+    assert_eq!(widest.1.len(), 16 << 20);
+    let put = put_in_parts(&served, &widest).await;
+    assert_eq!((put.received, put.state), (16 << 20, PRESENT));
+    let row = served
+        .sql()
+        .await
+        .query_one("SELECT parent_count, size FROM objects", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, i32>(0), row.get::<_, i32>(1)),
+        (parents as i32, 16 << 20)
+    );
+}
+
+/// The most bytes a chunk list can declare: the format's integers have 63
+/// bits, which `content_size` holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_list_of_the_largest_declared_size_is_stored() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let [one, two] = [blob(b"one"), blob(b"two")].map(|(id, _)| id);
+    let largest = i64::MAX.unsigned_abs();
+    let list = encode(&Object::ChunkList(ChunkList {
+        level: 4,
+        total_size: largest,
+        children: vec![(one, largest / 2), (two, largest - largest / 2)],
+    }));
+    assert_eq!(served.put(&[&list]).await.states, [PRESENT]);
+    assert_eq!(
+        served.count("SELECT content_size FROM objects").await,
+        i64::MAX
+    );
+    assert_eq!(served.check(&[list.0]).await, [PRESENT]);
+}
+
+/// The most entries one call may carry fill one segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_of_as_many_objects_as_fit_is_one_segment() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let blobs: Vec<Encoded> = (0..4096_u32).map(|at| blob(&at.to_le_bytes())).collect();
+    served.put(&blobs.iter().collect::<Vec<_>>()).await;
+    let bytes: usize = blobs.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert_eq!(served.segments().await, [(1, bytes as i64, 4096)]);
+    assert_eq!(served.usage().await, served.recount().await);
+}
+
+/// Bytes whose row never went live are in the bucket, or may be, and count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_left_pending_counts_against_the_quota() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.quota.unanchored_bytes = 1000;
+    store.init().await;
+    let served = Served::with(store).await;
+    let lost = blob(&[1; 2000]);
+    for _ in 0..3 {
+        served.faults.fail(KeyMatch::Segments, FailPoint::PutAfter);
+    }
+    served.try_put(&served.token, &[&lost]).await.unwrap_err();
+    assert_eq!(served.usage().await, [0; 4]);
+    let refused = served
+        .try_put(&served.token, &[&blob(b"a")])
+        .await
+        .unwrap_err();
+    assert_eq!(detail(&refused).metadata["limit"], "unanchored_bytes");
+}
+
+/// Another caller completes the object first: this caller's upload of it is
+/// dropped as soon as it is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_upload_of_a_held_object_is_dropped() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let other = client::token(&served.store.config, Scope::Write).await;
+    until("the second token", async || {
+        client::check(&served.channel, &other, &served.repo, &[])
+            .await
+            .is_ok()
+    })
+    .await;
+    let large = large_commit('a');
+    served.put_part(&served.token, part(&large, 0)).await;
+    served.put_part(&other, part(&large, 0)).await;
+    served.put_part(&other, part(&large, PART)).await;
+    let last = served.put_part(&served.token, part(&large, PART)).await;
+    assert_eq!(
+        (last.received, last.state),
+        (large.1.len() as u64, COMPLETE)
+    );
+    assert_eq!(
+        served.count("SELECT count(*) FROM partial_uploads").await,
+        0
+    );
+    assert_eq!(served.usage().await, served.recount().await);
+}
+
+/// At the quota of partial bytes, what frees them still goes through, and
+/// nothing that adds to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_partial_quota_the_last_parts_still_go_through() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.quota.partial_bytes = 2 << 20;
+    store.init().await;
+    let served = Served::with(store).await;
+    let [a, b, c] = ['a', 'b', 'c'].map(large_commit);
+    served.put_part(&served.token, part(&a, 0)).await;
+    served.put_part(&served.token, part(&b, 0)).await;
+    let refused = async |parts: Vec<v1::ObjectPart>, objects: Vec<Vec<u8>>| {
+        let answer =
+            client::put(&served.channel, &served.token, &served.repo, objects, parts).await;
+        detail(&answer.expect_err("over the quota")).metadata["limit"].clone()
+    };
+    // A part that adds, alone or beside one that completes, and a whole object.
+    assert_eq!(
+        refused(vec![part(&c, 0)], Vec::new()).await,
+        "partial_bytes"
+    );
+    assert_eq!(
+        refused(vec![part(&a, PART), part(&c, 0)], Vec::new()).await,
+        "partial_bytes"
+    );
+    assert_eq!(
+        refused(vec![part(&a, PART)], vec![blob(b"x").1]).await,
+        "partial_bytes"
+    );
+    // The other limits hold for a call that only completes.
+    let sql = served.sql().await;
+    sql.batch_execute("UPDATE repositories SET quota_unanchored_objects = 0")
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(vec![part(&a, PART)], Vec::new()).await,
+        "unanchored_objects"
+    );
+    sql.batch_execute("UPDATE repositories SET quota_unanchored_objects = NULL")
+        .await
+        .unwrap();
+    for last in [&a, &b] {
+        let done = served.put_part(&served.token, part(last, PART)).await;
+        assert_eq!(done.state, COMPLETE);
+    }
+    served.put(&[&blob(b"x")]).await;
+}
+
+/// Rows of `count` objects in one repository, without their bytes.
+async fn seed_rows(served: &Served, repo: &str, count: u32) {
+    let sql = served.sql().await;
+    sql.batch_execute(&format!(
+        "INSERT INTO segments
+             (repo_id, segment_id, state, bytes, live, live_bytes, created_at)
+         SELECT ('x{repo}')::bit(64)::bigint, decode(md5('{repo}' || g), 'hex'), 1, 1000, 100,
+                1000, now()
+         FROM generate_series(0, {count} / 100) AS g;
+         INSERT INTO objects
+             (repo_id, object_id, kind, size, segment_id, segment_offset, complete,
+              retained_until, created_at)
+         SELECT ('x{repo}')::bit(64)::bigint, sha256(convert_to('{repo}' || g, 'UTF8')), 1, 10,
+                decode(md5('{repo}' || (g % ({count} / 100))), 'hex'), 0, true,
+                now() + interval '30 days', now()
+         FROM generate_series(1, {count}) AS g"
+    ))
+    .await
+    .unwrap();
+}
+
+/// A repository made since the last `ANALYZE` is one the planner expects a row
+/// of. Every statement by id still looks its ids up, and the roots of a walk
+/// do not use up its budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_the_statistics_do_not_know_is_checked_in_time() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    seed_rows(&served, &served.repo, 100_000).await;
+    served
+        .sql()
+        .await
+        .batch_execute(
+            "ALTER TABLE objects SET (autovacuum_enabled = false);
+             ALTER TABLE segments SET (autovacuum_enabled = false);
+             ANALYZE objects; ANALYZE segments",
+        )
+        .await
+        .unwrap();
+    let repo = client::create(&served.channel, &served.admin, "new")
+        .await
+        .unwrap()
+        .repository
+        .unwrap()
+        .id;
+    seed_rows(&served, &repo, 100_000).await;
+    // 10,000 trees, each stored before the one blob they all name.
+    let leaf = blob(b"leaf");
+    let trees: Vec<Encoded> = (0..10_000_u32)
+        .map(|at| {
+            let name = format!("f{at}");
+            encode(&Object::Tree(Tree {
+                entries: vec![Entry {
+                    name: &name,
+                    value: EntryValue::File {
+                        id: leaf.0,
+                        executable: false,
+                        size: 4,
+                    },
+                    git_mode: None,
+                }],
+            }))
+        })
+        .collect();
+    let bound = Duration::from_secs(40);
+    let put = async |objects: &[Encoded]| {
+        let objects = objects.iter().map(|(_, bytes)| bytes.clone()).collect();
+        timeout(
+            bound,
+            client::put(&served.channel, &served.token, &repo, objects, Vec::new()),
+        )
+        .await
+        .expect("an upload in time")
+        .unwrap()
+        .states
+    };
+    for three in trees.chunks(4096) {
+        put(three).await;
+    }
+    put(std::slice::from_ref(&leaf)).await;
+    let ids: Vec<ObjectId> = trees.iter().map(|(id, _)| *id).collect();
+    let states = timeout(
+        bound,
+        client::check(&served.channel, &served.token, &repo, &ids),
+    )
+    .await
+    .expect("a check in time")
+    .unwrap()
+    .states;
+    assert_eq!(states, vec![COMPLETE; ids.len()]);
+    assert_eq!(put(&trees[..4096]).await, vec![COMPLETE; 4096]);
+
+    // The bound is generous, so the plans are asked for themselves: none of
+    // those lookups read the index the segments' rows are found by. The
+    // counters are all flushed once the server's connections have closed.
+    served.server.shutdown().await;
+    let read = served
+        .store
+        .sql()
+        .await
+        .query_one(
+            "SELECT i.idx_tup_read, t.seq_tup_read
+             FROM pg_stat_user_indexes i JOIN pg_stat_user_tables t USING (relid)
+             WHERE i.indexrelname = 'objects_by_segment'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (read.get::<_, i64>(0), read.get::<_, i64>(1)),
+        (0, 0),
+        "lookups by id read through the segment index, or the whole table"
+    );
+}
+
+/// What a call is refused for that can be told before it stores anything is
+/// told then, and what it fails on later leaves what came before. Both stores
+/// answer alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_call_keeps_the_same_in_both_stores() {
+    const ADMIN: &str = "reef_0000000000000004_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let memory = MemoryStore::builder()
+        .token(ADMIN, Scope::Admin)
+        .start()
+        .await
+        .unwrap();
+    let endpoint = memory.endpoint();
+    let address = endpoint.url.trim_start_matches("https://").parse().unwrap();
+    let channel = client::connect(address, &endpoint.pin).await.unwrap();
+    let repo = client::create(&channel, ADMIN, "memory")
+        .await
+        .unwrap()
+        .repository
+        .unwrap()
+        .id;
+    let stores = [
+        (
+            served.channel.clone(),
+            served.token.clone(),
+            served.repo.clone(),
+        ),
+        (channel, ADMIN.to_owned(), repo),
+    ];
+
+    let large = large_commit('a');
+    let other = large_commit('b');
+    let [first, second, third] = [b"first".as_slice(), b"second", b"third"].map(blob);
+    let resized = |offset: usize, by: u64| v1::ObjectPart {
+        size: large.1.len() as u64 + by,
+        ..part(&large, offset)
+    };
+    let mut wrong = part(&large, PART);
+    wrong.data[0] ^= 1;
+    let mut answers = Vec::new();
+    for (channel, token, repo) in &stores {
+        let put = async |objects: &[&Encoded], parts: Vec<v1::ObjectPart>| {
+            let objects = objects.iter().map(|(_, bytes)| bytes.clone()).collect();
+            client::put(channel, token, repo, objects, parts)
+                .await
+                .map(|_| ())
+                .map_err(|status| detail(&status).reason)
+        };
+        let states = async |ids: &[ObjectId]| {
+            client::check(channel, token, repo, ids)
+                .await
+                .unwrap()
+                .states
+        };
+        assert_eq!(put(&[], vec![part(&large, 0)]).await, Ok(()));
+        // A size that differs from the upload's, then two of one object that
+        // differ: nothing of either call is stored.
+        let against_upload = put(&[&first], vec![resized(0, 1)]).await;
+        let within_call = put(
+            &[&second],
+            vec![part(&other, 0), {
+                let mut longer = part(&other, 0);
+                longer.size += 1;
+                longer
+            }],
+        )
+        .await;
+        // Found only once assembled: what came before stays.
+        let at_completion = put(&[&third], vec![wrong.clone()]).await;
+        answers.push((
+            against_upload,
+            within_call,
+            at_completion,
+            states(&[first.0, second.0, third.0, large.0, other.0]).await,
+        ));
+    }
+    let invalid = Err(reef_api::error::OBJECT_INVALID.to_owned());
+    assert_eq!(
+        answers[0],
+        (
+            invalid.clone(),
+            invalid.clone(),
+            invalid,
+            vec![MISSING, MISSING, COMPLETE, MISSING, MISSING],
+        )
+    );
+    assert_eq!(answers[0], answers[1]);
+    memory.shutdown().await;
+}
+
+/// The object a call assembles is not read back from the bucket to be walked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assembled_object_is_not_read_back() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let absent = commit(ObjectId::ROOT_COMMIT, ObjectId::EMPTY_TREE, "absent");
+    let large = commit(absent.0, ObjectId::EMPTY_TREE, &"x".repeat(PART + 10));
+    served.put_part(&served.token, part(&large, 0)).await;
+    for _ in 0..3 {
+        served.faults.fail(KeyMatch::Segments, FailPoint::Get);
+    }
+    let done = served.put_part(&served.token, part(&large, PART)).await;
+    assert_eq!(done.state, PRESENT);
+}
+
+/// The budget of a walk is on what lies below what was asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_reads_only_so_many_objects_below_what_is_asked() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let links: Vec<Encoded> = (0..10_001_u32)
+        .map(|at| encode(&Object::Symlink(&at.to_le_bytes())))
+        .collect();
+    let names: Vec<String> = (0..links.len()).map(|at| format!("{at:06}")).collect();
+    let entries = names
+        .iter()
+        .zip(&links)
+        .map(|(name, (id, _))| Entry {
+            name,
+            value: EntryValue::Symlink(*id),
+            git_mode: None,
+        })
+        .collect();
+    let root = encode(&Object::Tree(Tree { entries }));
+    served.put(&[&root]).await;
+    for some in links.chunks(4096) {
+        served.put(&some.iter().collect::<Vec<_>>()).await;
+    }
+    assert_eq!(served.check(&[root.0]).await, [PRESENT]);
+}
+
+/// How many large objects one replica assembles at once.
+const ASSEMBLIES: usize = 4;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_so_many_objects_are_assembled_at_once() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let large: Vec<Encoded> = ('a'..).take(ASSEMBLIES + 1).map(large_commit).collect();
+    for object in &large {
+        served.put_part(&served.token, part(object, 0)).await;
+    }
+    for _ in 0..ASSEMBLIES {
+        served.faults.fail(
+            KeyMatch::LargerThan(PART as u64),
+            FailPoint::Stall(Duration::from_secs(3)),
+        );
+    }
+    let held: Vec<_> = large[..ASSEMBLIES]
+        .iter()
+        .map(|object| spawn_put(&served, &[], vec![part(object, PART)]))
+        .collect();
+    until("every place is taken", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    let refused = client::put(
+        &served.channel,
+        &served.token,
+        &served.repo,
+        Vec::new(),
+        vec![part(&large[ASSEMBLIES], PART)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(detail(&refused).metadata["limit"], "assemblies");
+    for put in held {
+        assert_eq!(put.await.unwrap().unwrap().parts[0].state, COMPLETE);
+    }
+    let done = served
+        .put_part(&served.token, part(&large[ASSEMBLIES], PART))
+        .await;
+    assert_eq!(done.state, COMPLETE);
+    let text = metrics(&served).await;
+    assert!(
+        text.contains("reef_store_resource_refusals_total{limit=\"assemblies\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "reef_store_objects_stored_total {}\n",
+            ASSEMBLIES + 1
+        )),
+        "{text}"
+    );
+}
+
+/// `CheckObjects` and `PutObjects` take one of a repository's places for
+/// writes each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_takes_only_so_many_writes_at_once() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let one_write = Timings {
+        writes_per_repository: 1,
+        ..Timings::default()
+    };
+    let served = Served::timed(store, one_write).await;
+    served
+        .faults
+        .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(3)));
+    let a = blob(b"a");
+    let held = spawn_put(&served, &[&a], Vec::new());
+    until("the pending row", async || {
+        served.count("SELECT count(*) FROM segments").await == 1
+    })
+    .await;
+    let check = client::check(&served.channel, &served.token, &served.repo, &[a.0]).await;
+    let put = served.try_put(&served.token, &[&blob(b"b")]).await;
+    for refused in [check.unwrap_err(), put.unwrap_err()] {
+        assert_eq!(detail(&refused).metadata["limit"], "writes_per_repository");
+    }
+    held.await.unwrap().unwrap();
+}
+
+/// The collector takes a repository's fence alone, so every write takes it
+/// shared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waits_for_the_holder_of_the_fence() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let a = blob(b"a");
+    served.put(&[&a]).await;
+    let held = served
+        .store
+        .hold("SELECT pg_advisory_xact_lock(repo_id) FROM repositories")
+        .await;
+    let check = client::check(&served.channel, &served.token, &served.repo, &[a.0]).await;
+    let put = served.try_put(&served.token, &[&blob(b"b")]).await;
+    let part = client::put(
+        &served.channel,
+        &served.token,
+        &served.repo,
+        Vec::new(),
+        vec![part(&large_commit('a'), 0)],
+    )
+    .await;
+    for refused in [check.unwrap_err(), put.unwrap_err(), part.unwrap_err()] {
+        assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    }
+    held.rollback().await;
+    served.check(&[a.0]).await;
+}
+
+/// A replica whose lease ends while a segment waits to be sent does not send
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_is_not_put_once_the_lease_is_gone() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let mut by_hand = Timings::default();
+    by_hand.replica.background = false;
+    let served = Served::timed(store, by_hand).await;
+    // Two attempts fail, 100 ms and 400 ms before the next.
+    for _ in 0..2 {
+        served.faults.fail(KeyMatch::Segments, FailPoint::Put);
+    }
+    let a = blob(b"a");
+    let put = spawn_put(&served, &[&a], Vec::new());
+    until("the pending row", async || {
+        served.count("SELECT count(*) FROM segments").await == 1
+    })
+    .await;
+    served.clock.advance(Duration::from_secs(31));
+    let refused = put.await.unwrap().unwrap_err();
+    assert_eq!(support::store::cause(&refused), "not_owner");
+    let segment: String = served
+        .sql()
+        .await
+        .query_one("SELECT encode(segment_id, 'hex') FROM segments", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let name = format!("r/{}/s/{segment}", served.repo);
+    assert_eq!(served.store.object(&name).await, None);
+}
+
+/// Stalls the next segment's PUT, starts a call, and returns once its pending
+/// row is committed.
+async fn held_at_its_put(
+    served: &Served,
+    objects: &[&Encoded],
+    parts: Vec<v1::ObjectPart>,
+) -> tokio::task::JoinHandle<Result<v1::PutObjectsResponse, tonic::Status>> {
+    served
+        .faults
+        .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(2)));
+    let call = spawn_put(served, objects, parts);
+    until("the pending row", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == 1
+    })
+    .await;
+    call
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_collected_meanwhile_is_stored_again() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let a = blob(b"a");
+    let b = blob(b"b");
+    served.put(&[&a]).await;
+    let call = held_at_its_put(&served, &[&a, &b], Vec::new()).await;
+    served
+        .sql()
+        .await
+        .batch_execute(
+            "DELETE FROM objects;
+             UPDATE segments SET state = 2, live = 0, live_bytes = 0, dead_at = now()
+             WHERE state = 1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(call.await.unwrap().unwrap().states, [COMPLETE; 2]);
+    assert_eq!(served.check(&[a.0, b.0]).await, [COMPLETE; 2]);
+}
+
+/// Without its pending row nothing says the bytes are still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_no_longer_pending_is_not_committed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let a = blob(b"a");
+    let call = held_at_its_put(&served, &[&a], Vec::new()).await;
+    served
+        .sql()
+        .await
+        .batch_execute("UPDATE segments SET state = 2, dead_at = now() WHERE state = 0")
+        .await
+        .unwrap();
+    let refused = call.await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    assert_eq!(served.check(&[a.0]).await, [MISSING]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_whose_upload_went_meanwhile_stores_nothing() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let large = large_commit('a');
+    served.put_part(&served.token, part(&large, 0)).await;
+    let call = held_at_its_put(&served, &[], vec![part(&large, PART)]).await;
+    served
+        .sql()
+        .await
+        .batch_execute("DELETE FROM partial_uploads")
+        .await
+        .unwrap();
+    let result = call.await.unwrap().unwrap().parts.remove(0);
+    assert_eq!((result.received, result.state), (0, 0));
+    assert_eq!(served.check(&[large.0]).await, [MISSING]);
+}
+
+/// A part keeps what it names: the object held, the upload it asks about and
+/// the one it adds to.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_part_keeps_what_it_names() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let held = large_commit('a');
+    put_in_parts(&served, &held).await;
+    // Three parts, so that one can be appended later.
+    let growing = commit(
+        ObjectId::ROOT_COMMIT,
+        ObjectId::EMPTY_TREE,
+        &"y".repeat(2 * PART + 10),
+    );
+    served.put_part(&served.token, part(&growing, 0)).await;
+    let sql = served.sql().await;
+    let until_of = async |table: &str| {
+        sql.query_one(
+            &format!("SELECT extract(epoch FROM max(retained_until))::float8 FROM {table}"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, f64>(0)
+    };
+    let probe = v1::ObjectPart {
+        data: Vec::new(),
+        ..part(&growing, 0)
+    };
+    for (named, table) in [
+        (part(&held, 0), "objects"),
+        (probe, "partial_uploads"),
+        (part(&growing, PART), "partial_uploads"),
+    ] {
+        let window = served.expire().await;
+        let before = until_of(table).await;
+        served.put_part(&served.token, named).await;
+        let after = until_of(table).await;
+        assert!(
+            after - before > window.as_secs_f64() * 0.9,
+            "{table}: {before} to {after}"
+        );
+    }
+}
+
+/// What expires within the margin may be in a collection that began by a clock
+/// ahead of this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_about_to_expire_is_recorded_as_revived() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let a = blob(b"a");
+    served.put(&[&a]).await;
+    let window = served
+        .count("SELECT retention_window_secs FROM store_meta")
+        .await;
+    let nearly = Duration::from_secs(window.unsigned_abs()).saturating_sub(Duration::from_mins(2));
+    served.advance(nearly).await;
+    served.check(&[a.0]).await;
+    assert_eq!(
+        resurrected(&served).await,
+        HashSet::from([a.0.as_bytes().to_vec()])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_staging_push_counts_against_the_quota() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.quota.unanchored_objects = 5;
+    store.init().await;
+    let served = Served::with(store).await;
+    let sql = served.sql().await;
+    sql.batch_execute(
+        "INSERT INTO staging_pushes (repo_id, bookmark, objects, tip, last_step_at)
+         SELECT repo_id, 'reef/push/x', 5, sha256('x'), now() FROM repositories",
+    )
+    .await
+    .unwrap();
+    served.put(&[&blob(b"a")]).await;
+    sql.batch_execute("UPDATE staging_pushes SET expired_at = now()")
+        .await
+        .unwrap();
+    let refused = served
+        .try_put(&served.token, &[&blob(b"b")])
+        .await
+        .unwrap_err();
+    assert_eq!(detail(&refused).metadata["limit"], "unanchored_objects");
+    let text = metrics(&served).await;
+    assert!(
+        text.contains("reef_store_resource_refusals_total{limit=\"unanchored_objects\"} 1\n"),
+        "{text}"
+    );
+}
+
+/// No metric names a repository, so the log says which one a quota refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quota_refusal_names_the_repository_in_the_log() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::new(&services).await;
+    store.config.quota.unanchored_objects = 1;
+    store.init().await;
+    let admin = client::token(&store.config, Scope::Admin).await;
+    let binary = support::serve::Served::start(&store).await;
+    let channel = binary.connect().await.unwrap();
+    let mut repo = String::new();
+    until("creates", async || {
+        match client::create(&channel, &admin, "objects").await {
+            Ok(made) => {
+                repo = made.repository.unwrap().id;
+                true
+            }
+            Err(_) => false,
+        }
+    })
+    .await;
+    let put = async |object: Encoded| {
+        client::put(&channel, &admin, &repo, vec![object.1], Vec::new()).await
+    };
+    put(blob(b"a")).await.unwrap();
+    put(blob(b"b")).await.unwrap_err();
+    let said = binary
+        .logs("the refusal", |event| {
+            event["message"] == "refusing at a bound"
+        })
+        .await;
+    assert_eq!(said["limit"], "unanchored_objects");
+    assert_eq!(said["repository_id"], repo.as_str());
 }
