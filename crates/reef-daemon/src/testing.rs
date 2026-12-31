@@ -525,6 +525,16 @@ pub fn unmount_below(path: &Path, itself: bool) {
 pub struct TestDir(TempDir);
 
 impl TestDir {
+    /// A new one in [`short_tmp`], so that a socket path under it fits.
+    pub fn create() -> TestDir {
+        TestDir(
+            tempfile::Builder::new()
+                .prefix("reef-")
+                .tempdir_in(short_tmp())
+                .expect("create a temporary directory"),
+        )
+    }
+
     /// The directory's path.
     pub fn path(&self) -> &Path {
         self.0.path()
@@ -615,12 +625,7 @@ impl TestDaemon {
     /// [`TestDaemon::start`] with the default configuration changed by
     /// `configure` first, such as shorter watcher intervals.
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> TestDaemon {
-        let tmp = TestDir(
-            tempfile::Builder::new()
-                .prefix("reef-")
-                .tempdir_in(short_tmp())
-                .expect("create a temporary directory"),
-        );
+        let tmp = TestDir::create();
         let paths = Paths::in_state_dir(&tmp.path().join("state")).expect("resolve paths");
         let mut config = Config::with_defaults(paths);
         // No timed GC partway through a long test; a test turns it on.
