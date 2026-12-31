@@ -7,25 +7,30 @@ pub(crate) mod meta;
 pub(crate) mod migrate;
 mod pgtls;
 pub(crate) mod repos;
+pub(crate) mod tls;
+pub(crate) mod tokens;
 
+use std::future::poll_fn;
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr as _;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, RecyclingMethod, Runtime};
 use reef_error::{Classify, ErrorKind};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_postgres::config::{ChannelBinding, Host, SslMode, TargetSessionAttrs};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{NoTls, Transaction};
+use tokio_postgres::{AsyncMessage, Connection, GenericClient, NoTls, Transaction};
 
 use crate::config::{DatabaseConfig, DatabaseTls};
 use crate::owner::STEP_LIMIT;
 use crate::secrets::{client_tls, read_secret};
 
 /// What every pooled connection sets.
-const POOL_SETTINGS: &str = "-c statement_timeout=10s -c lock_timeout=2s \
+pub(crate) const POOL_SETTINGS: &str = "-c statement_timeout=10s -c lock_timeout=2s \
      -c idle_in_transaction_session_timeout=30s -c synchronous_commit=on";
 /// How long making a connection may take: TCP, TLS and Postgres's startup
 /// exchange.
@@ -152,6 +157,14 @@ pub(crate) async fn commit(tx: Transaction<'_>) -> Result<(), DbError> {
     Ok(tx.commit().await?)
 }
 
+/// Whether the database has the table `init` writes its store in.
+pub(crate) async fn has_store(client: &impl GenericClient) -> Result<bool, DbError> {
+    let found = client
+        .query_one("SELECT to_regclass('store_meta') IS NOT NULL", &[])
+        .await?;
+    Ok(found.get(0))
+}
+
 /// Where the database is and how to reach it.
 #[derive(Clone)]
 pub(crate) struct Database {
@@ -264,7 +277,43 @@ impl Database {
     /// migrations and for the session lock. Only making it is bounded here;
     /// what is sent on it may wait as long as `options` let it.
     pub(crate) async fn session(&self, options: &str) -> Result<Session, DbError> {
-        let config = self.with_options(options);
+        self.connect_session(self.with_options(options), None).await
+    }
+
+    /// A session for reading the tokens and the signing key, under a name of
+    /// its own so that `pg_stat_activity` tells it from the pool's.
+    pub(crate) async fn reader(&self) -> Result<Session, DbError> {
+        let mut config = self.with_options(POOL_SETTINGS);
+        config.application_name("reef-store-tokens");
+        self.connect_session(config, None).await
+    }
+
+    /// A session that listens on `channel`, and each payload sent to it. The
+    /// receiver ends with the connection. A payload that finds the receiver
+    /// full is dropped.
+    pub(crate) async fn listen(
+        &self,
+        channel: &str,
+    ) -> Result<(Session, mpsc::Receiver<String>), DbError> {
+        let (sender, receiver) = mpsc::channel(16);
+        let session = self
+            .connect_session(self.with_options(POOL_SETTINGS), Some(sender))
+            .await?;
+        // A server that has stopped answering enforces no timeout of its own.
+        timeout(
+            STEP_LIMIT,
+            session.batch_execute(&format!("LISTEN {channel}")),
+        )
+        .await
+        .map_err(|_| DbError::Unreachable("no answer in time".to_owned()))??;
+        Ok((session, receiver))
+    }
+
+    async fn connect_session(
+        &self,
+        config: tokio_postgres::Config,
+        notices: Option<mpsc::Sender<String>>,
+    ) -> Result<Session, DbError> {
         let unreachable = |error: tokio_postgres::Error| match DbError::from(error) {
             DbError::ReadOnly => DbError::ReadOnly,
             other => DbError::Unreachable(other.to_string()),
@@ -273,10 +322,10 @@ impl Database {
             let (client, connection) = if let Some(tls) = &self.tls {
                 let (client, connection) =
                     config.connect(tls.clone()).await.map_err(unreachable)?;
-                (client, tokio::spawn(async move { drop(connection.await) }))
+                (client, tokio::spawn(drive(connection, notices)))
             } else {
                 let (client, connection) = config.connect(NoTls).await.map_err(unreachable)?;
-                (client, tokio::spawn(async move { drop(connection.await) }))
+                (client, tokio::spawn(drive(connection, notices)))
             };
             Ok(Session { client, connection })
         };
@@ -286,6 +335,19 @@ impl Database {
                 "no answer while connecting".to_owned(),
             ))
         })
+    }
+}
+
+/// Runs a session's connection until it ends, handing on what it is notified of.
+async fn drive<S, T>(mut connection: Connection<S, T>, notices: Option<mpsc::Sender<String>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
+        if let (AsyncMessage::Notification(notice), Some(notices)) = (message, &notices) {
+            let _ = notices.try_send(notice.payload().to_owned());
+        }
     }
 }
 
@@ -299,9 +361,29 @@ impl Pool {
         Ok(Pooled(Some(self.0.get().await?)))
     }
 
+    /// Closes the pool: idle connections now, the others as they come back.
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
     /// Closes every connection that waits in the pool.
     pub(crate) fn drop_idle(&self) {
         drop(self.0.retain(|_, _| false));
+    }
+
+    /// One read on a pooled connection, within [`STEP_LIMIT`]. The connection
+    /// goes back once the read is answered, and is closed otherwise.
+    pub(crate) async fn read<T>(
+        &self,
+        read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.in_time(async {
+            let client = self.get().await?;
+            let answer = read(&client).await;
+            client.answered();
+            answer
+        })
+        .await
     }
 
     /// What `work` answers, or an error after [`STEP_LIMIT`]: a server that

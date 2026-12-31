@@ -31,8 +31,10 @@ pub use log::{Frame, Subscription};
 pub use objects::ObjectState;
 pub use refs::{RefList, RefUpdate, StoreRef, Updated};
 
-/// How long one request may take, and how long connecting may.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one request may take, and how long connecting may. A store ends a
+/// call after 30 s with an answer of its own, so this is a little longer, or
+/// that answer and its `retry_after_ms` would never be read.
+const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 /// The one object format (ADR 0128).
 const OBJECT_FORMAT: u32 = 1;
 /// The most bytes of answers one listing holds.

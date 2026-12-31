@@ -40,6 +40,13 @@ fail() {
     exit 1
 }
 
+# What runs `reef` in a container: a call the daemon has not answered in 60 s is ended and
+# named. The image's `timeout`, since a macOS host has none.
+# shellcheck disable=SC2016 # expanded in the container
+bounded=(sh -c 'timeout 60 "$@"; s=$?
+    [ "$s" -ne 124 ] || echo "test-remote: no answer within 60 s: $*" >&2
+    exit "$s"' bounded)
+
 user="$(id -u):$(id -g)"
 mkdir -p "$tmp/bin" "$tmp/state" "$tmp/client"
 cp "$reef" "$tmp/bin/reef"
@@ -68,10 +75,11 @@ docker run -d --name "$daemon" --network "$net" --network-alias daemon \
 
 on_daemon() {
     docker exec -e REEF_STATE_DIR=/state -e REEF_SOCKET=/tmp/reef/daemon.sock -e HOME=/tmp \
-        "$daemon" /opt/reef/reef "$@"
+        "$daemon" "${bounded[@]}" /opt/reef/reef "$@"
 }
 
-for _ in $(seq 1 100); do
+deadline=$((SECONDS + 60))
+while ((SECONDS < deadline)); do
     state=$(on_daemon -o json daemon status 2>/dev/null | jq -r '.remote.state // empty' || true)
     [[ $state == listening ]] && break
     sleep 0.1
@@ -94,7 +102,7 @@ docker run -d --name "$client" --network "$net" --user "$user" -e HOME=/tmp \
     ubuntu:24.04 sleep 600 >/dev/null
 
 on_client() {
-    docker exec -i "$client" /opt/reef/reef --no-autostart "$@"
+    docker exec -i "$client" "${bounded[@]}" /opt/reef/reef --no-autostart "$@"
 }
 
 expect_exit() {
@@ -121,12 +129,12 @@ named=$(on_client --remote vm -o json op log --repo "$repo" --limit 5 |
 [[ $named == writer ]] || fail "the describe's operation names token '$named', not writer"
 # A read token cannot write; a revoked one cannot do anything.
 docker exec -i -e REEF_REMOTE="$url" -e REEF_REMOTE_FINGERPRINT="$fingerprint" \
-    -e REEF_REMOTE_TOKEN="$read" "$client" /opt/reef/reef -o json ws list --repo "$repo" >/dev/null ||
+    -e REEF_REMOTE_TOKEN="$read" "$client" "${bounded[@]}" /opt/reef/reef -o json ws list --repo "$repo" >/dev/null ||
     fail "the read token could not list workspaces"
 expect_exit 7 docker exec -e REEF_REMOTE="$url" -e REEF_REMOTE_FINGERPRINT="$fingerprint" \
-    -e REEF_REMOTE_TOKEN="$read" "$client" /opt/reef/reef -o json describe --workspace "$ws" -m no
+    -e REEF_REMOTE_TOKEN="$read" "$client" "${bounded[@]}" /opt/reef/reef -o json describe --workspace "$ws" -m no
 expect_exit 7 docker exec -e REEF_REMOTE="$url" -e REEF_REMOTE_FINGERPRINT="$fingerprint" \
-    -e REEF_REMOTE_TOKEN="$revoked" "$client" /opt/reef/reef -o json ws list --repo "$repo"
+    -e REEF_REMOTE_TOKEN="$revoked" "$client" "${bounded[@]}" /opt/reef/reef -o json ws list --repo "$repo"
 # Local-only commands refuse before connecting.
 expect_exit 9 on_client --remote vm here
 on_client --remote vm -o json ws release "$ws" >/dev/null
@@ -136,17 +144,18 @@ port=$(docker port "$daemon" 7470/tcp | head -n 1 | sed 's/.*://')
 hex=${fingerprint#sha256:}
 # shellcheck disable=SC2001,SC2059 # the format is the bytes, as \x escapes
 pin=$(printf "$(sed 's/../\\x&/g' <<<"$hex")" | openssl base64 -A)
-page=$(curl -sS --fail --resolve "daemon:$port:127.0.0.1" -k \
+page=$(curl -sS --max-time 60 --fail --resolve "daemon:$port:127.0.0.1" -k \
     --pinnedpubkey "sha256//$pin" -D "$tmp/headers" "https://daemon:$port/")
 grep -qi '^content-security-policy:' "$tmp/headers" || fail "/ has no security headers"
 if [[ $real_app == --real-app ]]; then
     grep -Eq 'assets/index-[A-Za-z0-9_-]+\.js' <<<"$page" || fail "/ is not the built app"
 fi
-# A wrong pin: curl refuses.
-if curl -sS --resolve "daemon:$port:127.0.0.1" -k \
+# A wrong pin: curl refuses, and not by running out of time (28).
+got=0
+curl -sS --max-time 60 --resolve "daemon:$port:127.0.0.1" -k \
     --pinnedpubkey "sha256//$(head -c 32 /dev/zero | openssl base64 -A)" \
-    "https://daemon:$port/" >/dev/null 2>&1; then
-    fail "curl accepted a wrong pin"
-fi
+    "https://daemon:$port/" >/dev/null 2>&1 || got=$?
+[[ $got != 0 ]] || fail "curl accepted a wrong pin"
+[[ $got != 28 ]] || fail "the web UI did not answer within 60 s"
 
 echo "test-remote: ok (daemon and client in separate containers, $fingerprint)"

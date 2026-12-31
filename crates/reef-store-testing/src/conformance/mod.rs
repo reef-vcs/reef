@@ -41,7 +41,7 @@ mod limits;
 mod log;
 mod objects;
 mod refs;
-mod repository;
+pub(crate) mod repository;
 pub(crate) mod suite;
 
 pub use repository::{Repositories, repository_references};

@@ -34,6 +34,7 @@ reef-error.workspace = true
 reef-api.workspace = true
 reef-store-core.workspace = true
 # The binary's log subscriber (ADR 0009): the store links neither `reef-lib` nor `reef-daemon`.
+# And a certificate's SPKI pin, in the form clients compare.
 reef-client.workspace = true
 # The store's ed25519 signing key and its id (ADR 0129 decision 11).
 reef-evidence.workspace = true
@@ -60,6 +61,15 @@ quick-xml.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+# The generated TLS identity, and whether a certificate names what it has to.
+rcgen.workspace = true
+time.workspace = true
+webpki.workspace = true
+# A token's secret, and durations as `config.toml` and `--expires` write them.
+base64.workspace = true
+humantime.workspace = true
+humantime-serde.workspace = true
+tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -75,8 +85,10 @@ zeroize.workspace = true
 # Path only, with no version, so `cargo package` strips it.
 reef-store = { path = ".", features = ["testing"] }
 reef-store-testing = { path = "../reef-store-testing" }
+# A raw call, by a method's path.
+tonic-prost.workspace = true
+tower = { workspace = true, features = ["util"] }
 hyper = { workspace = true, features = ["server"] }
-rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 tracing-subscriber.workspace = true

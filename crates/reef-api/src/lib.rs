@@ -434,6 +434,32 @@ pub mod error {
     /// The type URL of the `Any` holding the detail.
     pub const DETAIL_TYPE_URL: &str = "type.googleapis.com/reef.api.v1.ErrorDetail";
 
+    /// The most bytes of a caller's own text an error repeats. A name the
+    /// protocol accepts is at most 255, so it is repeated whole.
+    pub const MAX_ECHO_BYTES: usize = 256;
+
+    /// `text`, which a caller sent, as an error may repeat it: its control
+    /// characters escaped, and cut at [`MAX_ECHO_BYTES`]. A message travels
+    /// encoded in a trailer several times over, so a request's size would
+    /// otherwise be multiplied in the answer to it.
+    pub fn echo(text: &str) -> String {
+        let mut shown = String::new();
+        for character in text.chars() {
+            let before = shown.len();
+            if character.is_control() {
+                shown.extend(character.escape_default());
+            } else {
+                shown.push(character);
+            }
+            if shown.len() > MAX_ECHO_BYTES {
+                shown.truncate(before);
+                shown.push('…');
+                break;
+            }
+        }
+        shown
+    }
+
     /// A declared RPC this daemon does not implement yet. Metadata:
     /// `method`.
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
@@ -1472,6 +1498,9 @@ pub mod error {
     /// A store token that is not valid (R4.01, ADR 0127 decision 15).
     /// Metadata: `state`, as `REMOTE_TOKEN_INVALID` has.
     pub const STORE_TOKEN_INVALID: &str = "STORE_TOKEN_INVALID";
+    /// A store call that needs a role the caller does not have (R4.09).
+    /// Metadata: `role`, and `repository` for a role on one repository.
+    pub const ROLE_REQUIRED: &str = "ROLE_REQUIRED";
     /// `ResetStorePosition` on a repository with no `store_remotes` row of
     /// that name (R4.01, ADR 0127 decision 13; the brief's decision 4).
     pub const NOT_FOLLOWING_A_STORE: &str = "NOT_FOLLOWING_A_STORE";

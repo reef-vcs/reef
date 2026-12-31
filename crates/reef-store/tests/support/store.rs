@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use prometheus_client::registry::Registry;
@@ -40,14 +40,17 @@ fn random_hex() -> String {
     format!("{:016x}", u64::from_be_bytes(random))
 }
 
-/// A writer's token.
+/// An administrator's token, which `CreateRepository` needs.
 pub(crate) fn caller() -> Caller {
     Caller {
         token_id: "00000000000000a1".to_owned(),
         identity_id: None,
-        scope: Scope::Write,
+        scope: Scope::Admin,
     }
 }
+
+/// [`caller`], where a request's future borrows it.
+pub(crate) static CALLER: LazyLock<Caller> = LazyLock::new(caller);
 
 pub(crate) fn create_request(name: &str) -> v1::CreateRepositoryRequest {
     v1::CreateRepositoryRequest {
@@ -146,6 +149,9 @@ impl TestStore {
         config.database.tls = DatabaseTls::Disable;
         config.database.max_connections = 8;
         config.signing.kek_files = vec![dir.path().join("kek")];
+        "127.0.0.1:0".clone_into(&mut config.listen.address);
+        config.shutdown.drain = Duration::from_millis(100);
+        config.shutdown.grace = Duration::from_secs(5);
         let s3 = Arc::new(S3Bucket::new(&config.bucket).unwrap());
         Self {
             config,
@@ -400,6 +406,27 @@ impl TestStore {
             .await
             .unwrap();
         Held(sql)
+    }
+
+    /// From now on a `CreateRepository` waits at its commit, until what this
+    /// answers is let go.
+    pub(crate) async fn hold_creations(&self) -> Held {
+        self.sql()
+            .await
+            .batch_execute(
+                "CREATE FUNCTION wait_for_the_test() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN
+                         SET LOCAL lock_timeout = 0;
+                         PERFORM pg_advisory_xact_lock(7, 7);
+                         RETURN NULL;
+                     END $$;
+                 CREATE CONSTRAINT TRIGGER held AFTER INSERT ON repositories
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     EXECUTE FUNCTION wait_for_the_test();",
+            )
+            .await
+            .unwrap();
+        self.hold("SELECT pg_advisory_xact_lock(7, 7)").await
     }
 
     /// Waits until `count` of the replicas' statements wait for a lock.
