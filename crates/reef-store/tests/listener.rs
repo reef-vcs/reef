@@ -400,7 +400,13 @@ async fn a_revoked_token_stops_working_on_the_timer_alone() {
     // The connection that listens hears nothing from its first statement on.
     proxy.deafen_every_from(b"LISTEN");
     let clock = Arc::new(ManualClock::default());
-    let mut seams = Seams::default();
+    let mut seams = Seams::default().with_timings(Timings {
+        // Long, so that only the clock the test moves reaches it, and the
+        // replica goes on judging the token meanwhile.
+        token_poll: Duration::from_secs(20),
+        token_age_limit: Duration::from_hours(1),
+        ..Timings::default()
+    });
     seams.clock = clock.clone();
     let server = serve(&store.through(&proxy), seams).await;
     let channel = client::connect(server.api_addr(), &server.pin())
@@ -438,6 +444,7 @@ async fn a_notice_connection_that_goes_silent_is_made_again_and_read_after() {
     let proxy = store.proxy(None).await;
     let seams = Seams::default().with_timings(Timings {
         token_poll: Duration::from_hours(1),
+        token_age_limit: Duration::from_hours(2),
         key_poll: Duration::from_millis(200),
         ..Timings::default()
     });
@@ -520,4 +527,186 @@ async fn every_address_of_the_listen_name_is_served() {
         let channel = client::connect(address, &server.pin()).await.unwrap();
         client::store_info(&channel, &token).await.unwrap();
     }
+}
+
+/// Postgres may have no slot left when a replica loses the connection it reads
+/// the tokens over, as after a restart under load. It reads over a pooled one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_is_heard_with_no_free_connection_in_postgres() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let token = client::token(&store.config, Scope::Read).await;
+    let mut servers = Vec::new();
+    for _ in 0..3 {
+        let server = serve(&store.config, Seams::default()).await;
+        let channel = client::connect(server.api_addr(), &server.pin())
+            .await
+            .unwrap();
+        client::store_info(&channel, &token).await.unwrap();
+        servers.push((server, channel));
+    }
+    let sql = store.sql().await;
+    let readers = "FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name = 'reef-store-tokens'";
+    until("each replica has a connection to read over", async || {
+        sql.query_one(&format!("SELECT count(*) {readers}"), &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 3
+    })
+    .await;
+
+    // No connection for the store from now on, and the readers' are gone. The
+    // pools keep theirs.
+    sql.batch_execute(&format!("ALTER ROLE {} CONNECTION LIMIT 0", store.name()))
+        .await
+        .unwrap();
+    sql.query(
+        &format!("SELECT pg_terminate_backend(pid, 5000) {readers}"),
+        &[],
+    )
+    .await
+    .unwrap();
+    // By hand, as the command would need a connection too.
+    sql.execute(
+        "UPDATE tokens SET revoked_at = now() WHERE token_id = $1",
+        &[&token.split('_').nth(1).unwrap()],
+    )
+    .await
+    .unwrap();
+    sql.batch_execute("SELECT pg_notify('reef_store', 'tokens')")
+        .await
+        .unwrap();
+
+    for (_, channel) in &servers {
+        until("the token is refused", async || {
+            refused_as_revoked(channel, &token).await
+        })
+        .await;
+    }
+}
+
+/// The `cause` a call is refused with, where it is `UNAVAILABLE`.
+async fn unavailable_for(channel: &Channel, token: &str) -> Option<String> {
+    let status = client::store_info(channel, token).await.err()?;
+    (status.code() == tonic::Code::Unavailable).then(|| {
+        let detail = reef_api::error::detail(&status).expect("a detail");
+        assert!(detail.metadata.contains_key("retry_after_ms"), "{detail:?}");
+        detail.metadata.get("cause").cloned().unwrap_or_default()
+    })
+}
+
+/// A database that answers everything but the read of the tokens. What a
+/// replica knows of them is good for so long, and then nothing is accepted on
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_are_refused_while_the_tokens_cannot_be_read() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let kept = client::token(&store.config, Scope::Read).await;
+    let revoked = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    let hour = Duration::from_hours(1);
+    let mut seams = Seams::default().with_timings(Timings {
+        token_age_limit: hour,
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &kept).await.unwrap();
+    let sql = store.sql().await;
+    let role = store.name();
+    sql.batch_execute(&format!("REVOKE SELECT ON tokens FROM {role}"))
+        .await
+        .unwrap();
+
+    // Read lately enough, though no read has worked since.
+    clock.advance(hour / 2);
+    sleep(Duration::from_secs(2)).await;
+    client::store_info(&channel, &kept).await.unwrap();
+
+    clock.advance(hour / 2 + Duration::from_secs(1));
+    assert_eq!(
+        unavailable_for(&channel, &kept).await.as_deref(),
+        Some("tokens_unread")
+    );
+    // Before the token is looked at: no token is judged at all.
+    assert_eq!(
+        unavailable_for(&channel, "reef_0000000000000000_wrong")
+            .await
+            .as_deref(),
+        Some("tokens_unread")
+    );
+
+    sql.execute(
+        "UPDATE tokens SET revoked_at = now() WHERE token_id = $1",
+        &[&revoked.split('_').nth(1).unwrap()],
+    )
+    .await
+    .unwrap();
+    sql.batch_execute(&format!("GRANT SELECT ON tokens TO {role}"))
+        .await
+        .unwrap();
+
+    until("a read works again", async || {
+        client::store_info(&channel, &kept).await.is_ok()
+    })
+    .await;
+    assert!(refused_as_revoked(&channel, &revoked).await);
+}
+
+/// The age of the tokens is judged as a call arrives: one already accepted
+/// goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_accepted_before_the_tokens_grew_old_finishes() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let store = TestStore::start(&services).await;
+    let admin = client::token(&store.config, Scope::Admin).await;
+    let clock = Arc::new(ManualClock::default());
+    let mut seams = Seams::default().with_timings(Timings {
+        token_poll: Duration::from_secs(1),
+        token_age_limit: Duration::from_secs(10),
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    until("the server owns its bucket", async || {
+        client::create(&channel, &admin, "first").await.is_ok()
+    })
+    .await;
+    let held = store.hold_creations().await;
+    let call = tokio::spawn({
+        let (channel, admin) = (channel.clone(), admin.clone());
+        async move { client::create(&channel, &admin, "held").await }
+    });
+    store.until_blocked(1).await;
+
+    store
+        .sql()
+        .await
+        .batch_execute(&format!("REVOKE SELECT ON tokens FROM {}", store.name()))
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(11));
+    until("new calls are refused", async || {
+        unavailable_for(&channel, &admin).await.as_deref() == Some("tokens_unread")
+    })
+    .await;
+    held.commit().await;
+
+    let created = call.await.unwrap().expect("the call in flight finishes");
+    assert_eq!(created.repository.unwrap().name, "held");
 }

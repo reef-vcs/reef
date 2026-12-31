@@ -1,7 +1,9 @@
 //! The replica's `LISTEN` connection and what it has the replica read again:
 //! the tokens and the signing key. Each is also read on a timer, so a notice
-//! that is lost only delays it. The reading has a connection of its own, which
-//! requests cannot take, so that a revocation does not wait behind them.
+//! that is lost only delays it. The reading has a connection of its own where
+//! one can be made, which requests cannot take, and a pooled one where not.
+//! How long a revoked token can work does not rest on either: a replica whose
+//! last good read is old refuses every call.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,9 +11,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
-use crate::auth::Tokens;
+use crate::auth::{READ_LIMIT, Tokens};
 use crate::clock::Clock;
-use crate::db::{self, Database, DbError, POOL_SETTINGS, Session};
+use crate::db::{self, Database, DbError, Pool, Session};
 use crate::keys::Keks;
 use crate::owner::STEP_LIMIT;
 
@@ -23,8 +25,9 @@ const LAST_RETRY: Duration = Duration::from_secs(30);
 /// How often the reading looks at the clock, which is also how soon it tries
 /// again after a read that failed.
 const TICK: Duration = Duration::from_secs(1);
-/// The longest one read may take.
-const READ_LIMIT: Duration = Duration::from_secs(5);
+/// How long the reading waits for a connection of its own before it takes a
+/// pooled one.
+const OWN_CONNECTION_WAIT: Duration = Duration::from_secs(2);
 
 /// What has to be read again. A notice already waiting covers the next one.
 #[derive(Default)]
@@ -94,27 +97,39 @@ impl Key {
     }
 }
 
-/// What `read` answers over the reading's connection, in its time. One that
-/// answers is kept for the next read; any other is closed.
+/// What `read` answers, in its time, over the reading's own connection or,
+/// where none can be made, as when Postgres has no slot left, over a pooled
+/// one. A connection of its own that answers is kept for the next read.
 async fn over<T>(
     database: &Database,
+    pool: &Pool,
     session: &mut Option<Session>,
     read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    let open = match session.take() {
-        Some(open) => open,
-        None => database.session(POOL_SETTINGS).await?,
+    let late = || DbError::Unreachable("no answer in time".to_owned());
+    let own = match session.take() {
+        Some(open) => Some(open),
+        None => timeout(OWN_CONNECTION_WAIT, database.reader())
+            .await
+            .ok()
+            .and_then(Result::ok),
     };
-    let answer = timeout(READ_LIMIT, read(&open))
+    let Some(own) = own else {
+        return timeout(READ_LIMIT, pool.read(read))
+            .await
+            .unwrap_or_else(|_| Err(late()));
+    };
+    let answer = timeout(READ_LIMIT, read(&own))
         .await
-        .unwrap_or_else(|_| Err(DbError::Unreachable("no answer in time".to_owned())))?;
-    *session = Some(open);
+        .unwrap_or_else(|_| Err(late()))?;
+    *session = Some(own);
     Ok(answer)
 }
 
 /// What the reading works from.
 pub(crate) struct Reload {
     pub(crate) database: Database,
+    pub(crate) pool: Pool,
     pub(crate) keks: Arc<Keks>,
     pub(crate) tokens: Arc<Tokens>,
     pub(crate) notices: Arc<Notices>,
@@ -129,7 +144,7 @@ pub(crate) async fn reload(from: Reload) {
     let tick = TICK.min(from.token_poll).min(from.key_poll);
     let mut session = None;
     // The server read the tokens as it started.
-    let mut tokens_read = from.clock.boot_now();
+    let mut tokens_read = from.tokens.began();
     let mut key_read = tokens_read;
     let (mut tokens_due, mut key_due) = (false, true);
     // What was last said, so that each change is said once.
@@ -147,9 +162,9 @@ pub(crate) async fn reload(from: Reload) {
         let mut failed = false;
         if tokens_due {
             let read = async |client: &tokio_postgres::Client| db::tokens::all(client).await;
-            match over(&from.database, &mut session, read).await {
+            match over(&from.database, &from.pool, &mut session, read).await {
                 Ok(rows) => {
-                    from.tokens.replace(rows);
+                    from.tokens.replace(rows, now);
                     (tokens_read, tokens_due) = (now, false);
                     if std::mem::take(&mut tokens_unread) {
                         tracing::info!("the tokens are read again");
@@ -166,7 +181,7 @@ pub(crate) async fn reload(from: Reload) {
         // After a failure the tokens are tried again first, not behind the key.
         if key_due && !failed {
             let read = async |client: &tokio_postgres::Client| db::keys::current(client).await;
-            let found = match over(&from.database, &mut session, read).await {
+            let found = match over(&from.database, &from.pool, &mut session, read).await {
                 Err(error) => Key::Unread(error.to_string()),
                 Ok(current) => {
                     (key_read, key_due) = (now, false);

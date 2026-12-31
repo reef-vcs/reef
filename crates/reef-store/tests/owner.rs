@@ -973,7 +973,16 @@ async fn a_beat_that_ends_in_not_owner_releases_the_lock() {
 
     assert_eq!(replica.hooks().beat().await, "not_owner");
 
-    assert_eq!(holders(&store).await, Vec::<i32>::new());
+    // Postgres ends a closed session in its own time. Well inside the 20 s
+    // after which it would end an idle one by itself.
+    timeout(
+        Duration::from_secs(5),
+        until("the lock is released", async || {
+            holders(&store).await.is_empty()
+        }),
+    )
+    .await
+    .expect("the lock's session is closed");
 }
 
 /// A stopped replica that took the lock to find out would keep it from one

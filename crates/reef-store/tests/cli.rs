@@ -1041,6 +1041,7 @@ async fn token_create_then_revoke() {
     let mut seams = Seams::default();
     seams = seams.with_timings(Timings {
         token_poll: Duration::from_hours(1),
+        token_age_limit: Duration::from_hours(2),
         ..Timings::default()
     });
     let server = Server::start(&store.config, seams).await.unwrap();

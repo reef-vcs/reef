@@ -41,8 +41,10 @@ server by the pin.
 - `token create --scope read|write|admin --label <text> [--expires <duration>]`
   prints a token once; only a digest of its secret is kept. `token list` shows
   every token without it, and `token revoke <id>` ends one. A serving replica
-  hears of both at once, and reads the tokens every 20 s besides, so one that
-  misses a notice still refuses a revoked token within 30 s. Where a
+  hears of both at once, and reads the tokens every 5 s besides. A revoked
+  token stops working within 30 s whatever the database does: a replica whose
+  last good read of the tokens is over 18 s old refuses every call as
+  `UNAVAILABLE`, `cause` `tokens_unread`, until it can read them. Where a
   synchronous standby has stopped answering, `token revoke` waits for it and
   says so, and the token keeps working until then;
 - `pin` prints the SPKI pin of the certificate `serve` presents. For a
@@ -143,6 +145,12 @@ The role needs no superuser or replication privilege. It needs:
   revoked. Each read of the store's row asks it. Where it is revoked, set
   `ownership.system_identifier`: a database moved to another cluster under the
   same oid is then not told apart by it.
+
+A replica takes up to `database.max_connections` pooled connections and three
+of its own: for its lock, for its notices and for reading its tokens. So three
+replicas at the default want up to 105, more than the 97 that Postgres's
+default `max_connections` leaves an ordinary role: raise it, or lower
+`database.max_connections`.
 
 A replica holds session state: a lock it keeps between transactions. A
 connection pooler in transaction mode is unsupported.

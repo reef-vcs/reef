@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use nix::errno::Errno;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, mpsc};
@@ -69,13 +70,41 @@ pub(crate) async fn loopback(
     Ok(addresses)
 }
 
+/// Whether `error` says this machine has no such address, as for `::1` where
+/// IPv6 is off.
+fn not_here(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrNotAvailable
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Errno::from_raw(code) == Errno::EAFNOSUPPORT)
+}
+
 /// Listens on every one of `addresses`, so that no other process can take the
-/// name's other address. A port of 0 is chosen once, for the first.
-pub(crate) async fn bind(addresses: &[SocketAddr]) -> io::Result<Vec<TcpListener>> {
-    let mut listeners: Vec<TcpListener> = Vec::new();
+/// name's other address. A port of 0 is chosen once, for the first. An address
+/// this machine does not have is left out, with a warning, where another is
+/// bound.
+pub(crate) async fn bind(
+    addresses: &[SocketAddr],
+) -> Result<Vec<TcpListener>, (SocketAddr, io::Error)> {
+    bind_each(addresses, async |address| {
+        let listener = TcpListener::bind(address).await?;
+        let bound = listener.local_addr()?;
+        Ok((listener, bound))
+    })
+    .await
+}
+
+/// [`bind`] over `listen`, which answers a listener and where it is. The error
+/// names the address it is about.
+async fn bind_each<L>(
+    addresses: &[SocketAddr],
+    listen: impl AsyncFn(SocketAddr) -> io::Result<(L, SocketAddr)>,
+) -> Result<Vec<L>, (SocketAddr, io::Error)> {
+    let mut listeners = Vec::new();
     let mut bound: Vec<SocketAddr> = Vec::new();
-    for &address in addresses {
-        let mut address = address;
+    let mut lacking = Vec::new();
+    for &named in addresses {
+        let mut address = named;
         if address.port() == 0
             && let Some(first) = bound.first()
         {
@@ -85,9 +114,26 @@ pub(crate) async fn bind(addresses: &[SocketAddr]) -> io::Result<Vec<TcpListener
         if bound.contains(&address) {
             continue;
         }
-        let listener = TcpListener::bind(address).await?;
-        bound.push(listener.local_addr()?);
-        listeners.push(listener);
+        match listen(address).await {
+            Ok((listener, at)) => {
+                bound.push(at);
+                listeners.push(listener);
+            }
+            Err(error) if not_here(&error) => lacking.push((address, error)),
+            Err(error) => return Err((address, error)),
+        }
+    }
+    if listeners.is_empty()
+        && let Some(refused) = lacking.pop()
+    {
+        return Err(refused);
+    }
+    for (address, error) in lacking {
+        tracing::warn!(
+            address = %address,
+            error = %error,
+            "this machine has no such address, so it is not listened on"
+        );
     }
     Ok(listeners)
 }
@@ -218,5 +264,55 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
                 Err(_) => tracing::debug!("a TLS handshake timed out"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A machine that lacks `absent` and has `taken` in use.
+    async fn listen(
+        addresses: &[SocketAddr],
+        absent: &[SocketAddr],
+        taken: &[SocketAddr],
+        lacking: fn() -> io::Error,
+    ) -> Result<Vec<SocketAddr>, (SocketAddr, io::Error)> {
+        bind_each(addresses, async |address| {
+            if absent.contains(&address) {
+                Err(lacking())
+            } else if taken.contains(&address) {
+                Err(io::ErrorKind::AddrInUse.into())
+            } else {
+                Ok((address, address))
+            }
+        })
+        .await
+    }
+
+    /// A name's address that this machine does not have, as `::1` where IPv6
+    /// is off, is left out. One in use is another process listening under the
+    /// name, and refuses the start.
+    #[tokio::test]
+    async fn an_address_the_machine_lacks_is_skipped_and_one_in_use_is_not() {
+        let six: SocketAddr = "[::1]:7470".parse().unwrap();
+        let four: SocketAddr = "127.0.0.1:7470".parse().unwrap();
+        let both = [six, four];
+        let unavailable = || io::Error::from(io::ErrorKind::AddrNotAvailable);
+        let no_family = || io::Error::from_raw_os_error(Errno::EAFNOSUPPORT as i32);
+
+        for lacking in [unavailable as fn() -> io::Error, no_family] {
+            let listening = listen(&both, &[six], &[], lacking).await.unwrap();
+            assert_eq!(listening, [four]);
+        }
+
+        let (about, error) = listen(&both, &both, &[], unavailable).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(both.contains(&about), "{about}");
+
+        let (about, error) = listen(&both, &[six], &[four], unavailable)
+            .await
+            .unwrap_err();
+        assert_eq!((about, error.kind()), (four, io::ErrorKind::AddrInUse));
     }
 }

@@ -277,7 +277,15 @@ impl Database {
     /// migrations and for the session lock. Only making it is bounded here;
     /// what is sent on it may wait as long as `options` let it.
     pub(crate) async fn session(&self, options: &str) -> Result<Session, DbError> {
-        self.connect_session(options, None).await
+        self.connect_session(self.with_options(options), None).await
+    }
+
+    /// A session for reading the tokens and the signing key, under a name of
+    /// its own so that `pg_stat_activity` tells it from the pool's.
+    pub(crate) async fn reader(&self) -> Result<Session, DbError> {
+        let mut config = self.with_options(POOL_SETTINGS);
+        config.application_name("reef-store-tokens");
+        self.connect_session(config, None).await
     }
 
     /// A session that listens on `channel`, and each payload sent to it. The
@@ -288,7 +296,9 @@ impl Database {
         channel: &str,
     ) -> Result<(Session, mpsc::Receiver<String>), DbError> {
         let (sender, receiver) = mpsc::channel(16);
-        let session = self.connect_session(POOL_SETTINGS, Some(sender)).await?;
+        let session = self
+            .connect_session(self.with_options(POOL_SETTINGS), Some(sender))
+            .await?;
         // A server that has stopped answering enforces no timeout of its own.
         timeout(
             STEP_LIMIT,
@@ -301,10 +311,9 @@ impl Database {
 
     async fn connect_session(
         &self,
-        options: &str,
+        config: tokio_postgres::Config,
         notices: Option<mpsc::Sender<String>>,
     ) -> Result<Session, DbError> {
-        let config = self.with_options(options);
         let unreachable = |error: tokio_postgres::Error| match DbError::from(error) {
             DbError::ReadOnly => DbError::ReadOnly,
             other => DbError::Unreachable(other.to_string()),

@@ -832,7 +832,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - It parses the id and always computes the digest of the presented secret.
       - It compares `blake3::Hash` values, whose equality is constant-time, against the row's digest, or against a fixed dummy digest for an unknown id.
       - Only when the secret matches does it judge `Expired` or `Revoked`, as 0049 decision 5 does. Otherwise it answers `Unknown`.
-      - A revocation takes effect on every replica with the notice, or within 30 s at worst, and ends the token's open streams (decision 9).
+      - A revocation takes effect on every replica with the notice, or within 30 s at worst, and ends the token's open streams (decision 9). *(How the 30 s is kept is replaced: see the amendment of 2026-12-30.)*
     - **The authorizer** is `ScopeAuthorizer`. Handlers call `Authorizer::allow(&caller, Some(repo_id), access, method)` again once they have resolved the repository. That is a no-op under `ScopeAuthorizer`, so R4.09's per-repository roles replace one `Arc<dyn Authorizer>` without touching a handler. *(Replaced in part: see the amendment of 2026-12-30.)*
     - **The seam.** `Server::start` takes both traits. R4.09 supplies its own, and adds its tables in its migrations. `Caller.identity_id` is `None`, and `owner_identity_id` is empty, until then.
 
@@ -1226,9 +1226,11 @@ A primary with `default_transaction_read_only` on, which some services set when 
 
 **A lost KEK (decisions 11 and 13).** The generated TLS identity is sealed as the signing key is, so with its KEK gone no replica would start. `key rotate --lost-kek` also deletes a sealed identity whose KEK is not listed, after printing its pin, and the next `serve` makes a new one, which every client has to pin. A row under a listed KEK that does not open, or opens to what is no key, is damaged: nothing deletes it, and `serve` says so and how to clear it.
 
-**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2). It listens on every address `listen.address` names, and does not start where one is taken.
+**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2). It listens on every address `listen.address` names that the machine has, warning of one it lacks, as `::1` where IPv6 is off, and does not start where one is taken or none is there.
 
-**Reading the tokens again (decision 12).** The tokens and the signing key are read over a connection of their own, on a notice and every 20 s by the store's clock, and a read that fails is tried again within a second. So a revocation holds within 30 s while the database answers, also when requests hold every pooled connection, and a notice that is lost costs no more than that.
+**A revocation holds by refusal (decision 12).** A replica remembers when the last good read of the tokens began, on the store's clock. When that is more than 18 s ago, it answers every call `UNAVAILABLE` with `retry_after_ms` and `cause` `tokens_unread`, before it looks at the call's token, until a read works again. No token is accepted on older knowledge, so a revoked token stops working within 30 s whatever the database does: a notice (1 s), the interval (5 s), a read (5 s) and the limit (18 s) are 29 s, and the limit alone would do. The age is judged as a call arrives, so a call already accepted finishes; PR 4's streams have to end on it too. This is for the store's own tokens, not for an authenticator a server is given.
+
+The tokens and the signing key are read on a notice and every 5 s, and a read that fails is tried again within a second. The reading has a connection of its own where one can be made, so that requests that hold every pooled connection do not delay it, and takes a pooled one where Postgres has no slot for another.
 
 **Time (decisions 5 and 13).** One bucket operation, its retries and a conditional write's read back included, ends within 25 s, where it could take about 61 s, so that a call's caller reads that the bucket did not answer rather than that the call ran out of time. A client waits 35 s for a call, longer than the server's 30 s.
 

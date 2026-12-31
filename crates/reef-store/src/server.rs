@@ -14,14 +14,14 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
-use crate::auth::{TokenAuthenticator, Tokens};
+use crate::auth::{TOKEN_POLL, TOKENS_GOOD_FOR, TokenAuthenticator, Tokens};
 use crate::bucket::{Bucket, S3Bucket};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, DatabaseTls, ShutdownConfig};
 use crate::db;
 use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES};
-use crate::service::{self, Bounds, DEADLINE};
-use crate::store::{Knobs, LoopEnded, StartError, Store, system_time};
+use crate::service::{self, Age, Bounds, DEADLINE, Recent};
+use crate::store::{Knobs, LoopEnded, Replica, StartError, Store, system_time};
 use crate::subscribe::feed::{self, Notices, Reload};
 use crate::tls::{self, Certificate};
 
@@ -62,6 +62,9 @@ pub struct Timings {
     pub deadline: Duration,
     /// Between two reads of the tokens.
     pub token_poll: Duration,
+    /// How old the last good read of the tokens may be for a call to be
+    /// accepted.
+    pub token_age_limit: Duration,
     /// Between two looks at the signing key, and at the notice connection.
     pub key_poll: Duration,
     /// Between two looks at the certificate.
@@ -76,7 +79,8 @@ impl Default for Timings {
             replica: Knobs::default(),
             handshake: HANDSHAKE_TIMEOUT,
             deadline: DEADLINE,
-            token_poll: Duration::from_secs(20),
+            token_poll: TOKEN_POLL,
+            token_age_limit: TOKENS_GOOD_FOR,
             key_poll: Duration::from_secs(5),
             certificate_check: Duration::from_secs(60),
             resolved: None,
@@ -122,23 +126,29 @@ impl Server {
         let now = system_time(clock.now_ms());
         let certificate = Arc::new(Certificate::load(&config.tls, &replica, now).await?);
         let tls = tls::server_config(certificate.clone())?;
-        let tokens = Arc::new(Tokens::default());
-        tokens.replace(
-            replica
-                .pool
-                .read(async |client| db::tokens::all(client).await)
-                .await?,
-        );
+        let tokens = read_tokens(&replica, &*clock).await?;
+        // Only the store's own tokens are judged by what was last read.
+        let recent = Recent(authenticator.is_none().then(|| {
+            Arc::new(Age {
+                tokens: tokens.clone(),
+                clock: clock.clone(),
+                limit: timings.token_age_limit,
+            })
+        }));
         let authenticator = authenticator
             .unwrap_or_else(|| Arc::new(TokenAuthenticator::new(tokens.clone(), clock.clone())));
 
-        let bind = |source| StartError::Bind {
-            address: config.listen.address.clone(),
+        let refused = |at: String, source| StartError::Bind {
+            address: format!("{} ({at})", config.listen.address),
             source,
         };
-        let listeners = listener::bind(&addresses).await.map_err(bind)?;
+        let listeners = listener::bind(&addresses)
+            .await
+            .map_err(|(at, source)| refused(at.to_string(), source))?;
         // `loopback` answers at least one address.
-        let address = listeners[0].local_addr().map_err(bind)?;
+        let address = listeners[0]
+            .local_addr()
+            .map_err(|source| refused("bound".to_owned(), source))?;
 
         let closing = CancellationToken::new();
         let calls = CancellationToken::new();
@@ -163,7 +173,7 @@ impl Server {
             deadline: timings.deadline,
             ended: calls.clone(),
         };
-        let router = service::router(authenticator, authorizer, store.clone(), bounds);
+        let router = service::router(recent, authenticator, authorizer, store.clone(), bounds);
         let served = CancellationToken::new();
         let task = tokio::spawn({
             let done = served.clone().drop_guard();
@@ -193,6 +203,18 @@ impl Server {
     }
 }
 
+/// The tokens as the database holds them now.
+async fn read_tokens(replica: &Replica, clock: &dyn Clock) -> Result<Arc<Tokens>, StartError> {
+    let tokens = Arc::new(Tokens::default());
+    let began = clock.boot_now();
+    let rows = replica
+        .pool
+        .read(async |client| db::tokens::all(client).await)
+        .await?;
+    tokens.replace(rows, began);
+    Ok(tokens)
+}
+
 /// The loops that keep what the replica holds in memory as the database and the
 /// files have it: the tokens, the signing key and the certificate.
 fn keep_current(
@@ -211,6 +233,7 @@ fn keep_current(
     ));
     store.run_loop(feed::reload(Reload {
         database: replica.database.clone(),
+        pool: replica.pool.clone(),
         keks: replica.keks.clone(),
         tokens,
         notices,
@@ -245,7 +268,7 @@ fn warn_of_plaintext(config: &Config) {
 
 async fn watch_certificate(
     certificate: Arc<Certificate>,
-    replica: Arc<crate::store::Replica>,
+    replica: Arc<Replica>,
     clock: Arc<dyn Clock>,
     every: Duration,
 ) {

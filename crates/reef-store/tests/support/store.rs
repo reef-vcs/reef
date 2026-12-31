@@ -408,6 +408,27 @@ impl TestStore {
         Held(sql)
     }
 
+    /// From now on a `CreateRepository` waits at its commit, until what this
+    /// answers is let go.
+    pub(crate) async fn hold_creations(&self) -> Held {
+        self.sql()
+            .await
+            .batch_execute(
+                "CREATE FUNCTION wait_for_the_test() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN
+                         SET LOCAL lock_timeout = 0;
+                         PERFORM pg_advisory_xact_lock(7, 7);
+                         RETURN NULL;
+                     END $$;
+                 CREATE CONSTRAINT TRIGGER held AFTER INSERT ON repositories
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     EXECUTE FUNCTION wait_for_the_test();",
+            )
+            .await
+            .unwrap();
+        self.hold("SELECT pg_advisory_xact_lock(7, 7)").await
+    }
+
     /// Waits until `count` of the replicas' statements wait for a lock.
     pub(crate) async fn until_blocked(&self, count: i64) {
         let sql = self.sql().await;

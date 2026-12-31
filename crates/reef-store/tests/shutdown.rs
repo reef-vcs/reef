@@ -46,22 +46,7 @@ async fn serving_a_held_call(
         client::create(&channel, &token, "first").await.is_ok()
     })
     .await;
-    store
-        .sql()
-        .await
-        .batch_execute(
-            "CREATE FUNCTION wait_for_the_test() RETURNS trigger LANGUAGE plpgsql AS
-                 $$ BEGIN
-                     SET LOCAL lock_timeout = 0;
-                     PERFORM pg_advisory_xact_lock(7, 7);
-                     RETURN NULL;
-                 END $$;
-             CREATE CONSTRAINT TRIGGER held AFTER INSERT ON repositories
-                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_the_test();",
-        )
-        .await
-        .unwrap();
-    let held = store.hold("SELECT pg_advisory_xact_lock(7, 7)").await;
+    let held = store.hold_creations().await;
     let call = tokio::spawn({
         let (channel, token) = (channel, token.clone());
         async move { client::create(&channel, &token, "held").await.map(drop) }

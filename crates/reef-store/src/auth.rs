@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -47,21 +47,56 @@ pub(crate) fn mint() -> Result<Minted, ring::error::Unspecified> {
     })
 }
 
-/// The `tokens` table as last read, by id.
+/// How long a notice of a revocation takes to arrive, at the most that is
+/// counted on.
+const NOTICE: Duration = Duration::from_secs(1);
+/// Between the starts of two reads of the tokens.
+pub(crate) const TOKEN_POLL: Duration = Duration::from_secs(5);
+/// The longest one read of them may take.
+pub(crate) const READ_LIMIT: Duration = Duration::from_secs(5);
+/// How old the last good read of the tokens may be, counted from when it
+/// began, for a call to be accepted. A revoked token stops working within 30 s:
+///
+/// notice 1 s + interval 5 s + read 5 s + this limit 18 s = 29 s.
+///
+/// This limit alone holds it, whatever the database does: a token is accepted
+/// only on a read begun less than 18 s ago, so either on one begun after its
+/// revocation, which refuses it, or for less than 18 s after it. The others keep
+/// a healthy replica well inside the limit: a read begins at most 5 + 1 s after
+/// the last began and takes at most 5, so the tokens held are under 11 s old, or
+/// under 17 where one read ran out of time.
+pub(crate) const TOKENS_GOOD_FOR: Duration = Duration::from_secs(18);
+const _: () = assert!(
+    NOTICE.as_secs() + TOKEN_POLL.as_secs() + READ_LIMIT.as_secs() + TOKENS_GOOD_FOR.as_secs() < 30
+);
+
+/// The `tokens` table as last read, by id, and when that read began on the
+/// store's clock. Before the first read they are as old as can be.
 #[derive(Default)]
-pub(crate) struct Tokens(RwLock<Arc<HashMap<String, TokenRow>>>);
+pub(crate) struct Tokens(RwLock<(Arc<HashMap<String, TokenRow>>, Duration)>);
 
 impl Tokens {
-    pub(crate) fn replace(&self, rows: Vec<TokenRow>) {
+    /// Takes what a read that began at `began` answered.
+    pub(crate) fn replace(&self, rows: Vec<TokenRow>, began: Duration) {
         let rows = rows
             .into_iter()
             .map(|row| (row.token_id.clone(), row))
             .collect();
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(rows);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = (Arc::new(rows), began);
     }
 
     fn read(&self) -> Arc<HashMap<String, TokenRow>> {
-        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner).0)
+    }
+
+    /// When the read that gave these began.
+    pub(crate) fn began(&self) -> Duration {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).1
+    }
+
+    /// Whether, at `now`, these are too old to judge a token by.
+    pub(crate) fn older_than(&self, now: Duration, limit: Duration) -> bool {
+        now.saturating_sub(self.began()) > limit
     }
 }
 
@@ -123,8 +158,6 @@ impl Authenticator for TokenAuthenticator {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use reef_api::store::auth::Scope;
 
     use super::*;
@@ -143,7 +176,7 @@ mod tests {
         };
         change(&mut row);
         let tokens = Arc::new(Tokens::default());
-        tokens.replace(vec![row]);
+        tokens.replace(vec![row], Duration::ZERO);
         (
             TokenAuthenticator::new(tokens, Arc::new(SystemClock)),
             minted,
@@ -195,6 +228,18 @@ mod tests {
             state(authenticator.authenticate(&forged(&minted))),
             TokenState::Unknown
         );
+    }
+
+    #[test]
+    fn tokens_are_good_from_when_their_read_began_until_the_limit() {
+        let tokens = Tokens::default();
+        let (began, limit) = (Duration::from_secs(100), Duration::from_secs(18));
+        assert!(tokens.older_than(began, limit), "nothing was read yet");
+
+        tokens.replace(Vec::new(), began);
+
+        assert!(!tokens.older_than(began + limit, limit));
+        assert!(tokens.older_than(began + limit + Duration::from_millis(1), limit));
     }
 
     #[test]
