@@ -13,7 +13,8 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hyper::body::Bytes;
@@ -28,6 +29,7 @@ use support::client;
 use support::postgres::{NEW, OLD, Servers, session};
 use support::store::{BY_HAND, CALLER, TestStore, add_operations, caller, create_request, until};
 use tokio::net::{TcpListener, UnixStream};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 /// The address of the database, which an operator moves. A connection stays with
@@ -113,10 +115,14 @@ impl Pair {
             .unwrap()
     }
 
-    /// The standby is promoted and the address moved to it.
-    async fn fail_over(&self) {
+    async fn promote(&self) {
         let new = session(&self.servers.superuser(NEW, "postgres")).await;
         new.batch_execute("SELECT pg_promote(true)").await.unwrap();
+    }
+
+    /// The standby is promoted and the address moved to it.
+    async fn fail_over(&self) {
+        self.promote().await;
         self.address.move_to(self.servers.socket(NEW));
     }
 
@@ -584,4 +590,64 @@ async fn run_6_a_token_revoked_on_the_new_primary_stops_within_30_s() {
     for (_, _, last) in tokens {
         assert!(last < 30.0, "answered {last:.1} s after it was revoked");
     }
+}
+
+/// As run 6, with no new connection to be had after the promotion, as when the
+/// new primary has no slot left, and callers that keep the pool busy. The
+/// replica's connections to the old primary are all it can read the tokens
+/// over.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PG_BIN and the S3 server; see the README"]
+async fn run_7_with_no_new_connection_a_revoked_token_stops_within_53_s() {
+    let pair = Pair::start().await;
+    let config = &pair.store.config;
+    let token = client::token(config, Scope::Read).await;
+    let server = Server::start(config, Seams::default()).await.unwrap();
+    until("the replica is owner-valid", async || {
+        server.store().hooks().is_owner_valid()
+    })
+    .await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    let revoked = Arc::new(OnceLock::<Instant>::new());
+    let last = Arc::new(AtomicU64::new(0));
+    let mut callers = JoinSet::new();
+    for _ in 0..60 {
+        let (channel, token) = (channel.clone(), token.clone());
+        let (revoked, last) = (revoked.clone(), last.clone());
+        callers.spawn(async move {
+            loop {
+                if client::store_info(&channel, &token).await.is_err() {
+                    sleep(Duration::from_millis(50)).await;
+                } else if let Some(revoked) = revoked.get() {
+                    let after = u64::try_from(revoked.elapsed().as_millis()).unwrap();
+                    last.fetch_max(after, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    // Longer than a beat, so that the callers are all under way.
+    sleep(Duration::from_secs(12)).await;
+
+    pair.promote().await;
+    pair.address.move_to(pair.servers.dir().join("nowhere"));
+    // The operator reaches the new primary by an address of its own.
+    let there = Address::new(pair.servers.socket(NEW)).await;
+    let mut operator = config.clone();
+    operator.database.url = operator.database.url.replace(
+        &format!("port={}", pair.address.port),
+        &format!("port={}", there.port),
+    );
+    let id = token.split('_').nth(1).unwrap();
+    reef_store::revoke_token(&operator, &SystemClock, id)
+        .await
+        .unwrap();
+    revoked.set(Instant::now()).unwrap();
+    sleep(Duration::from_secs(70)).await;
+
+    let last = Duration::from_millis(last.load(Ordering::Relaxed)).as_secs_f64();
+    println!("last answered {last:.1} s after it was revoked");
+    assert!(last > 0.0, "no caller was answered after the revocation");
+    assert!(last < 53.0, "answered {last:.1} s after it was revoked");
 }

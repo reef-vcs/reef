@@ -55,13 +55,17 @@ pub(crate) const TOKEN_POLL: Duration = Duration::from_secs(5);
 /// The longest one read of them may take.
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(5);
 /// How old the last good read of the tokens may be, counted from when it
-/// began, for a call to be accepted. A revoked token stops working within 30 s:
+/// began, for a call to be accepted. A revoked token stops working within 30 s
+/// where the reads reach the database that is written:
 ///
 /// notice 1 s + interval 5 s + read 5 s + this limit 18 s = 29 s.
 ///
-/// This limit alone holds it, whatever the database does: a token is accepted
-/// only on a read begun less than 18 s ago, so either on one begun after its
-/// revocation, which refuses it, or for less than 18 s after it. The others keep
+/// This limit alone holds it there: a token is accepted only on a read begun
+/// less than 18 s ago, so either on one begun after its revocation, which
+/// refuses it, or for less than 18 s after it. The one exception is a failover
+/// that leaves the old primary up, with no new connection possible, where a
+/// pooled read of the old one is believed for a time and the token can work for
+/// about 53 s (ADR 0129's amendment). The other terms keep
 /// a healthy replica inside the limit: a read takes at most 5 s and begins at
 /// most 5 + 1 s after the last began, or 10 + 1 where the signing key's read
 /// takes its whole limit in between, so the tokens held are under 11 s old, or

@@ -201,6 +201,11 @@ impl Owner {
         self.lease().held(&self.identity, self.clock.boot_now())
     }
 
+    /// How long the record has stood as it is, to this replica.
+    pub(crate) fn record_unchanged(&self) -> Duration {
+        self.lease().unchanged(self.clock.boot_now())
+    }
+
     /// Whether what `held` allowed is still allowed. Asked before every attempt
     /// to write the bucket.
     pub(crate) fn still(&self, held: &Held) -> bool {
@@ -294,7 +299,7 @@ impl Owner {
     /// on a server that holds its commit.
     pub(crate) async fn renew(&self) -> Result<(), FenceError> {
         self.read_record().await?;
-        if self.lease().unchanged(self.clock.boot_now()) >= LEASE {
+        if self.record_unchanged() >= LEASE {
             // Nobody beats. These sessions may be on a server the database has
             // left, where a dead holder's backend still has the lock.
             self.pool.drop_idle();

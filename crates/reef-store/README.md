@@ -42,9 +42,12 @@ server by the pin.
   prints a token once; only a digest of its secret is kept. `token list` shows
   every token without it, and `token revoke <id>` ends one. A serving replica
   hears of both at once, and reads the tokens every 5 s besides. A revoked
-  token stops working within 30 s whatever the database does: a replica whose
-  last good read of the tokens is over 18 s old refuses every call as
-  `UNAVAILABLE`, `cause` `tokens_unread`, until it can read them. A replica
+  token stops working within 30 s: a replica whose last good read of the tokens
+  is over 18 s old refuses every call as `UNAVAILABLE`, `cause`
+  `tokens_unread`, until it can read them. The one exception is a failover that
+  leaves the old primary up, with no new connection to be had, as when the new
+  one has no slot left: a replica can then read the old one over a pooled
+  connection, and the token can work for about 53 s. A replica
   with a lease does not take them from a database that lacks the ownership
   record's last commit, as an old primary or a restored database does. Where a
   synchronous standby has stopped answering, `token revoke` waits for it and
@@ -180,8 +183,11 @@ the new primary never had.
 
 In the exceptional case, a `database.url` that names both servers, or a name
 that resolves to both, can hold one replica on the old primary while another
-beats on the new one. The replica left behind is refused its writes, and each
-write it gives up there stays a server process until the old primary is stopped.
+beats on the new one. That replica reads its tokens there too, so a token
+revoked on the new primary goes on working on it until the record moves on the
+new one, and without a limit while it has no lease. It is refused its writes,
+and each write it gives up there stays a server process until the old primary
+is stopped.
 
 **Never cancel a store's waiting `COMMIT`.** With synchronous replication a
 commit waits until the standby has it. `pg_cancel_backend` ends that wait and

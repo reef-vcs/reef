@@ -17,7 +17,7 @@ use crate::clock::Clock;
 use crate::db::tokens::TokenRow;
 use crate::db::{self, Database, DbError, Pool, Session};
 use crate::keys::Keks;
-use crate::owner::{Held, Owner, STEP_LIMIT};
+use crate::owner::{Held, LEASE, Owner, STEP_LIMIT};
 
 /// The channel every notice is sent on.
 const CHANNEL: &str = "reef_store";
@@ -142,7 +142,8 @@ async fn over<T>(
         let Some(mut own) = own else {
             let Some(pool) = pool else {
                 return Err(DbError::Unreachable(
-                    "no connection can be made, and without a lease a pooled one is not trusted"
+                    "no connection can be made, and no pooled one is trusted without a record \
+                     that moves"
                         .to_owned(),
                 ));
             };
@@ -198,11 +199,13 @@ pub(crate) async fn reload(from: Reload) {
         let mut failed = false;
         // Dropped with the pass, which closes it.
         let mut session = None;
-        // Taken before the first statement, as a request takes it. A pooled
-        // connection may be older than a failover, and only a lease has
-        // something to judge it by.
+        // Taken before the first statement, as a request takes it.
         let held = from.owner.held();
-        let pool = held.is_some().then_some(&from.pool);
+        // A pooled connection may be older than a failover. Only a lease has a
+        // record to judge its row by, and a record that stands still may be one
+        // that an old primary's row covers. Busy connections outlive the drop
+        // of the idle ones, so the pool is not taken from at all then.
+        let pool = (held.is_some() && from.owner.record_unchanged() < LEASE).then_some(&from.pool);
         if tokens_due {
             let read = async |client: &mut tokio_postgres::Client| {
                 tokens(&from.owner, held.as_ref(), client).await

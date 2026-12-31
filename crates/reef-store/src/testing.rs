@@ -74,7 +74,15 @@ impl Seams {
 
 /// Every pooled connection of one replica.
 #[must_use]
-pub struct TakenPool(#[allow(dead_code, reason = "held for its drop")] Vec<Pooled>);
+pub struct TakenPool(Vec<Pooled>);
+
+impl TakenPool {
+    /// Returns them to the pool, as requests that are answered do. Dropped
+    /// instead, they are closed.
+    pub fn give_back(self) {
+        self.0.into_iter().for_each(Pooled::answered);
+    }
+}
 
 /// One replica's insides.
 #[derive(Clone, Copy)]

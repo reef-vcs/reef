@@ -799,3 +799,48 @@ async fn without_a_lease_the_tokens_are_read_over_a_new_connection_only() {
     })
     .await;
 }
+
+/// A pooled connection may be on a server that a failover left. On a busy
+/// replica the drop of the idle ones misses it, and it comes back to the pool.
+/// It is read over only while the record has changed in the last 30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_pool_is_not_read_over_once_the_record_stands_still() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.database.max_connections = 2;
+    let token = client::token(&store.config, Scope::Read).await;
+    let clock = Arc::new(ManualClock::default());
+    // No loop beats, so the record changes only if the test has it.
+    let mut seams = Seams::default().with_timings(Timings {
+        replica: BY_HAND,
+        ..Timings::default()
+    });
+    seams.clock = clock.clone();
+    let server = serve(&store.config, seams).await;
+    let channel = client::connect(server.api_addr(), &server.pin())
+        .await
+        .unwrap();
+    client::store_info(&channel, &token).await.unwrap();
+    let busy = server.store().hooks().take_the_pool().await;
+    store
+        .sql()
+        .await
+        .batch_execute(&format!("ALTER ROLE {} CONNECTION LIMIT 0", store.name()))
+        .await
+        .unwrap();
+
+    clock.advance(Duration::from_secs(31));
+    // Renews the lease and finds the record as it was. No connection is idle
+    // for it to drop, and none is free for its look at the row.
+    assert!(!server.store().hooks().poll().await);
+    busy.give_back();
+    sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(
+        unavailable_for(&channel, &token).await.as_deref(),
+        Some("tokens_unread"),
+        "read over a pooled connection"
+    );
+}
