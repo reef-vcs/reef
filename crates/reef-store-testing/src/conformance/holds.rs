@@ -40,8 +40,8 @@ async fn holds(
         .collect()
 }
 
-/// A commit on a parent, whose tree holds a file of two chunks: every kind of
-/// thing a ref on it reaches.
+/// A commit on a parent, whose tree holds a file of two chunks and a
+/// subdirectory: every kind of thing a ref on it reaches.
 struct History {
     tip: ObjectId,
     /// The tip's change id, and so the change ref it can stand under.
@@ -65,13 +65,24 @@ fn history(name: &str, change: u8) -> History {
     let mut old_change = [0; 16];
     old_change.copy_from_slice(&old.0.as_bytes()[..16]);
     let parent = fixtures::commit(vec![ObjectId::ROOT_COMMIT], old_tree.0, old_change);
-    let tree = fixtures::tree(vec![fixtures::file_entry("big", chunked.0, false, size)]);
+    let (deep, deep_size) = part("in a subdirectory");
+    let dir = fixtures::tree(vec![fixtures::file_entry("deep", deep.0, false, deep_size)]);
+    let tree = fixtures::tree(vec![
+        fixtures::file_entry("big", chunked.0, false, size),
+        Entry {
+            name: "dir",
+            value: EntryValue::Tree(dir.0),
+            git_mode: None,
+        },
+    ]);
     let change = [change; 16];
     let tip = fixtures::commit(vec![parent.0], tree.0, change);
     let tip_id = tip.0;
-    let (ids, encodings) = [old, old_tree, parent, left, right, chunked, tree, tip]
-        .into_iter()
-        .unzip();
+    let (ids, encodings) = [
+        old, old_tree, parent, left, right, chunked, deep, dir, tree, tip,
+    ]
+    .into_iter()
+    .unzip();
     History {
         tip: tip_id,
         change,
@@ -103,15 +114,24 @@ fn change_ref(history: &History) -> v1::r#ref::Name {
     v1::r#ref::Name::ChangeId(hex_of(&history.change))
 }
 
-/// Moves the ref `name` from `old` to `new`, either of which may be absent.
-async fn move_ref(
+/// The update of the ref `name` from `old` to `new`, either of which may be
+/// absent.
+fn update(name: v1::r#ref::Name, old: Option<&History>, new: Option<&History>) -> v1::RefUpdate {
+    let hex = |history: Option<&History>| history.map(|h| h.tip.hex()).unwrap_or_default();
+    v1::RefUpdate {
+        r#ref: Some(v1::Ref { name: Some(name) }),
+        expected_commit_id: hex(old),
+        new_commit_id: hex(new),
+        visibility: 0,
+    }
+}
+
+/// Moves every ref of `updates` in one call.
+async fn move_refs(
     suite: &Suite,
     repository: &str,
-    name: v1::r#ref::Name,
-    old: Option<&History>,
-    new: Option<&History>,
+    updates: Vec<v1::RefUpdate>,
 ) -> Result<(), CaseError> {
-    let hex = |history: Option<&History>| history.map(|h| h.tip.hex()).unwrap_or_default();
     ok(
         "UpdateRefs",
         suite
@@ -119,12 +139,7 @@ async fn move_ref(
                 &suite.tokens.write,
                 v1::UpdateRefsRequest {
                     repository: repository.to_owned(),
-                    updates: vec![v1::RefUpdate {
-                        r#ref: Some(v1::Ref { name: Some(name) }),
-                        expected_commit_id: hex(old),
-                        new_commit_id: hex(new),
-                        visibility: 0,
-                    }],
+                    updates,
                     description: String::new(),
                     agent: String::new(),
                 },
@@ -132,6 +147,16 @@ async fn move_ref(
             .await,
     )?;
     Ok(())
+}
+
+async fn move_ref(
+    suite: &Suite,
+    repository: &str,
+    name: v1::r#ref::Name,
+    old: Option<&History>,
+    new: Option<&History>,
+) -> Result<(), CaseError> {
+    move_refs(suite, repository, vec![update(name, old, new)]).await
 }
 
 /// Fails unless a ref's reach is ANCHORED, all of `history`.
@@ -292,8 +317,34 @@ pub(crate) async fn anchored_outlives_its_ref_by_the_window(
     pass(suite, within)?;
     still_served(suite, id, &shared.ids, "a window after the last ref went").await?;
 
+    // Two refs that go in one call.
+    let one = history("one of a pair", 5);
+    let other = history("the other of a pair", 6);
+    put(suite, id, &one).await?;
+    put(suite, id, &other).await?;
+    move_ref(suite, id, main_bookmark(), None, Some(&one)).await?;
+    move_ref(suite, id, change_ref(&other), None, Some(&other)).await?;
+    pass(suite, 30 * window)?;
+    let both = vec![
+        update(main_bookmark(), Some(&one), None),
+        update(change_ref(&other), Some(&other), None),
+    ];
+    move_refs(suite, id, both).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &one.ids, "a window after two refs went").await?;
+    still_served(suite, id, &other.ids, "a window after two refs went").await?;
+
+    // Asked an hour after a ref goes, a time no step above asks at.
+    let late = history("asked late", 7);
+    put(suite, id, &late).await?;
+    move_ref(suite, id, main_bookmark(), None, Some(&late)).await?;
+    pass(suite, 30 * window)?;
+    move_ref(suite, id, main_bookmark(), Some(&late), None).await?;
+    pass(suite, 3_600_000)?;
+    served_a_window_later(suite, id, &late.ids, "asked an hour after a ref went").await?;
+
     // A ref that goes, comes back and goes again: the window is the last one.
-    let back = history("back", 5);
+    let back = history("back", 8);
     put(suite, id, &back).await?;
     move_ref(suite, id, main_bookmark(), None, Some(&back)).await?;
     move_ref(suite, id, main_bookmark(), Some(&back), None).await?;
