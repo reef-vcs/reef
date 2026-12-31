@@ -395,17 +395,13 @@ def test_scalar_length(tmp_path: Path) -> None:
 
 
 # #216 test 3
-@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
 def test_p256_key_makes_a_short_key_again(tmp_path: Path) -> None:
     calls = 0
 
     def short_first(directory: Path, name: str) -> None:
         nonlocal calls
         calls += 1
-        if calls == 1:
-            (directory / name).write_bytes(synthetic_key(31))
-        else:
-            genpkey(directory, name)
+        (directory / name).write_bytes(synthetic_key(31 if calls == 1 else 32))
 
     p256_key(tmp_path, "key.pem", generate=short_first)
     assert calls == 2
