@@ -65,6 +65,29 @@ pub(crate) async fn until(mut ready: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// A store ends a call after 30 s with an answer of its own, which the client
+/// waits long enough to read.
+///
+/// The clock is paused only while the store holds the call: a paused clock
+/// runs ahead of bytes crossing a socket, and past the client's limit.
+#[tokio::test]
+async fn a_call_waits_longer_than_the_store_takes_to_give_up() {
+    let wired = wired().await;
+    let (held, release) = wired.memory.hold_call(1);
+    let before = wired.memory.calls().len();
+    let repository = wired.direct.clone();
+    let call = tokio::spawn(async move { repository.info().await });
+    held.await.expect("the store has the call");
+
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    tokio::time::resume();
+    release.send(()).ok();
+
+    call.await.unwrap().expect("the one call is answered");
+    assert_eq!(wired.memory.calls().len(), before + 1, "it was sent again");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_call_whose_connection_drops_is_sent_again() {
     let wired = wired().await;
@@ -123,6 +146,8 @@ async fn a_certificate_refused_on_reconnect_is_final() {
     wired.proxy.retarget(&impostor.url);
     wired.proxy.cut();
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // A handshake is timed on the real clock.
+    tokio::time::resume();
     let started = Instant::now();
     let error = wired
         .repository
@@ -183,6 +208,8 @@ async fn a_certificate_refused_while_an_update_is_settled_leaves_it_unknown() {
     });
     until(async || !bookmarks(&wired.direct).await.is_empty()).await;
     wired.proxy.retarget(&impostor.url);
+    // A handshake is timed on the real clock.
+    tokio::time::resume();
     wired.proxy.cut();
     let started = Instant::now();
     let error = call.await.expect("joined").expect_err("cannot be settled");

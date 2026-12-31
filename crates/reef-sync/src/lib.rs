@@ -25,9 +25,9 @@ mod push;
 mod retry;
 
 pub use client::{
-    AttestationQuery, Credential, Frame, Limits, NewAttestation, ObjectState, RefList, RefUpdate,
-    Repository, RepositoryInfo, Store, StoreInfo, StoreRef, StoreRemote, StoredAttestation,
-    Subscription, Updated,
+    AttestationQuery, Confirmation, Credential, Frame, Limits, NewAttestation, ObjectHold,
+    ObjectState, RefList, RefUpdate, Repository, RepositoryInfo, Store, StoreInfo, StoreRef,
+    StoreRemote, StoredAttestation, Subscription, Updated,
 };
 pub use error::{BoxError, Refusal, SyncError};
 pub use position::{MemoryPositions, Position, PositionBook};

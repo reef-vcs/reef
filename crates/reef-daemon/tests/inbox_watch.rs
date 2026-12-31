@@ -736,9 +736,23 @@ async fn a_pair_enters_and_leaves_the_stream() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
     let mut watched = Watched::open(client, &[]).await;
-    let through = watched.through.get(&repo.id).copied().unwrap_or(0);
     let a = workspace(client, &repo.id, "agent-a").await;
     let b = workspace(client, &repo.id, "agent-b").await;
+    // A workspace whose watch failed to attach (#572) is raised for that:
+    // let those raises land first, so only the pair's would count below.
+    for ws in [&a, &b] {
+        let ws = client.inspect_workspace("", &ws.id, false).await.unwrap();
+        let ws = ws.workspace.unwrap();
+        if ws.attention() == v1::Attention::WatchFailed {
+            let key = format!("workspace:{}:{}", repo.id, ws.id);
+            watched
+                .until("the failed watch", |w| {
+                    w.item(&key).is_some_and(|item| item.raised != 0)
+                })
+                .await;
+        }
+    }
+    let through = watched.through.get(&repo.id).copied().unwrap_or(0);
     write_in(client, &a, "shared.txt", "a\n").await;
     let began = Instant::now();
     write_in(client, &b, "shared.txt", "b\n").await;

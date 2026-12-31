@@ -1,17 +1,23 @@
-//! `reef-store`: the store server's binary. This part of R4.02 has its
-//! operator commands.
+//! `reef-store`: the store server and its operator commands.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use reef_api::store::auth::Scope;
 use reef_client::logging::{self, EnvLog};
 use reef_store::bucket::S3Bucket;
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
-use reef_store::{StartError, init, migrate, rewrap_keys, rotate_key};
+use reef_store::{
+    Seams, Server, StartError, TokenInfo, create_token, init, list_tokens, migrate, pin,
+    revoke_token, rewrap_keys, rotate_key,
+};
+use tokio::signal::unix::{SignalKind, signal};
 
 /// The Reef store server.
 #[derive(Parser)]
@@ -26,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve the store's API until SIGTERM.
+    Serve,
     /// Bring the database's schema up to date.
     Migrate,
     /// Make a database and a bucket prefix into a store.
@@ -37,6 +45,52 @@ enum Command {
     /// The store's signing key.
     #[command(subcommand)]
     Key(KeyCommand),
+    /// The tokens callers present.
+    #[command(subcommand)]
+    Token(TokenCommand),
+    /// Print the SPKI pin clients compare.
+    Pin,
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Make a token and print it, once.
+    Create {
+        /// What it may call.
+        #[arg(long, value_enum)]
+        scope: ScopeArg,
+        /// What to call it in `token list`.
+        #[arg(long)]
+        label: String,
+        /// How long it lives, such as `30days`; until revoked without it.
+        #[arg(long, value_parser = humantime::parse_duration)]
+        expires: Option<Duration>,
+    },
+    /// End a token. Once the database has it, a serving replica refuses it at
+    /// once, or within 30 s if it misses the notice.
+    Revoke {
+        /// The 16 hex digits after `reef_`.
+        id: String,
+    },
+    /// Every token, without its secret.
+    List,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    Read,
+    Write,
+    Admin,
+}
+
+impl From<ScopeArg> for Scope {
+    fn from(scope: ScopeArg) -> Self {
+        match scope {
+            ScopeArg::Read => Self::Read,
+            ScopeArg::Write => Self::Write,
+            ScopeArg::Admin => Self::Admin,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -44,12 +98,13 @@ enum KeyCommand {
     /// Retire the current signing key and write a new one.
     Rotate {
         /// The KEK that sealed the current key is lost for good: retire that
-        /// key without opening it. Every replica must then hold the first KEK
-        /// of `signing.kek_files` here.
+        /// key without opening it, and delete a generated TLS identity that no
+        /// KEK here opens. Every replica must then hold the first KEK of
+        /// `signing.kek_files` here.
         #[arg(long)]
         lost_kek: bool,
     },
-    /// Reseal every signing key under the first KEK.
+    /// Reseal every signing key and the TLS identity under the first KEK.
     Rewrap,
 }
 
@@ -62,8 +117,84 @@ fn read_config(path: Option<PathBuf>) -> Result<Config, StartError> {
     Ok(Config::parse(&text)?)
 }
 
-async fn run(command: Command, config: &Config) -> Result<String, StartError> {
-    Ok(match command {
+/// A time as `token list` prints it.
+fn moment(at: SystemTime) -> String {
+    jiff::Timestamp::try_from(at).map_or_else(
+        |_| "out of range".to_owned(),
+        |at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    )
+}
+
+/// One line for each token: its id, scope, state, times and label.
+fn token_lines(tokens: &[TokenInfo]) -> String {
+    let mut lines = String::new();
+    for token in tokens {
+        let state = token.ended.map_or("live", |ended| ended.as_str());
+        let expires = token.expires_at.map_or_else(|| "never".to_owned(), moment);
+        let _ = writeln!(
+            lines,
+            "{}  {:5}  {state:7}  created {}  expires {expires}  {}",
+            token.token_id,
+            token.scope.as_str(),
+            moment(token.created_at),
+            token.label,
+        );
+    }
+    lines
+}
+
+/// Serves until SIGTERM or SIGINT, or until the server has to stop by itself.
+async fn serve(config: &Config) -> Result<ExitCode, StartError> {
+    let listening = |kind| signal(kind).map_err(|source| StartError::Signal { source });
+    let mut terminate = listening(SignalKind::terminate())?;
+    let mut interrupt = listening(SignalKind::interrupt())?;
+    let stop = async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    tokio::pin!(stop);
+    // A start that waits, as for another replica's migration, can be stopped.
+    let server = tokio::select! {
+        server = Server::start(config, Seams::default()) => server?,
+        () = &mut stop => return Ok(ExitCode::SUCCESS),
+    };
+    Ok(match server.run(stop).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ended) => {
+            tracing::error!(error = %ended, "the server stopped itself");
+            ExitCode::from(ended.exit_code())
+        }
+    })
+}
+
+/// Runs one command, its answer on stdout.
+#[allow(clippy::print_stdout, reason = "a command's answer")]
+async fn run(command: Command, config: &Config) -> Result<ExitCode, StartError> {
+    let answer = match command {
+        Command::Serve => return serve(config).await,
+        Command::Token(TokenCommand::Create {
+            scope,
+            label,
+            expires,
+        }) => {
+            let made = create_token(config, &SystemClock, scope.into(), &label, expires).await?;
+            made.token.to_string()
+        }
+        Command::Token(TokenCommand::Revoke { id }) => {
+            if revoke_token(config, &SystemClock, &id).await? {
+                format!("revoked token {id}")
+            } else {
+                format!("token {id} was already revoked")
+            }
+        }
+        Command::Token(TokenCommand::List) => {
+            token_lines(&list_tokens(config, &SystemClock).await?)
+                .trim_end()
+                .to_owned()
+        }
+        Command::Pin => pin(config).await?,
         Command::Migrate => {
             let applied = migrate(config, &SystemClock).await?;
             format!("applied {applied} migrations")
@@ -78,21 +209,27 @@ async fn run(command: Command, config: &Config) -> Result<String, StartError> {
             )
         }
         Command::Key(KeyCommand::Rotate { lost_kek }) => {
-            let key_id = rotate_key(config, &SystemClock, lost_kek).await?;
-            format!("the signing key is now {key_id}")
+            let rotated = rotate_key(config, &SystemClock, lost_kek).await?;
+            let mut answer = format!("the signing key is now {}", rotated.key_id);
+            if let Some(pin) = rotated.dropped_pin {
+                let _ = write!(
+                    answer,
+                    "\ndeleted the TLS identity pinned as {pin}: restart every replica, and have \
+                     clients pin the key `reef-store pin` then prints"
+                );
+            }
+            answer
         }
         Command::Key(KeyCommand::Rewrap) => {
             let moved = rewrap_keys(config).await?;
             format!("resealed {moved} signing keys under the first KEK")
         }
-    })
+    };
+    println!("{answer}");
+    Ok(ExitCode::SUCCESS)
 }
 
-#[allow(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "a command's answer, and why there is no log"
-)]
+#[allow(clippy::print_stderr, reason = "why there is no log")]
 fn main() -> anyhow::Result<ExitCode> {
     // A bad flag exits 2, as clap does.
     let cli = Cli::parse();
@@ -113,14 +250,10 @@ fn main() -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("start the async runtime")?;
-    Ok(match runtime.block_on(run(cli.command, &config)) {
-        Ok(answer) => {
-            println!("{answer}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
+    Ok(runtime
+        .block_on(run(cli.command, &config))
+        .unwrap_or_else(|error| {
             tracing::error!(error = %error, "the command failed");
             ExitCode::from(error.exit_code())
-        }
-    })
+        }))
 }

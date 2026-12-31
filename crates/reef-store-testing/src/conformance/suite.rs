@@ -231,6 +231,12 @@ impl Suite {
         })
     }
 
+    /// The connection the suite calls over.
+    #[cfg(test)]
+    pub(crate) fn channel(&self) -> Channel {
+        self.channel.clone()
+    }
+
     /// Runs one suite call under the configured timeout.
     async fn call<F, T>(&self, future: F) -> Result<T, Status>
     where
@@ -386,6 +392,28 @@ impl Suite {
             .await?;
         self.record(response.get_ref());
         Ok(response.into_inner())
+    }
+
+    pub(crate) async fn confirm_objects(
+        &self,
+        token: &str,
+        repository: &str,
+        ids: Vec<Vec<u8>>,
+    ) -> Result<v1::ConfirmObjectsResponse, Status> {
+        let request = Self::request(
+            v1::ConfirmObjectsRequest {
+                repository: repository.to_owned(),
+                ids,
+            },
+            token,
+        );
+        let mut client = ObjectServiceClient::new(self.channel.clone());
+        let response = self
+            .call(async move { client.confirm_objects(request).await })
+            .await?
+            .into_inner();
+        self.record(&response);
+        Ok(response)
     }
 
     pub(crate) async fn put_objects(

@@ -1396,8 +1396,8 @@ fn change_line(ws: &Workspace) -> String {
 /// `changed_file_count` when read, even 0; `next` when not empty; `state`
 /// when not `active`; `held`, `divergent`, `attention` and
 /// `conflicted_path_count` when set; `disk`, `disk_status`, `push`,
-/// `overlaps` and `overlap_count`, `base_move` and `workspaces_above` when
-/// present. Dropped: `repo_id`,
+/// `overlaps` and `overlap_count`, `base_move`, `workspaces_above` and
+/// `workspaces_above_count` when present. Dropped: `repo_id`,
 /// `owner`, `purpose`, `change_id`, `commit_id`, `backend`, `created_at`,
 /// `last_snapshot_at`, `last_snapshot_op`, `lease`, `watcher`,
 /// `watch_state`, `local_snapshot_count`, `stores`, `provenance`,
@@ -1459,6 +1459,9 @@ pub(crate) struct BriefInside<'a> {
     /// Active workspaces built on its change (#424).
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     workspaces_above: &'a [reef_client::json::WorkspaceAbove],
+    /// Such workspaces, in all: the list stops at 10.
+    #[serde(skip_serializing_if = "is_zero")]
+    workspaces_above_count: u32,
     /// Who is built on its change could not be read (#738).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     workspaces_above_unread: bool,
@@ -1503,6 +1506,7 @@ impl<'a> From<&'a Inside> for BriefInside<'a> {
             overlap_count: ws.overlap_count,
             base_move: ws.base_move.as_ref(),
             workspaces_above: &ws.workspaces_above,
+            workspaces_above_count: ws.workspaces_above_count,
             workspaces_above_unread: ws.workspaces_above_unread,
             hint: &here.hint,
             next: &here.next,

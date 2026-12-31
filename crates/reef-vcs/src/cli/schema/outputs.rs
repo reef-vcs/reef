@@ -780,7 +780,13 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         any_object,
         "TOML unless -o json or -o brief; the JSON is the daemon's configuration as `reef-daemon config show --json` prints it",
     ),
-    row(&["backup"], object::<Manifest>),
+    OutputRow {
+        note: Some(
+            "a partial backup prints its manifest, with what it left out in `missing`, and exits 8",
+        ),
+        result_on_failure: true,
+        ..row(&["backup"], object::<Manifest>)
+    },
     row(&["restore"], object::<Restored>),
     none(&["completions"], "a shell completion script"),
     OutputRow {

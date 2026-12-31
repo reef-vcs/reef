@@ -75,6 +75,13 @@ pub enum CacheError {
     },
 }
 
+impl CacheError {
+    /// Whether another operation held what this one needed: trying again may succeed.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy(_))
+    }
+}
+
 impl Classify for CacheError {
     fn kind(&self) -> ErrorKind {
         match self {
@@ -495,9 +502,9 @@ impl ObjectCache {
         })
     }
 
-    /// The only way in: hashes, decodes, and appends (or queues a refresh). `on_store` is the
-    /// store's `COMPLETE` answer for a delivered tree too, so such a tree records its sizes;
-    /// a tree delivered without it records none.
+    /// The only way in: hashes, decodes, and appends (or queues a refresh). A delivered tree
+    /// records its files' sizes only with `on_store`, which is not a store's `COMPLETE` answer
+    /// (see [`ObjectSink::put`]).
     pub fn insert(&self, encoding: &[u8], on_store: bool) -> Result<ObjectId, CacheError> {
         self.insert_impl(encoding, on_store, false)
     }

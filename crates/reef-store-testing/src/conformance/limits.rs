@@ -6,7 +6,7 @@
 //! protocol rather than against itself.
 
 /// The store protocol revision this suite speaks: `STORE_REVISION`.
-pub(crate) const STORE_REVISION: u32 = 2;
+pub(crate) const STORE_REVISION: u32 = 3;
 /// The object format every store accepts.
 pub(crate) const OBJECT_FORMAT: u32 = 1;
 /// tonic's default message limit, which neither side changes: 4 MiB.
@@ -17,7 +17,8 @@ pub(crate) const MAX_BATCH_BYTES: usize = 3 << 20;
 pub(crate) const MAX_OBJECT_BYTES: usize = 16 << 20;
 /// The largest part, and the largest object sent whole: 1 MiB.
 pub(crate) const MAX_PART_BYTES: usize = 1 << 20;
-/// The most ids one `CheckObjects` or `FetchObjects` request may name.
+/// The most ids one `CheckObjects`, `ConfirmObjects` or `FetchObjects` request
+/// may name.
 pub(crate) const MAX_CHECK_IDS: usize = 10_000;
 /// The most `objects` and `parts` together in one `PutObjects` call.
 pub(crate) const MAX_BATCH_ENTRIES: usize = 4096;

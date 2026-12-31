@@ -117,6 +117,11 @@ impl Keks {
         })
     }
 
+    /// Whether a KEK with this id is listed, which is how a row is opened.
+    pub(crate) fn lists(&self, kek_id: &str) -> bool {
+        self.find(kek_id).is_ok()
+    }
+
     /// The secret in `sealed`, which was sealed for `name`.
     pub(crate) fn open(&self, name: &str, sealed: &Sealed) -> Result<Zeroizing<Vec<u8>>, KeyError> {
         let kek = self.find(&sealed.kek_id)?;

@@ -11,7 +11,7 @@
   - [0056](0056-evidence-artifact-store-and-retention.md), decision 2: "R4.02's blob storage" is the store's bucket. This record reserves its `r/<repo>/a/` prefix, and the `ArtifactBytes` implementation over it is R4.07's.
   - [0049](0049-remote-listener.md), for the store's listener only:
     - Decision 3: 256 handshakes at once, not 64.
-    - Decision 5: a revoked token's streams end with the revocation's notice, or within 30 s when the notice is lost.
+    - Decision 5: a revoked token's streams end with the revocation's notice, or within 30 s when the notice is lost, and about 53 s in the one case of the amendment of 2026-12-30 (PR 2c-1).
     - Decision 8: the 16-stream cap per token counts fetch streams only.
     - Decision 11:
       - 4,096 connections per replica and 256 per address, counted after PROXY protocol from trusted load balancers;
@@ -728,7 +728,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - **Following many repositories.** A client refused with `bound` `connection` opens another connection and subscribes there. One refused with `token` or `replica` backs off as 0127 decision 12 says, because another connection would only churn (R4.03's client; decision 18).
      - **The amendment.** This amends `docs/store-protocol.md:126` and `:179` ("the store's limit", "Open subscriptions per store"), and 0127 decision 15, from one store-wide limit to these three. An exact count across replicas needs a shared counter, written on every subscribe and close and left wrong by a crash. What the replica limit protects (a process's memory, tasks and file descriptors) is per process. The shares keep one token or one connection from holding all of it (S-450).
      - The per-token stream cap and the per-repository stream cap (decision 13) count fetch streams only. The suite opens every subscription on one repository with one token, and a cap of 16 per token or 64 per repository would refuse it with another code.
-   - **Revocation.** On a `tokens` notice and on each 30 s reload, every open stream of a token now revoked or expired ends with `PERMISSION_DENIED`, `STORE_TOKEN_INVALID`, with the token's `state`. Streams register in a per-replica `StreamRegistry` by token id. That is 0049 decision 5's rule, within a second of the notice and within 30 s at worst.
+   - **Revocation.** On a `tokens` notice and on each 30 s reload, every open stream of a token now revoked or expired ends with `PERMISSION_DENIED`, `STORE_TOKEN_INVALID`, with the token's `state`. Streams register in a per-replica `StreamRegistry` by token id. That is 0049 decision 5's rule, within a second of the notice and within 30 s at worst. *(One case takes about 53 s: see the amendment of 2026-12-30.)*
    - **Keepalive** is an empty frame when 15 s of the store's `Clock` pass with no frame sent. The reader waits on the clock's change channel as well as a timer, so `ManualClock::advance` fires it, and only a frame sent to this reader resets it.
    - **Epoch.** An `epoch` notice restarts every wanted topic (`Broker::start` drops the ring, whose sequences the new epoch reuses), and wakes every reader, which ends with `STORE_RESTORED`.
 
@@ -811,7 +811,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
     - The `Control` hook `collect` runs the mark, the batches, the bytes pass, the sweep and the tidy for every repository at the store's clock.
 
 11. **The store's signing key: generated at first start, sealed in Postgres, rotated by command.**
-    - **Generation.** At first start (`serve` or `init`), a replica takes the lock `(0x52454546, 2)`. When `signing_keys` has no current row, it generates an ed25519 key with `reef_evidence::SigningKey::generate`, which returns the PKCS#8 PEM and the SPKI PEM (`crates/reef-evidence/src/keys.rs:236-245`; [0057](0057-operator-identities-and-session-keys.md) decision 2's generator, as 0127 decision 11 says). It seals the PEM with AES-256-GCM under the current KEK (`ring::aead`, a random 96-bit nonce, the key id as associated data) and inserts it.
+    - **Generation.** At first start (`serve` or `init`), a replica takes the lock `(0x52454546, 2)`. When `signing_keys` has no current row, it generates an ed25519 key with `reef_evidence::SigningKey::generate`, which returns the PKCS#8 PEM and the SPKI PEM (`crates/reef-evidence/src/keys.rs:236-245`; [0057](0057-operator-identities-and-session-keys.md) decision 2's generator, as 0127 decision 11 says). It seals the PEM with AES-256-GCM under the current KEK (`ring::aead`, a random 96-bit nonce, the key id as associated data) and inserts it. *(Replaced in part: see the amendment of 2026-12-30.)*
     - **KEKs.** `signing.kek_files` is a list of files (mode `0600`), each holding 32 random bytes. The first is current; the others open rows sealed under older KEKs, matched by `kek_id`.
       - The KEK is one secret shared by every replica: `init --create-kek` writes it once, and the operator distributes it.
       - `serve` never creates one.
@@ -832,8 +832,8 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - It parses the id and always computes the digest of the presented secret.
       - It compares `blake3::Hash` values, whose equality is constant-time, against the row's digest, or against a fixed dummy digest for an unknown id.
       - Only when the secret matches does it judge `Expired` or `Revoked`, as 0049 decision 5 does. Otherwise it answers `Unknown`.
-      - A revocation takes effect on every replica with the notice, or within 30 s at worst, and ends the token's open streams (decision 9).
-    - **The authorizer** is `ScopeAuthorizer`. Handlers call `Authorizer::allow(&caller, Some(repo_id), access, method)` again once they have resolved the repository. That is a no-op under `ScopeAuthorizer`, so R4.09's per-repository roles replace one `Arc<dyn Authorizer>` without touching a handler.
+      - A revocation takes effect on every replica with the notice, or within 30 s at worst, and ends the token's open streams (decision 9). *(How the 30 s is kept is replaced, and one case takes about 53 s: see the amendment of 2026-12-30.)*
+    - **The authorizer** is `ScopeAuthorizer`. Handlers call `Authorizer::allow(&caller, Some(repo_id), access, method)` again once they have resolved the repository. That is a no-op under `ScopeAuthorizer`, so R4.09's per-repository roles replace one `Arc<dyn Authorizer>` without touching a handler. *(Replaced in part: see the amendment of 2026-12-30.)*
     - **The seam.** `Server::start` takes both traits. R4.09 supplies its own, and adds its tables in its migrations. `Caller.identity_id` is `None`, and `owner_identity_id` is empty, until then.
 
 13. **The listener: one TLS port, bounded per connection, per token and per repository.**
@@ -1137,7 +1137,7 @@ A request can also be late. A process stopped between its check and its request 
 - The commit of a transaction that only took `FOR KEY SHARE` waits for the synchronous standby, as a write's does. Where the row is missing it does not, and there is nothing to key.
 - A row comes from the database that the oid and system identifier read with it name. With `ownership.system_identifier` configured, only the oid is read.
 
-**What the model does not cover.** Two sessions beating with a restored record: a search of it that kept only hashes of its states reached 2.2 billion states without a finding, and did not end. A second restore. Pooled connections that reach different servers, with the mark and more than one position: a walk that judged rows from one server and blocked on another, and an `ensure` that keyed two histories, were both found there, outside the model.
+**What the model does not cover.** Two sessions beating with a restored record: a search of it that kept only hashes of its states reached 2.2 billion states without a finding, and did not end. A second restore. Pooled connections that reach different servers, with the mark and more than one position. A walk that judged rows from one server and blocked on another was found there, outside the model. So, on one server with its tables put back by hand, was an `ensure` that keyed two histories.
 
 An old primary left up that still acknowledges commits is not solved. Its acknowledgements say nothing of the new primary, so replicas can write there and lose those writes, and the ledger can key a position that the new primary never had. Stop it, or cut it off, before the promotion.
 
@@ -1215,3 +1215,44 @@ A primary with `default_transaction_read_only` on, which some services set when 
 **Decision 11.** `reef_store::keys::Signer` is added with its first caller (R4.11, R4.12), not in this part.
 
 **The S3 server and the test names (decisions 16 and 17, and "Open questions").** The `store` job runs versitygw, not MinIO, whose images can no longer be pulled. R4.18 chooses the S3 server of the reference deployment. `conditional_writes_against_the_service` is in `tests/bucket.rs`, not `tests/repository.rs`.
+
+## Amendment, 2026-12-30 (R4.02 PR 2c-1): the first key, the authorizer and a lost KEK
+
+**Only `init` makes the first signing key (decision 11).** Decision 11 has `serve` or `init` make it at first start. `serve` makes none. A store whose key row is missing, because the database is the wrong one, was restored from before the key or lost rows, would be given a new identity without anybody asking for it, and clients may have pinned the old one. `serve` on a database with no signing key exits 2, makes no table in it, and says to check `database.url` first and to run `init` again only where `init` did not finish. The TLS identity is still made at the first `serve`, under the KEK the signing key is sealed under.
+
+**What `allow` is asked (decision 12).** `Authorizer::allow` takes a `Resource` in place of an optional repository id, since `None` meant two things: not read yet, the whole store, or this repository. The layer asks about a request it has not read; the handler asks again about the store or the repository before it answers. A handler reaches a repository through one function that asks, and what reads or writes a repository takes the value only that function makes. A repository the authorizer hides answers as one that does not exist, after the same read of the database. `AuthError` gains `NoRole`, answered `ROLE_REQUIRED` with metadata `role` and, for a role on one repository, `repository`, and `Hidden`. `ROLE_REQUIRED` is a reason this package did not have; it changes no message, so `STORE_REVISION` does not move, and `ScopeAuthorizer` never sends it.
+
+**A name that is taken.** `CreateRepository` asks about the whole store before it looks the name up, so a caller who may not create learns nothing about it. A name whose repository the authorizer hides cannot be answered as free: it is `ALREADY_EXISTS`, `REPOSITORY_EXISTS`, with nothing about the repository, in either object format. So a caller who may create repositories can learn that a name is taken.
+
+**A lost KEK (decisions 11 and 13).** The generated TLS identity is sealed as the signing key is, so with its KEK gone no replica would start. `key rotate --lost-kek` also deletes a sealed identity whose KEK is not listed, after printing its pin, and the next `serve` makes a new one, which every client has to pin. A row under a listed KEK that does not open, or opens to what is no key, is damaged: nothing deletes it, and `serve` says so and how to clear it.
+
+**Loopback until PR 2c-2.** Until the listener has decision 13's PROXY protocol, caps, backoff and 30 s limit, `serve` refuses every address that is not a loopback address (exit 2). It listens on every address `listen.address` names that the machine has, warning of one it lacks, as `::1` where IPv6 is off, and does not start where one is taken or none is there.
+
+**A revocation holds by refusal (decision 12).** A replica remembers when the last good read of the tokens began, on the store's clock. When that is more than 18 s ago, it answers every call `UNAVAILABLE` with `retry_after_ms` and `cause` `tokens_unread`, before it looks at the call's token, until a read works again. No token is accepted on older knowledge. So where the reads reach the database that is written, a revoked token stops working within 30 s: a notice (1 s), the interval (5 s), a read (5 s) and the limit (18 s) are 29 s, and the limit alone would do. The one exception is a failover that leaves the old primary up with no new connection possible, where it can work for about 53 s. The age is judged as a call arrives, so a call already accepted finishes; PR 4's streams have to end on it too. This is for the store's own tokens, not for an authenticator a server is given.
+
+A read has to reach the database that is written. A server that a failover leaves up keeps the connections made to it and answers them with the tokens as they were. So the reading keeps no connection: each pass makes its own, which goes where the database's address points. The tokens are read beside the `store_meta` row, in one transaction, and while the replica has a lease the row has to cover its record (decision 8), or the read has failed. So a replica with a lease whose database lacks the record's last commit, a restored or rewound one included, refuses every call and not only writes. A replica without a lease has no record to judge a row by, and reads over a new connection only. The exception. With a lease, where no new connection can be made, as when the new primary has no slot left, the read takes a pooled one, which can still be on the old primary. It does so only while the record has changed in the last 30 s. Closing the idle connections is not enough: a busy replica's are in use at that moment, come back to the pool and are read again. A revoked token therefore works at most about 53 s: up to 5 s until a poll hears the record's last change, the 30 s it may then stand, and the 18 s the tokens stay good. Each second the bucket does not answer those polls adds one. All of this is for an old primary that can acknowledge nothing, as this decision requires of one left up, and for a `database.url` that reaches the new primary. One that still reaches the old one, as a URL naming both servers can, reads the old one's tokens: with a lease until the record moves on the new one, and without a limit while the replica has no lease or where no replica can move the record.
+
+The tokens and the signing key are read on a notice and every 5 s, and a read that fails is tried again within a second. The reading has a connection of its own where one can be made, so that requests that hold every pooled connection do not delay it, and takes a pooled one where Postgres has no slot for another.
+
+**Time (decisions 5 and 13).** One bucket operation, its retries and a conditional write's read back included, ends within 25 s, where it could take about 61 s, so that a call's caller reads that the bucket did not answer rather than that the call ran out of time. A client waits 35 s for a call, longer than the server's 30 s.
+
+**The ledger's mark (decision 8).** It is set after each window of positions, as well as at the end, so that a call that is cut off keeps what it keyed. Each window's mark is set only while the lease that window was read under lasts.
+
+**What an error repeats.** At most 256 bytes of a caller's own text, with its control characters escaped. A message travels encoded in a trailer several times over, and a 4 MiB repository reference was answered with 95 MB.
+
+## Amendment, 2026-12-30 (R4.04 PR 1): `ConfirmObjects` on the server
+
+[0127](0127-store-protocol.md) added `ConfirmObjects`. The server does not serve it yet: it serves no `ObjectService`, and its PR 3 answers this call `UNIMPLEMENTED` until PR 4 has what it reads. PR 4 builds it.
+
+**Decision 7 gains the call.**
+
+- It is owner-only, although it writes nothing: a copy of the database can hold refs, anchors and rows that the owner has since changed, and a promise made from it would be false. A replica that is not owner-valid refuses it with `UNAVAILABLE`, metadata `cause` `not_owner`, and a blocked repository refuses it as it does every call.
+- Its `head_sequence` is a shown position, so the ledger holds it before the answer leaves (decision 8, G1), as for `ListRefs`.
+- It reads rows and walks nothing. A row with `anchored` set is `ANCHORED`, any other row is `TEMPORARY`, and no row is `NONE`. It extends no `retained_until`.
+
+`anchored` means that a ref has reached the object (decision 6), not that one reaches it now: a ref deleted or moved back leaves it set, and a `UpdateRefs` that fails after anchoring sets it with no ref at all. The answer is still true while nothing removes an anchor, because an anchored row is never collected.
+
+**Decision 18, R4.08.** Once anchors are removed, `ANCHORED` may be answered only for what a current ref reaches, or for what is certain to stay a full retention window from the answer. The column alone will not do: an object that left its last ref 23 hours ago is still anchored under decision 18's rule, and could be collected an hour after a client was told to rely on it.
+
+**Decision 17 gains three cases**: `a_have_skips_an_equal_file` (served from PR 3), and `anchored_outlives_its_ref_by_the_window` and `a_reader_may_confirm`, which need the collector's hook (PR 6). The second tests the promise and not how a store keeps it, so it is the one that holds R4.08 to the paragraph above.
+

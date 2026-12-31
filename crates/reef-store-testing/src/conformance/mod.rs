@@ -37,11 +37,12 @@ use reef_api::store::v1;
 
 mod attestations;
 pub(crate) mod fixtures;
+mod holds;
 mod limits;
 mod log;
 mod objects;
 mod refs;
-mod repository;
+pub(crate) mod repository;
 pub(crate) mod suite;
 
 pub use repository::{Repositories, repository_references};
@@ -278,7 +279,7 @@ impl Report {
 }
 
 /// The case names, in the suite's order.
-pub const CASES: [&str; 15] = [
+pub const CASES: [&str; 18] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
     "object_states",
@@ -294,6 +295,9 @@ pub const CASES: [&str; 15] = [
     "log_reach",
     "retained_until_is_a_day_ahead",
     "messages_fit",
+    "anchored_outlives_its_ref_by_the_window",
+    "a_reader_may_confirm",
+    "a_have_skips_an_equal_file",
 ];
 
 /// How the suite runs, including its per-call timeout.
@@ -349,6 +353,11 @@ async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
         "log_reach" => log::log_reach(suite).await,
         "retained_until_is_a_day_ahead" => objects::retained_until_is_a_day_ahead(suite).await,
         "messages_fit" => messages_fit(suite).await,
+        "anchored_outlives_its_ref_by_the_window" => {
+            holds::anchored_outlives_its_ref_by_the_window(suite).await
+        }
+        "a_reader_may_confirm" => holds::a_reader_may_confirm(suite).await,
+        "a_have_skips_an_equal_file" => holds::a_have_skips_an_equal_file(suite).await,
         other => unreachable!("the suite has no case {other}"),
     }
 }
@@ -891,6 +900,15 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
     ensure(
         checked.states.len() == limits::MAX_CHECK_IDS,
         "CheckObjects lost ids",
+    )?;
+
+    let confirmed = ok(
+        "ConfirmObjects at the 10,000 id limit",
+        suite.confirm_objects(write, &repo.id, ids.clone()).await,
+    )?;
+    ensure(
+        confirmed.holds.len() == limits::MAX_CHECK_IDS,
+        "ConfirmObjects lost ids",
     )?;
 
     // FetchObjects naming exactly 10,000 missing ids is accepted too.

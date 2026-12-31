@@ -80,7 +80,7 @@ async fn references(store: &dyn Repositories, name: &str) -> Result<(), CaseErro
 }
 
 /// The request that makes `path` answer, with `repo` existing.
-async fn invoke(
+pub(crate) async fn invoke(
     suite: &Suite,
     token: &str,
     repo: &v1::Repository,
@@ -106,6 +106,10 @@ async fn invoke(
         }
         "/reef.store.v1.ObjectService/CheckObjects" => suite
             .check_objects(token, &repository, Vec::new())
+            .await
+            .map(|_| ()),
+        "/reef.store.v1.ObjectService/ConfirmObjects" => suite
+            .confirm_objects(token, &repository, Vec::new())
             .await
             .map(|_| ()),
         "/reef.store.v1.ObjectService/PutObjects" => suite
@@ -225,15 +229,15 @@ async fn invoke(
     }
 }
 
-/// `every_rpc_answers`: each of the 13 RPCs answers in its scope, refuses a
+/// `every_rpc_answers`: each RPC answers in its scope, refuses a
 /// token below its scope with `PERMISSION_DENIED`, and refuses a bad token
 /// with `STORE_TOKEN_INVALID`.
 pub(crate) async fn every_rpc_answers(suite: &Suite) -> Result<(), CaseError> {
     let repo = suite.fresh_repo("every-rpc", "").await?;
     let methods: Vec<&'static str> = reef_api::store_methods().collect();
     ensure(
-        methods.len() == 13,
-        format!("the schema has {} store methods, not 13", methods.len()),
+        methods.len() == 14,
+        format!("the schema has {} store methods, not 14", methods.len()),
     )?;
     for path in methods {
         let access = need(

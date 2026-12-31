@@ -31,7 +31,9 @@ pub struct Want {
     pub closure: Closure,
     /// Path prefixes that narrow a `Trees` or `Files` closure; empty means all paths.
     pub path_prefixes: Vec<String>,
-    /// Ids the caller already holds.
+    /// Root trees whose closure, as `closure` says and under `path_prefixes`, the caller still
+    /// holds whole. A source skips what they hold, so a caller that holds less is not told about
+    /// files it lacks.
     pub have: Vec<ObjectId>,
 }
 
@@ -71,7 +73,9 @@ impl From<CacheError> for SourceError {
 
 /// Where an `ObjectSource` delivers raw encodings: the cache's verifying insert.
 pub trait ObjectSink: Send + Sync {
-    /// Inserts an encoding; `complete` is the store's `COMPLETE` answer and becomes `on_store`.
+    /// Inserts an encoding. `complete` becomes `on_store`, and lets a delivered tree record its
+    /// files' sizes. A source does not pass a store's `COMPLETE` answer through: it carries no
+    /// epoch and does not say that a ref holds the object.
     fn put(&self, encoding: &[u8], complete: bool) -> Result<ObjectId, CacheError>;
 }
 
