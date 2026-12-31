@@ -250,6 +250,11 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
+        not_restored: report
+            .not_restored
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
         warnings: report.warnings,
     };
     Ok(json_bytes(&restored))

@@ -60,7 +60,7 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         advice: None,
     })?;
     let count = restored.repos.len();
-    let but = match restored.damaged.len() {
+    let but = match restored.damaged.len() + restored.not_restored.len() {
         0 => String::new(),
         1 => ", all but 1 damaged file of the backup".to_owned(),
         files => format!(", all but {files} damaged files of the backup"),
@@ -111,7 +111,7 @@ pub(crate) fn run(global: &Global, out: &Out, args: &Args) -> Result<(), CliErro
         }
     }
     for warning in &restored.warnings {
-        out.note(&format!("warning: {warning}"));
+        out.error_line(&format!("warning: {warning}"));
     }
     Ok(())
 }

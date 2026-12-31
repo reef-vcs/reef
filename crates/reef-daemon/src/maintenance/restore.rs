@@ -34,7 +34,9 @@
 //!    names and listed in the report: the way back from a `--force`. A
 //!    colocated repository's `.git` is created from the copy if missing;
 //!    otherwise the backup's objects are added (none removed) and its refs
-//!    written over.
+//!    written over. A damaged file of the backup is not copied, save a pack or
+//!    pack index where there is no other copy (#795).
+//!    What a killed restore left is named, and left where it is.
 //!    With `--root` on a directory without a working copy, jj's `default`
 //!    working copy is recreated there and its files checked out.
 //! 5. In the restored database: the repository's new paths with `--root`;
@@ -52,6 +54,7 @@
 //!    key is not in the backup: the next start makes a new one, and every
 //!    certificate the old one issued still verifies.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -68,9 +71,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::backup::{
-    Existing, HEADS_FILE, Held, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest,
-    ManifestError, MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, is_within, lexical,
-    read_op_heads, repo_dir, walk_copy,
+    HEADS_FILE, Held, MANIFEST_VERSION, MANIFEST_VERSION_PARTIAL, Manifest, ManifestError,
+    MissingRepo, RepoManifest, SQLITE_FILE, copy_tree, is_within, lexical, read_op_heads, repo_dir,
 };
 use crate::backend::fs_util::restore_mtime;
 use crate::config::{Config, ConfigError, DB_FILE, LOCK_FILE, LeaseSection};
@@ -83,6 +85,10 @@ use crate::error::{Advice, Advise};
 use crate::lease::{LeaseError, LeaseManager};
 use crate::lock::{InstanceLock, LockError};
 use crate::model::{RepoId, Timestamp, WorkspaceState};
+
+mod git;
+
+use git::{GitRestored, restore_git};
 
 /// What to restore, and where.
 #[derive(Clone, Debug)]
@@ -154,9 +160,11 @@ pub struct RestoreReport {
     /// The restored repositories that use another entry's git directory
     /// ([`RepoManifest::git_in`]): each one's id and that entry's.
     pub git_in: Vec<(RepoId, String)>,
-    /// Files of the backup that do not hold what their names say, and were not restored:
-    /// the repository's own were kept.
+    /// Damaged files of the backup that were not restored: the repository's own were kept.
     pub damaged: Vec<PathBuf>,
+    /// Damaged files of the backup that were not restored, though the repository has none of
+    /// their names. `warnings` says what can be done about each.
+    pub not_restored: Vec<PathBuf>,
     /// Active workspace records in the restored database.
     pub workspaces_kept: u64,
     /// Leases given the restart grace.
@@ -167,9 +175,9 @@ pub struct RestoreReport {
     /// name: the old database and each repository's old `.jj/repo`. Nothing
     /// removes them; they are the way back from a `--force`.
     pub replaced: Vec<PathBuf>,
-    /// Where the backup has a link: the live files and directories kept in
-    /// its place, and the links restored although the backup does not hold
-    /// what they lead to.
+    /// Where the backup has a link, the live files and directories kept in its place and
+    /// the links restored although the backup does not hold what they lead to; damaged
+    /// files and the commands that write them again; and what a killed restore left.
     pub warnings: Vec<String>,
 }
 
@@ -536,6 +544,8 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     )
     .and_then(|applied| still_there(&source).map(|()| applied))
     .map_err(|error| unfinished(&replaced, restored, error))?;
+    warnings.extend(applied.git.warnings.iter().cloned());
+    warnings.extend(left_by_killed_restores(&targets));
     Ok(report(
         &manifest, &targets, opts, &applied, replaced, warnings,
     ))
@@ -570,7 +580,8 @@ fn report(
             .iter()
             .filter_map(|target| Some((target.id, target.entry.git_in.clone()?)))
             .collect(),
-        damaged: applied.damaged.clone(),
+        damaged: applied.git.damaged.clone(),
+        not_restored: applied.git.not_restored.clone(),
         replaced,
         workspaces_kept: u64::try_from(applied.workspaces_kept).unwrap_or(u64::MAX),
         leases_extended: u64::try_from(applied.leases_extended).unwrap_or(u64::MAX),
@@ -638,7 +649,8 @@ struct Applied {
     workspaces_kept: usize,
     leases_extended: usize,
     default_workspace_recreated: bool,
-    damaged: Vec<PathBuf>,
+    /// What restoring every `.git` found.
+    git: GitRestored,
 }
 
 /// Steps 4 and 5. What is renamed aside goes on `replaced` as it happens, and
@@ -656,9 +668,9 @@ fn apply(
     restored: &mut usize,
 ) -> Result<Applied, RestoreError> {
     let mut default_workspace_recreated = false;
-    let mut damaged = Vec::new();
+    let mut git = GitRestored::default();
     for (target, staged) in targets.iter().zip(staged) {
-        damaged.extend(swap_repo(src, target, staged, stamp, replaced)?);
+        git.add(swap_repo(src, target, staged, stamp, replaced)?);
         if opts.root.is_some() && !target.root.join(".jj/working_copy").exists() {
             pollster::block_on(Repo::recreate_default_working_copy(
                 &target.root,
@@ -688,7 +700,7 @@ fn apply(
         workspaces_kept,
         leases_extended,
         default_workspace_recreated,
-        damaged,
+        git,
     })
 }
 
@@ -1010,7 +1022,7 @@ fn check_links(src: &Path, target: &mut Target<'_>) -> Result<Vec<String>, Resto
     }
     if target.entry.colocated {
         let git = target.root.join(".git");
-        restore_git(&held, &git, &target.kept, false)
+        restore_git(&held, &git, &target.kept, None)
             .map_err(|source| RestoreError::LivePath { path: git, source })?;
     }
     Ok(warnings)
@@ -1248,14 +1260,14 @@ fn copy_as_is(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Step 4 for one repository: each staged copy renamed into place, a live
 /// `.jj/repo` or artifacts directory renamed aside (onto `replaced`) first;
-/// then a colocated repository's `.git`. Returns [`RestoreReport::damaged`]'s part.
+/// then a colocated repository's `.git`. Returns what restoring that found.
 fn swap_repo(
     src: &Path,
     target: &Target<'_>,
     staged: &Staged,
     stamp: u128,
     replaced: &mut Vec<PathBuf>,
-) -> Result<Vec<PathBuf>, RestoreError> {
+) -> Result<GitRestored, RestoreError> {
     let mut swap = |from: &Path, to: &Path| -> Result<(), RestoreError> {
         // A link to nothing is in the way too.
         if fs::symlink_metadata(to).is_ok() {
@@ -1271,56 +1283,65 @@ fn swap_repo(
     if let Some(artifacts) = &staged.artifacts {
         swap(artifacts, &target.artifacts)?;
     }
-    let mut damaged = Vec::new();
+    let mut restored = GitRestored::default();
     if target.entry.colocated {
         let git = target.root.join(".git");
-        damaged = restore_git(&repo_dir(src, target.id), &git, &target.kept, true)
+        restored = restore_git(&repo_dir(src, target.id), &git, &target.kept, Some(stamp))
             .map_err(io_at(&git))?;
     }
     tracing::debug!(repo = %target.id, path = %target.jj.display(), "repository restored");
-    Ok(damaged)
+    Ok(restored)
 }
 
-/// A colocated repository's `.git` from `held`, its backup directory:
-/// created whole if missing (without git's index, which jj's next colocated
-/// command writes); otherwise the copy's objects added (existing ones kept,
-/// none removed) and everything else of the copy (loose refs, `packed-refs`,
-/// `HEAD`, `config`) written over, except the links in `kept`. Loose refs the
-/// copy lacks are left alone; a ref only in the live `packed-refs` is replaced
-/// with the copy's file. Without `write`, nothing is changed. Returns the copy's files
-/// that are damaged ([`Existing::Repair`]) and so not restored.
-fn restore_git(held: &Path, to: &Path, kept: &[PathBuf], write: bool) -> io::Result<Vec<PathBuf>> {
-    let from = held.join("git");
-    #[cfg(feature = "testing")]
-    if write {
-        crate::testing::before_copy(&from);
+/// What killed restores left beside `targets` and in their `.git`s: the staged copies, and
+/// the files they were writing. Named, not removed, since nothing here shows that no restore
+/// is writing them: one into another state directory takes a lock this one does not see.
+fn left_by_killed_restores(targets: &[Target<'_>]) -> Vec<String> {
+    let mut left = BTreeSet::new();
+    for target in targets {
+        let dot_jj = target.root.join(".jj");
+        for (dir, prefix) in [
+            (target.jj.parent(), "repo.restore-"),
+            (Some(dot_jj.as_path()), "git.restore-"),
+            (target.artifacts.parent(), "artifacts.restore-"),
+        ] {
+            let Some(Ok(entries)) = dir.map(fs::read_dir) else {
+                continue;
+            };
+            left.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().as_bytes().starts_with(prefix.as_bytes()))
+                    .map(|entry| entry.path()),
+            );
+        }
+        if target.entry.colocated {
+            let git = target.root.join(".git");
+            // A restore writes through a link at `objects` or `refs`; no other link is
+            // followed, which could lead anywhere.
+            let linked = ["objects", "refs"].map(|dir| git.join(dir));
+            let linked = linked.into_iter().filter(|dir| dir.is_symlink());
+            left.extend(
+                std::iter::once(git.clone())
+                    .chain(linked)
+                    .flat_map(walkdir::WalkDir::new)
+                    .flatten()
+                    .filter(|entry| {
+                        let name = entry.file_name().as_bytes();
+                        name.starts_with(b"tmp_obj_reef_") && name.ends_with(b".lock")
+                    })
+                    .map(walkdir::DirEntry::into_path),
+            );
+        }
     }
-    // A backup gone by now copies nothing here: the restore looks for it again at its end.
-    if !from.is_dir() {
-        return Ok(Vec::new());
-    }
-    let kept: Vec<&Path> = kept
-        .iter()
-        .filter_map(|path| path.strip_prefix("git").ok())
-        .collect();
-    if !to.exists() {
-        walk_copy(&from, to, &[], &kept, Existing::Replace, write)?;
-        return Ok(Vec::new());
-    }
-    // `kept` names paths below `from`, none of them below `objects`: matched
-    // there, a kept `info` would also leave out `objects/info`.
-    let objects = from.join("objects");
-    let copied = walk_copy(
-        &objects,
-        &to.join("objects"),
-        &[],
-        &[],
-        Existing::Repair,
-        write,
-    )?;
-    walk_copy(&from, to, &["objects"], &kept, Existing::Replace, write)?;
-    let damaged = copied.damaged.iter().map(|path| objects.join(path));
-    Ok(damaged.collect())
+    left.into_iter()
+        .map(|path| {
+            format!(
+                "{} is left from a restore that was killed, unless one is writing it now: remove it once none is running",
+                path.display()
+            )
+        })
+        .collect()
 }
 
 fn parse_rfc3339(text: &str) -> Option<Timestamp> {

@@ -77,7 +77,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
-use std::io::{self, BufRead as _, Read as _};
+use std::io::{self, BufRead as _, Read as _, Seek as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -1475,12 +1475,17 @@ pub enum Existing {
     Replace,
     /// Keep it: content-addressed files are the same.
     Keep,
-    /// For the files of a live git `objects` directory. A loose object, and a pack with its
-    /// index, is replaced when it has not the source's bytes and the source's hold what the
-    /// name says: a power cut or a bad block can leave either copy wrong, at any length. Any
-    /// other file may rightly differ (alternates, an index of the packs), so it is replaced
-    /// only when it is how the source's begins, as a copy cut off leaves it.
+    /// For the files of a live git `objects` directory. A file of the source that is damaged
+    /// is not copied, whether or not the destination has one of its name. A loose object, and
+    /// a pack with its index, is replaced when it has not the source's bytes and the source's
+    /// hold what the name says: a power cut or a bad block can leave either copy wrong, at any
+    /// length. Any other file may rightly differ (alternates, an index of the packs), so it is
+    /// replaced only when it is how the source's begins, as a copy cut off leaves it.
     Repair,
+    /// [`Existing::Repair`] for an `objects` directory being created, where there is no other
+    /// copy: a damaged pack or pack index is copied all the same, since git reads what is
+    /// whole in it.
+    Create,
 }
 
 /// [`copy_tree`] with a choice for files that exist at the destination.
@@ -1499,9 +1504,20 @@ pub(crate) struct Copied {
     /// The files and bytes copied.
     pub files: u64,
     pub bytes: u64,
-    /// The files, by their path below the source, that [`Existing::Repair`] left in the
-    /// source: they differ from the destination's and do not hold what their names say.
-    pub damaged: Vec<PathBuf>,
+    /// The damaged files [`Existing::Repair`] and [`Existing::Create`] found, by their path
+    /// below the source.
+    pub bad: Vec<(PathBuf, Bad)>,
+}
+
+/// What was done with a damaged file of the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bad {
+    /// Not copied: the destination keeps its own file of that name.
+    Kept,
+    /// Not copied, and the destination has no file of that name.
+    Absent,
+    /// Copied, since it is the only copy.
+    Restored,
 }
 
 /// [`copy_tree_with`], also leaving out the paths below `src` in `kept`.
@@ -1587,36 +1603,58 @@ fn at_fault(path: &Path, metadata: &Metadata) -> bool {
             .is_err()
 }
 
-/// What the name of a file below a git `objects` directory says of its bytes.
+/// What the path of a file below a git `objects` directory says of its bytes.
 #[derive(Clone, Copy)]
-enum Named {
-    /// A loose object: the hash of what it inflates to.
+pub(crate) enum Named {
+    /// A loose object, named by the hash of what it inflates to.
     Loose(gix::ObjectId),
-    /// A pack or one of its indexes: it ends with the hash of the rest.
-    Trailed(gix::hash::Kind),
+    /// A pack, named by the hash it ends with.
+    Pack(gix::ObjectId),
+    /// A pack's index or reverse index, named for its pack, whose hash is before its own.
+    PackIndex(gix::ObjectId),
+    /// An index of the packs or of the commits: it ends with the hash of the rest, and its
+    /// name fixes nothing.
+    Listing,
 }
 
-/// What the name of the file at `path`, below `objects`, says, if it fixes the bytes.
-fn named_by_content(path: &Path) -> Option<Named> {
+impl Named {
+    /// Whether the name fixes the bytes, so that two files of it cannot rightly differ.
+    fn fixes_bytes(self) -> bool {
+        !matches!(self, Self::Listing)
+    }
+}
+
+/// What the path `path`, below `objects`, says, if it says anything.
+pub(crate) fn named_by_content(path: &Path) -> Option<Named> {
     let mut names = path.iter().map(|name| name.to_str().unwrap_or_default());
     let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).ok();
-    match (names.next(), names.next(), names.next()) {
-        (Some("pack"), Some(name), None) => {
-            let (hex, extension) = name.strip_prefix("pack-")?.split_once('.')?;
-            matches!(extension, "pack" | "idx" | "rev").then_some(Named::Trailed(id(hex)?.kind()))
+    match (names.next(), names.next(), names.next(), names.next()) {
+        (Some("pack"), Some("multi-pack-index"), None, _)
+        | (Some("info"), Some("commit-graph"), None, _) => Some(Named::Listing),
+        (Some("info"), Some("commit-graphs"), Some(name), None) => {
+            (Path::new(name).extension()? == "graph").then_some(Named::Listing)
         }
-        (Some(directory), Some(name), None) if directory.len() == 2 => {
+        (Some("pack"), Some(name), None, _) => {
+            let (hex, extension) = name.strip_prefix("pack-")?.split_once('.')?;
+            match extension {
+                "pack" => Some(Named::Pack(id(hex)?)),
+                "idx" | "rev" => Some(Named::PackIndex(id(hex)?)),
+                _ => None,
+            }
+        }
+        (Some(directory), Some(name), None, _) if directory.len() == 2 => {
             id(&format!("{directory}{name}")).map(Named::Loose)
         }
         _ => None,
     }
 }
 
-/// Whether the file at `path` holds what its name says. One that cannot be read does not.
-fn intact(path: &Path, named: Named) -> bool {
+/// Whether the file at `path` is whole: a loose object holds what its name says, any other
+/// ends with the hash of the rest. One that cannot be read is not.
+pub(crate) fn intact(path: &Path, named: Named) -> bool {
     let check = || -> io::Result<bool> {
         let mut file = io::BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
-        match named {
+        let kind = match named {
             Named::Loose(id) => {
                 let mut hasher = gix::hash::hasher(id.kind());
                 let mut inflate = gix::zlib::Decompress::new();
@@ -1642,31 +1680,59 @@ fn intact(path: &Path, named: Named) -> bool {
                     }
                 }
             }
-            Named::Trailed(kind) => {
-                let length = file.get_ref().metadata()?.len();
-                let Some(mut rest) = length.checked_sub(kind.len_in_bytes() as u64) else {
-                    return Ok(false);
-                };
-                let mut hasher = gix::hash::hasher(kind);
-                while rest > 0 {
-                    let buffer = file.fill_buf()?;
-                    if buffer.is_empty() {
-                        return Ok(false);
-                    }
-                    let take =
-                        usize::try_from(rest).map_or(buffer.len(), |rest| rest.min(buffer.len()));
-                    hasher.update(&buffer[..take]);
-                    file.consume(take);
-                    rest -= take as u64;
+            Named::Pack(id) | Named::PackIndex(id) => id.kind(),
+            // The byte after the signature and the version says which hash the file uses.
+            Named::Listing => {
+                let mut header = [0; 6];
+                file.read_exact(&mut header)?;
+                file.seek(io::SeekFrom::Start(0))?;
+                match header[5] {
+                    1 => gix::hash::Kind::Sha1,
+                    2 => gix::hash::Kind::Sha256,
+                    _ => return Ok(false),
                 }
-                let mut trailer = vec![0; kind.len_in_bytes()];
-                file.read_exact(&mut trailer)?;
-                let found = hasher.try_finalize().map_err(io::Error::other)?;
-                Ok(found.as_bytes() == trailer)
             }
+        };
+        let length = file.get_ref().metadata()?.len();
+        let Some(mut rest) = length.checked_sub(kind.len_in_bytes() as u64) else {
+            return Ok(false);
+        };
+        let mut hasher = gix::hash::hasher(kind);
+        while rest > 0 {
+            let buffer = file.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok(false);
+            }
+            let take = usize::try_from(rest).map_or(buffer.len(), |rest| rest.min(buffer.len()));
+            hasher.update(&buffer[..take]);
+            file.consume(take);
+            rest -= take as u64;
         }
+        let mut trailer = vec![0; kind.len_in_bytes()];
+        file.read_exact(&mut trailer)?;
+        let found = hasher.try_finalize().map_err(io::Error::other)?;
+        Ok(found.as_bytes() == trailer)
     };
     check().unwrap_or(false)
+}
+
+/// Whether the pack or index at `path` is the one of its name: it holds the pack's hash, at
+/// its end or just before. True of any other file.
+fn holds_name(path: &Path, named: Named) -> bool {
+    let (id, hashes) = match named {
+        Named::Pack(id) => (id, 1),
+        Named::PackIndex(id) => (id, 2),
+        Named::Loose(_) | Named::Listing => return true,
+    };
+    let read = || -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let back = i64::try_from(hashes * id.as_slice().len()).map_err(io::Error::other)?;
+        file.seek(io::SeekFrom::End(-back))?;
+        let mut found = vec![0; id.as_slice().len()];
+        file.read_exact(&mut found)?;
+        Ok(found == id.as_slice())
+    };
+    read().unwrap_or(false)
 }
 
 /// Whether `live`, the file a restore found where it has `from`, is to stay
@@ -1700,7 +1766,7 @@ fn stays(from: &Path, live: &Path, named: bool) -> bool {
 /// the top of `into`, the directory copied into, where git reads no file it does not know,
 /// since `git fsck` reads every file among `refs`. Beside `to` only where that is on another
 /// filesystem, which a rename does not cross. A backup skips `*.lock`.
-fn temporary_for(into: &Path, to: &Path) -> io::Result<PathBuf> {
+pub(crate) fn temporary_for(into: &Path, to: &Path) -> io::Result<PathBuf> {
     let parent = to.parent().unwrap_or(into);
     let device = |path: &Path| fs::metadata(path).map(|found| found.dev());
     let top = if device(parent)? == device(into)? {
@@ -1834,23 +1900,43 @@ fn tree_copy(
         let found = fs::symlink_metadata(&to).ok();
         let exists = found.is_some();
         if exists {
-            let below_src = entry.path().strip_prefix(&src).unwrap_or(entry.path());
             let keep = match existing {
                 Existing::Replace => false,
                 Existing::Keep => true,
-                Existing::Repair if !write => true,
-                Existing::Repair => {
-                    let named = named_by_content(below_src);
-                    let mut keep = stays(entry.path(), &to, named.is_some());
-                    // Only a file that differs pays for the check.
-                    if !keep && named.is_some_and(|named| !intact(entry.path(), named)) {
-                        copied.damaged.push(below_src.to_owned());
-                        keep = true;
-                    }
-                    keep
-                }
+                Existing::Repair | Existing::Create => !write,
             };
             if keep {
+                continue;
+            }
+        }
+        if write && matches!(existing, Existing::Repair | Existing::Create) {
+            let below_src = entry.path().strip_prefix(&src).unwrap_or(entry.path());
+            let named = named_by_content(below_src);
+            let damaged = named.is_some_and(|named| {
+                // A whole file under another's name is damaged too. git once named packs
+                // otherwise, so only where the live pack or index does hold its name.
+                let live = if exists {
+                    to.clone()
+                } else {
+                    to.with_extension("pack")
+                };
+                !intact(entry.path(), named)
+                    || (!holds_name(entry.path(), named) && holds_name(&live, named))
+            });
+            if damaged {
+                let only_copy = existing == Existing::Create
+                    && matches!(named, Some(Named::Pack(_) | Named::PackIndex(_)))
+                    && below_src.extension().is_some_and(|it| it != "rev");
+                let bad = match (exists, only_copy) {
+                    (true, _) => Bad::Kept,
+                    (false, true) => Bad::Restored,
+                    (false, false) => Bad::Absent,
+                };
+                copied.bad.push((below_src.to_owned(), bad));
+                if bad != Bad::Restored {
+                    continue;
+                }
+            } else if exists && stays(entry.path(), &to, named.is_some_and(Named::fixes_bytes)) {
                 continue;
             }
         }
