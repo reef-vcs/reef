@@ -38,7 +38,7 @@ use reef_api::v1::{
 };
 use reef_daemon::client::Client;
 use reef_daemon::config::FileConfig;
-use reef_daemon::model::{ReclaimReason, ReclaimRecord, WorkspaceId};
+use reef_daemon::model::{ReclaimReason, ReclaimRecord, Timestamp, WorkspaceId};
 use reef_lib::error::{Classify as _, ErrorKind};
 use reef_lib::jj::Repo;
 use reef_testing::synth::Preset;
@@ -152,7 +152,7 @@ fn millis(time: Option<&prost_types::Timestamp>) -> i64 {
 }
 
 fn now_ms() -> i64 {
-    reef_daemon::model::Timestamp::now().0
+    Timestamp::now().0
 }
 
 /// Polls `check` every 50 ms until it holds, failing after `bound`.
@@ -300,16 +300,25 @@ async fn agent_killed_mid_edit_leaves_snapshot_and_no_directory() {
 // 2
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_killed_with_unsnapshotted_write() {
-    let (daemon, repo) = fixture().await;
+    let (daemon, repo) = fixture_with(|config| {
+        configure(config);
+        // No watcher snapshot: only the final one can save the write.
+        config.watcher.debounce = Duration::from_hours(1);
+        config.watcher.fallback_interval = Duration::from_hours(2);
+    })
+    .await;
     let id_file = signal_file(&daemon, "id");
-    // The write and both kills happen within microseconds, well inside the
-    // 200 ms debounce: `ws run` (the shell's parent) first, then the shell.
+    // `ws run` (the shell's parent) first, then the shell.
     let script =
         r#"echo "$REEF_WORKSPACE" > "$ID_FILE"; echo late > late.txt; kill -9 $PPID; kill -9 $$"#;
     let mut agent = ws_run(
         &daemon,
         &repo.id,
         &[
+            // The command must not outlive the lease: a create can take
+            // longer than the 3 s default.
+            "--lease",
+            "1h",
             "--env",
             &env_arg("ID_FILE", &id_file),
             "--",
@@ -325,7 +334,14 @@ async fn agent_killed_with_unsnapshotted_write() {
         Some(9)
     );
     let id = read_line_of(&id_file, &mut agent).await;
-    let path = PathBuf::from(inspect(&daemon.client, &id).await.path);
+    let ws = inspect(&daemon.client, &id).await;
+    let path = PathBuf::from(ws.path);
+    // Nothing renews the lease now: lapse it and its grace.
+    let lapsed = Timestamp(now_ms() - 10_000);
+    daemon
+        .db()
+        .touch_lease(ws.lease.unwrap().id.parse().unwrap(), lapsed, lapsed)
+        .unwrap();
     wait_for_state(&daemon.client, &id, WorkspaceState::Reclaimed).await;
     assert!(!path.exists());
     let reclaims = reclaims_of(&daemon, &id);
@@ -896,7 +912,9 @@ async fn store_shared_by_twenty() {
 async fn move_keeps_lease_and_directory() {
     let (daemon, repo) = fixture().await;
     let client = &daemon.client;
-    let other = create(client, &repo).await;
+    // Not the 3 s default: a create can outlast it, and the release must
+    // not meet its reclaim.
+    let other = create_with(client, &repo, None, 60_000).await;
     std::fs::write(Path::new(&other.path).join("other.txt"), "other").unwrap();
     client
         .release_workspace("", &other.id, true, false)

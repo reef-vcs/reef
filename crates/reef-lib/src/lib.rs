@@ -12,4 +12,5 @@ pub mod error;
 pub mod git_wire;
 pub mod jj;
 pub mod spec;
+pub mod stored;
 pub mod telemetry;

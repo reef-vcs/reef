@@ -1,11 +1,12 @@
 //! Refs over `reef.store.v1` (ADR 0127 decisions 9, 10 and 12), driving
 //! `reef-store-core`'s `RefPlan`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use reef_api::store::auth::Caller;
 use reef_api::store::v1;
 use reef_store_core::errors::{invalid_argument, invalid_page_token, repository_not_found};
+use reef_store_core::limits::RETAIN_FLOOR_MS;
 use reef_store_core::log::op_chain;
 use reef_store_core::names::{RefKey, RepoId, hex_of, parse_object_id};
 use reef_store_core::refs::{Planned, Recorded, RefPlan, RefRow, RefWrite, validate_update_refs};
@@ -13,7 +14,7 @@ use reef_store_core::tokens::{Cursor, fingerprint, make, page_size, parse};
 use tonic::Status;
 
 use crate::memory::access::Granted;
-use crate::memory::objects::{complete_commit_facts, now_ms};
+use crate::memory::objects::{complete_commit_facts, mark_reachable, now_ms};
 use crate::memory::{RefEntry, Shared};
 
 /// `ListRefs` (ADR 0127 decision 9), paged by keyset cursor.
@@ -153,6 +154,24 @@ pub(crate) fn update_refs(
     let chain = op_chain(&repo.chain, &operation);
     operation.id = hex_of(&chain);
     repo.chain = chain;
+    // What a ref stops naming stays for the retention window, as ANCHORED
+    // promised.
+    let mut left = HashSet::new();
+    for write in &applied.writes {
+        let (RefWrite::Upsert(key, _) | RefWrite::Delete(key)) = write;
+        if let Some(id) = repo
+            .refs
+            .get(key)
+            .and_then(|old| parse_object_id(&old.commit_id))
+        {
+            mark_reachable(&repo, id, &mut left);
+        }
+    }
+    for id in left {
+        if let Some(object) = repo.objects.get_mut(&id) {
+            object.retained_until_ms = object.retained_until_ms.max(now + RETAIN_FLOOR_MS);
+        }
+    }
     for write in applied.writes {
         match write {
             RefWrite::Upsert(key, row) => {

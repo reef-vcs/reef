@@ -449,10 +449,10 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Objects, remote | the store | object storage | `ObjectService` |
 | Lifecycle of a change with a store ref | the store | its log attributes | mirrored into `lifecycle` by R4.07 |
 | Evidence and provenance envelopes, with witnesses | whoever signed; stored by daemon and store; this daemon's witness by `evidence::witness` when a row is added | `reef.sqlite3` (`attestation_witnesses`); the store | `AttestationService`; `witness_time` at each judgement |
-| Eviction state | R4.04 | a table it adds to `index.sqlite3` | not in R4.03 |
+| Eviction state | R4.04 | columns of `packs` and a table of whole closures in `index.sqlite3` | not in R4.03 |
 | Landing request ids, 24 hours | the landing service, under a lock per (caller, request id) | `reef.sqlite3` `landing_requests` | `LandChange` |
 
-Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response the position check refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; only `on_store` rows are evicted, and after a partial walk only they are collected. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
+Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response the position check refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; R4.04 evicts only what `ConfirmObjects` answers `ANCHORED`, never what was written on the machine; after a partial walk only `on_store` rows are collected, and from R4.03's PR 11 nothing is. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
 
 ## R4.02 store server
 

@@ -28,7 +28,7 @@ mod refs;
 
 pub use attestations::{AttestationQuery, NewAttestation, StoredAttestation};
 pub use log::{Frame, Subscription};
-pub use objects::ObjectState;
+pub use objects::{Confirmation, ObjectHold, ObjectState};
 pub use refs::{RefList, RefUpdate, StoreRef, Updated};
 
 /// How long one request may take, and how long connecting may. A store ends a

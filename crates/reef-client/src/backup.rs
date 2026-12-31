@@ -10,15 +10,18 @@ use reef_error::{Classify, ErrorKind, classify_by_source};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The manifest's `version`.
+/// The manifest's `version` when `missing` is empty.
 pub const MANIFEST_VERSION: u32 = 1;
+/// Its `version` otherwise, so that a `reef` that does not know `missing` refuses to restore a
+/// partial backup instead of leaving repositories out without saying so.
+pub const MANIFEST_VERSION_PARTIAL: u32 = 2;
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
 /// `manifest.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Manifest {
-    /// [`MANIFEST_VERSION`].
+    /// [`MANIFEST_VERSION`] or [`MANIFEST_VERSION_PARTIAL`].
     pub version: u32,
     /// When the backup began, RFC 3339.
     pub created_at: String,
@@ -30,12 +33,16 @@ pub struct Manifest {
     pub jj_lib_version: String,
     /// The state directory backed up.
     pub state_dir: PathBuf,
-    /// The repositories, in registration order.
+    /// The repositories copied, in registration order.
     pub repos: Vec<RepoManifest>,
+    /// The repositories the backup could not copy. Any entry makes this a
+    /// partial backup.
+    #[serde(default)]
+    pub missing: Vec<MissingRepo>,
     /// The database copy.
     pub sqlite: SqliteManifest,
-    /// Every repository's heads are written; a manifest without it is an
-    /// interrupted backup, which restore refuses.
+    /// The heads of every repository in `repos` are written; a manifest
+    /// without it is an interrupted backup, which restore refuses.
     #[serde(default)]
     pub complete: bool,
 }
@@ -49,7 +56,8 @@ pub struct RepoManifest {
     pub root: PathBuf,
     /// Its `.jj/repo` when backed up.
     pub jj_repo_path: PathBuf,
-    /// Whether jj and git share the working copy (`git/` holds `.git`).
+    /// Whether jj and git shared the working copy when it was backed up (`git/` holds
+    /// `.git`).
     pub colocated: bool,
     /// The operation heads, as `heads.json` has them.
     pub op_heads: Vec<String>,
@@ -66,6 +74,27 @@ pub struct RepoManifest {
     /// Their bytes.
     #[serde(default)]
     pub artifact_bytes: u64,
+    /// Git data the repository uses that the backup does not hold: a git directory
+    /// elsewhere, and object directories it borrows from. A restore reads them where they
+    /// are.
+    #[serde(default)]
+    pub left_out: Vec<PathBuf>,
+    /// The id of the entry whose `git/` is the git directory this repository uses, which is
+    /// then not in `left_out`: this one is a second jj workspace of that colocated
+    /// repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_in: Option<String>,
+}
+
+/// A repository the backup could not copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MissingRepo {
+    /// The repository's id, in hex.
+    pub id: String,
+    /// Its registered root.
+    pub root: PathBuf,
+    /// Why it was not copied.
+    pub error: String,
 }
 
 /// The database copy in the manifest.

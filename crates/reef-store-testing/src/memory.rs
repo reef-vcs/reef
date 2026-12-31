@@ -31,7 +31,7 @@ use reef_store_core::attest::CheckedWitness;
 use reef_store_core::grpc::NotImplementedLayer;
 use reef_store_core::limits::{MAX_BATCH_BYTES, MAX_BATCH_ENTRIES};
 use reef_store_core::log::op_chain;
-use reef_store_core::names::{RefKey, hex_of, parse_object_id};
+use reef_store_core::names::{RefKey, hex_of};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
@@ -861,12 +861,7 @@ fn restore(shared: &Shared, snapshot: &Snapshot) {
 /// past their `retained_until`, and nothing owed retention.
 fn collect(data: &mut Data, now: i64) {
     for repo in data.repos.values_mut() {
-        let mut reachable = HashSet::new();
-        for entry in repo.refs.values() {
-            if let Some(id) = parse_object_id(&entry.commit_id) {
-                objects::mark_reachable(repo, id, &mut reachable);
-            }
-        }
+        let reachable = objects::reached_by_refs(repo);
         repo.objects
             .retain(|id, object| object.retained_until_ms > now || reachable.contains(id));
         repo.partials
@@ -1220,12 +1215,13 @@ mod tests {
         "/reef.store.v1.RepositoryService/CreateRepository",
         "/reef.store.v1.RepositoryService/GetStoreInfo",
     ];
-    const ON_A_REPOSITORY: [&str; 11] = [
+    const ON_A_REPOSITORY: [&str; 12] = [
         "/reef.store.v1.AttestationService/ListAttestations",
         "/reef.store.v1.AttestationService/PutAttestations",
         "/reef.store.v1.LogService/ListStoreOperations",
         "/reef.store.v1.LogService/SubscribeStoreOperations",
         "/reef.store.v1.ObjectService/CheckObjects",
+        "/reef.store.v1.ObjectService/ConfirmObjects",
         "/reef.store.v1.ObjectService/FetchCommits",
         "/reef.store.v1.ObjectService/FetchObjects",
         "/reef.store.v1.ObjectService/PutObjects",

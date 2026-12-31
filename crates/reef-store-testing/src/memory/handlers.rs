@@ -27,6 +27,7 @@ const GET_STORE_INFO: &str = "/reef.store.v1.RepositoryService/GetStoreInfo";
 const CREATE_REPOSITORY: &str = "/reef.store.v1.RepositoryService/CreateRepository";
 const GET_REPOSITORY: &str = "/reef.store.v1.RepositoryService/GetRepository";
 const CHECK_OBJECTS: &str = "/reef.store.v1.ObjectService/CheckObjects";
+const CONFIRM_OBJECTS: &str = "/reef.store.v1.ObjectService/ConfirmObjects";
 const PUT_OBJECTS: &str = "/reef.store.v1.ObjectService/PutObjects";
 const FETCH_OBJECTS: &str = "/reef.store.v1.ObjectService/FetchObjects";
 const FETCH_COMMITS: &str = "/reef.store.v1.ObjectService/FetchCommits";
@@ -187,6 +188,22 @@ impl ObjectService for Store {
             CHECK_OBJECTS,
         )?;
         let response = crate::memory::objects::check_objects(&self.shared, &granted, request)?;
+        Ok(Response::new(response))
+    }
+
+    async fn confirm_objects(
+        &self,
+        request: Request<v1::ConfirmObjectsRequest>,
+    ) -> Result<Response<v1::ConfirmObjectsResponse>, Status> {
+        let caller = caller_of(&request)?;
+        let request = request.into_inner();
+        let granted = self.shared.repository(
+            &self.shared.lock(),
+            &caller,
+            &request.repository,
+            CONFIRM_OBJECTS,
+        )?;
+        let response = crate::memory::objects::confirm_objects(&self.shared, &granted, request)?;
         Ok(Response::new(response))
     }
 
