@@ -32,7 +32,10 @@ fi
 bin=$(cd "$1" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 # Short, for the daemon's socket under the state directory.
-tmp=$(cd "$(mktemp -d /tmp/reef-harness.XXXXXX)" && pwd -P)
+# Two steps: `cd ""` succeeds, so a failed `mktemp` inside `cd` would leave the current
+# directory as `tmp`, for the cleanup to remove.
+tmp=$(mktemp -d /tmp/reef-harness.XXXXXX)
+tmp=$(cd "$tmp" && pwd -P)
 state="$tmp/state"
 # Never the script's result: on Linux a workspace is a mount until it is
 # released, so it is released before the daemon stops, and what is left of

@@ -20,7 +20,10 @@ mcpb="@anthropic-ai/mcpb@${MCPB_VERSION:-2.1.2}"
 # socket's path is at most about 100 bytes.
 # Resolved, as `reef` resolves its own path to find `reef-daemon` (macOS's
 # /tmp is a link).
-tmp=$(cd "$(mktemp -d /tmp/reef-mcpb.XXXXXX)" && pwd -P)
+# Two steps: `cd ""` succeeds, so a failed `mktemp` inside `cd` would leave the current
+# directory as `tmp`, for the cleanup to remove.
+tmp=$(mktemp -d /tmp/reef-mcpb.XXXXXX)
+tmp=$(cd "$tmp" && pwd -P)
 state="$tmp/state"
 
 # `limit <seconds> <what> <command...>`: macOS has no `timeout`. The command gets a process
