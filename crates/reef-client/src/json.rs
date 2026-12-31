@@ -4883,6 +4883,9 @@ pub struct ErrorDocument {
 pub struct Restored {
     /// The repositories restored.
     pub repos: Vec<RestoredRepo>,
+    /// The repositories the backup has no copy of, left as they were.
+    #[serde(default)]
+    pub missing: Vec<crate::backup::MissingRepo>,
     /// Active workspaces kept, rematerialized when the daemon starts.
     pub workspaces_kept: u64,
     /// Leases extended so their owners can come back.
@@ -4896,6 +4899,10 @@ pub struct Restored {
     /// what they lead to.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Files of the backup that are damaged and were not restored: the repository's own
+    /// were kept.
+    #[serde(default)]
+    pub damaged: Vec<String>,
 }
 
 /// One repository `reef restore` restored.
@@ -4905,6 +4912,12 @@ pub struct RestoredRepo {
     pub id: String,
     /// Its `.jj/repo`.
     pub jj_repo_path: String,
+    /// Git data it uses that the backup does not hold, which must be where it was.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// The repository whose `.git` it uses, when the backup holds that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_in: Option<String>,
 }
 
 #[cfg(test)]

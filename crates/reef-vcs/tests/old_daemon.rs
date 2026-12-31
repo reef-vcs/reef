@@ -454,10 +454,12 @@ fn backup_refuses_an_older_daemon() {
     let error = unsupported(&setup.reef(&["backup", dest.to_str().unwrap()]));
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("reef 0.5.0, older than"), "{error}");
-    assert_eq!(
-        error["hint"],
-        "Run `reef daemon stop`, then the backup again."
+    let hint = error["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("\"Upgrading from 0.5\" in the changelog"),
+        "{error}"
     );
-    assert_eq!(error["next"], json!(["reef", "daemon", "stop"]), "{error}");
+    // Nothing to run: stopping the daemon comes after the way back.
+    assert_eq!(error["next"], json!(null), "{error}");
     assert!(!dest.exists());
 }

@@ -223,13 +223,30 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
             .map(|(id, path)| RestoredRepo {
                 id: id.as_hex(),
                 jj_repo_path: path.display().to_string(),
+                left_out: report
+                    .left_out
+                    .iter()
+                    .filter(|(of, _)| of == id)
+                    .map(|(_, path)| path.display().to_string())
+                    .collect(),
+                git_in: report
+                    .git_in
+                    .iter()
+                    .find(|(of, _)| of == id)
+                    .map(|(_, holder)| holder.clone()),
             })
             .collect(),
+        missing: report.missing,
         workspaces_kept: report.workspaces_kept,
         leases_extended: report.leases_extended,
         default_workspace_recreated: report.default_workspace_recreated,
         replaced: report
             .replaced
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        damaged: report
+            .damaged
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
@@ -242,10 +259,12 @@ fn run_restore(overrides: &PathOverrides, args: &RestoreArgs) -> Result<Vec<u8>,
 fn resolve_repo(src: &Path, text: &str) -> Result<RepoId, OfflineError> {
     let manifest = Manifest::read(src).map_err(OfflineError::Manifest)?;
     let text = text.trim().to_ascii_lowercase();
+    // The ones it could not copy too, so the refusal can say why.
     let matches: Vec<&str> = manifest
         .repos
         .iter()
         .map(|repo| repo.id.as_str())
+        .chain(manifest.missing.iter().map(|repo| repo.id.as_str()))
         .filter(|id| id.starts_with(&text))
         .collect();
     match matches.as_slice() {
