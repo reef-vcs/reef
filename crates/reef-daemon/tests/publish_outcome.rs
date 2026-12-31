@@ -28,7 +28,7 @@ use reef_api::v1::{
 };
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::{ByteSize, Config};
-use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
+use reef_daemon::testing::{SyntheticRepo, TestDaemon, TestDir, no_automatic_snapshots};
 use reef_lib::jj::settings::Identity;
 use reef_testing::git::init_repo;
 use smart_http::{Mode, SmartHttp};
@@ -1543,16 +1543,13 @@ async fn land(fx: &Fixture, path: &str, parent: &str) -> String {
 /// A `reef-daemon` process of its own, with `reef` beside it as an install
 /// has them, so the daemon finds its guard itself.
 struct Installed {
-    tmp: tempfile::TempDir,
+    tmp: TestDir,
     child: Option<Child>,
 }
 
 impl Installed {
     fn new() -> Installed {
-        let tmp = tempfile::Builder::new()
-            .prefix("reef-")
-            .tempdir_in(reef_daemon::testing::short_tmp())
-            .unwrap();
+        let tmp = TestDir::create();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_reef-daemon"), bin.join("reef-daemon")).unwrap();
