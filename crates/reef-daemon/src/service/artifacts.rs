@@ -852,7 +852,7 @@ impl ArtifactService for ArtifactsHandler {
             let _slot = slot;
             handler.upload(request).await
         };
-        tokio::spawn(work.instrument(tracing::Span::current()))
+        crate::old_ids::spawn(work.instrument(tracing::Span::current()))
             .await
             .map_err(|error| task(&error))?
     }
