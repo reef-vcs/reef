@@ -12,6 +12,8 @@
 //! A chunk that finds stored bytes and no partial upload takes the lock, so
 //! it waits for the commit's row. Each call runs in a task of its own, so
 //! one that is reset still does what it began before its lock is free.
+//! Shutdown does not wait for a reset call's task, so a removal slower than
+//! a restart and the next upload can delete what that upload stored.
 //! Nothing here records an operation.
 //!
 //! A read streams from the blocking pool through a channel of a few
@@ -839,13 +841,18 @@ impl ArtifactService for ArtifactsHandler {
     #[tracing::instrument(skip_all, fields(repo))]
     async fn upload_artifact(
         &self,
-        request: Request<UploadArtifactRequest>,
+        mut request: Request<UploadArtifactRequest>,
     ) -> Result<Response<UploadArtifactResponse>, Status> {
         // Its own task: a request that is reset must not free the artifact
-        // lock while a removal or a rename under it is still to come.
+        // lock while a removal or a rename under it is still to come. The
+        // task holds the token's request slot (#614).
+        let slot = super::take_slot(&mut request);
         let handler = ArtifactsHandler::new(Arc::clone(&self.state));
-        let task_span = tracing::Span::current();
-        tokio::spawn(async move { handler.upload(request).await }.instrument(task_span))
+        let work = async move {
+            let _slot = slot;
+            handler.upload(request).await
+        };
+        tokio::spawn(work.instrument(tracing::Span::current()))
             .await
             .map_err(|error| task(&error))?
     }
@@ -895,8 +902,11 @@ impl ArtifactService for ArtifactsHandler {
     #[tracing::instrument(skip_all, fields(repo))]
     async fn read_artifact(
         &self,
-        request: Request<ReadArtifactRequest>,
+        mut request: Request<ReadArtifactRequest>,
     ) -> Result<Response<Self::ReadArtifactStream>, Status> {
+        // The reading task below holds the token's slots: a quarantine goes
+        // on after a reset (#614).
+        let slot = super::take_slot(&mut request);
         let request = request.into_inner();
         let repo = self
             .state
@@ -979,6 +989,7 @@ impl ArtifactService for ArtifactsHandler {
         let state = Arc::clone(&self.state);
         let stored_at = row.stored_at;
         tokio::spawn(async move {
+            let _slot = slot;
             let (key, sender) = (digest.clone(), tx.clone());
             let damaged = tokio::task::spawn_blocking(move || {
                 stream_bytes(reader, key, artifact, offset, length, whole, &sender)
