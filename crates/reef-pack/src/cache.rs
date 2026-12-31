@@ -82,6 +82,13 @@ pub enum CacheError {
     },
 }
 
+impl CacheError {
+    /// Whether another operation held what this one needed: trying again may succeed.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy(_))
+    }
+}
+
 impl Classify for CacheError {
     fn kind(&self) -> ErrorKind {
         match self {

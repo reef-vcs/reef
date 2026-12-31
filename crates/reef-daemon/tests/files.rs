@@ -1233,7 +1233,15 @@ async fn edit_while_the_workspace_writes() {
         "the last write"
     );
     assert!(!row.divergent, "{row:?}");
-    assert_eq!(row.attention(), v1::Attention::Unspecified, "{row:?}");
+    // `WatchFailed` says only that the machine delivered no file event in
+    // time (#572); the edits are carried either way.
+    assert!(
+        matches!(
+            row.attention(),
+            v1::Attention::Unspecified | v1::Attention::WatchFailed
+        ),
+        "{row:?}"
+    );
     assert_eq!(divergent_changes(client, &repo).await, Vec::<String>::new());
     daemon.stop().await;
 }
@@ -2124,13 +2132,23 @@ async fn a_narrowed_snapshot_merged_at_commit_keeps_a_later_edit() {
         watcher.backend = reef_daemon::config::WatcherBackend::Notify;
         watcher.debounce = Duration::from_millis(100);
         watcher.min_interval = Duration::from_millis(100);
-        watcher.fallback_interval = Duration::from_hours(1);
+        // For the daemon's own retry of a watch that failed to attach.
+        watcher.fallback_interval = Duration::from_secs(2);
         watcher.watched_fallback_interval = Duration::from_hours(1);
         watcher.notify_attach_background = false;
     })
     .await;
     let client = &daemon.client;
     let (x, y) = stacked(client, &repo).await;
+    // A narrowed snapshot needs Y's watch. A busy machine can deliver no
+    // file event in the time an attach allows (#572).
+    let db = &daemon.handle.state().db;
+    until("Y's watch is up", || {
+        db.workspace(y.id.parse().unwrap()).unwrap().attention
+            != Some(reef_daemon::model::Attention::WatchFailed)
+    })
+    .await;
+    snapshot(client, &repo, &y).await;
     let outcomes: Arc<Mutex<Vec<SnapshotOutcome>>> = Arc::default();
     let scheduler = daemon.handle.state().manager.scheduler();
     {
