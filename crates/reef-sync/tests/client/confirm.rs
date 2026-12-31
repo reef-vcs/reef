@@ -1,14 +1,31 @@
 //! `ConfirmObjects`: the holds come back in order whatever the number of ids,
 //! and a store that cannot say is not taken to have said anything.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use reef_api::store::v1;
 use reef_objects::ObjectId;
-use reef_sync::{ObjectHold, SyncError};
+use reef_sync::{BoxError, ObjectHold, Position, PositionBook, SyncError};
 use tonic::Status;
 
-use crate::fake::{Script, fail, ok};
+use crate::fake::{Fake, REPOSITORY, Script, fail, ok};
 use crate::positions::open;
-use crate::support::{apply, bookmark, fixture, upload};
+use crate::support::{apply, bookmark, connect, fixture, ticker, upload};
+
+/// A book with nothing saved, as after an operator's reset of the position
+/// between two answers.
+struct Reset;
+
+impl PositionBook for Reset {
+    fn saved(&self) -> Result<Option<Position>, BoxError> {
+        Ok(None)
+    }
+
+    fn advance(&self, _: Position) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
 
 /// What a store of an older revision answers a call it does not know.
 fn unknown_method() -> Status {
@@ -104,4 +121,37 @@ async fn an_answer_for_another_number_of_ids_is_refused() {
         .expect_err("refused");
 
     assert!(matches!(error, SyncError::Protocol(_)), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn holds_of_two_epochs_are_not_one_answer() {
+    ticker();
+    let calls = AtomicU64::new(0);
+    let fake = Fake::start(Script {
+        confirm_objects: Box::new(move |request: v1::ConfirmObjectsRequest| {
+            ok(v1::ConfirmObjectsResponse {
+                holds: vec![v1::ObjectHold::Anchored.into(); request.ids.len()],
+                epoch: 1 + calls.fetch_add(1, Ordering::SeqCst),
+                head_sequence: 1,
+            })
+        }),
+        ..Script::default()
+    })
+    .await;
+    let repository = connect(&fake.url, &fake.pin)
+        .await
+        .repository(REPOSITORY, Arc::new(Reset))
+        .await
+        .expect("opened");
+
+    // One more id than a call takes.
+    let error = repository
+        .confirm_objects(&vec![ObjectId::of(b"one"); 10_001])
+        .await
+        .expect_err("refused");
+
+    assert!(
+        matches!(error, SyncError::StoreRestored { epoch: 2 }),
+        "{error}"
+    );
 }

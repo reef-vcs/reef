@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use reef_api::store::v1;
 use reef_objects::{Entry, EntryValue, ObjectId};
+use reef_store_core::names::hex_of;
 
 use crate::conformance::fixtures;
 use crate::conformance::limits;
@@ -39,42 +40,87 @@ async fn holds(
         .collect()
 }
 
-/// A commit of one file whose content is `content`, and the commit, tree and
-/// blob ids with their encodings.
-fn one_file_commit(content: &str) -> ([ObjectId; 3], Vec<Vec<u8>>) {
-    let (blob_id, blob) = fixtures::blob(content.as_bytes());
-    let (tree_id, tree) = fixtures::tree(vec![fixtures::file_entry(
-        "a",
-        blob_id,
-        false,
-        content.len() as u64,
-    )]);
-    let mut change = [0; 16];
-    change.copy_from_slice(&blob_id.as_bytes()[..16]);
-    let (commit_id, commit) = fixtures::commit(vec![ObjectId::ROOT_COMMIT], tree_id, change);
-    ([commit_id, tree_id, blob_id], vec![blob, tree, commit])
+/// A commit on a parent, whose tree holds a file of two chunks: every kind of
+/// thing a ref on it reaches.
+struct History {
+    tip: ObjectId,
+    /// The tip's change id, and so the change ref it can stand under.
+    change: [u8; 16],
+    ids: Vec<ObjectId>,
+    encodings: Vec<Vec<u8>>,
 }
 
-/// Moves the bookmark `main` from `old` to `new`, either of which may be
-/// absent.
-async fn move_main(
+/// A history whose objects are `name`'s alone.
+fn history(name: &str, change: u8) -> History {
+    let part = |role: &str| {
+        let content = format!("{name} {role}");
+        (fixtures::blob(content.as_bytes()), content.len() as u64)
+    };
+    let (old, old_size) = part("parent");
+    let (left, left_size) = part("left chunk");
+    let (right, right_size) = part("right chunk");
+    let size = left_size + right_size;
+    let chunked = fixtures::chunk_list(0, size, vec![(left.0, left_size), (right.0, right_size)]);
+    let old_tree = fixtures::tree(vec![fixtures::file_entry("a", old.0, false, old_size)]);
+    let mut old_change = [0; 16];
+    old_change.copy_from_slice(&old.0.as_bytes()[..16]);
+    let parent = fixtures::commit(vec![ObjectId::ROOT_COMMIT], old_tree.0, old_change);
+    let tree = fixtures::tree(vec![fixtures::file_entry("big", chunked.0, false, size)]);
+    let change = [change; 16];
+    let tip = fixtures::commit(vec![parent.0], tree.0, change);
+    let tip_id = tip.0;
+    let (ids, encodings) = [old, old_tree, parent, left, right, chunked, tree, tip]
+        .into_iter()
+        .unzip();
+    History {
+        tip: tip_id,
+        change,
+        ids,
+        encodings,
+    }
+}
+
+async fn put(suite: &Suite, repository: &str, history: &History) -> Result<(), CaseError> {
+    ok(
+        "PutObjects of a history",
+        suite
+            .put_objects(
+                &suite.tokens.write,
+                repository,
+                history.encodings.clone(),
+                Vec::new(),
+            )
+            .await,
+    )?;
+    Ok(())
+}
+
+fn main_bookmark() -> v1::r#ref::Name {
+    v1::r#ref::Name::Bookmark("main".to_owned())
+}
+
+fn change_ref(history: &History) -> v1::r#ref::Name {
+    v1::r#ref::Name::ChangeId(hex_of(&history.change))
+}
+
+/// Moves the ref `name` from `old` to `new`, either of which may be absent.
+async fn move_ref(
     suite: &Suite,
     repository: &str,
-    old: Option<ObjectId>,
-    new: Option<ObjectId>,
+    name: v1::r#ref::Name,
+    old: Option<&History>,
+    new: Option<&History>,
 ) -> Result<(), CaseError> {
-    let hex = |id: Option<ObjectId>| id.map(|id| id.hex()).unwrap_or_default();
+    let hex = |history: Option<&History>| history.map(|h| h.tip.hex()).unwrap_or_default();
     ok(
-        "UpdateRefs of main",
+        "UpdateRefs",
         suite
             .update_refs(
                 &suite.tokens.write,
                 v1::UpdateRefsRequest {
                     repository: repository.to_owned(),
                     updates: vec![v1::RefUpdate {
-                        r#ref: Some(v1::Ref {
-                            name: Some(v1::r#ref::Name::Bookmark("main".to_owned())),
-                        }),
+                        r#ref: Some(v1::Ref { name: Some(name) }),
                         expected_commit_id: hex(old),
                         new_commit_id: hex(new),
                         visibility: 0,
@@ -86,6 +132,32 @@ async fn move_main(
             .await,
     )?;
     Ok(())
+}
+
+/// Fails unless a ref's reach is ANCHORED, all of `history`.
+async fn all_anchored(
+    suite: &Suite,
+    repository: &str,
+    history: &History,
+    what: &str,
+) -> Result<(), CaseError> {
+    let found = holds(suite, repository, &history.ids).await?;
+    ensure(
+        found.iter().all(|hold| *hold == v1::ObjectHold::Anchored),
+        format!("{what}: holds under a ref are {found:?}"),
+    )
+}
+
+/// Moves the store's clock on and runs its collector.
+fn pass(suite: &Suite, ms: i64) -> Result<(), CaseError> {
+    let control = suite.control()?;
+    if control.advance_clock(millis(ms)) && control.collect() {
+        Ok(())
+    } else {
+        Err(CaseError::skipped(
+            "the store declined the clock or collector",
+        ))
+    }
 }
 
 /// Fails unless the store still holds and serves every one of `ids`.
@@ -138,11 +210,7 @@ async fn served_a_window_later(
         .filter(|(_, hold)| *hold == v1::ObjectHold::Anchored)
         .map(|(id, _)| *id)
         .collect();
-    let control = suite.control()?;
-    ensure(
-        control.advance_clock(millis(limits::RETAIN_MS - 60_000)) && control.collect(),
-        "the store declined the clock or collector",
-    )?;
+    pass(suite, limits::RETAIN_MS - 60_000)?;
     still_served(suite, repository, &promised, what).await
 }
 
@@ -156,67 +224,86 @@ pub(crate) async fn anchored_outlives_its_ref_by_the_window(
 ) -> Result<(), CaseError> {
     use v1::ObjectHold::{Anchored, None as Nothing, Temporary};
     let repo = suite.fresh_repo("anchored", "main").await?;
-    let (first, mut first_enc) = one_file_commit("first");
-    let (second, second_enc) = one_file_commit("second one");
-    let (loose, loose_enc) = fixtures::blob(b"reached by no ref");
-    first_enc.push(loose_enc);
-    ok(
-        "PutObjects of a commit and a loose blob",
-        suite
-            .put_objects(&suite.tokens.write, &repo.id, first_enc, Vec::new())
-            .await,
-    )?;
-    move_main(suite, &repo.id, None, Some(first[0])).await?;
-    let (missing, _) = fixtures::blob(b"never uploaded");
-    let found = holds(
-        suite,
-        &repo.id,
-        &[first[0], first[1], first[2], loose, missing],
-    )
-    .await?;
-    ensure(
-        found == [Anchored, Anchored, Anchored, Temporary, Nothing],
-        format!("holds under one ref are {found:?}"),
-    )?;
-
-    let Some(control) = suite.control.clone() else {
-        return Err(CaseError::skipped("no store control"));
-    };
+    let id = repo.id.as_str();
     let window = limits::RETAIN_MS;
-    let later = |ms: i64| control.advance_clock(millis(ms)) && control.collect();
-    if !later(30 * window) {
-        return Err(CaseError::skipped(
-            "the store declined the clock or collector",
-        ));
-    }
-    let found = holds(suite, &repo.id, &first).await?;
-    ensure(
-        found == [Anchored; 3],
-        format!("a month later, holds under the ref are {found:?}"),
-    )?;
+    // All but the last minute of the window that starts when a ref goes.
+    let within = window - 60_000;
 
+    let first = history("first", 1);
+    put(suite, id, &first).await?;
+    let (loose, loose_enc) = fixtures::blob(b"reached by no ref");
     ok(
-        "PutObjects of a second commit",
+        "PutObjects of a loose blob",
         suite
-            .put_objects(&suite.tokens.write, &repo.id, second_enc, Vec::new())
+            .put_objects(&suite.tokens.write, id, vec![loose_enc], Vec::new())
             .await,
     )?;
-    move_main(suite, &repo.id, Some(first[0]), Some(second[0])).await?;
-    ensure(later(window - 60_000), "the store declined the clock")?;
-    still_served(suite, &repo.id, &first, "a window after the ref moved").await?;
+    move_ref(suite, id, main_bookmark(), None, Some(&first)).await?;
+    all_anchored(suite, id, &first, "at once").await?;
+    let (missing, _) = fixtures::blob(b"never uploaded");
+    let found = holds(suite, id, &[first.tip, loose, missing]).await?;
+    ensure(
+        found == [Anchored, Temporary, Nothing],
+        format!("a tip, a loose blob and a missing id are {found:?}"),
+    )?;
+    pass(suite, 30 * window)?;
+    all_anchored(suite, id, &first, "a month later").await?;
 
-    // Asked as the ref is deleted, and again nearly a window later: whatever
-    // is still called ANCHORED then has a whole window from that answer.
-    move_main(suite, &repo.id, Some(second[0]), None).await?;
-    served_a_window_later(suite, &repo.id, &second, "asked as the ref was deleted").await?;
-    still_served(
-        suite,
-        &repo.id,
-        &second,
-        "a window after the ref was deleted",
-    )
-    .await?;
-    served_a_window_later(suite, &repo.id, &second, "asked a window after that").await
+    // A bookmark that moves away, and then goes.
+    let second = history("second", 2);
+    put(suite, id, &second).await?;
+    move_ref(suite, id, main_bookmark(), Some(&first), Some(&second)).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &first.ids, "a window after a bookmark moved").await?;
+    pass(suite, 30 * window)?;
+    move_ref(suite, id, main_bookmark(), Some(&second), None).await?;
+    // Asked as the ref goes, and again nearly a window later: whatever is
+    // still called ANCHORED then has a whole window from that answer.
+    served_a_window_later(suite, id, &second.ids, "asked as a bookmark went").await?;
+    still_served(suite, id, &second.ids, "a window after a bookmark went").await?;
+    served_a_window_later(suite, id, &second.ids, "asked a window after that").await?;
+
+    // A change ref that is rewritten, and then goes.
+    let draft = history("draft", 3);
+    let amended = history("amended", 3);
+    put(suite, id, &draft).await?;
+    move_ref(suite, id, change_ref(&draft), None, Some(&draft)).await?;
+    all_anchored(suite, id, &draft, "under a change ref").await?;
+    // A month, so that the upload's own retention keeps nothing below.
+    pass(suite, 30 * window)?;
+    put(suite, id, &amended).await?;
+    move_ref(suite, id, change_ref(&draft), Some(&draft), Some(&amended)).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &draft.ids, "a window after a change ref moved").await?;
+    pass(suite, 30 * window)?;
+    move_ref(suite, id, change_ref(&amended), Some(&amended), None).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &amended.ids, "a window after a change ref went").await?;
+
+    // Two refs on one history, which go a month apart.
+    let shared = history("shared", 4);
+    put(suite, id, &shared).await?;
+    move_ref(suite, id, main_bookmark(), None, Some(&shared)).await?;
+    move_ref(suite, id, change_ref(&shared), None, Some(&shared)).await?;
+    move_ref(suite, id, main_bookmark(), Some(&shared), None).await?;
+    pass(suite, 30 * window)?;
+    all_anchored(suite, id, &shared, "a month after one of two refs went").await?;
+    move_ref(suite, id, change_ref(&shared), Some(&shared), None).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &shared.ids, "a window after the last ref went").await?;
+
+    // A ref that goes, comes back and goes again: the window is the last one.
+    let back = history("back", 5);
+    put(suite, id, &back).await?;
+    move_ref(suite, id, main_bookmark(), None, Some(&back)).await?;
+    move_ref(suite, id, main_bookmark(), Some(&back), None).await?;
+    pass(suite, window / 2)?;
+    move_ref(suite, id, main_bookmark(), None, Some(&back)).await?;
+    pass(suite, 2 * window)?;
+    all_anchored(suite, id, &back, "under the ref that came back").await?;
+    move_ref(suite, id, main_bookmark(), Some(&back), None).await?;
+    pass(suite, within)?;
+    still_served(suite, id, &back.ids, "a window after a ref last went").await
 }
 
 /// `a_reader_may_confirm`: READ is enough, unlike `CheckObjects`, the answer

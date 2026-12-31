@@ -156,7 +156,10 @@ impl Repository {
                 sequence: answer.head_sequence,
             };
             self.accept(sent, position)?;
+            // The saved position can be reset between two calls, and then
+            // passes an answer of another epoch.
             let first = *first.get_or_insert(position);
+            Position::check(Some(first), position)?;
             for hold in answer.holds {
                 holds.push(object_hold(hold)?);
             }

@@ -416,13 +416,22 @@ impl TreeWalker {
     }
 
     /// The files and symlinks in `trees`, the haves' trees at `path`, by name.
-    /// It asks for the subtrees the walk will compare in the same round, so
-    /// that a have costs no round per directory.
+    /// It asks in the same round for the subtrees the walk will compare with
+    /// those of `walked`, so that a have costs no round per directory.
     fn files_in(
         &mut self,
         trees: &[ObjectId],
         path: &str,
+        walked: &TreeInfo,
     ) -> Result<std::collections::HashSet<(String, ObjectId)>, ()> {
+        let directories: std::collections::HashMap<&str, ObjectId> = walked
+            .entries
+            .iter()
+            .filter_map(|(name, value)| match value {
+                EntryInfo::Tree(id) => Some((name.as_str(), *id)),
+                _ => None,
+            })
+            .collect();
         let mut files = std::collections::HashSet::new();
         for tree in trees {
             let Some(loaded) = self.loaded.get(tree).cloned() else {
@@ -436,7 +445,8 @@ impl TreeWalker {
                         files.insert((name, id));
                     }
                     EntryInfo::Tree(id) => {
-                        if tree_included(&join_path(path, &name), &self.prefixes) {
+                        let changed = directories.get(name.as_str()).is_some_and(|new| *new != id);
+                        if changed && tree_included(&join_path(path, &name), &self.prefixes) {
                             self.request(id);
                         }
                     }
@@ -498,7 +508,7 @@ impl TreeWalker {
                         continue;
                     };
                     let held = if self.closure == v1::Closure::Files {
-                        let Ok(held) = self.files_in(&haves, &path) else {
+                        let Ok(held) = self.files_in(&haves, &path, &info) else {
                             self.stack.push(WalkTask::Tree(id, path));
                             return None;
                         };
@@ -1116,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn a_have_costs_no_round_per_directory() {
+    fn a_have_costs_no_round_per_directory_and_loads_only_what_it_compares() {
         let mut store: std::collections::HashMap<ObjectId, Vec<u8>> =
             std::collections::HashMap::new();
         let mut put = |object: &Object<'_>| {
@@ -1153,10 +1163,24 @@ mod tests {
             put(&Object::Tree(Tree { entries }))
         };
         let (old, new) = (root("old"), root("new"));
-        let rounds = |haves: Vec<ObjectId>| {
+        // A new tree that dropped every directory.
+        let file = put(&Object::Blob(b"all that is left"));
+        let gone = put(&Object::Tree(Tree {
+            entries: vec![reef_objects::Entry {
+                name: "f",
+                value: EntryValue::File {
+                    id: file,
+                    executable: false,
+                    size: 16,
+                },
+                git_mode: None,
+            }],
+        }));
+        // The rounds and the loads of a walk of `tree`.
+        let walk = |tree: ObjectId, haves: Vec<ObjectId>| {
             let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
                 repository: "0000000000000001".to_owned(),
-                ids: vec![new.as_bytes().to_vec()],
+                ids: vec![tree.as_bytes().to_vec()],
                 closure: i32::from(v1::Closure::Files),
                 path_prefixes: Vec::new(),
                 have_ids: haves.iter().map(|id| id.as_bytes().to_vec()).collect(),
@@ -1164,23 +1188,30 @@ mod tests {
             })
             .expect("valid fetch");
             let mut walker = TreeWalker::new(&valid);
-            let mut rounds = 0;
+            let (mut rounds, mut loads) = (0, 0);
             loop {
                 while walker.next().is_some() {}
                 let wants = walker.wants();
                 if wants.is_empty() {
-                    return rounds;
+                    return (rounds, loads);
                 }
                 rounds += 1;
+                loads += wants.len();
                 for id in wants {
                     walker.feed(id, store.get(&id).map(Vec::as_slice));
                 }
             }
         };
-        let (without, with) = (rounds(Vec::new()), rounds(vec![old]));
+        let ((without, _), (with, _)) = (walk(new, Vec::new()), walk(new, vec![old]));
         assert!(
             with <= without + 1,
             "a have of 16 changed directories took {with} rounds, {without} without it"
+        );
+        let ((_, without), (_, with)) = (walk(gone, Vec::new()), walk(gone, vec![old]));
+        assert_eq!(
+            with,
+            without + 1,
+            "the have's root, and none of the directories that are gone"
         );
     }
 

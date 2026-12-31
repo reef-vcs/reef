@@ -80,10 +80,12 @@ service ObjectService {
   // CLOSURE_TREES each id is a root tree and the stream carries every tree
   // under it; with CLOSURE_FILES also every chunk list, blob and symlink.
   // `path_prefixes` limit a closure to those repository paths and their
-  // ancestors' trees; `have_ids` are root trees the client holds with the
-  // same closure, and a subtree, file or symlink equal to a have's at the
-  // same path is skipped. The walk is depth first, a tree before its children,
-  // entries in tree order.
+  // ancestors' trees. A subtree, file or symlink equal at the same path to
+  // one of a root in `have_ids` is skipped. A client sends a root there only
+  // while it still holds that root's whole closure, as `closure` says, under
+  // the `path_prefixes` it asks for now. Otherwise it is not told about files
+  // it lacks: they are neither sent nor listed missing. The walk is depth
+  // first, a tree before its children, entries in tree order.
   //
   // Limits: at most 10,000 ids and at most 16 `have_ids`. A frame carries
   // whole objects of at most 1 MiB each, at most 3,145,728 bytes of them,
@@ -260,9 +262,9 @@ message FetchObjectsRequest {
   // Repository paths, `/` separated, that limit a closure to themselves and
   // their ancestors' trees; empty for everything.
   repeated string path_prefixes = 4;
-  // Root trees the client holds with the same closure, at most 16; the
-  // store skips a subtree, a file or a symlink whose id equals the have's at
-  // the same path.
+  // Root trees whose closure, as `closure` says and under `path_prefixes`,
+  // the client still holds whole, at most 16; the store skips a subtree, a
+  // file or a symlink whose id equals a have's at the same path.
   repeated bytes have_ids = 5;
   // A previous frame's `resume_token`; empty for a new download.
   string resume_token = 6;
