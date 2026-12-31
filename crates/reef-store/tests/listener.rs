@@ -24,9 +24,10 @@ use reef_store::{Seams, Server, ServerHandle, StartError};
 use reef_store_core::errors::repository_not_found;
 use reef_store_core::repository::name_taken;
 use support::TestServices;
+use support::balancer::{self, Balancer};
 use support::client;
 use support::store::{BY_HAND, TestStore, until};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 use tonic::transport::Channel;
@@ -843,4 +844,111 @@ async fn a_busy_pool_is_not_read_over_once_the_record_stands_still() {
         Some("tokens_unread"),
         "read over a pooled connection"
     );
+}
+
+/// Whether the other end ends `connection` within `within`.
+async fn ends(connection: &mut (impl AsyncRead + Unpin), within: Duration) -> bool {
+    let mut read = Vec::new();
+    timeout(within, connection.read_to_end(&mut read))
+        .await
+        .is_ok()
+}
+
+const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// Long enough to say a connection was left open.
+const A_WHILE: Duration = Duration::from_millis(500);
+
+/// Whether a call reaches the store from `address`.
+async fn answers(address: SocketAddr, pin: &str, token: &str) -> bool {
+    match client::connect(address, pin).await {
+        Ok(channel) => client::store_info(&channel, token).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_proxy_must_send_proxy_v2() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    // As a dual-stack listener would show it.
+    store.config.listen.trusted_proxies = vec!["::ffff:127.0.0.1".parse().unwrap()];
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(
+        &store.config,
+        Seams::default().with_timings(Timings {
+            proxy_header: Duration::from_secs(1),
+            ..Timings::default()
+        }),
+    )
+    .await;
+    server_reads_the_token_through(&server, &token).await;
+    let (address, pin) = (server.api_addr(), server.pin());
+
+    // No header, so TLS comes first; version 1; and a header that stops half way.
+    client::connect(address, &pin).await.expect_err("no header");
+    let v1 = b"PROXY TCP4 203.0.113.7 127.0.0.1 49152 7470\r\n".to_vec();
+    for wrong in [Vec::new(), v1] {
+        let through = Balancer::sending(address, wrong).await;
+        client::connect(through.address, &pin)
+            .await
+            .expect_err("not version 2");
+    }
+    let mut half = TcpStream::connect(address).await.unwrap();
+    half.write_all(&balancer::header("203.0.113.7".parse().unwrap())[..14])
+        .await
+        .unwrap();
+    assert!(!ends(&mut half, A_WHILE).await, "closed before its time");
+    assert!(ends(&mut half, AT_ONCE).await, "a half header holds on");
+
+    // A client's header, and the balancer's own health check.
+    for first in [
+        balancer::header("203.0.113.7".parse().unwrap()),
+        balancer::local(),
+    ] {
+        let through = Balancer::sending(address, first).await;
+        assert!(answers(through.address, &pin, &token).await);
+    }
+    server.shutdown().await;
+}
+
+/// A peer that is not a trusted proxy is who it connects as, whatever it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_from_an_untrusted_peer_is_not_believed() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.listen.trusted_proxies = vec!["192.0.2.1".parse().unwrap()];
+    let token = client::token(&store.config, Scope::Read).await;
+    let server = serve(&store.config, Seams::default()).await;
+    server_reads_the_token_through(&server, &token).await;
+
+    let through = Balancer::sending(
+        server.api_addr(),
+        balancer::header("203.0.113.7".parse().unwrap()),
+    )
+    .await;
+
+    client::connect(through.address, &server.pin())
+        .await
+        .expect_err("the header is no TLS");
+    server.shutdown().await;
+}
+
+/// Waits until `server` knows `token`, asked directly or, where it trusts this
+/// machine to be a balancer, through one.
+async fn server_reads_the_token_through(server: &ServerHandle, token: &str) {
+    let through = Balancer::sending(
+        server.api_addr(),
+        balancer::header("198.51.100.1".parse().unwrap()),
+    )
+    .await;
+    let pin = server.pin();
+    until("the replica reads the token", async || {
+        answers(server.api_addr(), &pin, token).await || answers(through.address, &pin, token).await
+    })
+    .await;
 }

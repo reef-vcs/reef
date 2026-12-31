@@ -19,6 +19,7 @@ mod ledger;
 mod listener;
 mod locks;
 mod owner;
+mod proxy;
 mod secrets;
 mod server;
 mod service;

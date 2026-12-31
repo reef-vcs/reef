@@ -1,7 +1,7 @@
 //! [`Server`]: a replica and its listener.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use crate::bucket::{Bucket, S3Bucket};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, DatabaseTls, ShutdownConfig};
 use crate::db;
-use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES};
+use crate::listener::{self, HANDSHAKE_TIMEOUT, Intake, MAX_HANDSHAKES, PROXY_HEADER_TIMEOUT};
 use crate::service::{self, Age, Bounds, DEADLINE, Recent};
 use crate::store::{Knobs, LoopEnded, Replica, StartError, Store, system_time};
 use crate::subscribe::feed::{self, Notices, Reload};
@@ -71,6 +71,8 @@ pub struct Timings {
     pub certificate_check: Duration,
     /// What `listen.address` resolves to, in place of the lookup.
     pub resolved: Option<Vec<SocketAddr>>,
+    /// The longest a trusted proxy's header may take.
+    pub proxy_header: Duration,
 }
 
 impl Default for Timings {
@@ -84,6 +86,7 @@ impl Default for Timings {
             key_poll: Duration::from_secs(5),
             certificate_check: Duration::from_secs(60),
             resolved: None,
+            proxy_header: PROXY_HEADER_TIMEOUT,
         }
     }
 }
@@ -97,6 +100,10 @@ pub struct Server;
 impl Server {
     /// Starts a replica over an initialized store and serves it on
     /// `listen.address`, which has to be a loopback address.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one replica's parts, wired in the order they have to exist"
+    )]
     pub async fn start(config: &Config, seams: Seams) -> Result<ServerHandle, StartError> {
         config.validate()?;
         let Seams {
@@ -154,6 +161,12 @@ impl Server {
         let calls = CancellationToken::new();
         let cut = CancellationToken::new();
         let (connections, incoming) = mpsc::channel(MAX_HANDSHAKES);
+        let trusted: Vec<IpAddr> = config
+            .listen
+            .trusted_proxies
+            .iter()
+            .map(IpAddr::to_canonical)
+            .collect();
         keep_current(&mut store, certificate.clone(), tokens, clock, &timings);
         accept_on(
             &mut store,
@@ -162,6 +175,8 @@ impl Server {
                 acceptor: TlsAcceptor::from(Arc::new(tls)),
                 handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
                 handshake_timeout: timings.handshake,
+                proxy_header_timeout: timings.proxy_header,
+                trusted_proxies: trusted.into(),
                 closing: closing.clone(),
                 cut: cut.clone(),
                 connections,

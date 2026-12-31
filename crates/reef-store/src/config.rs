@@ -18,7 +18,7 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
-    ("listen", &["address"]),
+    ("listen", &["address", "trusted_proxies"]),
     ("tls", &["cert_file", "key_file", "generated_names"]),
     (
         "database",
@@ -81,12 +81,16 @@ pub struct Config {
 pub struct ListenConfig {
     /// `host:port`.
     pub address: String,
+    /// The load balancers that send a PROXY protocol v2 header, by exact
+    /// address. Any of them can claim any client address.
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {
             address: "0.0.0.0:7470".to_owned(),
+            trusted_proxies: Vec::new(),
         }
     }
 }

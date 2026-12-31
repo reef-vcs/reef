@@ -1,13 +1,14 @@
 //! The API listener's connections (ADR 0129 decision 13): accepted and
 //! handshaken off the accept loop, at most [`MAX_HANDSHAKES`] at once, each
-//! within its timeout.
+//! within its timeout. A trusted proxy's header is read before the handshake,
+//! and names the client.
 //!
 //! It serves a loopback address only, until it has PROXY protocol, backoff
 //! and a limit on connections that show no token.
 
 use std::future::Future as _;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -23,6 +24,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tonic::transport::server::Connected;
 
+use crate::proxy;
 use crate::store::StartError;
 
 /// How many handshakes may be under way at once; accepting waits for a slot,
@@ -30,6 +32,8 @@ use crate::store::StartError;
 pub(crate) const MAX_HANDSHAKES: usize = 256;
 /// How long a handshake may take.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a trusted proxy's header may take.
+pub(crate) const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long accepting waits after it failed, as with no file descriptor left.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Between two warnings that accepting fails.
@@ -215,6 +219,9 @@ pub(crate) struct Intake {
     pub(crate) handshakes: Arc<Semaphore>,
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) handshake_timeout: Duration,
+    pub(crate) proxy_header_timeout: Duration,
+    /// The peers that send a PROXY protocol header, canonical.
+    pub(crate) trusted_proxies: Arc<[IpAddr]>,
     /// Cancelled to stop accepting.
     pub(crate) closing: CancellationToken,
     /// Cancelled to end the connections that remain.
@@ -233,8 +240,8 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
                 (slot, listener.accept().await)
             } => accepted,
         };
-        let (slot, stream) = match accepted {
-            (Ok(slot), Ok((stream, _))) => (slot, stream),
+        let (slot, stream, peer) = match accepted {
+            (Ok(slot), Ok((stream, peer))) => (slot, stream, peer.ip()),
             // The semaphore is never closed.
             (Err(_), _) => return,
             (Ok(_), Err(error)) => {
@@ -252,7 +259,24 @@ pub(crate) async fn accept(listener: TcpListener, intake: Intake) {
         let connections = intake.connections.clone();
         let ended = intake.cut.clone().cancelled_owned();
         let within = intake.handshake_timeout;
+        let proxied = intake.trusted_proxies.contains(&peer.to_canonical());
+        let header_within = intake.proxy_header_timeout;
         tokio::spawn(async move {
+            let mut stream = stream;
+            if proxied {
+                let client = match timeout(header_within, proxy::read(&mut stream)).await {
+                    Ok(Ok(client)) => client.unwrap_or(peer),
+                    Ok(Err(error)) => {
+                        tracing::debug!(error = %error, "a trusted proxy's connection was refused");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("a trusted proxy's header did not arrive in time");
+                        return;
+                    }
+                };
+                tracing::debug!(address = %client, "a proxy's connection");
+            }
             let handshake = timeout(within, acceptor.accept(stream)).await;
             drop(slot);
             match handshake {
