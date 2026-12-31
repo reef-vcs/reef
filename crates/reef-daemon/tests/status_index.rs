@@ -475,6 +475,28 @@ async fn overflow_walks_then_recovers() {
     assert_eq!(source(&status_of(&daemon, &other, false).await), INDEX);
 }
 
+// 4: a loss while a status walks for an earlier one is another loss (#783).
+#[tokio::test(flavor = "multi_thread")]
+async fn overflow_during_a_walk_walks_again() {
+    let (daemon, repo) = fixture().await;
+    let ws = create(&daemon, &repo).await;
+    settle(&daemon, &ws).await;
+    let scheduler = daemon.handle.state().manager.scheduler();
+    let id = id_of(&ws);
+    let _paused = scheduler.pause(id);
+    let commit = scheduler.hold_commits(id).await;
+    scheduler.inject_event(id, Vec::new(), true);
+    let (first, ()) = tokio::join!(status_of(&daemon, &ws, false), async {
+        until("the walk", async || scheduler.held_commits() == 1).await;
+        scheduler.inject_event(id, Vec::new(), true);
+        drop(commit);
+    });
+    let lost = walk(StatusWalkReason::EventsLost);
+    assert_eq!(source(&first), lost, "{first:?}");
+    assert_eq!(source(&status_of(&daemon, &ws, false).await), lost);
+    assert_eq!(source(&status_of(&daemon, &ws, false).await), INDEX);
+}
+
 // 5
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_walks_once() {
