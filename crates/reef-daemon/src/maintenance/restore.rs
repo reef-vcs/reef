@@ -23,10 +23,13 @@
 //! 3. Each repository's `.jj/repo` copy staged beside its target (the
 //!    manifest's, or `<root>/.jj/repo` with `--root`), and its stored
 //!    artifacts (R3.02) beside `<state>/repos/<id>/artifacts`, so a failed
-//!    copy changes nothing; then the database copy into place, the old
-//!    database renamed aside with its WAL and shared-memory files, so SQLite
-//!    cannot replay them over the copy. A backup from before R3.02 has no
-//!    artifacts, and its evidence reads them as absent.
+//!    copy changes nothing. Before the first change, the store marks cleared
+//!    of every Reef-backend repository the backup's database names (the staged
+//!    copies' were cleared as they were made), so a restore that stops half way
+//!    leaves none. Then the database copy into place, the old database renamed
+//!    aside with its WAL and shared-memory files, so SQLite cannot replay them
+//!    over the copy. A backup from before R3.02 has no artifacts, and its
+//!    evidence reads them as absent.
 //! 4. Each staged copy renamed into place, the live one renamed aside first.
 //!    A failure from here, or once the old database is aside, says the restore
 //!    is not finished and names what was set aside; the staged copies not yet
@@ -499,6 +502,8 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
     let mut staging = Staging::default();
     let staged = stage_all(src, &targets, stamp, &mut staging)?;
     still_there(&source)?;
+    // Before the first change, so that a restore that stops from here on leaves no mark.
+    warnings.extend(clear_marks(&src.join(SQLITE_FILE), &targets)?);
     // From here a failure names what was set aside.
     let mut replaced = Vec::new();
     let mut restored = 0;
@@ -535,7 +540,6 @@ pub fn restore(src: &Path, opts: &RestoreOptions) -> Result<RestoreReport, Resto
         stamp,
         &mut replaced,
         &mut restored,
-        &mut warnings,
     )
     .and_then(|applied| still_there(&source).map(|()| applied))
     .map_err(|error| unfinished(&replaced, restored, error))?;
@@ -657,7 +661,6 @@ fn apply(
     stamp: u128,
     replaced: &mut Vec<PathBuf>,
     restored: &mut usize,
-    warnings: &mut Vec<String>,
 ) -> Result<Applied, RestoreError> {
     let mut default_workspace_recreated = false;
     let mut damaged = Vec::new();
@@ -678,8 +681,7 @@ fn apply(
     }
 
     // 5.
-    let (workspaces_kept, leases_extended) =
-        finish_db(src, manifest, targets, paths, opts, warnings)?;
+    let (workspaces_kept, leases_extended) = finish_db(src, manifest, targets, paths, opts)?;
     tracing::debug!(
         src = %src.display(),
         into = %paths.state_dir.display(),
@@ -744,7 +746,6 @@ fn finish_db(
     targets: &[Target<'_>],
     paths: &StateFiles,
     opts: &RestoreOptions,
-    warnings: &mut Vec<String>,
 ) -> Result<(usize, usize), RestoreError> {
     let db = Arc::new(Db::open(&paths.db)?);
     if opts.root.is_some() {
@@ -813,38 +814,52 @@ fn finish_db(
     db.set_meta(META_REMATERIALIZE_PENDING, "1")?;
     // The original may still push: the copy must not take its pushes for its own.
     db.clear_push_records()?;
-    warnings.extend(clear_other_marks(&db, targets)?);
     Ok((workspaces_kept, leases_extended))
 }
 
-/// Clears the store marks of each Reef-backend repository of the restored database that this
-/// restore did not copy; those it did had theirs cleared as they were staged. The restored
-/// database knows less of every store than the daemon did when the marks were made. Names
-/// each one it could not do.
-fn clear_other_marks(db: &Db, targets: &[Target<'_>]) -> Result<Vec<String>, RestoreError> {
+/// Clears the store marks of each Reef-backend repository the database at `db` names: it knows
+/// less of every store than the daemon did when the marks were made. Names each one it could
+/// not do, of those the restore does not replace.
+fn clear_marks(db: &Path, targets: &[Target<'_>]) -> Result<Vec<String>, RestoreError> {
     let mut warnings = Vec::new();
-    for repo in db.repositories()? {
-        if targets.iter().any(|target| target.id == repo.id) {
-            continue;
-        }
-        let failure = match crate::repo::read_store_type(&repo.jj_repo_path) {
-            Some(BackendKind::Reef) => {
-                Repo::clear_reef_on_store(&repo.jj_repo_path.join("store/reef"))
-                    .err()
-                    .map(|error| ErrorChain(&error).to_string())
-            }
+    for (id, jj_repo_path) in repositories_in(db)? {
+        let failure = match crate::repo::read_store_type(&jj_repo_path) {
+            Some(BackendKind::Reef) => Repo::clear_reef_on_store(&jj_repo_path.join("store/reef"))
+                .err()
+                .map(|error| ErrorChain(&error).to_string()),
             Some(_) => None,
             None => Some("its store/type cannot be read".to_owned()),
         };
-        if let Some(failure) = failure {
+        // A damaged or absent repository is what a restore is run to replace.
+        if let Some(failure) = failure
+            && !targets.iter().any(|target| target.id == id)
+        {
             warnings.push(format!(
-                "the store marks of repository {} at {} were not cleared: {failure}",
-                repo.id,
-                repo.jj_repo_path.display()
+                "the store marks of repository {id} at {} were not cleared: {failure}",
+                jj_repo_path.display()
             ));
         }
     }
     Ok(warnings)
+}
+
+/// Each repository the database at `db` names, and its `.jj/repo`. Read without opening it as
+/// a [`Db`], which would migrate the backup's copy.
+fn repositories_in(db: &Path) -> Result<Vec<(RepoId, PathBuf)>, RestoreError> {
+    let failed = |error: rusqlite::Error| RestoreError::Io {
+        path: db.to_owned(),
+        source: io::Error::other(error),
+    };
+    let conn = open_read_only(db).map_err(failed)?;
+    let mut statement = conn
+        .prepare("SELECT id, jj_repo_path FROM repositories ORDER BY registered_at, id")
+        .map_err(failed)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+        })
+        .map_err(failed)?;
+    rows.collect::<Result<_, _>>().map_err(failed)
 }
 
 /// The repositories to restore, checked against step 2's refusal rule.
@@ -1112,9 +1127,12 @@ fn backup_heads(dir: &Path) -> Result<Vec<OperationIdHex>, RestoreError> {
     Ok(heads.iter().filter_map(|head| head.parse().ok()).collect())
 }
 
+fn open_read_only(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
 /// The `user_version` of the database copy.
 fn backup_schema(db: &Path) -> Result<u32, RestoreError> {
-    use rusqlite::{Connection, OpenFlags};
     let failed = |error: rusqlite::Error| RestoreError::Io {
         path: db.to_owned(),
         source: io::Error::other(error),
@@ -1125,7 +1143,7 @@ fn backup_schema(db: &Path) -> Result<u32, RestoreError> {
             source: io::Error::from(io::ErrorKind::NotFound),
         });
     }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
+    let conn = open_read_only(db).map_err(failed)?;
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(failed)
 }
