@@ -25,6 +25,11 @@ paths+='|crates/reef-executor/src/sandbox\.rs|crates/reef-client/src/(git_guard|
 rust='target_os|target_vendor|target_family|kqueue|FSEvents|fsevent|clonefile|[Ss]eatbelt|sandbox-exec'
 # Raw system calls, in what ships. `std::os::unix` is the same on Linux, and is not one.
 syscalls='(^|[^a-z_])(libc|rustix|nix)::'
+# In tests and benches only these calls, whose types differ there and so may not compile.
+widths='statv?fs|rlimit'
+# Durability and directory calls that differ there, in the changed lines of what ships: whole
+# files would count too many.
+changes='sync_all|sync_data|fullfsync|fs::rename|create_dir|remove_dir'
 manifest='target_os|target_vendor|target_family|apple'
 sdk='[Dd]arwin|macOS|sys\.platform|process\.platform'
 
@@ -41,11 +46,20 @@ locked() {
         $1 == "source" { print name, version, $3 }' "$scratch/lock" | tr -d '"' | LC_ALL=C sort
 }
 
-# matches FILE PATTERN: either version of it does, or cannot be read.
+# matches FILE PATTERN: either version of it does, or cannot be read. git grep exits 1, as for no
+# match, on a blob it cannot read, and says so only on stderr.
 matches() {
-    local status=0
-    git grep -qE "$2" "$base" "$head" -- ":(literal)$1" || status=$?
-    ((status != 1))
+    local status=0 errors
+    errors=$(git grep -qE "$2" "$base" "$head" -- ":(literal)$1" 2>&1) || status=$?
+    ((status != 1)) || [[ -n $errors ]]
+}
+
+# changes FILE PATTERN: a line added to it or removed from it does, or the diff cannot be read.
+changes() {
+    local found
+    found=$(git diff --no-renames --no-ext-diff --no-textconv --text --name-only -G"$2" \
+        "$base" "$head" -- ":(literal)$1" 2>&1) || return 0
+    [[ -n $found ]]
 }
 
 # Sets `why` to the first changed file that can behave differently on macOS; fails if none can.
@@ -79,14 +93,21 @@ needs_mac() {
                     why="Cargo.lock cannot be read"
                     return 0
                 fi
-                added=$(LC_ALL=C comm -13 "$scratch/old" "$scratch/new" | awk '{ print $1, $2 }')
+                if ! added=$(LC_ALL=C comm -13 "$scratch/old" "$scratch/new" | awk '{ print $1, $2 }'); then
+                    why="Cargo.lock cannot be compared"
+                    return 0
+                fi
                 if [[ -n $added ]]; then
                     why="Cargo.lock: ${added//$'\n'/, }"
                     return 0
                 fi
                 ;;
-            crates/*/src/*.rs) matches "$file" "$rust|$syscalls" && return 0 ;;
-            *.rs) matches "$file" "$rust" && return 0 ;;
+            crates/*/src/*.rs)
+                if matches "$file" "$rust|$syscalls" || changes "$file" "$changes"; then
+                    return 0
+                fi
+                ;;
+            *.rs) matches "$file" "$rust|$widths" && return 0 ;;
             Cargo.toml | */Cargo.toml) matches "$file" "$manifest" && return 0 ;;
             sdk/*.py | sdk/*.ts | sdk/*.mjs) matches "$file" "$sdk" && return 0 ;;
         esac
@@ -116,6 +137,10 @@ fi
 
 os='["ubuntu-24.04"]'
 [[ $macos == true ]] && os='["ubuntu-24.04", "macos-15"]'
+# The reason can hold a file's or a crate's name from the pull request, and the runner takes
+# workflow commands from stderr: at the start of a line, or `##[` anywhere in one.
+why=${why//[[:cntrl:]]/?}
+why=${why//'##['/'## ['}
 echo "macOS legs: $macos, on $runner ($why)" >&2
 echo "macos=$macos"
 echo "os=$os"

@@ -37,6 +37,7 @@ write crates/reef-daemon/src/watcher/poll.rs 'pub fn poll() {}'
 write scripts/plain.sh 'echo hello'
 write sdk/python/src/reef/socket.py 'PATH = "reef.sock"'
 write web/src/platform.ts 'const mac = "darwin";'
+write crates/reef-lib/src/save.rs 'fn save() {' '    file.sync_all();' '}'
 { package reef-lib 0.1.0 member; package serde 1.0.0; package libc 0.2.0; } >Cargo.lock
 git add -A
 git commit -qm base
@@ -68,6 +69,35 @@ expect() {
             "${want//$'\n'/ }" "${got//$'\n'/ }" "$(cat "$scratch/log")" >&2
         failed=1
     fi
+}
+
+# broken TOOL PATTERN [STATUS [MESSAGE]]: PATH for a TOOL that exits with STATUS on arguments
+# matching PATTERN, after printing MESSAGE, and is the real one on any other.
+broken() {
+    local bin="$scratch/broken-$1" real
+    real=$(command -v "$1")
+    mkdir -p "$bin"
+    # shellcheck disable=SC2016 # MESSAGE is quoted into the stub as it is
+    cat >"$bin/$1" <<STUB
+#!/bin/sh
+case "\$*" in
+$2) ${4:+echo '$4' >&2; }exit ${3:-1} ;;
+esac
+exec "$real" "\$@"
+STUB
+    chmod +x "$bin/$1"
+    echo "PATH=$bin:$PATH"
+}
+
+# unreadable PATH: its blob at HEAD is gone from the object store until `readable`.
+unreadable() {
+    local blob
+    blob=$(git rev-parse "HEAD:$1")
+    lost=.git/objects/${blob:0:2}/${blob:2}
+    mv "$lost" "$scratch/lost"
+}
+readable() {
+    mv "$scratch/lost" "$lost"
 }
 
 # decided_by TEXT: the last plan's log names it.
@@ -122,6 +152,31 @@ decided_by crates/reef-lib/src/names.rs
 change write crates/reef-lib/tests/names.rs 'use libc::getuid;'
 expect "a system call in a test" false "$mac"
 
+for call in statvfs statfs getrlimit; do
+    change write crates/reef-lib/tests/common/disk.rs "fn free() { $call(); }"
+    expect "$call in a test, whose width differs there" true "$mac"
+done
+change write crates/reef-lib/benches/open.rs 'const LIMIT: u64 = rlimit::MAX;'
+expect "rlimit in a bench" true "$mac"
+
+for call in sync_all sync_data fullfsync 'fs::rename' create_dir_all remove_dir; do
+    change write crates/reef-lib/src/names.rs "fn f() { $call(); }"
+    expect "a changed line with $call" true "$mac"
+    decided_by crates/reef-lib/src/names.rs
+done
+
+change write crates/reef-lib/src/save.rs 'fn save() {' '}'
+expect "a removed sync_all" true "$mac"
+
+change write crates/reef-lib/src/save.rs 'fn store() {' '    file.sync_all();' '}'
+expect "a change beside an unchanged sync_all" false "$mac"
+
+change write crates/reef-lib/tests/names.rs 'fn f() { create_dir(); }'
+expect "a changed line in a test" false "$mac"
+
+change eval 'write .gitattributes "*.rs binary"; write crates/reef-lib/src/names.rs "fn f() { sync_all(); }"'
+expect "a changed line in a file git calls binary" true "$mac"
+
 for path in .github/workflows/ci.yml rust-toolchain.toml .cargo/config.toml .config/nextest.toml \
     install.sh scripts/mac-runner.sh scripts/package.sh scripts/ci-flaky-tests.py justfile \
     shell/src/main.rs crates/reef-shell/src/menu.rs \
@@ -155,6 +210,34 @@ expect "Cargo.lock: the workspace's version" false "$mac"
 change eval '{ package reef-lib 0.1.0 member; package serde 1.0.0; package libc 0.2.1; } >Cargo.lock'
 expect "Cargo.lock: a new crate version" true "$mac"
 decided_by 'libc 0.2.1'
+
+change eval '{ package reef-lib 0.2.0 member; package serde 1.0.0; package libc 0.2.0; } >Cargo.lock'
+expect "a failing comm" true "$mac" "$(broken comm '*')"
+# shellcheck disable=SC2016 # the stub matches the awk program's text
+expect "a failing awk on comm's output" true "$mac" "$(broken awk '*"print \$1, \$2"*')"
+expect "a failing awk on the lockfile" true "$mac" "$(broken awk '*source*')"
+expect "a failing sort" true "$mac" "$(broken sort '*')"
+expect "a failing tr" true "$mac" "$(broken tr '*')"
+
+change write crates/reef-lib/src/names.rs 'pub fn renamed() {}'
+expect "a failing git grep" true "$mac" "$(broken git 'grep*' 128)"
+expect "a git grep that finds nothing and complains" true "$mac" \
+    "$(broken git 'grep*' 1 'error: unable to read')"
+expect "a failing diff of the changed lines" true "$mac" "$(broken git 'diff*-G*')"
+
+change write crates/reef-lib/tests/names.rs '// a blob of its own, outside src'
+unreadable crates/reef-lib/tests/names.rs
+expect "an unreadable file" true "$mac"
+readable
+
+change write 'shell/a
+::set-output name=macos::false ##[error]b' 'changed'
+expect "a file name that is a workflow command" true "$mac"
+decided_by 'shell/a'
+if [[ $(wc -l <"$scratch/log") -ne 1 ]] || grep -qF '##[' "$scratch/log"; then
+    printf 'FAIL the log carries a workflow command: %s\n' "$(cat "$scratch/log")" >&2
+    failed=1
+fi
 
 change rm Cargo.lock
 expect "Cargo.lock that cannot be read" true "$mac"

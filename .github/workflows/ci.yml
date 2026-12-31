@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    # `labeled` so that adding the `macos` label runs the macOS legs while the self-hosted Mac is
-    # off (see `plan`). Any label restarts the run, so labels go on when a pull request is
+    # `labeled` so that adding the `macos` label starts a run with the macOS jobs, which `plan`
+    # may otherwise leave out. Any label restarts the run, so labels go on when a pull request is
     # opened. There is no `unlabeled`: removing `macos` takes effect at the next push, and a
     # re-run keeps its event's labels.
     types: [opened, synchronize, reopened, labeled]
