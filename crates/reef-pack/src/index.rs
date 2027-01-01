@@ -73,7 +73,6 @@ CREATE TABLE IF NOT EXISTS git_exports (
   git_id   BLOB NOT NULL,
   PRIMARY KEY (kind, reef_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS git_exports_git ON git_exports(git_id);
 ";
 
 /// One connection to `index.sqlite3`, shared under a mutex.

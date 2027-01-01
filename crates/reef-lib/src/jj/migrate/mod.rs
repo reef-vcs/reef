@@ -22,7 +22,7 @@ use jj_lib::op_store::OpStoreError;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace_store::{WorkspaceStore as _, WorkspaceStoreError};
 use reef_objects::git::hex;
-use reef_pack::{CacheError, MigrationRecord, ObjectCache};
+use reef_pack::{CacheError, MigrationRecord};
 
 use self::plan::Plan;
 use self::source::{Layout, Source};
@@ -616,11 +616,13 @@ async fn run(
     }
 
     let store = staging.join("store/reef");
-    let cache = ObjectCache::init(&store)?;
+    let git_hash = convert::git_hash(source.layout.git.object_hash());
+    let backend =
+        ReefBackend::init(&staging.join("store"), None, git_hash).map_err(MigrateError::load)?;
     let record = MigrationRecord::open(&store)?;
-    let objects = convert::convert(&source, &plan, &cache, record, &mut watch).await?;
+    let objects = convert::convert(&source, &plan, backend.cache(), record, &mut watch).await?;
     // The read-back reads what is on disk, through a cache of its own.
-    drop(cache);
+    drop(backend);
 
     let commit = |id: &_| objects.commit(id);
     let rewritten = operations::rewrite(&source, &plan, &commit, staging, &mut watch).await?;

@@ -35,7 +35,7 @@ use jj_lib::ref_name::RefName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
 use reef_lib::jj::git_export::{
-    BodyFrom, ExportError, Exporter, NameFault, NotExportable, OriginField, PersonFault, Who,
+    ExportError, Exporter, NameFault, NotExportable, OriginField, PersonFault, Who, check_entry,
     commit_body, tree_body,
 };
 use reef_lib::jj::land::{self, LandError, LandPlan, LandTarget, PlannedMember};
@@ -140,6 +140,21 @@ fn nobody() -> Commit<'static> {
         tz_minutes: 0,
     };
     fields(3, "x\n", nobody)
+}
+
+fn signed(
+    change: u8,
+    name: &'static str,
+    email: &'static str,
+    message: &'static str,
+) -> Commit<'static> {
+    let by = Person {
+        name,
+        email,
+        millis: 1_700_000_000_000,
+        tz_minutes: 0,
+    };
+    fields(change, message, by)
 }
 
 /// A commit, the parents it has in git (`0x11` is the id `11…11`), and jj's id for it under
@@ -270,6 +285,41 @@ fn vectors() -> Vec<Vector> {
             "996ec71b2aeaa62d214355cc9247e0f636ac701f",
             "8567b3a4fb4cb98f5cd33b08457cc7a54e28b599db8c971d4e8f5cd17a9f162e",
         ),
+        vector(
+            "spaces around and inside a name and email",
+            signed(14, " A  B ", " a@example.com ", "x\n"),
+            &[0x11],
+            "49b09b57503e8cea030ccb33659b6f10f84bcc38",
+            "0da741b4a69309dde1e69e7849682ff9ce2df855fc742d322516de9485b76a5d",
+        ),
+        vector(
+            "a name and email outside ASCII",
+            signed(15, "Zoë 李雷", "zoë@例え.jp", "x\n"),
+            &[0x11],
+            "a2fc0b8885e66c5b890191422175b34a1ac8d39c",
+            "13f4202190725611ca337d368b7c9debad72f0789b2947a46db371719bc31efe",
+        ),
+        vector(
+            "control characters in a name and email",
+            signed(16, "A\r\tB\u{1}", "a\u{7f}", "x\n"),
+            &[0x11],
+            "6340bf606850daf2ee6d18519da2c7ee92a300c5",
+            "561f338055fe42c0cc39776edcfca13462ae53f055d31d1f817b6a797335f932",
+        ),
+        vector(
+            "a message outside ASCII",
+            signed(17, "A", "a@example.com", "é 李雷 \u{fffd}\u{feff}\u{1}\n"),
+            &[0x11],
+            "3ac64cf2cd1d18b293feeca4dd1eddf350863cf1",
+            "10baee399a1b091f93beea1c6755afdc175ca75a6be60443897ebb057ffe6780",
+        ),
+        vector(
+            "one parent twice",
+            signed(18, "A", "a@example.com", "x\n"),
+            &[0x11, 0x11],
+            "90bacedef0953935f5f31b4cbc6101b18e37ded1",
+            "091dc59fd17c92a1af0916cf0d30fc9a0cefb152e3a1b64a6a00c7ec14f853f0",
+        ),
     ]
 }
 
@@ -283,8 +333,7 @@ fn id_of(hash: GitHash, commit: &Commit<'_>, parents: &[u8]) -> String {
         .map(|byte| git_oid(&vec![*byte; hash.id_len()]))
         .collect();
     let body = commit_body(hash, commit, &parents, &empty_tree(hash)).unwrap();
-    assert_eq!(body.from, BodyFrom::Fields);
-    hex(&commit_id(hash, &body.bytes).unwrap())
+    hex(&commit_id(hash, &body).unwrap())
 }
 
 #[test]
@@ -469,19 +518,19 @@ fn fields_git_cannot_hold_are_refused() {
 }
 
 /// The names git's own tests refuse (`t1014-read-tree-confusing.sh`, and `git fsck`'s
-/// `.gitmodules` symlink), and names beside them that it takes.
+/// `.gitmodules` and `.gitattributes`), and names beside them that it takes.
 #[test]
 fn names_git_reads_as_its_own_are_refused() {
-    let refused = |name: &str, value: EntryValue<'static>| {
-        let id = git_oid(&[1; 20]);
-        match tree_body(GitHash::Sha1, &[(entry(name, value), id)]) {
-            Ok(_) => None,
-            Err(NotExportable::Name { path, why }) => {
-                assert_eq!(path, name);
-                Some(why)
-            }
-            Err(other) => panic!("{name:?}: {other}"),
+    let refused = |name: &str, value: EntryValue<'static>| match check_entry(
+        GitHash::Sha1,
+        &entry(name, value),
+    ) {
+        Ok(()) => None,
+        Err(NotExportable::Name { path, why, .. }) => {
+            assert_eq!(path, name);
+            Some(why)
         }
+        Err(other) => panic!("{name:?}: {other}"),
     };
     for name in [
         ".git",
@@ -501,25 +550,79 @@ fn names_git_reads_as_its_own_are_refused() {
         let why = refused(name, file(false));
         assert_eq!(why, Some(NameFault::DotGit), "{name:?}");
     }
+    let directory = || EntryValue::Tree(ObjectId::EMPTY_TREE);
+    let submodule = || EntryValue::GitSubmodule(&[1; 20]);
     for name in [
         ".gitmodules",
         ".GITMODULES",
         "gitmod~1",
+        "gitmod~4",
         "gi7eba~1",
         ".gitmodules .",
         ".gitm\u{200c}odules",
         "a\\.gitmodules",
     ] {
-        let why = refused(name, link());
-        assert_eq!(why, Some(NameFault::SymlinkedGitModules), "{name:?}");
+        for value in [link(), directory(), submodule()] {
+            let why = refused(name, value);
+            assert_eq!(why, Some(NameFault::GitModules), "{name:?}");
+        }
         assert_eq!(refused(name, file(false)), None, "{name:?} as a file");
     }
-    for name in [".gitx", "git~2", ".git0", "git", "a\\.g\u{200c}it"] {
-        assert_eq!(refused(name, file(false)), None, "{name:?}");
+    // As `git fsck --strict` of git 2.54 answers for a directory of each name.
+    for name in [
+        ".gitattributes",
+        ".GITATTRIBUTES",
+        ".gitattributes ",
+        ".gitattributes.",
+        ".gitattributes:x",
+        ".gitattributes . ",
+        "gitatt~1",
+        "GITATT~4",
+        "gitatt~1 .",
+        "gitatt~1:s",
+        "gi7d29~1",
+        "GI7D29~9",
+        "gi7d2~12",
+        ".git\u{200c}attributes",
+        "\u{feff}.gitattributes",
+        ".gitattributes\u{200c}",
+    ] {
+        for value in [directory(), submodule()] {
+            let why = refused(name, value);
+            assert_eq!(why, Some(NameFault::GitAttributes), "{name:?}");
+        }
+        for value in [file(false), link()] {
+            assert_eq!(refused(name, value), None, "{name:?}");
+        }
     }
-    for name in [".gitattributes", ".gitignore"] {
-        assert_eq!(refused(name, link()), None, "{name:?}");
+    // Short names that git cannot tell from either of the two.
+    for name in ["gi7~1234", "gi~12345", "g~123456", "~1234567"] {
+        assert!(refused(name, directory()).is_some(), "{name:?}");
     }
+    for name in [
+        ".gitx",
+        "git~2",
+        ".git0",
+        "git",
+        "a\\.g\u{200c}it",
+        "gitatt~5",
+        "gi7d29~",
+        "gi7d29~0",
+        "gi7d29~1x",
+        ".gitattributesx",
+        ".gitattributes .x",
+        "a\\.gitattributes",
+        ".gitattributes\\a",
+        "gitattributes",
+        "gitatt~1x",
+        "gitmod~5",
+        "gitmodules",
+    ] {
+        for value in [file(false), directory()] {
+            assert_eq!(refused(name, value), None, "{name:?}");
+        }
+    }
+    assert_eq!(refused(".gitignore", link()), None);
 }
 
 #[test]
@@ -531,7 +634,7 @@ fn a_submodule_names_a_commit_of_the_hash() {
     ] {
         let sub = entry("sub", EntryValue::GitSubmodule(&target));
         assert_eq!(
-            tree_body(hash, &[(sub, git_oid(&target))]).unwrap_err(),
+            check_entry(hash, &sub).unwrap_err(),
             NotExportable::SubmoduleHash { path: "sub".into() },
             "{hash:?} {target:?}"
         );
@@ -560,7 +663,7 @@ fn each_field_an_origin_differs_in_is_named() {
             hash, commit, parents, &tree,
         ) {
             Ok(body) => {
-                assert_eq!((body.from, &body.bytes[..]), (BodyFrom::Origin, bytes));
+                assert_eq!(&body[..], bytes);
                 None
             }
             Err(NotExportable::OriginDiffers { field, .. }) => Some(field),
@@ -728,6 +831,18 @@ fn by(author: Signature) -> Spec {
 }
 
 impl Reef {
+    /// [`Reef::new`] with the git ids of `hash`, as a migration from such a repository
+    /// records it.
+    async fn of(hash: GitHash) -> Self {
+        let mut reef = Reef::new().await;
+        if hash == GitHash::Sha256 {
+            let path = reef.dir.path().join(".jj/repo/store/reef/git-hash");
+            std::fs::write(path, "sha256\n").unwrap();
+            reef.repo = Repo::open(reef.dir.path(), &settings()).await.unwrap();
+        }
+        reef
+    }
+
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = Repo::init_reef(dir.path(), &settings()).await.unwrap();
@@ -807,7 +922,7 @@ impl Reef {
 
     async fn git_id(&self, commit: &CommitId) -> Result<gix::ObjectId, ExportError> {
         let head = self.repo.readonly();
-        let mut exporter = Exporter::new(&head, GitHash::Sha1).unwrap();
+        let mut exporter = Exporter::new(&head).unwrap();
         exporter.id(commit).await
     }
 
@@ -819,7 +934,7 @@ impl Reef {
 
 fn refusal(result: Result<(), LandError>) -> (CommitIdHex, NotExportable) {
     match result {
-        Err(LandError::NotExportable { commit, why }) => (commit, *why),
+        Err(LandError::NotExportable { commit, why, .. }) => (commit, *why),
         other => panic!("not refused as NOT_EXPORTABLE: {other:?}"),
     }
 }
@@ -861,6 +976,7 @@ async fn the_gate_refuses_each_kind_and_names_the_first() {
     let name = |path: &str, why| NotExportable::Name {
         path: path.into(),
         why,
+        submodule: false,
     };
     let fault = |why| NotExportable::Person {
         who: Who::Author,
@@ -882,7 +998,7 @@ async fn the_gate_refuses_each_kind_and_names_the_first() {
         (with_tree(nested), name("dir/git~1", NameFault::DotGit)),
         (
             with_tree(modules),
-            name(".gitmodules", NameFault::SymlinkedGitModules),
+            name(".gitmodules", NameFault::GitModules),
         ),
         (
             with_tree(long),
@@ -1055,10 +1171,240 @@ async fn a_remembered_tree_is_still_checked() {
     refusal(reef.land(&[&commit]).await);
 }
 
-/// A pair in `git_map` says nothing about a tree's names: the migrator pairs trees without
-/// asking, so an export that read the pair would answer where a clone refuses.
+/// The gate keeps what it works out in memory, so a landing writes no row to `git_exports`.
 #[tokio::test]
-async fn an_export_does_not_read_a_paired_tree() {
+async fn a_landing_stores_no_id() {
+    let mut reef = Reef::new().await;
+    let base = reef.base.id().clone();
+    let base_git = reef.git_id(&base).await.unwrap();
+    let tree = reef.base_tree();
+    let shown = {
+        let head = reef.repo.readonly();
+        let git = backend(&head).cache().exported(MapKind::Tree, &tree);
+        hex(&git.unwrap().unwrap())
+    };
+    let bytes = origin(&shown, base_git, "");
+    let imported = reef.add(&claiming(9, &base, tree, &bytes)).await;
+    reef.land(&[&imported]).await.unwrap();
+    let head = reef.repo.readonly();
+    let row = backend(&head)
+        .cache()
+        .exported(MapKind::Commit, &reef_id(imported.id().as_bytes()));
+    assert_eq!(row.unwrap(), None);
+}
+
+impl Reef {
+    /// The gate's answer about landing `commit` on `bookmark`, above `below`.
+    async fn judge(
+        &self,
+        below: &[&jj_lib::commit::Commit],
+        commit: &jj_lib::commit::Commit,
+        bookmark: &str,
+    ) -> Result<(), LandError> {
+        let on = |commit: &jj_lib::commit::Commit| LandTarget {
+            bookmark: bookmark.into(),
+            ..target(commit)
+        };
+        let below: Vec<LandTarget> = below.iter().map(|commit| on(commit)).collect();
+        let head = self.repo.readonly();
+        land::preview_above(&head, &below, &on(commit))
+            .await
+            .map(drop)
+    }
+}
+
+/// History that came from git can hold what a strict host refuses as new. It goes out as it
+/// is, and the gate refuses such an entry only in the commit that brings it in.
+#[tokio::test]
+async fn the_gate_refuses_an_entry_only_where_it_is_brought_in() {
+    let mut reef = Reef::new().await;
+    let base = reef.base.id().clone();
+    let base_git = reef.git_id(&base).await.unwrap();
+    let head = reef.repo.readonly();
+    let file = write_file(&head, b"x\n").await;
+    let changed = write_file(&head, b"y\n").await;
+    let link = backend(&head)
+        .write_symlink(RepoPath::root(), "x")
+        .await
+        .unwrap();
+    let text = |id: &FileId| plain_file(id.clone(), false);
+    let no_commit = || TreeValue::GitSubmodule(CommitId::new(vec![0; 20]));
+    // `d/git~1`, a submodule of the null id beside it, and a symlinked `.gitmodules`.
+    let d = vec![
+        ("f", text(&file)),
+        ("git~1", text(&file)),
+        ("sub", no_commit()),
+    ];
+    let d = write_tree(&head, d).await;
+    let modules = || (".gitmodules", TreeValue::Symlink(link.clone()));
+    let all = write_tree(&head, vec![modules(), ("d", TreeValue::Tree(d.clone()))]).await;
+
+    // It came from git: the id of its tree is learned from an export of one that lies.
+    let tree = reef_id(all.as_bytes());
+    let bytes = origin(PUBLIC_TREE, base_git, "");
+    let lie = reef.add(&claiming(8, &base, tree, &bytes)).await;
+    reef.git_id(lie.id()).await.unwrap_err();
+    let head = reef.repo.readonly();
+    let shown = backend(&head).cache().exported(MapKind::Tree, &tree);
+    let bytes = origin(&hex(&shown.unwrap().unwrap()), base_git, "");
+    let history = reef.add(&claiming(9, &base, tree, &bytes)).await;
+    let its_own = git_oid(&commit_id(GitHash::Sha1, &bytes).unwrap());
+    assert_eq!(reef.git_id(history.id()).await.unwrap(), its_own);
+    let name = |path: &str, why| NotExportable::Name {
+        path: path.into(),
+        why,
+        submodule: false,
+    };
+    let expected = name(".gitmodules", NameFault::GitModules);
+    let refused = refusal(reef.land(&[&history]).await);
+    assert_eq!(refused, (hex_id(history.id()), expected));
+
+    // Made `main`, as a migration leaves it.
+    let head = reef.repo.readonly();
+    let mut tx = head.start_transaction();
+    let on_history = RefTarget::normal(history.id().clone());
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("main"), on_history);
+    reef.repo.set_head(tx.commit("main").await.unwrap());
+
+    let head = reef.repo.readonly();
+    let on = history.id().clone();
+    // A change elsewhere in `d`, and one that removes what `d` and the root held.
+    let kept = vec![
+        ("f", text(&changed)),
+        ("git~1", text(&file)),
+        ("sub", no_commit()),
+    ];
+    let kept = write_tree(&head, kept).await;
+    let removed = write_tree(&head, vec![("f", text(&file))]).await;
+    let dir = |tree: &TreeId| TreeValue::Tree(tree.clone());
+    let allowed = [
+        vec![modules(), ("d", dir(&kept))],
+        vec![("d", dir(&removed))],
+    ];
+    for entries in allowed {
+        let tree = write_tree(&head, entries).await;
+        let commit = reef.commit(&on, with_tree(tree)).await;
+        reef.judge(&[], &commit, "main").await.unwrap();
+        // It goes out too.
+        reef.git_id(commit.id()).await.unwrap();
+    }
+
+    // Moved, copied, changed or new is brought in.
+    let renamed = write_tree(&head, vec![("git~1", text(&changed))]).await;
+    let other_link = backend(&head)
+        .write_symlink(RepoPath::root(), "y")
+        .await
+        .unwrap();
+    let git = |path: &str| name(path, NameFault::DotGit);
+    let refused = [
+        // `kept` was judged at `d`, where two of its entries were history's.
+        (
+            vec![modules(), ("d", dir(&d)), ("e", dir(&kept))],
+            git("e/git~1"),
+        ),
+        (vec![modules(), ("e", dir(&d))], git("e/git~1")),
+        (
+            vec![modules(), ("d", dir(&d)), ("git~1", text(&file))],
+            git("git~1"),
+        ),
+        (vec![modules(), ("d", dir(&renamed))], git("d/git~1")),
+        (
+            vec![
+                (".gitmodules", TreeValue::Symlink(other_link)),
+                ("d", dir(&d)),
+            ],
+            name(".gitmodules", NameFault::GitModules),
+        ),
+    ];
+    for (entries, expected) in refused {
+        let tree = write_tree(&head, entries).await;
+        let commit = reef.commit(&on, with_tree(tree)).await;
+        let expected = (hex_id(commit.id()), expected);
+        assert_eq!(refusal(reef.judge(&[], &commit, "main").await), expected);
+        match reef.git_id(commit.id()).await {
+            Err(ExportError::Refused { commit, why }) => assert_eq!((commit, why), expected),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A merge with one parent that has the entries and one that does not.
+    let side = write_tree(&head, vec![("side", text(&file))]).await;
+    let side = reef.commit(&base, with_tree(side)).await;
+    let head = reef.repo.readonly();
+    let merged = vec![modules(), ("d", dir(&d)), ("side", text(&file))];
+    let merged = write_tree(&head, merged).await;
+    let merged = MergedTree::resolved(head.store().clone(), merged);
+    for parents in [
+        vec![on.clone(), side.id().clone()],
+        vec![side.id().clone(), on.clone()],
+    ] {
+        let head = reef.repo.readonly();
+        let mut tx = head.start_transaction();
+        let merge = tx
+            .repo_mut()
+            .new_commit(parents, merged.clone())
+            .set_description("a merge\n")
+            .write()
+            .await
+            .unwrap();
+        reef.repo.set_head(tx.commit("a merge").await.unwrap());
+        reef.judge(&[&side], &merge, "main").await.unwrap();
+        reef.git_id(merge.id()).await.unwrap();
+    }
+}
+
+/// A commit with an origin keeps its git id whatever its change id, so a peer can write
+/// others that answer to it: the one this machine paired comes first. One that says another
+/// thing is left out, whatever a row says of it.
+#[tokio::test]
+async fn recognize_gives_the_paired_commit_first() {
+    let migrated = migrated(GitHash::Sha1).await;
+    let repo = load(&migrated.repo_path()).await;
+    let old = migrated.reef_ids(&repo);
+    let encoded = encoding(&repo, &old[1]);
+    let paired = reef_commit(&encoded);
+    let cache = backend(&repo).cache();
+    let add = |commit: &Commit<'_>| {
+        let mut bytes = Vec::new();
+        Object::Commit(commit.clone()).encode(&mut bytes);
+        let id = cache.insert_local(&bytes, false).unwrap();
+        CommitId::from_bytes(id.as_bytes())
+    };
+    for change in 1..=8 {
+        let mut copy = paired.clone();
+        copy.change_id = [change; 16];
+        add(&copy);
+    }
+    let mut lie = paired.clone();
+    lie.description = "another message\n";
+    let lie = add(&lie);
+    let (git, body, _) = &migrated.history[1];
+    cache
+        .remember_exports(&[(
+            MapKind::Commit,
+            reef_id(lie.as_bytes()),
+            git.as_bytes().to_vec(),
+        )])
+        .unwrap();
+
+    let tree = TreeId::from_bytes(paired.trees[0].as_bytes());
+    let parents: Vec<CommitId> = paired
+        .parents
+        .iter()
+        .map(|id| CommitId::from_bytes(id.as_bytes()))
+        .collect();
+    let mut exporter = Exporter::new(&repo).unwrap();
+    let found = exporter.recognize(body, &tree, &parents).await.unwrap();
+    assert_eq!(found.len(), 9, "{found:?}");
+    assert_eq!(found[0], old[1]);
+    assert!(!found.contains(&lie));
+}
+
+/// A pair in `git_map` says nothing about a tree's names: the migrator pairs trees without
+/// asking, so a paired tree is still checked when a commit brings it in.
+#[tokio::test]
+async fn a_paired_tree_is_still_checked() {
     let mut reef = Reef::new().await;
     let base = reef.base.id().clone();
     let head = reef.repo.readonly();
@@ -1077,31 +1423,113 @@ async fn an_export_does_not_read_a_paired_tree() {
 }
 
 #[tokio::test]
-async fn a_repository_with_no_origin_exports_under_either_hash() {
+async fn a_repository_exports_under_the_hash_its_store_records() {
+    for (hash, length) in [(GitHash::Sha1, 40), (GitHash::Sha256, 64)] {
+        let mut reef = Reef::of(hash).await;
+        let base = reef.base.id().clone();
+        let first = reef.commit(&base, Spec::default()).await;
+        let id = reef.git_id(first.id()).await.unwrap();
+        assert_eq!(id.to_string().len(), length);
+    }
+}
+
+/// The hash is written once, when the store is made, and read from nowhere else: a store
+/// without it does not open.
+#[tokio::test]
+async fn a_store_without_its_git_hash_does_not_open() {
+    let reef = Reef::new().await;
+    let store = reef.dir.path().join(".jj/repo/store");
+    let path = store.join("reef/git-hash");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sha1\n");
+    let again = ReefBackend::init(&store, None, GitHash::Sha256).unwrap_err();
+    let again = format!("{again:?}");
+    assert!(again.contains("another git hash"), "{again}");
+    ReefBackend::init(&store, None, GitHash::Sha1).unwrap();
+
+    for text in [Some("sha-1\n"), None] {
+        match text {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let error = ReefBackend::load(&store, None).unwrap_err();
+        let error = format!("{error:?}");
+        assert!(error.contains("git-hash"), "{error}");
+        assert!(error.contains("SHA-1 or SHA-256"), "{error}");
+        assert!(Repo::open(reef.dir.path(), &settings()).await.is_err());
+    }
+}
+
+fn other_hash(
+    commit: &jj_lib::commit::Commit,
+    repository: GitHash,
+) -> (CommitIdHex, NotExportable) {
+    let why = NotExportable::OtherHash { repository };
+    (hex_id(commit.id()), why)
+}
+
+/// A commit's own origin does not say what hash the repository is: one of the other hash is
+/// refused, though nothing below it came from git, and what is below keeps its id.
+#[tokio::test]
+async fn a_commit_does_not_set_the_repository_hash() {
     let mut reef = Reef::new().await;
     let base = reef.base.id().clone();
-    let first = reef.commit(&base, Spec::default()).await;
+    let bytes = origin(&"12".repeat(32), git_oid(&[1; 32]), "");
+    let tree = reef.base_tree();
+    let forged = reef.add(&claiming(9, &base, tree, &bytes)).await;
+    let expected = other_hash(&forged, GitHash::Sha1);
+    assert_eq!(refusal(reef.land(&[&forged]).await), expected);
+    assert_eq!(reef.git_id(&base).await.unwrap().to_string().len(), 40);
+}
+
+/// In a SHA-256 repository a branch with nothing below it is held to SHA-256 as `main` is, and
+/// a tree judged there is judged the same on `main`.
+#[tokio::test]
+async fn a_new_root_branch_is_held_to_the_repository_hash() {
+    let mut reef = Reef::of(GitHash::Sha256).await;
+    let base = reef.base.id().clone();
     let head = reef.repo.readonly();
-    for (hash, length) in [(GitHash::Sha1, 40), (GitHash::Sha256, 64)] {
-        let mut exporter = Exporter::new(&head, hash).unwrap();
-        let id = exporter.id(first.id()).await.unwrap();
-        assert_eq!(id.to_string().len(), length);
+    let root = head.store().root_commit_id().clone();
+    let empty = reef.commit(&root, Spec::default()).await;
+    let head = reef.repo.readonly();
+    let mut tx = head.start_transaction();
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new("other"), RefTarget::normal(empty.id().clone()));
+    reef.repo
+        .set_head(tx.commit("a root branch").await.unwrap());
+
+    for (length, held) in [(20, false), (32, true)] {
+        let head = reef.repo.readonly();
+        let target = TreeValue::GitSubmodule(CommitId::new(vec![7; length]));
+        let below = write_tree(&head, vec![("sub", target)]).await;
+        let tree = write_tree(&head, vec![("d", TreeValue::Tree(below))]).await;
+        // The new root branch first, then `main`.
+        for (parent, bookmark) in [(empty.id(), "other"), (&base, "main")] {
+            let commit = reef.commit(parent, with_tree(tree.clone())).await;
+            let judged = reef.judge(&[], &commit, bookmark).await;
+            if held {
+                judged.unwrap();
+            } else {
+                let path = "d/sub".into();
+                let expected = (hex_id(commit.id()), NotExportable::SubmoduleHash { path });
+                assert_eq!(refusal(judged), expected, "{bookmark}");
+            }
+        }
     }
 }
 
 /// The blobs and the tree of [`TREE`], made from their contents by the exporter.
 #[tokio::test]
 async fn the_exporter_hashes_content_as_git_does() {
-    let mut reef = Reef::new().await;
-    let base = reef.base.id().clone();
-    let head = reef.repo.readonly();
-    let hello = write_file(&head, HELLO).await;
-    let pointer = write_file(&head, POINTER).await;
-    let link = backend(&head)
-        .write_symlink(RepoPath::root(), TARGET)
-        .await
-        .unwrap();
     for (hash, [hello_git, target_git, pointer_git], expected) in TREE {
+        let mut reef = Reef::of(hash).await;
+        let base = reef.base.id().clone();
+        let head = reef.repo.readonly();
+        let hello = write_file(&head, HELLO).await;
+        let pointer = write_file(&head, POINTER).await;
+        let link = backend(&head)
+            .write_symlink(RepoPath::root(), TARGET)
+            .await
+            .unwrap();
         let empty = backend(&head).empty_tree_id().clone();
         let submodule = CommitId::new(vec![0x11; hash.id_len()]);
         let entries = vec![
@@ -1115,7 +1543,7 @@ async fn the_exporter_hashes_content_as_git_does() {
         let tree = write_tree(&head, entries).await;
         let commit = reef.commit(&base, with_tree(tree.clone())).await;
         let head = reef.repo.readonly();
-        let mut exporter = Exporter::new(&head, hash).unwrap();
+        let mut exporter = Exporter::new(&head).unwrap();
         exporter.id(commit.id()).await.unwrap();
         let remembered = |kind, id: &[u8]| {
             let git = backend(&head).cache().exported(kind, &reef_id(id));
@@ -1132,7 +1560,6 @@ async fn the_exporter_hashes_content_as_git_does() {
 
 /// A git repository whose history jj's git backend wrote, migrated to the Reef backend.
 struct Migrated {
-    hash: GitHash,
     _dir: tempfile::TempDir,
     root: PathBuf,
     /// jj's commits, parents first: the git id, the bytes, and whether jj wrote its
@@ -1256,7 +1683,6 @@ async fn migrated(hash: GitHash) -> Migrated {
     std::fs::rename(root.join(".jj/repo"), root.join(".jj/repo.git-backend")).unwrap();
     std::fs::rename(root.join(STAGING_DIR), root.join(".jj/repo")).unwrap();
     Migrated {
-        hash,
         _dir: dir,
         root,
         history,
@@ -1323,7 +1749,7 @@ async fn native_commits(root: &Path, on: &CommitId, old: &CommitId) -> Vec<Commi
 
 async fn ids_of(repo_path: &Path, commits: &[CommitId]) -> Vec<gix::ObjectId> {
     let repo = load(repo_path).await;
-    let mut exporter = Exporter::new(&repo, GitHash::Sha1).unwrap();
+    let mut exporter = Exporter::new(&repo).unwrap();
     let mut ids = Vec::new();
     // The newest first, so that the walk has the whole history to work out.
     for commit in commits.iter().rev() {
@@ -1353,6 +1779,9 @@ fn clone_of(migrated: &Migrated, commits: &[CommitId], to: &Path) {
     std::fs::remove_dir_all(to.join("store/reef")).unwrap();
     let from = ObjectCache::open(&migrated.repo_path().join("store/reef")).unwrap();
     let into = ObjectCache::init(&to.join("store/reef")).unwrap();
+    // A real clone learns the repository's git hash from its store (R4.03 PR 11).
+    let hash = Path::new("store/reef/git-hash");
+    std::fs::copy(migrated.repo_path().join(hash), to.join(hash)).unwrap();
     let mut pending: Vec<ObjectId> = commits.iter().map(|id| reef_id(id.as_bytes())).collect();
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -1378,7 +1807,7 @@ async fn jjs_history_comes_out_byte_for_byte() {
 async fn byte_for_byte(hash: GitHash) {
     let migrated = migrated(hash).await;
     let repo = load(&migrated.repo_path()).await;
-    let mut exporter = Exporter::new(&repo, migrated.hash).unwrap();
+    let mut exporter = Exporter::new(&repo).unwrap();
     let kind = match hash {
         GitHash::Sha1 => gix::hash::Kind::Sha1,
         GitHash::Sha256 => gix::hash::Kind::Sha256,
@@ -1391,11 +1820,11 @@ async fn byte_for_byte(hash: GitHash) {
         let parents: Vec<_> = origin.parents().collect();
         let tree = origin.tree();
         let body = commit_body(hash, &commit, &parents, &tree).unwrap();
-        assert_eq!((body.from, &body.bytes[..]), (BodyFrom::Origin, &bytes[..]));
+        assert_eq!(&body[..], &bytes[..]);
 
         commit.git_origin = b"";
         let body = commit_body(hash, &commit, &parents, &tree).unwrap();
-        let mut written = String::from_utf8(body.bytes.into_owned()).unwrap();
+        let mut written = String::from_utf8(body.into_owned()).unwrap();
         if !header {
             let change = ChangeId::new(commit.change_id.to_vec()).reverse_hex();
             written = written.replace(&format!("change-id {change}\n"), "");
@@ -1404,13 +1833,15 @@ async fn byte_for_byte(hash: GitHash) {
     }
 }
 
-/// The landing gate holds a submodule to the hash of the history it lands on.
+/// A migrated repository records its source's hash, and the landing gate holds a submodule
+/// to it.
 #[tokio::test]
-async fn the_gate_takes_the_hash_from_the_history() {
+async fn the_gate_takes_the_hash_the_migration_recorded() {
     for hash in [GitHash::Sha1, GitHash::Sha256] {
         let migrated = migrated(hash).await;
         let repo = Repo::open(&migrated.root, &settings()).await.unwrap();
         let head = repo.readonly();
+        assert_eq!(backend(&head).git_hash(), hash);
         let main = land::destination_head(&head, "main").unwrap();
         let main = CommitId::try_from_hex(main.as_str()).unwrap();
         let main = head.store().get_commit_async(&main).await.unwrap();
@@ -1524,7 +1955,7 @@ async fn recognize_finds_every_commit_id_names() {
         let tree_oid = git_oid(&git_tree);
         let body = commit_body(GitHash::Sha1, &commit, &git_parents, &tree_oid).unwrap();
         let tree = TreeId::from_bytes(tree.as_bytes());
-        sent.push((body.bytes.into_owned(), tree, parents));
+        sent.push((body.into_owned(), tree, parents));
     }
     drop(repo);
 
@@ -1533,7 +1964,7 @@ async fn recognize_finds_every_commit_id_names() {
     let other = dir.path().join("other");
     clone_of(&migrated, &all, &other);
     let repo = load(&other).await;
-    let mut exporter = Exporter::new(&repo, GitHash::Sha1).unwrap();
+    let mut exporter = Exporter::new(&repo).unwrap();
     for (n, (body, tree, parents)) in sent.iter().enumerate() {
         let mut found = exporter.recognize(body, tree, parents).await.unwrap();
         found.sort();

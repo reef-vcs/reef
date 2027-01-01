@@ -382,3 +382,5 @@ Decision 12's `store_remotes` has no column for the URL and pin a remote was mad
 - A commit whose origin says something else is **refused**, not written from its fields.
 
 The object index of decision 8 gains `git_exports`, a cache of computed git ids that grants nothing, added on open under the same schema version.
+
+The store of decision 8, `store/reef`, gains `git-hash`: `sha1` or `sha256`, the hash of the repository's git ids, written when the store is made and copied by a backup. A store without it does not open. Where decision 17 leaves the hash to the export, it is the one recorded here.
