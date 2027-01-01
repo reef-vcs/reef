@@ -27,8 +27,7 @@ use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Pu
 use reef_store::clock::SystemClock;
 use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle};
-use reef_store_core::fetch::validate_fetch_objects;
-use reef_store_core::tokens::{Cursor, make};
+use reef_store_core::fetch::{ResumeTokens, validate_fetch_objects};
 use reef_store_testing::MemoryStore;
 use support::TestServices;
 use support::client;
@@ -266,30 +265,8 @@ impl Served {
         }
     }
 
-    /// Replaces the bytes of the segment that holds `id` with others of the
-    /// same length.
     async fn corrupt(&self, id: ObjectId) {
-        let row = self
-            .store
-            .sql()
-            .await
-            .query_one(
-                "SELECT encode(segment_id, 'hex'), segment_offset FROM objects
-                 WHERE object_id = $1",
-                &[&id.as_bytes().as_slice()],
-            )
-            .await
-            .unwrap();
-        let (segment, offset): (String, i32) = (row.get(0), row.get(1));
-        let name = format!("r/{}/s/{segment}", self.at.repo);
-        let mut bytes = self.store.object(&name).await.unwrap();
-        bytes[usize::try_from(offset).unwrap()] ^= 0xff;
-        let key = self.store.key(&name);
-        self.store
-            .client()
-            .put(&key, bytes.into(), Condition::None)
-            .await
-            .unwrap();
+        self.store.corrupt(&self.at.repo, id).await;
     }
 
     /// The ops port's metrics text.
@@ -1063,10 +1040,14 @@ async fn a_resume_past_the_plan_is_refused_by_both_stores() {
     let stored = blob(b"stored");
     for at in [&served.at, &in_memory] {
         at.put(&[&stored]).await;
+        // A token as the store would give it for a plan that names the
+        // object `count` times.
         let resume = |count| {
             let mut request = objects_request(&at.repo, &[stored.0], EXACT, &[], &[]);
             let valid = validate_fetch_objects(&request).unwrap();
-            request.resume_token = make(valid.fingerprint, &Cursor::Sent(count));
+            let plan = vec![stored.0; count];
+            let (mut tokens, _) = ResumeTokens::open(valid.fingerprint, &plan, None).unwrap();
+            request.resume_token = tokens.at(count);
             request
         };
         let frames = at.objects(resume(1)).await.unwrap();

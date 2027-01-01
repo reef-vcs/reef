@@ -1066,6 +1066,7 @@ async fn an_unauthenticated_connection_is_closed_after_30_s() {
     let control = ServerControl {
         clock: clock.clone(),
         framing: None,
+        store: None,
     };
     let mut seams = Seams::default().with_timings(Timings {
         // Past the clock's jump: this is not about the tokens' age.
@@ -1108,6 +1109,7 @@ async fn a_connection_that_showed_no_token_is_read_no_further_than_its_share() {
     let control = ServerControl {
         clock: clock.clone(),
         framing: None,
+        store: None,
     };
     let mut seams = Seams::default();
     seams.clock = clock;

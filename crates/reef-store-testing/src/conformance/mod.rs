@@ -1,6 +1,6 @@
 //! The store conformance suite (R4.01, ADR 0127 decisions 9 and 16).
 //!
-//! [`run`] runs the suite's 15 named cases against any `reef.store.v1`
+//! [`run`] runs the suite's 21 named cases against any `reef.store.v1`
 //! endpoint and reports each failure or skip; [`run_with`] takes [`Options`]
 //! (a configurable per-call timeout). `tests/conformance.rs` runs it against
 //! `MemoryStore`; R4.02 runs the same function against its server.
@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reef_api::store::v1;
+use reef_objects::ObjectId;
 
 mod attestations;
 pub(crate) mod fixtures;
@@ -43,6 +44,7 @@ mod log;
 mod objects;
 mod refs;
 pub(crate) mod repository;
+mod resume;
 pub(crate) mod suite;
 
 pub use repository::{Repositories, repository_references};
@@ -167,6 +169,12 @@ pub trait Control: Send + Sync {
         false
     }
 
+    /// Makes the stored bytes of the object `id` of the repository wrong, so
+    /// that a fetch cannot read it; `false` when declined.
+    fn corrupt_object(&self, _repository: &str, _id: ObjectId) -> bool {
+        false
+    }
+
     /// Appends `count` synthetic store operations to the repository's log.
     fn seed_operations(&self, _repository: &str, _count: u32) -> bool {
         false
@@ -279,7 +287,7 @@ impl Report {
 }
 
 /// The case names, in the suite's order.
-pub const CASES: [&str; 18] = [
+pub const CASES: [&str; 21] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
     "object_states",
@@ -298,6 +306,9 @@ pub const CASES: [&str; 18] = [
     "anchored_outlives_its_ref_by_the_window",
     "a_reader_may_confirm",
     "a_have_skips_an_equal_file",
+    "a_resume_after_an_upload_leaves_nothing_out",
+    "a_resume_after_a_lost_tree_leaves_nothing_out",
+    "a_corrupt_object_is_listed_before_a_token_passes_it",
 ];
 
 /// How the suite runs, including its per-call timeout.
@@ -358,6 +369,11 @@ async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
         }
         "a_reader_may_confirm" => holds::a_reader_may_confirm(suite).await,
         "a_have_skips_an_equal_file" => holds::a_have_skips_an_equal_file(suite).await,
+        "a_resume_after_an_upload_leaves_nothing_out" => resume::after_an_upload(suite).await,
+        "a_resume_after_a_lost_tree_leaves_nothing_out" => resume::after_a_lost_tree(suite).await,
+        "a_corrupt_object_is_listed_before_a_token_passes_it" => {
+            resume::past_a_corrupt_object(suite).await
+        }
         other => unreachable!("the suite has no case {other}"),
     }
 }
@@ -438,7 +454,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     // included.
     let (honest_id, honest) = fixtures::blob(b"honest");
     let garbage = vec![0xff, 0x00];
-    let garbage_id = reef_objects::ObjectId::of(&garbage);
+    let garbage_id = ObjectId::of(&garbage);
     expect_error(
         "PutObjects with a non-decoding object",
         suite
@@ -471,7 +487,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
     // object is kept and the partial upload is gone. The assembled bytes
     // are a valid tree over 1 MiB, so only the id check can refuse them.
     let names: Vec<String> = (0..30_000u32).map(|index| format!("f{index:08}")).collect();
-    let leaf = reef_objects::ObjectId::of(b"leaf");
+    let leaf = ObjectId::of(b"leaf");
     let entries: Vec<_> = names
         .iter()
         .map(|name| fixtures::file_entry(name.as_str(), leaf, false, 1))
@@ -482,7 +498,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
         fake_len > limits::MAX_PART_BYTES,
         "the forged tree is not over 1 MiB",
     )?;
-    let wrong_id = reef_objects::ObjectId::of(b"another object");
+    let wrong_id = ObjectId::of(b"another object");
     let part0 = v1::ObjectPart {
         id: wrong_id.as_bytes().to_vec(),
         size: fake_len as u64,
@@ -887,11 +903,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
 
     // CheckObjects naming exactly 10,000 ids.
     let ids: Vec<Vec<u8>> = (0u32..u32::try_from(limits::MAX_CHECK_IDS).unwrap_or(u32::MAX))
-        .map(|n| {
-            reef_objects::ObjectId::of(&n.to_le_bytes())
-                .as_bytes()
-                .to_vec()
-        })
+        .map(|n| ObjectId::of(&n.to_le_bytes()).as_bytes().to_vec())
         .collect();
     let checked = ok(
         "CheckObjects at the 10,000 id limit",

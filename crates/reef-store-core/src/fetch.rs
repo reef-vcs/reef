@@ -9,7 +9,16 @@ use reef_objects::ObjectId;
 use tonic::Status;
 
 use crate::names::special;
-use crate::tokens::Fingerprint;
+use crate::tokens::{Cursor, Fingerprint};
+
+/// Where a resume token says a stream goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    /// The plan index to start at.
+    pub next: u64,
+    /// The digest the plan had up to there when the token was made.
+    pub plan: u64,
+}
 
 /// A validated `FetchObjects` request, with its resume cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +34,7 @@ pub struct ValidFetchObjects {
     /// The have trees.
     pub haves: Vec<ObjectId>,
     /// The parsed resume cursor, when the token was usable.
-    pub resume: Option<u64>,
+    pub resume: Option<Resume>,
     /// The request's fingerprint, for issuing resume tokens.
     pub fingerprint: Fingerprint,
 }
@@ -40,7 +49,7 @@ pub struct ValidFetchCommits {
     /// The have commit ids.
     pub haves: Vec<ObjectId>,
     /// The parsed resume cursor, when the token was usable.
-    pub resume: Option<u64>,
+    pub resume: Option<Resume>,
     /// The request's fingerprint, for issuing resume tokens.
     pub fingerprint: Fingerprint,
 }
@@ -92,6 +101,72 @@ fn fetch_objects_fp(
     fetch_fingerprint(b"fetch_objects", repo_id, ids, &middle, have_ids)
 }
 
+fn parse_resume(token: &str, fingerprint: Fingerprint) -> Result<Option<Resume>, Status> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    match crate::tokens::parse(token, fingerprint) {
+        Some(Cursor::Sent { next, plan }) => Ok(Some(Resume { next, plan })),
+        _ => Err(crate::errors::invalid_resume_token()),
+    }
+}
+
+/// The resume tokens of one stream. A token is a position in a plan that is
+/// made again on resume, so it carries a digest of the plan up to that
+/// position: a plan that differs there is refused, not sent from its middle.
+pub struct ResumeTokens<'plan> {
+    fingerprint: Fingerprint,
+    plan: &'plan [ObjectId],
+    digest: ring::digest::Context,
+    digested: usize,
+}
+
+impl<'plan> ResumeTokens<'plan> {
+    /// The tokens of a stream of `plan`, and the position the stream starts
+    /// at: 0, or where `resume` says.
+    pub fn open(
+        fingerprint: Fingerprint,
+        plan: &'plan [ObjectId],
+        resume: Option<Resume>,
+    ) -> Result<(Self, usize), Status> {
+        let mut tokens = Self {
+            fingerprint,
+            plan,
+            digest: ring::digest::Context::new(&ring::digest::SHA256),
+            digested: 0,
+        };
+        let Some(resume) = resume else {
+            return Ok((tokens, 0));
+        };
+        let start = usize::try_from(resume.next)
+            .ok()
+            .filter(|start| *start <= plan.len())
+            .filter(|start| tokens.digest_to(*start) == resume.plan)
+            .ok_or_else(crate::errors::invalid_resume_token)?;
+        Ok((tokens, start))
+    }
+
+    /// The token that resumes at `position`, which is no earlier than that of
+    /// the token before.
+    pub fn at(&mut self, position: usize) -> String {
+        let cursor = Cursor::Sent {
+            next: position as u64,
+            plan: self.digest_to(position),
+        };
+        crate::tokens::make(self.fingerprint, &cursor)
+    }
+
+    fn digest_to(&mut self, position: usize) -> u64 {
+        for id in &self.plan[self.digested..position] {
+            self.digest.update(id.as_bytes());
+        }
+        self.digested = position;
+        let mut first = [0_u8; 8];
+        first.copy_from_slice(&self.digest.clone().finish().as_ref()[..8]);
+        u64::from_be_bytes(first)
+    }
+}
+
 /// Validates a `FetchObjects` request.
 ///
 /// `request.repository` must already be the resolved 16-hex repository id:
@@ -125,14 +200,7 @@ pub fn validate_fetch_objects(
     let haves = parse_ids(&request.have_ids, "an object id")?;
     let closure = v1::Closure::try_from(request.closure).unwrap_or(v1::Closure::Unspecified);
     let fingerprint = fetch_objects_fp(&request.repository, &ids, request, &haves);
-    let resume = if request.resume_token.is_empty() {
-        None
-    } else {
-        match crate::tokens::parse(&request.resume_token, fingerprint) {
-            Some(crate::tokens::Cursor::Sent(next)) => Some(next),
-            _ => return Err(crate::errors::invalid_resume_token()),
-        }
-    };
+    let resume = parse_resume(&request.resume_token, fingerprint)?;
     Ok(ValidFetchObjects {
         repository: request.repository.clone(),
         ids,
@@ -165,14 +233,7 @@ pub fn validate_fetch_commits(
     let wants = parse_ids(&request.want_ids, "a commit id")?;
     let haves = parse_ids(&request.have_ids, "a commit id")?;
     let fingerprint = fetch_fingerprint(b"fetch_commits", &request.repository, &wants, &[], &haves);
-    let resume = if request.resume_token.is_empty() {
-        None
-    } else {
-        match crate::tokens::parse(&request.resume_token, fingerprint) {
-            Some(crate::tokens::Cursor::Sent(next)) => Some(next),
-            _ => return Err(crate::errors::invalid_resume_token()),
-        }
-    };
+    let resume = parse_resume(&request.resume_token, fingerprint)?;
     Ok(ValidFetchCommits {
         repository: request.repository.clone(),
         wants,
@@ -1115,6 +1176,8 @@ pub struct ObjectFramer {
     complete: Vec<bool>,
     bytes: usize,
     missing: Vec<ObjectId>,
+    /// Ids whose bytes were found bad, which the next frame lists.
+    bad: Vec<ObjectId>,
     /// The `resume_next` of the last frame given, once there is one.
     sent: Option<usize>,
 }
@@ -1129,6 +1192,7 @@ impl ObjectFramer {
             complete: Vec::new(),
             bytes: 0,
             missing: Vec::new(),
+            bad: Vec::new(),
             sent: None,
         }
     }
@@ -1154,18 +1218,25 @@ impl ObjectFramer {
 
     /// Whether ids are still to be listed.
     pub fn owes_missing(&self) -> bool {
-        !self.missing.is_empty()
+        !self.missing.is_empty() || !self.bad.is_empty()
     }
 
-    /// Passes over the next plan item, which is not sent.
-    pub fn skip(&mut self) {
+    /// Passes over the next plan item, whose bytes were found bad, and lists
+    /// it in the next frame, ahead of the ids the plan lacks: no token that
+    /// is past it may be given before it is listed. Returns the frame that
+    /// has to go first, when one frame could not list them all.
+    pub fn unreadable(&mut self, id: ObjectId) -> Option<Frame> {
+        let full = (self.bad.len() == FRAME_MISSING).then(|| self.take_frame(self.next_index));
+        self.bad.push(id);
         self.next_index += 1;
+        full
     }
 
     fn take_missing(&mut self) -> Vec<Vec<u8>> {
-        let first = self.missing.len().min(FRAME_MISSING);
-        self.missing
-            .drain(..first)
+        let planned = self.missing.len().min(FRAME_MISSING - self.bad.len());
+        self.bad
+            .drain(..)
+            .chain(self.missing.drain(..planned))
             .map(|id| id.as_bytes().to_vec())
             .collect()
     }
@@ -1238,9 +1309,7 @@ impl ObjectFramer {
     /// missing, and, when nothing else was sent, an empty frame.
     pub fn finish(mut self) -> Vec<Frame> {
         let mut out = Vec::new();
-        while !self.objects.is_empty()
-            || !self.missing.is_empty()
-            || self.sent != Some(self.next_index)
+        while !self.objects.is_empty() || self.owes_missing() || self.sent != Some(self.next_index)
         {
             out.push(self.take_frame(self.next_index));
         }

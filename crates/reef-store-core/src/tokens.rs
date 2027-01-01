@@ -20,8 +20,13 @@ impl Fingerprint {
 /// Where a continuation token resumes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cursor {
-    /// A fetch stream: the count of plan items sent.
-    Sent(u64),
+    /// A fetch stream.
+    Sent {
+        /// The count of plan items sent.
+        next: u64,
+        /// A digest of them.
+        plan: u64,
+    },
     /// A sequence-ordered list: the last sequence sent.
     AfterSequence(u64),
     /// A ref list: the last ref key sent.
@@ -45,7 +50,7 @@ pub fn fingerprint(parts: &[&[u8]]) -> Fingerprint {
 pub fn make(fp: Fingerprint, cursor: &Cursor) -> String {
     let fp = format!("{:016x}", fp.0);
     match cursor {
-        Cursor::Sent(next) => format!("{fp}s{next:016x}"),
+        Cursor::Sent { next, plan } => format!("{fp}s{next:016x}{plan:016x}"),
         Cursor::AfterSequence(sequence) => format!("{fp}q{sequence:016x}"),
         Cursor::AfterRef(key) => format!("{fp}r{}{}", key.kind(), hex_of(key.name().as_bytes())),
     }
@@ -62,7 +67,13 @@ pub fn parse(token: &str, fp: Fingerprint) -> Option<Cursor> {
     }
     let (tag, payload) = rest.split_at_checked(1)?;
     match tag {
-        "s" => Some(Cursor::Sent(parse_u64_hex(payload)?)),
+        "s" => {
+            let (next, plan) = payload.split_at_checked(16)?;
+            Some(Cursor::Sent {
+                next: parse_u64_hex(next)?,
+                plan: parse_u64_hex(plan)?,
+            })
+        }
         "q" => Some(Cursor::AfterSequence(parse_u64_hex(payload)?)),
         "r" => {
             let (kind, name_hex) = payload.split_at_checked(1)?;
@@ -126,8 +137,11 @@ mod tests {
             assert_eq!(parse(&token, fp), Some(Cursor::AfterRef(key)));
         }
         for cursor in [
-            Cursor::Sent(0),
-            Cursor::Sent(42),
+            Cursor::Sent { next: 0, plan: 7 },
+            Cursor::Sent {
+                next: 42,
+                plan: u64::MAX,
+            },
             Cursor::AfterSequence(1_000),
         ] {
             let token = make(fp, &cursor);

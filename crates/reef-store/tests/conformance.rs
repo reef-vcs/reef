@@ -22,11 +22,14 @@ use support::client;
 use support::control::ServerControl;
 use support::store::TestStore;
 
-const OBJECT_CASES: [&str; 4] = [
+const OBJECT_CASES: [&str; 7] = [
     "streams_resume",
     "large_objects_in_parts",
     "partial_uploads_are_per_caller",
     "a_have_skips_an_equal_file",
+    "a_resume_after_an_upload_leaves_nothing_out",
+    "a_resume_after_a_lost_tree_leaves_nothing_out",
+    "a_corrupt_object_is_listed_before_a_token_passes_it",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -34,7 +37,7 @@ async fn object_cases_pass() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    let store = TestStore::start(&services).await;
+    let store = Arc::new(TestStore::start(&services).await);
     let tokens = Tokens {
         read: client::token(&store.config, Scope::Read).await,
         write: client::token(&store.config, Scope::Write).await,
@@ -51,6 +54,7 @@ async fn object_cases_pass() {
     let endpoint = Endpoint::new(url, server.pin()).with_control(Arc::new(ServerControl {
         clock,
         framing: Some(framing),
+        store: Some(store.clone()),
     }));
 
     let report = run_only(&endpoint, &tokens, &Options::default(), &OBJECT_CASES).await;

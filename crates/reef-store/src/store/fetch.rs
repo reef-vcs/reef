@@ -15,13 +15,14 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_objects::{Kind, ObjectId};
-use reef_store_core::errors::{exhausted, invalid_resume_token, unavailable};
+use reef_store_core::errors::{exhausted, unavailable};
 use reef_store_core::fetch::{
-    CommitPlanner, Emit, Frame, ObjectFramer, TreeWalker, ValidFetchCommits, ValidFetchObjects,
+    CommitPlanner, Emit, Frame, ObjectFramer, Resume, ResumeTokens, TreeWalker, ValidFetchCommits,
+    ValidFetchObjects,
 };
 use reef_store_core::limits::MAX_PART;
 use reef_store_core::names::RepoId;
-use reef_store_core::tokens::{Cursor, Fingerprint, make};
+use reef_store_core::tokens::Fingerprint;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tonic::Status;
@@ -364,15 +365,12 @@ impl Fetch {
         &self,
         outlet: &Outlet<T>,
         mut plan: Plan,
-        resume: Option<u64>,
+        resume: Option<Resume>,
         fingerprint: Fingerprint,
         message: impl Fn(Frame, String, bool) -> T,
     ) -> Result<(), Status> {
         let total = plan.items.len();
-        let start = usize::try_from(resume.unwrap_or(0))
-            .ok()
-            .filter(|start| *start <= total)
-            .ok_or_else(invalid_resume_token)?;
+        let (tokens, start) = ResumeTokens::open(fingerprint, &plan.items, resume)?;
         let held = plan.bytes();
         self.entry.holds(held)?;
         let mut framer =
@@ -393,7 +391,7 @@ impl Fetch {
                 .iter()
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
-            fingerprint,
+            tokens,
             message,
         };
         let mut next = Place { at: start, total };
@@ -426,9 +424,8 @@ impl Fetch {
                     if let (Some(row), Some(encoding)) = (chosen.get(id), read.remove(id)) {
                         let object = (*id, encoding, row.complete);
                         sender.object(&mut framer, object, &next).await?;
-                    } else {
-                        framer.missing(*id);
-                        framer.skip();
+                    } else if let Some(frame) = framer.unreadable(*id) {
+                        sender.frame(frame, false).await?;
                     }
                 }
                 if large > 0 {
@@ -519,7 +516,7 @@ struct Sender<'a, T, M> {
     cut: usize,
     sent: usize,
     unknown_haves: Vec<Vec<u8>>,
-    fingerprint: Fingerprint,
+    tokens: ResumeTokens<'a>,
     message: M,
 }
 
@@ -573,7 +570,7 @@ impl<T, M: Fn(Frame, String, bool) -> T> Sender<'_, T, M> {
                 .sum::<usize>();
         self.metrics.stream_frames.inc();
         self.metrics.stream_bytes.inc_by(bytes as u64);
-        let token = make(self.fingerprint, &Cursor::Sent(frame.resume_next as u64));
+        let token = self.tokens.at(frame.resume_next);
         self.sent += 1;
         self.outlet.send((self.message)(frame, token, done)).await
     }
