@@ -70,6 +70,7 @@ reef-web.workspace = true        # the web UI's embedded assets (R2.18)
 reef-sync.workspace = true       # the store client a push uses (R4.03)
 reef-pack.workspace = true       # the object cache a store push reads and marks
 reef-objects.workspace = true    # the object ids a store push moves
+reef-store-core.workspace = true   # which commits no store takes (ADR 0127)
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
