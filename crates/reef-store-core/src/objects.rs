@@ -10,7 +10,10 @@ use reef_objects::{EntryValue, FormatError, ID_LEN, Kind, Object, ObjectId, deco
 use tonic::Status;
 
 use crate::errors::invalid_argument;
-use crate::limits::{MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART};
+use crate::limits::{
+    MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_CHECK_IDS, MAX_COMMIT_PARENTS, MAX_COMMIT_TREES,
+    MAX_OBJECT, MAX_PART,
+};
 
 /// What a stored object's row records about it, for its parent's edge checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +110,73 @@ pub struct Verified {
     pub parent_count: u16,
     /// A commit's change id.
     pub change_id: Option<[u8; 16]>,
+    /// A limit of the store that it is over, well formed as it is.
+    over: Option<Over>,
+}
+
+/// What a commit names too many of for a store to take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Over {
+    limit: &'static str,
+    what: &'static str,
+    count: usize,
+    most: usize,
+}
+
+fn over_a_limit(object: &Object<'_>) -> Option<Over> {
+    let Object::Commit(commit) = object else {
+        return None;
+    };
+    [
+        (
+            "commit_parents",
+            "parents",
+            commit.parents.len(),
+            MAX_COMMIT_PARENTS,
+        ),
+        (
+            "commit_trees",
+            "trees",
+            commit.trees.len(),
+            MAX_COMMIT_TREES,
+        ),
+    ]
+    .into_iter()
+    .find(|(_, _, count, most)| count > most)
+    .map(|(limit, what, count, most)| Over {
+        limit,
+        what,
+        count,
+        most,
+    })
+}
+
+impl Verified {
+    /// Refuses an upload of an object that is over a limit of the store,
+    /// naming it, so that a client can say which commit it is.
+    fn within_limits(self) -> Result<Self, Status> {
+        let Some(over) = self.over else {
+            return Ok(self);
+        };
+        let Over {
+            limit,
+            what,
+            count,
+            most,
+        } = over;
+        Err(invalid_argument(
+            "",
+            format!(
+                "commit {} names {count} {what}; a store takes at most {most}",
+                self.id.hex()
+            ),
+            std::collections::BTreeMap::from([
+                ("limit".to_owned(), limit.to_owned()),
+                ("count".to_owned(), count.to_string()),
+                ("id".to_owned(), self.id.hex()),
+            ]),
+        ))
+    }
 }
 
 #[allow(
@@ -239,6 +309,7 @@ pub fn verify(encoding: &[u8]) -> Result<Verified, FormatError> {
         edges,
         parent_count,
         change_id,
+        over: over_a_limit(&object),
     })
 }
 
@@ -398,7 +469,7 @@ pub fn validate_put(request: v1::PutObjectsRequest) -> Result<ValidPut, Status> 
     for (index, object) in request.objects.iter().enumerate() {
         let verified =
             verify(object).map_err(|error| object_invalid_whole(index, &error.to_string()))?;
-        wholes.push(verified);
+        wholes.push(verified.within_limits()?);
     }
     let mut parts = Vec::with_capacity(request.parts.len());
     for part in request.parts {
@@ -560,7 +631,8 @@ pub fn verify_assembled(id: ObjectId, bytes: &[u8]) -> Result<Verified, Status> 
             "the assembled bytes hash to another id",
         ));
     }
-    verify(bytes).map_err(|error| object_invalid_id(&id, &error.to_string()))
+    let verified = verify(bytes).map_err(|error| object_invalid_id(&id, &error.to_string()))?;
+    verified.within_limits()
 }
 
 /// What is known about a stored object when its parent arrives.
@@ -912,6 +984,7 @@ mod tests {
                     .collect(),
                 parent_count: 1,
                 change_id: None,
+                over: None,
             })
             .collect();
         let started = std::time::Instant::now();

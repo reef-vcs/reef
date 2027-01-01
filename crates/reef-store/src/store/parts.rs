@@ -93,10 +93,13 @@ pub(super) struct Put {
     pub(super) received: u64,
     /// The object's `complete` flag, once the store holds it.
     pub(super) complete: Option<bool>,
-    /// The object, where this call assembled and decoded it, with its place
-    /// among the assemblies, which lasts as long as what is kept of it.
-    pub(super) assembled: Option<(Arc<Verified>, Arc<OwnedSemaphorePermit>)>,
+    /// The object, where this call assembled and decoded it.
+    pub(super) assembled: Option<Arc<Verified>>,
 }
+
+/// A call's place among the assemblies, once it has one. It assembles one
+/// object at a time, and lasts until what the call keeps of them is walked.
+pub(super) type Place = Option<Arc<OwnedSemaphorePermit>>;
 
 /// What a part's first transaction found.
 enum Stepped {
@@ -112,6 +115,7 @@ impl Replica {
         repo: RepoId,
         token_id: &str,
         part: Arc<ValidPart>,
+        place: &mut Place,
     ) -> Result<Put, Status> {
         let token_id: Arc<str> = token_id.into();
         // Again when another call of this caller moved the upload meanwhile.
@@ -119,7 +123,7 @@ impl Replica {
             match self.step(repo, &token_id, part.clone()).await? {
                 Some(Stepped::Done(put)) => return Ok(put),
                 Some(Stepped::Assemble) => {
-                    if let Some(put) = self.assemble(repo, &token_id, &part).await? {
+                    if let Some(put) = self.assemble(repo, &token_id, &part, place).await? {
                         return Ok(put);
                     }
                 }
@@ -205,14 +209,19 @@ impl Replica {
         repo: RepoId,
         token_id: &Arc<str>,
         part: &Arc<ValidPart>,
+        held: &mut Place,
     ) -> Result<Option<Put>, Status> {
-        let Ok(place) = self.assemblies.clone().try_acquire_owned() else {
-            self.metrics.refused("assemblies", repo);
-            return Err(exhausted("assemblies", RETRY_AFTER_MS));
+        let place = if let Some(place) = held {
+            place.clone()
+        } else {
+            let Ok(place) = self.assemblies.clone().try_acquire_owned() else {
+                self.metrics.refused("assemblies", repo);
+                return Err(exhausted("assemblies", RETRY_AFTER_MS));
+            };
+            held.insert(Arc::new(place)).clone()
         };
         // Hashing and the commit go on when the caller hangs up, so each holds
         // the place too.
-        let place = Arc::new(place);
         let id = part.id;
         let upload = Upload { repo, token_id, id };
         let mut bytes = self
@@ -250,7 +259,7 @@ impl Replica {
             .await?;
         let token_id = token_id.clone();
         let size = part.size;
-        let assembled = (verified.clone(), place.clone());
+        let assembled = verified.clone();
         let committed = self
             .write(repo, move |tx, times| {
                 let (token_id, verified, below) =

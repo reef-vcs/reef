@@ -9,9 +9,10 @@ use std::time::Duration;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::{Caller, Scope};
 use reef_api::store::v1;
+use reef_objects::ObjectId;
 use reef_store::Store;
 use reef_store::bucket::fault::FaultBucket;
-use reef_store::bucket::{Bucket, BucketMetrics, Client, Key, S3Bucket};
+use reef_store::bucket::{Bucket, BucketMetrics, Client, Condition, Key, S3Bucket};
 use reef_store::clock::{Clock, SystemClock};
 use reef_store::config::{Config, DatabaseTls};
 use reef_store::testing::Knobs;
@@ -298,6 +299,30 @@ impl TestStore {
     }
 
     /// The object at `name` under the store's prefix.
+    /// Replaces a byte of the object `id` of `repository` in its segment, so
+    /// that it no longer reads as `id`.
+    pub(crate) async fn corrupt(&self, repository: &str, id: ObjectId) {
+        let row = self
+            .sql()
+            .await
+            .query_one(
+                "SELECT encode(segment_id, 'hex'), segment_offset FROM objects
+                 WHERE object_id = $1 AND lpad(to_hex(repo_id), 16, '0') = $2",
+                &[&id.as_bytes().as_slice(), &repository],
+            )
+            .await
+            .unwrap();
+        let (segment, offset): (String, i32) = (row.get(0), row.get(1));
+        let name = format!("r/{repository}/s/{segment}");
+        let mut bytes = self.object(&name).await.unwrap();
+        bytes[usize::try_from(offset).unwrap()] ^= 0xff;
+        let key = self.key(&name);
+        self.client()
+            .put(&key, bytes.into(), Condition::None)
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn object(&self, name: &str) -> Option<Vec<u8>> {
         self.client()
             .get(&self.key(name), None)
