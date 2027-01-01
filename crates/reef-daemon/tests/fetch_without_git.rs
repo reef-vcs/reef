@@ -2021,22 +2021,24 @@ async fn a_protocol_a_redirect_may_not_use_is_refused() {
             )
             .await;
             fx.advance();
-            let (pem, tls) = tls_front(fx.server.port());
-            let ca = fx.daemon.tmp.path().join("ca.pem");
-            std::fs::write(&ca, pem).unwrap();
-            fx.config("http.sslCAInfo", ca.to_str().unwrap());
             for (key, value) in &settings {
                 fx.config(key, value);
             }
-            let (port, _) = redirecting(format!("https://localhost:{tls}"));
+            // Only counts who comes: neither engine may.
+            let (second, came) = counting();
+            let (port, _) = redirecting(format!("https://localhost:{second}"));
             fx.remote_url(&format!("http://localhost:{port}/remote.git"));
             let at = format!("{engine:?} {variable:?} {settings:?}");
-            let (_, metadata) = fx.refused().await;
-            assert!(
-                metadata["git_stderr"].contains("Protocol \"https\" disabled (in redirect)"),
-                "{at}: {metadata:?}"
-            );
-            assert_eq!(fx.server.reads(), 0, "{at}");
+            // Not git's words: they are libcurl's, and differ between its
+            // versions.
+            let (reason, metadata) = fx.refused().await;
+            assert_eq!(reason, "GIT_FETCH_FAILED", "{at}: {metadata:?}");
+            let came = came.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(came, 0, "{at}: {metadata:?}");
+            if engine == Engine::Own {
+                let said = &metadata["git_stderr"];
+                assert!(said.contains("disabled (in redirect)"), "{at}: {said}");
+            }
         }
     }
 }
