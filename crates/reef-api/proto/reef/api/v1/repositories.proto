@@ -15,8 +15,11 @@ import "reef/api/v1/options.proto";
 service RepositoryService {
   // Registers the jj repository containing `path`, by its root.
   // Registering a registered repository again succeeds with
-  // `already_registered`. With IF_NOT_JJ_INIT_ALONGSIDE_GIT, a git checkout
-  // without jj gets a colocated `.jj` first (R1.25).
+  // `already_registered`, and takes in what git has that jj has not: its
+  // branches and tags, and a `HEAD` git moved. It changes nothing else, and
+  // fails with UNAVAILABLE while a `jj` command or a migration check holds the
+  // working copy a moved `HEAD` needs. With IF_NOT_JJ_INIT_ALONGSIDE_GIT, a
+  // git checkout without jj gets a colocated `.jj` first (R1.25).
   rpc RegisterRepository(RegisterRepositoryRequest) returns (RegisterRepositoryResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
   }
@@ -98,6 +101,13 @@ message RegisterRepositoryResponse {
   bool already_registered = 2;
   // This call created `.jj` in the checkout.
   bool initialized_jj = 3;
+  // With `already_registered`: how many branches, the remotes' included, the
+  // call took in from git.
+  uint32 imported_branches = 4;
+  // With `already_registered`: how many tags it took in.
+  uint32 imported_tags = 5;
+  // With `already_registered`: it took in a `HEAD` that git had moved.
+  bool imported_head = 6;
 }
 
 // Look a repository up.

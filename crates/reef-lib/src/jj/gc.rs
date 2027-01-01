@@ -572,14 +572,7 @@ impl Repo {
         let workspace_loader = DefaultWorkspaceLoaderFactory
             .create(&dir)
             .map_err(|error| skip(&dir, format!("cannot load it: {}", ErrorChain(&error))))?;
-        let same_repo = match (
-            std::fs::canonicalize(workspace_loader.repo_path()),
-            std::fs::canonicalize(self.repo_path()),
-        ) {
-            (Ok(theirs), Ok(ours)) => theirs == ours,
-            _ => false,
-        };
-        if !same_repo {
+        if !same_repository(workspace_loader.repo_path(), self.repo_path()) {
             return Err(skip(&dir, "it belongs to another repository".into()));
         }
         match workspace_loader.get_working_copy_type() {
@@ -601,7 +594,7 @@ impl Repo {
         // view now uses (removed and added again) is that name's, and its lock
         // may already be GC's own.
         let names_this = |checkout: &Checkout| {
-            if checkout.workspace_name.is_empty() || checkout.workspace_name == name {
+            if names_workspace(&checkout.workspace_name, name) {
                 Ok(())
             } else {
                 Err(skip(
@@ -998,6 +991,19 @@ impl From<HeldCheckout> for CheckoutPlace {
 fn read_checkout(state_path: &Path) -> io::Result<Checkout> {
     let bytes = std::fs::read(state_path.join("checkout"))?;
     Checkout::decode(&*bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Whether a workspace whose repository is at `theirs` is one of the repository at `ours`.
+pub(super) fn same_repository(theirs: &Path, ours: &Path) -> bool {
+    match (std::fs::canonicalize(theirs), std::fs::canonicalize(ours)) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        _ => false,
+    }
+}
+
+/// Whether a checkout that names `recorded` is workspace `name`'s. Old ones name none.
+pub(super) fn names_workspace(recorded: &str, name: &str) -> bool {
+    recorded.is_empty() || recorded == name
 }
 
 /// Takes jj's working-copy lock in `state_path`, polling until `deadline`;

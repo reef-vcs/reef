@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use reef_objects::ObjectId;
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
 use crate::cache::CacheError;
 
@@ -62,17 +62,38 @@ pub(crate) struct Index {
     conn: Mutex<Connection>,
 }
 
+/// Whether other processes may have a database open at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sharing {
+    /// They may. In WAL mode SQLite then maps the log's index from a `-shm` file, and
+    /// reading a map whose volume is gone kills the process with `SIGBUS`.
+    Shared,
+    /// They may not: SQLite's `unix-excl` VFS locks them out, and keeps the log's index in
+    /// memory, so nothing of the database is mapped.
+    Unshared,
+}
+
 /// Opens an index database at `path` with the pragmas every connection needs.
 pub(crate) fn connect(path: &Path) -> Result<Connection, CacheError> {
-    let conn = Connection::open(path)?;
+    connect_as(path, Sharing::Shared)
+}
+
+/// [`connect`], saying whether other processes may open it too.
+pub(crate) fn connect_as(path: &Path, sharing: Sharing) -> Result<Connection, CacheError> {
+    let conn = match sharing {
+        Sharing::Shared => Connection::open(path)?,
+        Sharing::Unshared => {
+            Connection::open_with_flags_and_vfs(path, OpenFlags::default(), "unix-excl")?
+        }
+    };
     configure(&conn)?;
     Ok(conn)
 }
 
 impl Index {
     /// Creates a new index database at `path` with ADR 0128 decision 8's pragmas and schema.
-    pub(crate) fn create_at(path: &Path) -> Result<Index, CacheError> {
-        let conn = connect(path)?;
+    pub(crate) fn create_at(path: &Path, sharing: Sharing) -> Result<Index, CacheError> {
+        let conn = connect_as(path, sharing)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
@@ -104,7 +125,7 @@ impl Index {
     }
 
     /// Opens an existing index database in `dir`.
-    pub(crate) fn open(dir: &Path) -> Result<Index, CacheError> {
+    pub(crate) fn open(dir: &Path, sharing: Sharing) -> Result<Index, CacheError> {
         let path = dir.join("index.sqlite3");
         if !path.exists() {
             return Err(CacheError::MissingIndex(format!(
@@ -112,7 +133,7 @@ impl Index {
                 path.display()
             )));
         }
-        let conn = connect(&path)?;
+        let conn = connect_as(&path, sharing)?;
         let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if application_id != APPLICATION_ID || user_version != USER_VERSION {

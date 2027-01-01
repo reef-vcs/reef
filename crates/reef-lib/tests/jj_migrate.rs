@@ -15,7 +15,7 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OperationId, RefTarget};
-use jj_lib::protos::local_working_copy::TreeState;
+use jj_lib::protos::local_working_copy::{Checkout, TreeState};
 use jj_lib::ref_name::{RefName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
@@ -944,6 +944,40 @@ async fn a_signed_commit_still_verifies() {
     );
 }
 
+/// SQLite maps a write-ahead log's index, and a map of a file whose volume is gone takes
+/// the whole process down when it is next read.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_database_in_staging_has_a_mapped_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_history(root, &[]);
+    import(root).await;
+
+    let (mut logs, mut indexes) = (HashSet::new(), HashSet::new());
+    let cancel = AtomicBool::new(false);
+    run_bounded(root, 0, &cancel, &mut |_| {
+        let mut dirs = vec![staging(root)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.to_string_lossy().into_owned();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if name.ends_with("-wal") {
+                    logs.insert(name);
+                } else if name.ends_with("-shm") {
+                    indexes.insert(name);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(!logs.is_empty(), "no database was seen open");
+    assert!(indexes.is_empty(), "{indexes:?}");
+}
+
 #[tokio::test]
 async fn cancel_and_the_disk_floor_stop_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -1728,10 +1762,13 @@ async fn a_signature_is_the_one_of_the_repositorys_hash() {
 
 /// Gives the workspace `name` of the repository at `root` a working copy at `dir`.
 fn check_out(root: &Path, name: &str, dir: &Path) {
-    for file in ["tree_state", "checkout"] {
-        let from = std::fs::read(root.join(".jj/working_copy").join(file)).unwrap();
-        write(dir, &format!(".jj/working_copy/{file}"), from);
-    }
+    let read = |file: &str| std::fs::read(root.join(".jj/working_copy").join(file)).unwrap();
+    write(dir, ".jj/working_copy/tree_state", read("tree_state"));
+    let mut checkout = Checkout::decode(&*read("checkout")).unwrap();
+    name.clone_into(&mut checkout.workspace_name);
+    write(dir, ".jj/working_copy/checkout", checkout.encode_to_vec());
+    let repo = root.join(".jj/repo").into_os_string().into_encoded_bytes();
+    write(dir, ".jj/repo", repo);
     let store = SimpleWorkspaceStore::load(&root.join(".jj/repo/workspace_store")).unwrap();
     store
         .add(&WorkspaceNameBuf::from(name.to_owned()), dir)

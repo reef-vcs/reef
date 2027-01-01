@@ -6,6 +6,8 @@
 //! revision a client names, so a branch made with git resolves as a
 //! bookmark.
 
+use std::path::PathBuf;
+
 use jj_lib::backend::BackendError;
 use jj_lib::config::ConfigGetError;
 use jj_lib::git::{GitImportError, GitImportOptions, GitImportStats, GitSettings};
@@ -30,6 +32,10 @@ pub struct ImportRefsOutcome {
     pub abandoned_commits: usize,
     /// Git refs that could not be imported, by full name.
     pub failed_refs: Vec<String>,
+    /// Branches, the remotes' included, that the import changed.
+    pub branches: usize,
+    /// Tags that the import changed.
+    pub tags: usize,
 }
 
 /// Failure to import git refs.
@@ -48,6 +54,19 @@ pub enum ImportRefsError {
     /// The operation could not be committed.
     #[error("failed to commit the import operation")]
     Commit(#[from] TransactionCommitError),
+    /// Git's `HEAD` could not be read or checked out.
+    #[error("failed to import git's HEAD")]
+    Head(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A `jj` command, or a migration check, holds the working copy.
+    #[error(
+        "the working copy of {} is locked by a `jj` command or a migration check: try again \
+         when it has finished",
+        path.display()
+    )]
+    WorkingCopyBusy {
+        /// The workspace's root.
+        path: PathBuf,
+    },
 }
 
 impl Classify for ImportRefsError {
@@ -59,6 +78,8 @@ impl Classify for ImportRefsError {
             Self::Import(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
+            Self::Head(error) => classify_by_source(error.as_ref()),
+            Self::WorkingCopyBusy { .. } => ErrorKind::Unavailable,
         }
     }
 }
@@ -110,6 +131,8 @@ impl Repo {
         };
         let mut tx = self.repo.start_transaction();
         let stats = import_pinning_reef_workspaces(tx.repo_mut(), &options).await?;
+        let branches = stats.changed_remote_bookmarks.len();
+        let tags = stats.changed_remote_tags.len();
         let failed_refs = stats
             .failed_ref_names
             .iter()
@@ -120,6 +143,8 @@ impl Repo {
                 op_id: None,
                 abandoned_commits: 0,
                 failed_refs,
+                branches: 0,
+                tags: 0,
             });
         }
         tx.repo_mut().rebase_descendants().await?;
@@ -128,6 +153,8 @@ impl Repo {
             op_id: Some(OperationIdHex::of(self.repo.op_id())),
             abandoned_commits: stats.abandoned_commits.len(),
             failed_refs,
+            branches,
+            tags,
         })
     }
 }

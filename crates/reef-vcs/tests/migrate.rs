@@ -129,6 +129,43 @@ impl Env {
         assert!(output.status.success(), "{command}: {}", stderr(&output));
     }
 
+    /// Runs a printed command where there is no `jj`.
+    #[track_caller]
+    fn paste_without_jj(&self, command: &str) {
+        let path = format!("{}:/usr/bin:/bin", self.dir().join("bin").display());
+        let mut shell = self.prepare(Command::new("sh"));
+        shell.env("PATH", &path);
+        let found = shell.args(["-c", "command -v jj"]).output().unwrap();
+        assert!(!found.status.success(), "jj is on {path}");
+        let mut shell = self.prepare(Command::new("sh"));
+        let output = shell
+            .env("PATH", path)
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {}", stderr(&output));
+    }
+
+    /// Runs every `next` of the report, without `jj`, and checks again.
+    #[track_caller]
+    fn follow(&self, root: &Path, report: &Value) -> Value {
+        let nexts: Vec<_> = report["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|blocker| blocker["next"].as_str())
+            .collect();
+        assert!(!nexts.is_empty(), "no next step: {report}");
+        for next in nexts {
+            self.paste_without_jj(next);
+        }
+        self.check(root)
+    }
+
+    fn register_output(&self, root: &Path) -> Output {
+        self.reef(&["repo", "register", root.to_str().unwrap()])
+    }
+
     /// A git repository at `root` that git does not repack behind a test's
     /// back, as it would a few thousand loose objects.
     fn init(&self, root: &Path) {
@@ -158,9 +195,12 @@ impl Env {
         root
     }
 
+    /// Registers `root` and then takes in its branches, as a check wants.
     fn register(&self, root: &Path) {
-        let output = self.reef(&["repo", "register", root.to_str().unwrap()]);
-        assert!(output.status.success(), "{}", stderr(&output));
+        for _ in 0..2 {
+            let output = self.register_output(root);
+            assert!(output.status.success(), "{}", stderr(&output));
+        }
     }
 
     /// Starts a check and returns once the converter is under way.
@@ -170,7 +210,11 @@ impl Env {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let started = lines.next().map(Result::unwrap).unwrap_or_default();
+        let started = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.contains("converting"));
+        let started = started.unwrap_or_default();
         assert!(started.contains("converting objects: 1000/"), "{started}");
         // Drained, so the client never blocks on a full pipe.
         std::thread::spawn(move || lines.for_each(drop));
@@ -268,7 +312,7 @@ fn reasons(report: &Value) -> Vec<&str> {
 #[track_caller]
 fn assert_ready(report: &Value) {
     assert_eq!(report["ready"], true, "{report}");
-    assert_eq!(report["converted"], true, "{report}");
+    assert_eq!(report["fully_checked"], true, "{report}");
     assert_eq!(report["experimental"], true, "{report}");
 }
 
@@ -289,22 +333,504 @@ fn a_colocated_repository_is_checked_and_left_as_it_was() {
 
     let report = env.check(&root);
 
-    assert_ready(&report);
+    // The tag jj has not imported was not read, whatever else was.
+    assert_eq!(report["ready"], false, "{report}");
+    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    assert_eq!(report["fully_checked"], true, "{report}");
     assert_eq!(report["losses"]["annotated_tags"][0], "refs/tags/v1");
     assert_eq!(report["losses"]["note_refs"][0], "refs/notes/commits");
-    // Registering imports git's `HEAD` alone, so what git has is reported,
-    // not imported.
-    let unimported = serde_json::json!(["refs/heads/main", "refs/tags/v1"]);
+    let unimported = serde_json::json!(["refs/tags/v1"]);
     assert_eq!(report["unimported_git_refs"], unimported, "{report}");
     assert_unchanged(&before, &root);
     assert!(!root.join(STAGING).exists());
 
+    let report = env.follow(&root, &report);
+    assert_ready(&report);
+    assert_eq!(report["unimported_git_refs"], serde_json::json!([]));
+}
+
+// A registered repository is registered again, which takes in what git has.
+#[test]
+fn registering_again_takes_in_what_git_has_and_writes_no_file() {
+    let env = Env::start();
+    let root = env.repository("repo", 3);
+    env.git(&root, &["branch", "side"]);
+    env.git(&root, &["tag", "v1"]);
+    std::fs::write(root.join("third"), "three\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "third"]);
+    std::fs::write(root.join("first"), "edited\n").unwrap();
+    let answer = |output: &Output| -> Value {
+        assert!(output.status.success(), "{}", stderr(output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let files = |root: &Path| {
+        let mut files = snapshot(root);
+        files.retain(|path, _| !path.starts_with(".jj") && !path.starts_with(".git"));
+        files
+    };
+    let before = files(&root);
+
+    // A moved `HEAD` needs the working copy a `jj` command holds.
+    let lock = root.join(".jj/working_copy/working_copy.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+    let busy = env.register_output(&root);
+    assert_eq!(busy.status.code(), Some(6), "{}", stderr(&busy));
+    assert!(stderr(&busy).contains("try again"), "{}", stderr(&busy));
+    drop(held);
+    std::fs::remove_file(&lock).unwrap();
+
+    let output = env.register_output(&root);
+    let done = answer(&output);
+    assert_eq!(done["already_registered"], true, "{done}");
+    assert_eq!(done["imported_branches"], 2, "{done}");
+    assert_eq!(done["imported_tags"], 1, "{done}");
+    assert_eq!(done["imported_head"], true, "{done}");
+    let said = "already registered; took in 2 branches, 1 tag and a new HEAD from git";
+    assert!(stderr(&output).contains(said), "{}", stderr(&output));
+    assert_eq!(files(&root), before);
+    assert_ready(&env.check(&root));
+
+    let output = env.register_output(&root);
+    let done = answer(&output);
+    assert_eq!(done["imported_branches"], 0, "{done}");
+    assert_eq!(done["imported_head"], false, "{done}");
+    let said = "already registered; nothing new in git";
+    assert!(stderr(&output).contains(said), "{}", stderr(&output));
+
+    // jj sees the new commit under its working copy, and only the edit as a change.
     if jj_available() {
-        env.paste(report["next"].as_str().unwrap());
-        let report = env.check(&root);
-        assert_eq!(report["unimported_git_refs"], serde_json::json!([]));
-        assert_eq!(report["next"], Value::Null);
+        let mut command = env.prepare(Command::new("jj"));
+        let output = command
+            .args(["-R", root.to_str().unwrap(), "diff", "--summary"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "M first\n");
     }
+}
+
+// A `HEAD` is history the check did not read until jj has it, wherever git keeps it.
+#[test]
+fn a_head_jj_has_not_imported_blocks_the_check() {
+    if !jj_available() {
+        return;
+    }
+    let env = Env::start();
+    let dir = env.dir();
+    let commit_in = |at: &Path, file: &str| {
+        std::fs::write(at.join(file), "x\n").unwrap();
+        env.git(at, &["add", file]);
+        env.git(at, &["commit", "-qm", file]);
+    };
+    let init = |at: &Path| {
+        env.paste(&format!(
+            "cd '{}' && jj git init --colocate --quiet",
+            at.display()
+        ));
+    };
+
+    // Another jj workspace, which jj makes a git worktree.
+    let root = env.repository("repo", 1);
+    let side = dir.join("side");
+    env.paste(&format!(
+        "jj -R '{}' workspace add '{}' --quiet",
+        root.display(),
+        side.display()
+    ));
+    env.register(&root);
+    assert_ready(&env.check(&root));
+    commit_in(&side, "only-in-side");
+    let report = env.check(&root);
+    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    assert_eq!(
+        report["unimported_git_refs"],
+        serde_json::json!(["HEAD in jj workspace side"])
+    );
+    let blocker = &report["blockers"][0];
+    assert_eq!(blocker["next"], Value::Null, "{report}");
+    let message = blocker["message"].as_str().unwrap();
+    assert!(message.contains("install"), "{message}");
+    let command = message.split('`').find(|part| part.starts_with("jj -R"));
+    env.paste(command.unwrap());
+    assert_ready(&env.check(&root));
+
+    // `.git` is a file: a git directory kept elsewhere, and a git worktree as the main
+    // workspace.
+    let separate = dir.join("separate");
+    std::fs::create_dir(&separate).unwrap();
+    let git_dir = format!("--separate-git-dir={}", dir.join("separate.git").display());
+    env.git(&separate, &["init", "-q", "-b", "main", &git_dir]);
+    commit_in(&separate, "first");
+    init(&separate);
+    let base = dir.join("base");
+    env.init(&base);
+    commit_in(&base, "first");
+    let worktree = dir.join("worktree");
+    env.git(
+        &base,
+        &["worktree", "add", "-q", "-b", "of-its-own", "../worktree"],
+    );
+    env.paste(&format!(
+        "cd '{}' && jj git init --git-repo=. --quiet",
+        worktree.display()
+    ));
+    for root in [separate, worktree] {
+        env.register(&root);
+        assert_ready(&env.check(&root));
+        env.git(&root, &["checkout", "-q", "--detach"]);
+        commit_in(&root, "only-in-head");
+        let report = env.check(&root);
+        assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+        assert_eq!(report["unimported_git_refs"], serde_json::json!(["HEAD"]));
+        assert_ready(&env.follow(&root, &report));
+    }
+}
+
+// What jj never imports stays in git, and the report says so.
+#[test]
+fn what_only_git_holds_is_listed() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    let tree = "HEAD^{tree}";
+    let alone = |message: &str| env.git(&root, &["commit-tree", "-p", "HEAD", "-m", message, tree]);
+    env.git(&root, &["update-ref", "refs/pull/1/head", &alone("pull")]);
+    // A commit the migration has is not left behind, whatever names it.
+    env.git(&root, &["update-ref", "refs/pull/2/head", "HEAD"]);
+    std::fs::write(root.join("first"), "changed\n").unwrap();
+    env.git(&root, &["stash", "-q"]);
+    let merged = alone("merged");
+    std::fs::write(root.join(".git/MERGE_HEAD"), format!("{merged}\n")).unwrap();
+    env.git(&root, &["worktree", "add", "-q", "--detach", "../other"]);
+    let other = env.dir().join("other");
+    env.git(
+        &other,
+        &["update-ref", "refs/worktree/kept", &alone("kept")],
+    );
+    // A branch name that is not UTF-8, which this filesystem cannot hold as a file.
+    env.git(&root, &["pack-refs", "--all"]);
+    let mut packed = std::fs::read(root.join(".git/packed-refs")).unwrap();
+    packed.extend_from_slice(alone("unnamed").as_bytes());
+    packed.extend_from_slice(b" refs/heads/z\xff\n");
+    // Unsorted refs are read one by one.
+    let packed: Vec<u8> = packed
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| !line.starts_with(b"#"))
+        .flatten()
+        .copied()
+        .collect();
+    std::fs::write(root.join(".git/packed-refs"), packed).unwrap();
+
+    let report = env.check(&root);
+
+    assert_ready(&report);
+    let other = format!(" of git worktree {}", other.display());
+    assert_eq!(
+        report["losses"]["git_only_refs"],
+        serde_json::json!([
+            "MERGE_HEAD",
+            "refs/heads/z\u{fffd}",
+            "refs/pull/1/head",
+            "refs/stash",
+            format!("refs/worktree/kept{other}"),
+        ]),
+        "{report}"
+    );
+    assert_eq!(report["losses"]["git_only_ref_count"], 5);
+}
+
+// Each blocker's `next` is a step forward, with no `jj` to be had.
+#[test]
+fn every_next_step_runs_without_jj() {
+    let env = Env::start();
+    let root = env.dir().join("repo");
+    env.init(&root);
+    // A batch that waits keeps a landing queued.
+    let policy = "version = 1\n\n[owners]\nidentities = [\"alice\"]\n\n[landing]\n\
+                  checks = \"proposal\"\nbatch_wait = \"10m\"\nbatch_max = 4\n";
+    std::fs::write(root.join("reef-policy.toml"), policy).unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "first"]);
+    env.git(&root, &["branch", "deleted"]);
+    env.register(&root);
+    let path = root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = env.reef(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let created: Value =
+        serde_json::from_str(&run(&["ws", "create", "--repo", path, "-o", "json"])).unwrap();
+    let workspace = created["path"].as_str().unwrap().to_owned();
+    std::fs::write(Path::new(&workspace).join("added"), "a\n").unwrap();
+    run(&["describe", "--workspace", &workspace, "-m", "added"]);
+    run(&["propose", "--workspace", &workspace]);
+    run(&["land", "--workspace", &workspace, "--no-wait"]);
+    run(&[
+        "job", "submit", "--repo", path, "--kind", "test", "-r", "main",
+    ]);
+    // A symbolic branch, which jj imports; one named `HEAD`, which it never does; a
+    // deleted one; and a commit only another git worktree's `HEAD` has.
+    env.git(
+        &root,
+        &["symbolic-ref", "refs/heads/master", "refs/heads/main"],
+    );
+    env.git(&root, &["update-ref", "refs/heads/HEAD", "main"]);
+    env.git(&root, &["branch", "-q", "-D", "deleted"]);
+    env.git(&root, &["worktree", "add", "-q", "--detach", "../other"]);
+    let other = env.dir().join("other");
+    env.git(&other, &["commit", "-qm", "only here", "--allow-empty"]);
+    let first = env.git(&root, &["rev-parse", "main"]);
+    let tree = format!("{first}^{{tree}}");
+    let instead = env.git(&root, &["commit-tree", "-m", "instead", &tree]);
+    env.git(&root, &["replace", &first, &instead]);
+
+    let report = env.check(&root);
+
+    assert_eq!(
+        reasons(&report),
+        [
+            "WORKSPACES_ACTIVE",
+            "MIGRATION_BUSY",
+            "MIGRATION_BUSY",
+            "GIT_REFS_NOT_IMPORTED",
+            "MIGRATION_SOURCE_REPLACED",
+        ],
+        "{report}"
+    );
+    assert_eq!(
+        report["unimported_git_refs"],
+        serde_json::json!(["refs/heads/deleted", "refs/heads/master"]),
+        "{report}"
+    );
+    // The refusal gone, the converter shows that the worktree's commit is not in.
+    let report = env.follow(&root, &report);
+    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    let message = report["blockers"][0]["message"].as_str().unwrap();
+    assert!(message.contains("make a branch"), "{message}");
+    // Its branch is one more to import.
+    let report = env.follow(&root, &report);
+    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    assert_ready(&env.follow(&root, &report));
+}
+
+// The converter's refusals of what git holds name commands that mend it.
+#[test]
+fn a_refused_source_names_git_commands_that_help() {
+    let env = Env::start();
+    let dir = env.dir();
+    let origin = dir.join("origin");
+    env.init(&origin);
+    env.git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    for n in 0..3 {
+        std::fs::write(origin.join("file"), format!("{n}\n")).unwrap();
+        env.git(&origin, &["add", "-A"]);
+        env.git(&origin, &["commit", "-qm", "file"]);
+    }
+    let url = format!("file://{}", origin.display());
+    // A shallow source is refused before its remotes are read.
+    for (name, flag, refused) in [
+        ("shallow", "--depth=1", &["MIGRATION_SOURCE_SHALLOW"][..]),
+        (
+            "partial",
+            "--filter=blob:none",
+            &["GIT_REMOTES", "MIGRATION_SOURCE_INCOMPLETE"],
+        ),
+    ] {
+        env.git(&dir, &["clone", "-q", flag, &url, name]);
+        let root = dir.join(name);
+        env.register(&root);
+        let report = env.check(&root);
+        assert_eq!(reasons(&report), refused, "{report}");
+        let report = env.follow(&root, &report);
+        // A clone keeps its remote, which has no next step.
+        assert_eq!(reasons(&report), ["GIT_REMOTES"], "{report}");
+        assert_eq!(report["fully_checked"], true, "{report}");
+    }
+}
+
+// An object that does not read is the converter's to report, if the history needs it.
+#[test]
+fn a_damaged_object_does_not_end_the_check_unexplained() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    let object = |id: &str| root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let damage = |id: &str, bytes: &[u8]| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = object(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    // As a crash leaves one that nothing names.
+    damage("0123456789012345678901234567890123456789", b"");
+    assert_ready(&env.check(&root));
+
+    let file = env.git(&root, &["rev-parse", "HEAD:second"]);
+    for bytes in [&b""[..], b"not a git object"] {
+        damage(&file, bytes);
+        let report = env.check(&root);
+        assert_eq!(reasons(&report), ["MIGRATION_SOURCE_CORRUPT"], "{report}");
+        // It says which object, which `git` cannot mend by itself.
+        let next = report["blockers"][0]["next"].as_str().unwrap();
+        let output = env
+            .prepare(Command::new("sh"))
+            .args(["-c", next])
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr(&output)
+        );
+        assert!(said.contains(&file), "{next}: {said}");
+    }
+}
+
+// A recorded directory that is another's is never read, locked or changed.
+#[test]
+fn a_workspace_directory_that_is_another_repositorys_is_left_alone() {
+    if !jj_available() {
+        return;
+    }
+    let env = Env::start();
+    let dir = env.dir();
+    let add = |root: &Path, path: &Path, more: &str| {
+        env.paste(&format!(
+            "jj -R '{}' workspace add '{}' --quiet {more}",
+            root.display(),
+            path.display()
+        ));
+    };
+    // Runs the command the blocker's message gives, then checks again.
+    let forget = |root: &Path| {
+        let report = env.check(root);
+        assert_eq!(reasons(&report), ["WORKSPACE_UNREADABLE"], "{report}");
+        let message = report["blockers"][0]["message"].as_str().unwrap();
+        let (_, command) = message.split_once("or run `").unwrap();
+        env.paste(command.split_once('`').unwrap().0);
+        let report = env.check(root);
+        assert_ready(&report);
+        message.to_owned()
+    };
+
+    // A copy of a repository records the directories of the original's workspaces.
+    let original = env.repository("original", 1);
+    let beside = dir.join("beside");
+    add(&original, &beside, "");
+    let copy = dir.join("copy");
+    env.paste(&format!(
+        "cp -R '{}' '{}'",
+        original.display(),
+        copy.display()
+    ));
+    env.register(&copy);
+    let before = snapshot(&beside);
+    let message = forget(&copy);
+    assert!(
+        message.contains("does not name this repository"),
+        "{message}"
+    );
+    assert_eq!(
+        snapshot(&beside),
+        before,
+        "the original's workspace changed"
+    );
+    env.git(&beside, &["status"]);
+
+    // The directory now holds another repository.
+    let root = env.repository("kept", 1);
+    let gone = dir.join("gone");
+    add(&root, &gone, "");
+    std::fs::write(gone.join("work"), "w\n").unwrap();
+    env.paste(&format!(
+        "jj -R '{}' describe -m 'work that stays' --quiet",
+        gone.display()
+    ));
+    std::fs::remove_dir_all(&gone).unwrap();
+    env.init(&gone);
+    env.paste(&format!(
+        "cd '{}' && jj git init --colocate --quiet",
+        gone.display()
+    ));
+    let before = snapshot(&gone);
+    forget(&root);
+    assert_eq!(snapshot(&gone), before, "the other repository changed");
+    env.paste(&format!(
+        "jj -R '{}' log -r 'all()' --ignore-working-copy | grep -q 'work that stays'",
+        root.display()
+    ));
+
+    // Deleted without `forget`, and another workspace added at the same path.
+    let root = dir.join("plain");
+    std::fs::create_dir(&root).unwrap();
+    env.paste(&format!(
+        "cd '{}' && jj git init --no-colocate --quiet && echo a > a",
+        root.display()
+    ));
+    env.register(&root);
+    let path = dir.join("reused");
+    add(&root, &path, "--name one");
+    std::fs::remove_dir_all(&path).unwrap();
+    add(&root, &path, "--name two");
+    let message = forget(&root);
+    assert!(message.contains("now workspace `two`"), "{message}");
+}
+
+// Long lists are cut, and say so.
+#[test]
+fn a_long_list_is_cut_and_says_so() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    for n in 0..130 {
+        let name = format!("v{n:03}");
+        env.git(&root, &["tag", "-a", &name, "-m", &name]);
+    }
+    env.register(&root);
+
+    let report = env.check(&root);
+
+    assert_eq!(report["losses"]["annotated_tag_count"], 130);
+    let listed = report["losses"]["annotated_tags"].as_array().unwrap();
+    assert_eq!(listed.len(), 100);
+    let path = root.to_str().unwrap();
+    let text = env.reef(&["-o", "text", "repo", "migrate", "--check", path]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("  and 30 more\n"), "{text}");
+    assert!(text.contains("fully checked: yes"), "{text}");
+}
+
+// Through a pipe, progress is a line now and then, and a deadline says it cancelled.
+#[test]
+fn progress_and_the_deadline_say_what_happens() {
+    let env = Env::start();
+    let root = env.repository("repo", 3000);
+    let path = root.to_str().unwrap();
+
+    let begun = Instant::now();
+    let output = env.reef(&["repo", "migrate", "--check", path]);
+    let seconds = begun.elapsed().as_secs();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.starts_with("reef: sizing"), "{said}");
+    let lines = u64::try_from(said.lines().count()).unwrap();
+    assert!(lines <= 2 + seconds / 5, "{seconds} s: {said}");
+
+    let late = env.reef(&["--timeout", "300ms", "repo", "migrate", "--check", path]);
+    assert_eq!(late.status.code(), Some(6), "{}", stderr(&late));
+    assert!(
+        stderr(&late).contains("it was cancelled"),
+        "{}",
+        stderr(&late)
+    );
+    wait_for("the daemon to cancel", || {
+        env.log().contains("cancelling the migration check") && !root.join(STAGING).exists()
+    });
 }
 
 #[test]
@@ -356,7 +882,7 @@ fn what_stands_in_the_way_is_listed_and_its_next_steps_run() {
     let report = env.check(&root);
 
     assert_eq!(report["ready"], false, "{report}");
-    assert_eq!(report["converted"], false, "{report}");
+    assert_eq!(report["fully_checked"], false, "{report}");
     assert_eq!(report["losses"], Value::Null);
     assert_eq!(
         reasons(&report),
@@ -371,14 +897,9 @@ fn what_stands_in_the_way_is_listed_and_its_next_steps_run() {
     assert_unchanged(&before, &root);
     assert!(!root.join(STAGING).exists());
 
-    for blocker in report["blockers"].as_array().unwrap() {
-        if let Some(next) = blocker["next"].as_str() {
-            env.paste(next);
-        }
-    }
-    let report = env.check(&root);
+    let report = env.follow(&root, &report);
     assert_eq!(reasons(&report), ["GIT_REMOTES"], "{report}");
-    assert_eq!(report["converted"], true, "{report}");
+    assert_eq!(report["fully_checked"], true, "{report}");
 }
 
 // Git takes a tree whose entries are out of order; Reef cannot write it again.
@@ -424,7 +945,7 @@ fn what_another_process_holds_stops_the_check() {
     held.try_lock().unwrap();
     let report = env.check(&root);
     assert_eq!(reasons(&report), ["WORKSPACE_BUSY"], "{report}");
-    assert_eq!(report["converted"], false);
+    assert_eq!(report["fully_checked"], false);
     drop(held);
     std::fs::remove_file(&lock).unwrap();
     assert_ready(&env.check(&root));
@@ -491,7 +1012,8 @@ fn an_interrupted_check_leaves_the_repository_as_it_was() {
     let mut check = env.start_check(&root);
     kill(env.daemon_pid(), Signal::SIGTERM).unwrap();
     env.daemon.take().unwrap().wait().unwrap();
-    check.wait().unwrap();
+    // Nobody cancelled it, and it may be run again.
+    assert_eq!(check.wait().unwrap().code(), Some(6));
     assert_unchanged(&before, &root);
     assert!(!root.join(STAGING).exists());
     env.start_daemon();
@@ -560,9 +1082,13 @@ mod small_volume {
 
     impl Volume {
         fn mount(dir: &Path, size: &str) -> Self {
-            let image = dir.join("volume.dmg");
             let at = dir.join("volume");
             std::fs::create_dir(&at).unwrap();
+            Self::mount_at(&dir.join("volume.dmg"), at, size)
+        }
+
+        /// Mounts a new volume in the image `image` on the directory `at`.
+        fn mount_at(image: &Path, at: PathBuf, size: &str) -> Self {
             let args = ["create", "-size", size, "-fs", "HFS+", "-quiet"];
             let mut args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
             args.push(image.as_os_str());
@@ -628,8 +1154,29 @@ mod small_volume {
         let filler = volume.fill(256 << 10);
         let report = env.check(&root);
         assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
-        assert_eq!(report["converted"], false);
+        assert_eq!(report["fully_checked"], false);
         assert_unchanged(&before, &root);
+
+        // Not one byte, not even for jj's lock files.
+        let rest = fill_up(&volume.0);
+        let report = env.check(&root);
+        assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
+        assert_unchanged(&before, &root);
+        std::fs::remove_dir_all(rest).unwrap();
+        std::fs::remove_file(filler).unwrap();
+
+        // Under the larger figure and over the smaller: it warns, and converts.
+        let report = env.check(&root);
+        let size = |field: &str| report[field].as_u64().unwrap();
+        let (required, recommended) = (size("required_bytes"), size("recommended_bytes"));
+        assert!(required < recommended, "{report}");
+        assert_eq!(report["warnings"], serde_json::json!([]), "{report}");
+        // Near the larger, which is ample: staging takes under half of it here.
+        let filler = volume.fill(recommended - (recommended - required) / 16);
+        let report = env.check(&root);
+        let warning = report["warnings"][0].as_str().unwrap_or_default();
+        assert!(warning.contains("may take up to"), "{report}");
+        assert_ready(&report);
         std::fs::remove_file(filler).unwrap();
 
         // Full while it converts: the daemon is held while the volume fills.
@@ -655,5 +1202,80 @@ mod small_volume {
         std::fs::remove_file(filler).unwrap();
         assert_unchanged(&before, &root);
         assert_ready(&env.check(&root));
+    }
+
+    /// Writes files in a new directory of `volume` until not one more byte goes in.
+    fn fill_up(volume: &Path) -> PathBuf {
+        let dir = volume.join("rest");
+        std::fs::create_dir(&dir).unwrap();
+        let mut block = vec![0x5a; 1 << 16];
+        for n in 0.. {
+            let written = std::fs::write(dir.join(n.to_string()), &block);
+            if written.is_err() {
+                let _ = std::fs::remove_file(dir.join(n.to_string()));
+                if block.len() == 1 {
+                    break;
+                }
+                block.truncate(block.len() / 2);
+            }
+        }
+        dir
+    }
+
+    // An external disk pulled out during a check: the check fails, the daemon does not.
+    #[test]
+    fn losing_the_volume_during_a_check_does_not_kill_the_daemon() {
+        let env = Env::start();
+        // The converter is held while the volume goes, at different points.
+        for (round, pause) in [0, 150, 300, 450].into_iter().enumerate() {
+            let at = env.dir().join(format!("volume-{round}"));
+            std::fs::create_dir(&at).unwrap();
+            let image = env.dir().join(format!("volume-{round}.dmg"));
+            let volume = Volume::mount_at(&image, at, "128m");
+            let root = volume.0.join("repo");
+            env.init(&root);
+            for n in 0..3000 {
+                std::fs::write(root.join(format!("f{n}")), format!("file {n}\n")).unwrap();
+            }
+            env.git(&root, &["add", "-A"]);
+            env.git(&root, &["commit", "-qm", "files"]);
+            env.register(&root);
+
+            let mut check = env.start_check(&root);
+            std::thread::sleep(Duration::from_millis(pause));
+            drop(volume);
+            check.wait().unwrap();
+
+            let listed = env.reef(&["repo", "list"]);
+            assert!(
+                listed.status.success(),
+                "round {round}: {}",
+                stderr(&listed)
+            );
+            let forgot = env.reef(&["repo", "forget", root.to_str().unwrap()]);
+            assert!(forgot.status.success(), "{}", stderr(&forgot));
+        }
+    }
+
+    // `.jj/repo` on a volume of its own: a swap could not rename within `.jj`.
+    #[test]
+    fn a_repository_split_across_volumes_is_refused() {
+        let env = Env::start();
+        let root = env.repository("repo", 1);
+        let repo = root.join(".jj/repo");
+        let aside = env.dir().join("aside");
+        std::fs::rename(&repo, &aside).unwrap();
+        std::fs::create_dir(&repo).unwrap();
+        let _volume = Volume::mount_at(&env.dir().join("split.dmg"), repo.clone(), "64m");
+        env.paste(&format!(
+            "cp -R '{}/.' '{}'",
+            aside.display(),
+            repo.display()
+        ));
+
+        let report = env.check(&root);
+
+        assert_eq!(reasons(&report), ["OTHER_VOLUME"], "{report}");
+        assert_eq!(report["fully_checked"], false);
     }
 }

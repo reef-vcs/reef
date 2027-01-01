@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use jj_lib::backend::{Backend as _, BackendError, SymlinkId};
 use jj_lib::commit::Commit;
@@ -25,6 +26,8 @@ use reef_pack::ObjectCache;
 
 use super::factories::{BackendKind, NoSources, store_factories};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
+use super::gc::{CHECKOUT_LOCK_WAIT, lock_checkout};
+use super::git::ImportRefsError;
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use super::reef_backend::ReefBackend;
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -498,18 +501,60 @@ impl Repo {
         Ok(repo)
     }
 
+    /// Takes in git's `HEAD` where git moved it, as `jj` does before a command in a
+    /// colocated workspace: a new empty change on it becomes the working-copy commit, and
+    /// its tree the working-copy state, with no file written. Returns whether jj's record
+    /// changed. Nothing is done where this workspace's directory is no git worktree of the
+    /// repository.
+    ///
+    /// # Errors
+    ///
+    /// [`ImportRefsError::WorkingCopyBusy`] while something else holds the working copy, or
+    /// [`ImportRefsError::Head`].
+    #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display()))]
+    pub async fn import_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
+        let root = self.workspace.workspace_root().to_owned();
+        let Ok(backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
+            return Ok(false);
+        };
+        if backend.open_git_repo_at_workdir(&root).is_err() {
+            return Ok(false);
+        }
+        crate::jj::check_git_head_tree_names(&root)
+            .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
+        // jj waits for the lock for as long as it takes, which would hold the
+        // repository's thread: look first.
+        let state = root.join(".jj").join("working_copy");
+        let free = lock_checkout(&state, Instant::now() + CHECKOUT_LOCK_WAIT)
+            .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
+        if free.is_none() {
+            return Err(ImportRefsError::WorkingCopyBusy { path: root });
+        }
+        drop(free);
+        self.check_out_git_head(meta)
+            .await
+            .map_err(ImportRefsError::Head)
+            .inspect_err(|error| crate::log_failure!(error))
+    }
+
     /// Moves this workspace's working-copy commit onto a new empty change
     /// on git's HEAD and records HEAD's tree as the working-copy state, as
-    /// `jj git init --colocate` does. Nothing is written for an unborn HEAD.
+    /// `jj git init --colocate` does. Nothing is written for an unborn HEAD,
+    /// or for one jj has on record.
     async fn check_out_git_head(
         &mut self,
         meta: &OpMeta,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let name = self.workspace.workspace_name().to_owned();
         let mut tx = self.repo.start_transaction();
         jj_lib::git::import_head(tx.repo_mut(), &name, self.workspace.workspace_root()).await?;
+        if !tx.repo().has_changes() {
+            return Ok(false);
+        }
         let Some(head_id) = tx.repo().view().git_head(&name).as_normal().cloned() else {
-            return Ok(());
+            // HEAD is unborn now: jj records that, and leaves the working copy.
+            self.repo = meta.commit(tx).await?;
+            return Ok(true);
         };
         let head = tx.repo().store().get_commit_async(&head_id).await?;
         let wc_commit = tx.repo_mut().check_out(name, &head).await?;
@@ -520,7 +565,7 @@ impl Repo {
         locked.locked_wc().reset(&wc_commit).await?;
         self.repo = meta.commit(tx).await?;
         locked.finish(self.repo.op_id().clone()).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the repository's store is a git repository at

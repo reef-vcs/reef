@@ -15,7 +15,7 @@ use reef_api::v1::{
     MigrateRepositoryRequest, MigrateRepositoryResponse, QuiesceRequest, QuiesceResponse,
     ResumeRequest, ResumeResponse,
 };
-use reef_lib::jj::migrate::{Progress, Step};
+use reef_lib::jj::migrate::{MigrateError, Progress, Step};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -173,6 +173,12 @@ impl MaintenanceService for MaintenanceHandler {
                 Ok(Ok(check)) => Ok(MigrateRepositoryResponse {
                     event: Some(MigrateEvent::Check(check)),
                 }),
+                // Nobody cancelled what a shutdown stopped, and it may be run again.
+                Ok(Err(migrate::MigrateCheckError::Migrate(MigrateError::Cancelled)))
+                    if state.shutdown.is_cancelled() =>
+                {
+                    Err(status(migrate::MigrateCheckError::Stopping))
+                }
                 Ok(Err(error)) => Err(status(error)),
                 Err(error) => Err(Status::internal(format!("the check task failed: {error}"))),
             };

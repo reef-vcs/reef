@@ -13,9 +13,9 @@ use reef_client::json::{
     Abandoned, Artifact, ArtifactUploaded, BuiltStore, ChangeSummary, Created, CreatedRemoteToken,
     Described, Diff, Evidence, EvidenceAdded, EvidenceKey, Fetched, FileEntry, FileRead, GcReport,
     History, Inspected, LogEntry, MigrationCheck, Moved, Operation, Presence, PresenceEvent,
-    Published, Rebased, Released, RemoteListener, RemoteToken, RepoStatus, Repository, Restored,
-    Reverted, Snapshotted, Status, Store, SymbolOccurrence, SymbolStatus, SymbolUpload, Undone,
-    WebSession, Workspace,
+    Published, Rebased, Registration, Released, RemoteListener, RemoteToken, RepoStatus,
+    Repository, Restored, Reverted, Snapshotted, Status, Store, SymbolOccurrence, SymbolStatus,
+    SymbolUpload, Undone, WebSession, Workspace,
 };
 use reef_client::json::{Authority, AuthorityRotated, Identity, SessionKey, SessionKeyIssued};
 use reef_client::json::{Job, JobSubmitted, ProvenanceDeclared, ProvenanceRecord};
@@ -758,7 +758,7 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         ..row(&["init"], init)
     },
     none(&["mcp"], "the MCP protocol (JSON-RPC over stdio)"),
-    row(&["repo", "register"], object::<Repository>),
+    row(&["repo", "register"], object::<Registration>),
     row(&["repo", "list"], list::<Repository>),
     row(&["repo", "forget"], object::<Repository>),
     OutputRow {

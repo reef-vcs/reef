@@ -1,21 +1,24 @@
 //! `reef repo register | list | forget | migrate`.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reef_api::v1::migrate_repository_response::Event;
 use reef_api::v1::{IfNotJj, MigrateAction, MigrateStep};
 use reef_client::ClientError;
-use reef_client::json::{MigrationCheck, Repository, human_bytes};
+use reef_client::json::{MigrationCheck, Registration, Repository, human_bytes};
 use reef_error::{Advice, ErrorKind};
 
-use super::out::{TextRender, block};
+use super::out::{Out, TextRender, block};
 use super::{CliError, Ctx, REGISTER_TIMEOUT, RepoArg, absolute};
 
 /// The check's deadline when `--timeout` is not given: it converts the whole
 /// repository, which takes minutes on a large one.
 const MIGRATE_TIMEOUT: Duration = Duration::from_hours(1);
+
+/// How often a check's progress is a new line when stderr is no terminal.
+const PROGRESS_LINES: Duration = Duration::from_secs(5);
 
 /// `reef repo`.
 #[derive(Debug, clap::Args)]
@@ -40,7 +43,8 @@ enum RepoCommand {
     /// Register the repository containing PATH (default: the current directory).
     ///
     /// A git checkout without jj gets jj alongside git first: a `.jj`
-    /// directory and a `/.jj/` line in `.git/info/exclude`.
+    /// directory and a `/.jj/` line in `.git/info/exclude`. A registered one
+    /// takes in git's new branches, tags and `HEAD`.
     Register {
         /// A path inside the repository.
         #[arg(default_value = ".")]
@@ -60,7 +64,8 @@ enum RepoCommand {
     /// publish or fetch with git. `--check` changes nothing: it converts into a staging directory,
     /// reads that back, removes it, and says what stands in the way and what would be lost.
     #[command(
-        after_help = "`jj` commands that snapshot wait while it runs.\n\nExample: reef repo migrate --check"
+        after_help = "It exits 0 when the answer is no too: read `ready`. `jj` commands that snapshot wait \
+                      while it runs.\n\nExample: reef repo migrate --check"
     )]
     Migrate {
         /// Check only. Required: no command migrates yet.
@@ -95,23 +100,23 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                 .as_ref()
                 .map(Repository::from)
                 .ok_or_else(|| missing("repository"))?;
-            if response.already_registered {
-                return Err(CliError::Refused {
-                    kind: ErrorKind::AlreadyExists,
-                    message: format!(
-                        "repository {} is already registered as {}",
-                        repo.root, repo.id
-                    ),
-                    advice: None,
-                });
-            }
             if response.initialized_jj {
                 ctx.out.note(&format!(
                     "reef: initialized jj alongside git in {}",
                     repo.root
                 ));
             }
-            ctx.out.object(&repo)
+            let done = Registration {
+                repository: repo,
+                already_registered: response.already_registered,
+                imported_branches: response.imported_branches,
+                imported_tags: response.imported_tags,
+                imported_head: response.imported_head,
+            };
+            if let Some(taken_in) = done.taken_in() {
+                ctx.out.note(&format!("reef: {taken_in}"));
+            }
+            ctx.out.object(&done)
         }
         RepoCommand::List => {
             let repos = ctx.call(ctx.client.list_repositories()).await?;
@@ -149,29 +154,75 @@ async fn migrate(ctx: &Ctx, check: bool, repo: &str) -> Result<(), CliError> {
     // repository: a check changes nothing.
     let repo = RepoArg::parse(repo)?.text();
     let deadline = ctx.timeout_flag.unwrap_or(MIGRATE_TIMEOUT);
+    // Sizing and planning report no progress, and take a while on a large
+    // repository.
+    ctx.out
+        .note("reef: sizing the repository and planning the check");
+    let mut shown = ProgressLine::new(io::stderr().is_terminal());
     let found = ctx
-        .call_within(deadline, async {
+        .call_within_as(deadline, |after| CliError::CheckTimeout { after }, async {
             let mut events = ctx
                 .client
                 .migrate_repository(&repo, MigrateAction::Check)
                 .await?;
             while let Some(response) = events.message().await.map_err(ClientError::from)? {
                 match response.event {
-                    Some(Event::Progress(progress)) => ctx.out.note(&format!(
-                        "reef: {}: {}/{}",
-                        step_name(progress.step()),
-                        progress.done,
-                        progress.total
-                    )),
+                    Some(Event::Progress(progress)) => shown.show(
+                        &ctx.out,
+                        &format!(
+                            "reef: {}: {}/{}",
+                            step_name(progress.step()),
+                            progress.done,
+                            progress.total
+                        ),
+                    ),
                     Some(Event::Check(found)) => return Ok(Some(found)),
                     None => {}
                 }
             }
             Ok(None)
         })
-        .await?
-        .ok_or_else(|| missing("result of the check"))?;
+        .await;
+    shown.end(&ctx.out);
+    let found = found?.ok_or_else(|| missing("result of the check"))?;
     ctx.out.object(&MigrationCheck::from(found))
+}
+
+/// A check's progress on stderr: on a terminal, one line rewritten in place;
+/// otherwise a line at most every [`PROGRESS_LINES`].
+struct ProgressLine {
+    terminal: bool,
+    last: Option<Instant>,
+}
+
+impl ProgressLine {
+    fn new(terminal: bool) -> Self {
+        Self {
+            terminal,
+            last: None,
+        }
+    }
+
+    fn show(&mut self, out: &Out, text: &str) {
+        if self.terminal {
+            out.rewrite(text);
+        } else if self
+            .last
+            .is_none_or(|last| last.elapsed() >= PROGRESS_LINES)
+        {
+            out.note(text);
+        } else {
+            return;
+        }
+        self.last = Some(Instant::now());
+    }
+
+    /// Ends the rewritten line, if there is one.
+    fn end(&self, out: &Out) {
+        if self.terminal && self.last.is_some() {
+            out.note("");
+        }
+    }
 }
 
 fn step_name(step: MigrateStep) -> &'static str {
@@ -190,7 +241,10 @@ impl TextRender for MigrationCheck {
             &[
                 ("repo", self.repo_id.clone()),
                 ("ready", if self.ready { "yes" } else { "no" }.to_owned()),
-                ("converted", self.converted.to_string()),
+                (
+                    "fully checked",
+                    if self.fully_checked { "yes" } else { "no" }.to_owned(),
+                ),
                 ("free", human_bytes(self.free_bytes)),
                 ("required", human_bytes(self.required_bytes)),
             ],
@@ -229,12 +283,21 @@ impl TextRender for MigrationCheck {
                     losses.lfs_pointers,
                     &[][..],
                 ),
+                (
+                    "git refs and HEADs jj never imports, left in git",
+                    losses.git_only_ref_count,
+                    &losses.git_only_refs,
+                ),
             ];
             for (what, count, listed) in lost {
                 if count > 0 {
                     writeln!(w, "loses: {what}: {count}")?;
                     for item in listed {
                         writeln!(w, "  {item}")?;
+                    }
+                    let shown = u64::try_from(listed.len()).unwrap_or(u64::MAX);
+                    if shown > 0 && count > shown {
+                        writeln!(w, "  and {} more", count - shown)?;
                     }
                 }
             }

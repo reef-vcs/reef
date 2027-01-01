@@ -14,7 +14,7 @@ use jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OpStore as _;
 use jj_lib::ref_name::WorkspaceNameBuf;
-use jj_lib::repo::RepoLoader;
+use jj_lib::repo::{RepoLoader, StoreFactories};
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace_store::WorkspaceStore as _;
 use reef_objects::git::{BlobHasher, GitEntry, commit_id, tree_id};
@@ -556,6 +556,16 @@ async fn check_workspaces(
     Ok(wanted)
 }
 
+/// The factories staging is read back with: its databases are not mapped.
+fn staging_factories() -> StoreFactories {
+    let mut factories = store_factories(Arc::new(NoSources));
+    factories.add_backend(
+        ReefBackend::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(ReefBackend::load_unshared(store_path)?))),
+    );
+    factories
+}
+
 /// Opens the staging repository afresh and compares it with the source.
 pub(super) async fn read_back(
     source: &Source,
@@ -566,7 +576,7 @@ pub(super) async fn read_back(
     settings: &UserSettings,
     watch: &mut Watch<'_>,
 ) -> Result<Unresolved> {
-    let factories = store_factories(Arc::new(NoSources));
+    let factories = staging_factories();
     let loader = RepoLoader::init_from_file_system(settings, staging, &factories)
         .map_err(MigrateError::load)?;
     let backend = loader

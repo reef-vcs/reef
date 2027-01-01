@@ -127,13 +127,15 @@ message MigrationCheck {
   // What would stop one. The converter stops at its first refusal, so
   // there may be more behind it.
   repeated MigrationBlocker blockers = 3;
-  // The whole repository was converted and read back. False when a blocker
-  // stopped the conversion or kept it from starting; `losses` is then unset.
-  bool converted = 4;
+  // The whole repository was converted into staging and read back, and
+  // removed: nothing was migrated. False when a blocker stopped that or kept
+  // it from starting; `losses` is then unset.
+  bool fully_checked = 4;
   // What a migration would convert with a loss.
   MigrationLosses losses = 5;
-  // Git refs (and `HEAD`) that jj has not imported, by full name. The check
-  // imports nothing, so what only they reach was not checked.
+  // Git refs, by full name, and `HEAD`s that jj has not imported. The check
+  // imports nothing, so what only they reach was not checked, and each is
+  // behind a GIT_REFS_NOT_IMPORTED blocker.
   repeated string unimported_git_refs = 6;
   // What to know that stops nothing.
   repeated string warnings = 7;
@@ -143,9 +145,6 @@ message MigrationCheck {
   uint64 required_bytes = 9;
   // A check warns with less free space than this.
   uint64 recommended_bytes = 10;
-  // The command that brings unimported git refs into jj; empty when there
-  // are none. A blocker's own command is its `next`.
-  string next = 11;
 }
 
 // One thing that would stop a migration.
@@ -155,12 +154,11 @@ message MigrationBlocker {
   // NETWORK_VOLUME, OTHER_VOLUME, WORKSPACE_UNREADABLE, WORKSPACE_BUSY,
   // STAGING_LEFTOVER, or the converter's refusal of the source:
   // MIGRATION_SOURCE_UNSUPPORTED, _SHALLOW, _REPLACED, _INCOMPLETE,
-  // _CORRUPT, or _UNREPRESENTABLE.
+  // _CORRUPT, or _UNREPRESENTABLE, or GIT_REFS_NOT_IMPORTED.
   string reason = 1;
   // What stands in the way, and the way out.
   string message = 2;
-  // A `reef`, `jj`, or `git` command that is the next step, where there is
-  // one.
+  // A `reef` or `git` command that is the next step, where there is one.
   string next = 3;
 }
 
@@ -192,6 +190,11 @@ message MigrationLosses {
   uint64 lfs_pointers = 10;
   // Entries of `.jj/repo` the converted repository would not have.
   repeated string not_carried = 11;
+  // Git refs and `HEAD`s that jj never imports, such as `refs/stash` or a
+  // `refs/pull/` ref, whose commit the converted repository would not have.
+  uint64 git_only_ref_count = 12;
+  // Their names. They stay in the git repository.
+  repeated string git_only_refs = 13;
 }
 
 // Collect garbage.

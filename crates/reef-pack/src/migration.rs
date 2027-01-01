@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::cache::{CacheError, sync_dir};
 use crate::gitmap::MapKind;
-use crate::index;
+use crate::index::{self, Sharing};
 
 /// The record's file in a store directory.
 const FILE: &str = "migration.sqlite3";
@@ -52,9 +52,10 @@ pub struct MigrationRecord {
 
 impl MigrationRecord {
     /// Opens the record in the store directory `dir`, creating it when absent, with the
-    /// object index's durability: a committed transaction survives a power loss.
+    /// object index's durability: a committed transaction survives a power loss. No other
+    /// process may have the directory open: the record is the migrator's, which holds it.
     pub fn open(dir: &Path) -> Result<Self, CacheError> {
-        let conn = index::connect(&dir.join(FILE))?;
+        let conn = index::connect_as(&dir.join(FILE), Sharing::Unshared)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
         sync_dir(dir)?;
@@ -120,10 +121,10 @@ impl MigrationRecord {
 
 /// Runs SQLite's own check over the object index and the migrator's record in the store
 /// directory `dir`. A read by id answers from one b-tree, so a damaged one of the others shows
-/// only here.
+/// only here. No other process may have the directory open.
 pub fn check_databases(dir: &Path) -> Result<(), CacheError> {
     for file in ["index.sqlite3", FILE] {
-        let conn = index::connect(&dir.join(file))?;
+        let conn = index::connect_as(&dir.join(file), Sharing::Unshared)?;
         let found: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
         if found != "ok" {
             return Err(CacheError::Corrupt(format!("{file}: {found}")));

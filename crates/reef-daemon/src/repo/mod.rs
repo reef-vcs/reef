@@ -33,7 +33,7 @@ mod exclude;
 mod registry;
 mod thread;
 
-pub use registry::{OwnerPolicy, RegisterError, Registered};
+pub use registry::{GitImport, OwnerPolicy, RegisterError, Registered};
 use thread::{Message, RepoThread};
 
 /// A repository as its thread holds it.

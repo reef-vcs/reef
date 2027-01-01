@@ -11,27 +11,38 @@ It converts the whole repository into a staging directory, `.jj/repo.migrating`,
 
 ## What it reports
 
-`ready` says whether anything would stop a migration. The command exits 0 either way. Each entry of `blockers` has a `reason`, a `message`, and, where there is a command to run, `next`.
+`ready` says whether anything would stop a migration. The command exits 0 either way, so a script reads `ready`. Each entry of `blockers` has a `reason`, a `message`, and, where there is a command to run, `next`, a `reef` or `git` command.
 
 | Reason | What stands in the way |
 | --- | --- |
 | `WORKSPACES_ACTIVE` | A Reef workspace is active. Release it. |
 | `MIGRATION_BUSY` | A change is in the landing queue, or a job is queued or running. |
+| `GIT_REFS_NOT_IMPORTED` | Git has a branch, tag or `HEAD` that jj has not imported, so its history was not checked. See below. |
 | `GIT_REMOTES` | The repository has a git remote. A migration will need `--force`, since the result cannot publish to it or fetch from it until R4.14 to R4.16. |
 | `LOW_DISK_SPACE` | Too little free space to convert. |
 | `UNKNOWN_REEF_WORKSPACE` | jj's view names a Reef workspace this daemon never made. |
 | `NETWORK_VOLUME`, `OTHER_VOLUME` | `.jj` is on a network volume, or `.jj/repo` is on another volume than `.jj`. |
-| `WORKSPACE_UNREADABLE`, `WORKSPACE_BUSY` | A jj workspace cannot be found or read, or a `jj` command holds it. |
+| `WORKSPACE_UNREADABLE`, `WORKSPACE_BUSY` | A jj workspace cannot be found or read, or its recorded directory now belongs to something else, or a `jj` command holds it. |
 | `MIGRATION_SOURCE_…` | The converter refuses the source: a shallow or partial clone, a missing, corrupt or replaced object, something Reef's format cannot hold, or a layout it does not read. |
 | `STAGING_LEFTOVER` | An earlier run's staging directory cannot be removed. |
 
 The converter stops at its first refusal, so there may be more behind it.
 
-`losses`, present when the whole repository was converted (`converted`), lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
+### Refs and `HEAD`s not imported
+
+`unimported_git_refs` lists them. The check imports nothing.
+
+- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Registering a repository the first time takes `HEAD` alone, so a first check usually says this.
+- Another jj workspace's `HEAD`: only `jj` imports it. Run `jj -R <workspace> git import`.
+- A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit, which is then imported.
+
+### What is left in git
+
+`losses`, present when the whole repository was converted (`fully_checked`), lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
+
+`git_only_refs` lists what jj never imports and the migrated repository would not have: `refs/stash`, refs outside branches and tags such as `refs/pull/`, a worktree's own refs, a branch whose name is not UTF-8, and the commits in files such as `MERGE_HEAD` and `ORIG_HEAD`. They stay in the git repository. Reflogs are not read, so older stashes are not listed.
 
 The commits whose old ids will not resolve are the ones Reef cannot rebuild exactly as git has them. An export of history that includes them to a new git host, which Reef cannot do yet, would refuse them.
-
-`unimported_git_refs` lists git refs, and `HEAD`, that jj has not imported. What only they reach was not checked. Run `jj git import`, then check again.
 
 ## Disk and time
 
@@ -40,5 +51,6 @@ The check needs room for the converted copy while it runs. It does not convert w
 ## While it runs
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
-- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks.
+- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So does `reef repo register` when git's `HEAD` moved: it says so and exits 6.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
+- Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.

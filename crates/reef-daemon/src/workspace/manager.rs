@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use futures::FutureExt as _;
 use reef_api::v1::IfNotJj;
 use reef_lib::error::ErrorChain;
-use reef_lib::jj::oplog::OpEntry;
+use reef_lib::jj::oplog::{IMPORT_GIT_HEAD, OpEntry};
 use reef_lib::jj::settings::Fsmonitor;
 use reef_lib::jj::{
-    CommitIdHex, ForgetWorkspaceError, OpKind, OperationIdHex, ReadonlyRepo, UserSettings,
+    CommitIdHex, ForgetWorkspaceError, OpKind, OpMeta, OperationIdHex, ReadonlyRepo, UserSettings,
 };
 
 use super::reclaim::ending;
@@ -30,7 +30,7 @@ use crate::model::{
     WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 use crate::presence::PresenceHub;
-use crate::repo::{Registered, RepoHandle, RepoRegistry};
+use crate::repo::{GitImport, Registered, RepoHandle, RepoRegistry};
 use crate::snapshot::index;
 use crate::snapshot::{Scheduler, TrackReason};
 use crate::store::StoreManager;
@@ -479,15 +479,56 @@ impl Manager {
         let repos = Arc::clone(&self.repos);
         let db = Arc::clone(&self.db);
         let settings = self.settings.clone();
+        let caller = agent.clone();
         let registered = tokio::task::spawn_blocking(move || {
             repos.register(&db, &path, &settings, if_not_jj, agent.as_deref())
         })
         .await??;
         ensure_repo_dir(&self.config.paths.repo_dir(registered.record.id)).await;
+        let imported = if registered.already_registered {
+            self.take_in_git(registered.record.id, caller).await?
+        } else {
+            GitImport::default()
+        };
         Ok(Registered {
+            imported,
             record: self.prepare_watcher(registered.record).await,
             ..registered
         })
+    }
+
+    /// Takes in what git has that jj's view lacks: a `HEAD` git moved, then
+    /// its branches and tags, as `jj` does before a command in a colocated
+    /// repository. Nothing for a repository with no git store.
+    async fn take_in_git(
+        &self,
+        repo: RepoId,
+        agent: Option<String>,
+    ) -> Result<GitImport, ManagerError> {
+        let lock = self.repo_lock(repo);
+        let _shared = lock.read().await;
+        let handle = self.handle(repo)?;
+        if handle.backend_kind() != reef_lib::jj::BackendKind::Git {
+            return Ok(GitImport::default());
+        }
+        let mut head_moved = OpMeta::new(OpKind::Other, IMPORT_GIT_HEAD);
+        head_moved.agent.clone_from(&agent);
+        let refs = super::create::import_meta(None, agent.as_deref());
+        handle
+            .call_async(move |head| {
+                async move {
+                    head.reload().await?;
+                    let moved = head.repo.import_git_head(&head_moved).await?;
+                    let imported = head.repo.import_git_refs(&refs).await?;
+                    Ok::<_, ManagerError>(GitImport {
+                        branches: imported.branches,
+                        tags: imported.tags,
+                        head: moved,
+                    })
+                }
+                .boxed_local()
+            })
+            .await?
     }
 
     /// Forgets a repository (refused while any of its workspaces is active),

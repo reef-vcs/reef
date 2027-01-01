@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use crate::cache::{CacheError, LockedFile, now_ms, remove_file_synced, sync_dir};
 use crate::gitmap::MapKind;
 use crate::hook::{self, HookPoint};
-use crate::index::Index;
+use crate::index::{Index, Sharing};
 use crate::pack::{self, PACK_HEADER_LEN, RECORD_HEADER_LEN};
 
 /// What one [`crate::ObjectCache::rebuild_index`] call rebuilt.
@@ -165,7 +165,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
 
     let temp = dir.join("index.sqlite3.rebuild");
     remove_sqlite_files(&temp);
-    let index = match Index::create_at(&temp) {
+    let index = match Index::create_at(&temp, Sharing::Shared) {
         Ok(index) => index,
         Err(error) => {
             remove_sqlite_files(&temp);

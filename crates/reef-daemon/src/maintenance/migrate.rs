@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicBool;
 use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::UserSettings;
+use reef_lib::jj::lifecycle::LifecycleState;
 use reef_lib::jj::migrate::{self, MigrateError, MigrateOptions, Migrated, Progress, Survey};
 
 use crate::backend::probe::filesystem_name;
@@ -30,6 +31,12 @@ use crate::model::{RepoId, RepositoryRecord, WorkspaceState};
 
 /// The most entries each list of [`v1::MigrationLosses`] holds.
 const LIST_CAP: usize = 100;
+
+/// The most refs a blocker's message names.
+const NAMED: usize = 5;
+
+/// Where to get `jj`, for the one step that needs it.
+const JJ_INSTALL: &str = "https://docs.jj-vcs.dev/latest/install-and-setup/";
 
 /// The names macOS gives the network filesystems, and Linux's magic numbers
 /// for NFS, SMB, CIFS, and SMB2, as [`filesystem_name`] spells them.
@@ -49,6 +56,9 @@ const NETWORK_FILESYSTEMS: [&str; 8] = [
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MigrateCheckError {
+    /// The daemon's shutdown stopped the check, which removed what it made.
+    #[error("the daemon is stopping, so the check did not finish: run it again")]
+    Stopping,
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -69,6 +79,7 @@ pub enum MigrateCheckError {
 impl Classify for MigrateCheckError {
     fn kind(&self) -> ErrorKind {
         match self {
+            Self::Stopping => ErrorKind::Unavailable,
             Self::Db(error) => error.kind(),
             Self::Migrate(error) => error.kind(),
             Self::Io { source, .. } => reef_lib::error::classify_by_source(source),
@@ -150,9 +161,6 @@ async fn inspect(
         report.blockers.push(found);
         return Ok(());
     }
-    let (survey, _checkouts) = migrate::hold(root).await?;
-    report_survey(&survey, root, report);
-
     let estimate = migrate::estimate(root)?;
     let repo_path = root.join(".jj/repo");
     let space = volume::space(&repo_path).map_err(|source| MigrateCheckError::Io {
@@ -169,7 +177,21 @@ async fn inspect(
     report.free_bytes = estimate.free;
     report.required_bytes = typical.min(upper);
     report.recommended_bytes = typical.max(upper);
-    if estimate.free < report.required_bytes {
+    let short = estimate.free < report.required_bytes;
+    // A full volume has no room for jj's lock files, and a run that converts nothing
+    // needs no locks.
+    let _checkouts = if short {
+        None
+    } else {
+        Some(migrate::hold(root).await?)
+    };
+    let survey = migrate::survey(root).await?;
+    report_survey(&survey, root, report);
+    report
+        .blockers
+        .extend(unknown_workspaces(state, &survey.reef_workspaces)?);
+
+    if short {
         report.blockers.push(blocker(
             "LOW_DISK_SPACE",
             format!(
@@ -198,11 +220,10 @@ async fn inspect(
         cancel,
     };
     let migrated = migrate::migrate(root, settings, options, progress).await?;
-    report.converted = true;
-    report
-        .blockers
-        .extend(unknown_workspaces(state, &migrated.reef_workspaces)?);
-    report.losses = Some(losses(migrated));
+    report.fully_checked = true;
+    report_worktree_heads(&survey, &migrated, report);
+    let left_in_git = survey.left_in_git(&migrated);
+    report.losses = Some(losses(migrated, left_in_git));
     Ok(())
 }
 
@@ -249,6 +270,12 @@ fn daemon_blockers(db: &Db, repo: RepoId) -> Result<Vec<v1::MigrationBlocker>, D
     let mut queued = Vec::new();
     for landing in db.open_landings(repo)? {
         for change in &landing.changes {
+            // A change withdrawn while its batch waits to fill leaves the row
+            // queued until the queue gets to it, with nothing left to land.
+            let lifecycle = db.lifecycle_row(repo, &change.change_id)?;
+            if lifecycle.is_some_and(|row| row.state != LifecycleState::Queued.as_str()) {
+                continue;
+            }
             queued.push((
                 format!("landing {}", landing.row.id),
                 change.change_id.clone(),
@@ -336,18 +363,61 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
             None,
         ));
     }
-    if !survey.unimported_refs.is_empty() {
+    let refs = &survey.unimported_refs;
+    if !refs.is_empty() {
+        let mut named = refs[..refs.len().min(NAMED)].join(", ");
+        if refs.len() > NAMED {
+            named = format!("{named} and {} more", refs.len() - NAMED);
+        }
+        report.blockers.push(not_imported(
+            format!(
+                "jj has not imported {named}, so what only git holds there was not checked: \
+                 registering the repository again imports it"
+            ),
+            Some(format!(
+                "reef repo register {}",
+                migrate::quoted(&root.to_string_lossy())
+            )),
+        ));
+        report.unimported_git_refs.clone_from(refs);
+    }
+    for (name, path) in &survey.unimported_heads {
         report
             .unimported_git_refs
-            .clone_from(&survey.unimported_refs);
-        report.next = format!("{} git import", migrate::jj_command(root));
-        report.warnings.push(format!(
-            "jj has not imported {} git ref(s), and this check imports nothing: what only they \
-             reach was not checked. Run `{}`, then check again",
-            survey.unimported_refs.len(),
-            report.next
+            .push(format!("HEAD in jj workspace {name}"));
+        report.blockers.push(not_imported(
+            format!(
+                "jj has not imported the HEAD of jj workspace `{name}` at {}: run `{} git \
+                 import`. Only `jj` takes in another workspace's HEAD; if you have none, install \
+                 it from {JJ_INSTALL}",
+                path.display(),
+                migrate::jj_command(path)
+            ),
+            None,
         ));
     }
+}
+
+/// Lists the git worktrees whose detached `HEAD` the run did not convert.
+fn report_worktree_heads(survey: &Survey, migrated: &Migrated, report: &mut v1::MigrationCheck) {
+    for head in survey.unheld_heads(migrated) {
+        let at = head.worktree.display();
+        report
+            .unimported_git_refs
+            .push(format!("HEAD of git worktree {at}"));
+        report.blockers.push(not_imported(
+            format!(
+                "the git worktree at {at} has a detached HEAD, {:.12}, which jj does not import \
+                 and no branch it has reaches: make a branch of it",
+                head.commit.to_string()
+            ),
+            Some(head.keep),
+        ));
+    }
+}
+
+fn not_imported(message: String, next: Option<String>) -> v1::MigrationBlocker {
+    blocker("GIT_REFS_NOT_IMPORTED", message, next)
 }
 
 /// Workspaces in the view named as Reef's own that this daemon never made: a
@@ -389,8 +459,10 @@ fn capped<T>(mut list: Vec<T>) -> Vec<T> {
     list
 }
 
-fn losses(migrated: Migrated) -> v1::MigrationLosses {
+fn losses(migrated: Migrated, left_in_git: Vec<String>) -> v1::MigrationLosses {
     v1::MigrationLosses {
+        git_only_ref_count: count(left_in_git.len()),
+        git_only_refs: capped(left_in_git),
         conflicted_commits: count(migrated.conflicted_commits),
         unresolved_commit_count: count(migrated.unresolved_commits.len()),
         unresolved_commits: capped(migrated.unresolved_commits)

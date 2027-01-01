@@ -44,6 +44,10 @@ pub(super) async fn backend_kind(
         .flatten()
 }
 
+fn count(length: usize) -> u32 {
+    u32::try_from(length).unwrap_or(u32::MAX)
+}
+
 impl RepositoriesService {
     /// A service over `state`.
     pub fn new(state: Arc<AppState>) -> RepositoriesService {
@@ -74,6 +78,9 @@ impl RepositoryService for RepositoriesService {
             repository: Some(convert::repository(record, backend)),
             already_registered: registered.already_registered,
             initialized_jj: registered.initialized_jj,
+            imported_branches: count(registered.imported.branches),
+            imported_tags: count(registered.imported.tags),
+            imported_head: registered.imported.head,
         }))
     }
 

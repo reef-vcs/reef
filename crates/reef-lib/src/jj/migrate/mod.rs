@@ -5,6 +5,7 @@
 
 mod caller;
 mod convert;
+mod held;
 mod operations;
 mod plan;
 mod source;
@@ -12,6 +13,7 @@ mod staging;
 mod verify;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -34,7 +36,8 @@ use super::reef_backend::ReefBackend;
 use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
-pub use caller::{MigrationLock, Refusal, Survey, WorkingCopies, discard, hold, lock};
+pub use caller::{MigrationLock, Refusal, WorkingCopies, discard, hold, lock};
+pub use held::{Survey, UnheldHead, survey};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use staging::SYNCED;
@@ -151,6 +154,8 @@ pub struct Migrated {
     pub reef_workspaces: Vec<String>,
     /// Entries of `.jj/repo` that the staging repository does not carry.
     pub not_carried: Vec<String>,
+    /// The git ids of the commits converted.
+    commits: HashSet<gix::ObjectId>,
 }
 
 /// Why a repository was not migrated. The source is as it was in every case.
@@ -217,17 +222,16 @@ pub enum MigrateError {
     },
     /// A workspace's working copy cannot be found or read.
     #[error(
-        "workspace `{name}` {reason}: restore its directory, or run \
-         `{jj} workspace forget -- {}`; then migrate again",
-        quoted(name)
+        "workspace `{name}` {reason}: restore its directory, or run `{forget}`; then migrate \
+         again"
     )]
     Workspace {
         /// The workspace's name.
         name: String,
         /// What is wrong with it.
         reason: String,
-        /// `jj` naming the repository.
-        jj: String,
+        /// The command that forgets it and touches nothing in the directory.
+        forget: String,
     },
     /// Another run holds the repository's [`MigrationLock`].
     #[error(
@@ -369,7 +373,7 @@ fn leftover(path: &Path, why: &str, only_copy: bool) -> String {
 }
 
 /// `word` as a shell reads it back, quoted only when it must be.
-fn quoted(word: &str) -> Cow<'_, str> {
+pub fn quoted(word: &str) -> Cow<'_, str> {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
     if !word.is_empty() && word.bytes().all(plain) {
         return Cow::Borrowed(word);
@@ -551,9 +555,12 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
             }
             Err(error) => return Err(MigrateError::git(error)),
         };
-        let header = layout.git.find_header(id).map_err(MigrateError::git)?;
-        git_raw += header.size();
-        git_count += 1;
+        // A size to plan by: an object that cannot be read is left out, and the run names
+        // it if the history needs it.
+        if let Ok(header) = layout.git.find_header(id) {
+            git_raw += header.size();
+            git_count += 1;
+        }
     }
     Ok(SizeEstimate {
         git_objects,
@@ -671,7 +678,7 @@ async fn run(
     }
 
     let store = staging.join("store/reef");
-    let cache = ObjectCache::init(&store)?;
+    let cache = ObjectCache::init_unshared(&store)?;
     let record = MigrationRecord::open(&store)?;
     let objects = convert::convert(&source, &plan, &cache, record, &mut watch).await?;
     // The read-back reads what is on disk, through a cache of its own.
@@ -694,6 +701,7 @@ async fn run(
     let (annotated_tags, note_refs) = source::kept_in_git(&source.layout.git)?;
 
     let migrated = Migrated {
+        commits: plan.commits.iter().map(|(id, _)| *id).collect(),
         op_heads: source.op_heads.iter().map(OperationIdHex::of).collect(),
         conflicted_commits: objects.conflicted.len(),
         unresolved_commits: unresolved

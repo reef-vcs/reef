@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reef_client::json::{
-    BaseMove, Created, GcReport, Inspected, Lease, Moved, MovedWorkspace, Overlap, Repository,
-    Status, Store, Workspace,
+    BaseMove, Created, GcReport, Inspected, Lease, Moved, MovedWorkspace, Overlap, Registration,
+    Repository, Status, Store, Workspace,
 };
 
 use serde::Serialize;
@@ -107,6 +107,12 @@ impl TextRender for Repository {
                 ("registered_at", or_dash(self.registered_at.as_deref())),
             ],
         )
+    }
+}
+
+impl TextRender for Registration {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        self.repository.render(w)
     }
 }
 
