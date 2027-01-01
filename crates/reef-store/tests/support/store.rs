@@ -401,6 +401,39 @@ impl Held {
 }
 
 impl TestStore {
+    /// What Postgres logged of a statement it gave up on: a deadlock, with
+    /// who waited for whom, or a timeout, with the statement.
+    pub(crate) fn postgres_errors(&self) -> String {
+        let log = match &self.server.get_hosts()[0] {
+            // The services run without containers log beside their socket.
+            #[cfg(unix)]
+            Host::Unix(dir) => std::fs::read_to_string(dir.join("postgres.log")).ok(),
+            _ => None,
+        };
+        let log = log.or_else(|| {
+            let container = std::env::var("REEF_STORE_TEST_PG_CONTAINER").ok()?;
+            let output = std::process::Command::new("docker")
+                .args(["logs", "--tail", "2000", &container])
+                .output()
+                .ok()?;
+            Some(String::from_utf8_lossy(&output.stderr).into_owned())
+        });
+        let Some(log) = log else {
+            return "no Postgres log to read".to_owned();
+        };
+        let lines: Vec<&str> = log.lines().collect();
+        let mut wanted = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            if ["deadlock detected", "lock timeout", "statement timeout"]
+                .iter()
+                .any(|reason| line.contains(reason))
+            {
+                wanted.extend_from_slice(&lines[at..lines.len().min(at + 12)]);
+            }
+        }
+        wanted[wanted.len().saturating_sub(120)..].join("\n")
+    }
+
     pub(crate) async fn hold(&self, statements: &str) -> Held {
         let sql = self.sql().await;
         sql.batch_execute(&format!("BEGIN; {statements}"))

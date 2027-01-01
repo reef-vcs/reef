@@ -188,7 +188,7 @@ async fn a_declared_v1_method_is_not_implemented() {
     assert_eq!(refused.code(), tonic::Code::Unimplemented, "{declared}");
     assert_eq!(reason(&refused), reef_api::error::NOT_IMPLEMENTED);
 
-    let later = "/reef.store.v1.ObjectService/CheckObjects";
+    let later = "/reef.store.v1.RefService/ListRefs";
     let refused = client::call(&channel, &token, later).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unimplemented);
     server.shutdown().await;

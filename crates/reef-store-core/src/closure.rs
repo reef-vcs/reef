@@ -4,7 +4,7 @@
 use reef_objects::ObjectId;
 
 use crate::names::special;
-use crate::objects::{Edge, Expect, Facts};
+use crate::objects::{Edge, Expect, Facts, satisfies};
 
 /// What the caller knows about one object when the walk asks for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +63,9 @@ pub struct ClosureWalk {
 }
 
 impl ClosureWalk {
-    /// Starts a walk from `roots`, fetching at most `budget` objects when set.
+    /// Starts a walk from `roots`, fetching at most `budget` objects below
+    /// them when set. The roots do not count: a caller may name as many as a
+    /// budget holds.
     pub fn new(roots: &[ObjectId], budget: Option<usize>) -> ClosureWalk {
         let mut walk = ClosureWalk {
             budget,
@@ -89,7 +91,8 @@ impl ClosureWalk {
                 continue;
             }
             if walk.roots.insert(*root) {
-                walk.request(*root);
+                walk.queued.insert(*root);
+                walk.to_fetch.push(*root);
             }
         }
         walk
@@ -133,30 +136,41 @@ impl ClosureWalk {
 
     fn process_expand(&mut self) {
         while let Some(id) = self.expand_queue.pop() {
-            let Some(node) = self.nodes.get(&id).cloned() else {
+            let Some(node) = self.nodes.get_mut(&id) else {
                 continue;
             };
             if node.complete {
                 continue;
             }
-            let Some(edges) = node.edges else {
+            // Lent out for the loop and put back. A node is never copied: its
+            // edges are as many as its bytes allow, and a parent may name one
+            // child in every one of its own.
+            let Some(edges) = node.edges.take() else {
                 self.add_invalid(id);
                 continue;
             };
-            for edge in edges {
+            for edge in &edges {
                 let child = edge.id;
-                if let Some(child_node) = self.nodes.get(&child).cloned() {
-                    if !crate::objects::satisfies(edge.expect, &child_node.facts) {
+                let loaded = self.nodes.get(&child);
+                if let Some((facts, complete)) = loaded.map(|node| (node.facts, node.complete)) {
+                    if !satisfies(edge.expect, &facts) {
                         self.add_invalid(child);
-                    } else if !child_node.complete {
+                    } else if !complete {
                         self.visit_and_expand(child);
                     }
                 } else if self.missing_set.contains(&child) {
                     // Already recorded missing by its own edge or as a root.
                 } else {
-                    self.pending.entry(child).or_default().push(edge.expect);
                     self.request(child);
+                    // What the budget leaves unasked for is never fed, so
+                    // nothing is kept to check it by.
+                    if self.queued.contains(&child) {
+                        self.pending.entry(child).or_default().push(edge.expect);
+                    }
                 }
+            }
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.edges = Some(edges);
             }
         }
     }
@@ -193,7 +207,7 @@ impl ClosureWalk {
                 self.nodes.insert(id, node);
                 if let Some(checks) = self.pending.remove(&id) {
                     for expect in checks {
-                        if !crate::objects::satisfies(expect, &facts) {
+                        if !satisfies(expect, &facts) {
                             self.add_invalid(id);
                         } else if !complete {
                             self.visit_and_expand(id);
@@ -206,6 +220,54 @@ impl ClosureWalk {
                 self.process_expand();
             }
         }
+    }
+
+    /// The objects the walk loaded as incomplete whose closures it found
+    /// whole, each after its children. It says so of one root when another's
+    /// closure has a hole, where [`ClosureWalk::finish`] answers for all of
+    /// them together.
+    pub fn whole(&self) -> Vec<ObjectId> {
+        let mut known: std::collections::HashMap<ObjectId, bool> = std::collections::HashMap::new();
+        let mut whole = Vec::new();
+        // An explicit stack: a commit chain is as deep as it is long.
+        let mut stack: Vec<(ObjectId, bool)> = self.nodes.keys().map(|id| (*id, false)).collect();
+        while let Some((id, children_known)) = stack.pop() {
+            if known.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if node.complete {
+                known.insert(id, true);
+                continue;
+            }
+            let edges = node.edges.as_deref();
+            if !children_known {
+                stack.push((id, true));
+                stack.extend(
+                    edges
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|edge| (edge.id, false)),
+                );
+                continue;
+            }
+            let is_whole = edges.is_some_and(|edges| {
+                edges.iter().all(|edge| {
+                    known.get(&edge.id) == Some(&true)
+                        && self
+                            .nodes
+                            .get(&edge.id)
+                            .is_some_and(|child| satisfies(edge.expect, &child.facts))
+                })
+            });
+            known.insert(id, is_whole);
+            if is_whole {
+                whole.push(id);
+            }
+        }
+        whole
     }
 
     /// Finishes the walk.
@@ -371,6 +433,129 @@ mod tests {
         assert!(!full.exhausted);
         assert!(full.clean());
         assert_eq!(full.newly_complete.len(), 5);
+    }
+
+    #[test]
+    fn a_whole_closure_is_found_beside_a_holed_one() {
+        let file = |name, id, size| Entry {
+            name,
+            value: EntryValue::File {
+                id,
+                executable: false,
+                size,
+            },
+            git_mode: None,
+        };
+        let held = encode(&Object::Blob(b"held"));
+        let held_id = ObjectId::of(&held);
+        let absent = ObjectId::of(b"never stored");
+        let tree = |entries| encode(&Object::Tree(Tree { entries }));
+        let whole = tree(vec![file("a", held_id, 4)]);
+        let holed = tree(vec![file("a", held_id, 4), file("b", absent, 1)]);
+        let lying = tree(vec![file("a", held_id, 5)]);
+        let mut store = Store::new();
+        for bytes in [&held, &whole, &holed, &lying] {
+            store.insert(
+                ObjectId::of(bytes),
+                crate::objects::inspect(bytes).expect("decodes"),
+            );
+        }
+        let roots = [&whole, &holed, &lying].map(|bytes| ObjectId::of(bytes));
+        let mut walk = ClosureWalk::new(&roots, None);
+        while let Some(ids) = walk.wants() {
+            for id in ids {
+                let node = store.get(&id).map(|(facts, edges)| Node {
+                    facts: *facts,
+                    complete: false,
+                    edges: Some(edges.clone()),
+                });
+                walk.feed(id, node);
+            }
+        }
+        let mut found = walk.whole();
+        found.sort_unstable_by_key(|id| *id.as_bytes());
+        let mut wanted = vec![held_id, ObjectId::of(&whole)];
+        wanted.sort_unstable_by_key(|id| *id.as_bytes());
+        assert_eq!(found, wanted);
+        assert!(!walk.finish().clean());
+    }
+
+    /// A parent whose every entry names one large tree. A walk that copies the
+    /// child's edges for each of the parent's takes hours here.
+    #[test]
+    fn two_wide_trees_are_walked_in_the_time_of_their_edges() {
+        const WIDTH: u32 = 400_000;
+        let tree = Facts {
+            kind: Kind::Tree,
+            content_size: None,
+            level: None,
+        };
+        let [parent, child, absent] = [b"parent".as_slice(), b"child", b"absent"].map(ObjectId::of);
+        let node = |edge: Edge| Node {
+            facts: tree,
+            complete: false,
+            edges: Some(vec![edge; WIDTH as usize]),
+        };
+        let started = std::time::Instant::now();
+        let mut walk = ClosureWalk::new(&[child, parent], None);
+        while let Some(ids) = walk.wants() {
+            for id in ids {
+                let found = if id == parent {
+                    Some(node(Edge {
+                        id: child,
+                        expect: Expect::Tree,
+                    }))
+                } else if id == child {
+                    Some(node(Edge {
+                        id: absent,
+                        expect: Expect::File { size: 1 },
+                    }))
+                } else {
+                    None
+                };
+                walk.feed(id, found);
+            }
+        }
+        assert_eq!(walk.whole(), Vec::new());
+        assert_eq!(walk.finish().missing, vec![absent]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// As many roots as the budget holds, over one child, which is under it.
+    #[test]
+    fn the_roots_do_not_use_up_the_budget() {
+        let facts = Facts {
+            kind: Kind::Tree,
+            content_size: None,
+            level: None,
+        };
+        let child = ObjectId::of(b"child");
+        let roots: Vec<ObjectId> = (0..100_u32)
+            .map(|at| ObjectId::of(&at.to_le_bytes()))
+            .collect();
+        let mut walk = ClosureWalk::new(&roots, Some(roots.len()));
+        while let Some(ids) = walk.wants() {
+            for id in ids {
+                let edges = (id != child).then_some(Edge {
+                    id: child,
+                    expect: Expect::Tree,
+                });
+                walk.feed(
+                    id,
+                    Some(Node {
+                        facts,
+                        complete: false,
+                        edges: Some(edges.into_iter().collect()),
+                    }),
+                );
+            }
+        }
+        assert_eq!(walk.whole().len(), roots.len() + 1);
+        assert!(walk.finish().clean());
     }
 
     #[test]
@@ -877,11 +1062,36 @@ mod tests {
                 // and check both the walk's answer and every final flag against
                 // the whole stored-closure oracle.
                 let mut memo = HashMap::new();
-                for id in flags
+                // One walk from every incomplete object finds each whole one,
+                // whatever holes the others have.
+                let incomplete: Vec<ObjectId> = flags
                     .iter()
                     .filter_map(|(id, complete)| (!*complete).then_some(*id))
-                    .collect::<Vec<_>>()
-                {
+                    .collect();
+                let mut all = ClosureWalk::new(&incomplete, None);
+                while let Some(ids) = all.wants() {
+                    for id in ids {
+                        let node = store.get(&id).map(|(facts, edges)| {
+                            let complete = flags.get(&id) == Some(&true);
+                            Node {
+                                facts: *facts,
+                                complete,
+                                edges: (!complete).then(|| edges.clone()),
+                            }
+                        });
+                        all.feed(id, node);
+                    }
+                }
+                let whole: HashSet<ObjectId> = all.whole().into_iter().collect();
+                for id in &incomplete {
+                    assert_eq!(
+                        whole.contains(id),
+                        oracle_complete(&specs, *id, &mut memo),
+                        "seed {seed}, batch {step}: whole() of {}",
+                        id.hex()
+                    );
+                }
+                for id in incomplete {
                     let expected = oracle_complete(&specs, id, &mut memo);
                     let outcome = drive(ClosureWalk::new(&[id], None), &store, Some(&flags));
                     assert_eq!(

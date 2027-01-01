@@ -704,7 +704,9 @@ crates/reef-store/
   src/streams.rs                   StreamRegistry: open streams by token, for revocation
   src/auth.rs                      TokenAuthenticator, TokenCache
   src/keys.rs                      Keks, seal and open, KeyCache, Signer
-  src/store.rs                     Store: the internal API handlers and later followers call; ObjectReader
+  src/store.rs                     Store: the internal API handlers and later followers call
+  src/store/{objects,parts,reader,write}.rs   uploads, partial uploads, ObjectReader, the owner's write transaction
+  src/segment.rs                   SegmentId, segment_key
   src/anchor.rs                    Anchorer: bottom-up batches (0129 decision 6)
   src/ledger.rs                    Ledger: the conditional ensure, coalescing, blocks, the tidy (decision 8, G1)
   src/owner.rs                     Ownership: the fence record, the heartbeat, owner-valid, restore_finish, epoch::raise, bucket_audit (G2, G3)
@@ -762,8 +764,8 @@ struct Inner { db: Metadata, bucket: Arc<dyn Bucket>, ledger: Ledger, owner: Own
 impl Store {
     pub async fn store_info(&self) -> Result<v1::GetStoreInfoResponse, Status>;
     pub async fn create_repository(&self, caller: &Caller, r: v1::CreateRepositoryRequest) -> Result<v1::CreateRepositoryResponse, Status>;
-    pub async fn check_objects(&self, caller: &Caller, r: v1::CheckObjectsRequest) -> Result<v1::CheckObjectsResponse, Status>;
-    pub async fn put_objects(&self, caller: &Caller, r: v1::PutObjectsRequest) -> Result<v1::PutObjectsResponse, Status>;
+    // check_objects and put_objects are `Replica`'s, the Store's insides: they take the `Granted`
+    // repository that only the authorizer's gate makes.
     pub fn fetch_objects(&self, caller: &Caller, r: v1::FetchObjectsRequest) -> BoxStream<'static, Result<v1::FetchObjectsResponse, Status>>;
     pub fn fetch_commits(&self, caller: &Caller, r: v1::FetchCommitsRequest) -> BoxStream<'static, Result<v1::FetchCommitsResponse, Status>>;
     pub async fn update_refs(&self, caller: &Caller, r: v1::UpdateRefsRequest) -> Result<v1::UpdateRefsResponse, Status>;
@@ -772,8 +774,9 @@ impl Store {
     pub async fn put_attestations(&self, caller: &Caller, r: v1::PutAttestationsRequest) -> Result<v1::PutAttestationsResponse, Status>;
     // and get_repository, list_refs, list_store_operations, list_attestations
 }
-pub struct ObjectReader { /* Store */ }       // verified reads by id, for R4.11's ObjectSource
-impl ObjectReader { pub async fn read(&self, repo: RepoId, ids: &[ObjectId]) -> Result<Vec<(ObjectId, Option<Arc<[u8]>>)>, Status>; }
+pub struct ObjectReader { /* pool, bucket, prefix */ }   // verified reads by id, with no lease and no server, for R4.11's ObjectSource
+impl ObjectReader { pub async fn read(&self, repo: RepoId, ids: &[ObjectId]) -> Result<Vec<(ObjectId, Option<Arc<[u8]>>)>, ReadError>; }
+pub fn segment_key(prefix: &str, repo: RepoId, segment: SegmentId) -> Result<Key, BucketError>;   // all a `segments` row names
 pub struct OpItem { pub epoch: u64, pub op: Arc<v1::StoreOperation>, pub weight: usize }   // impl reef_broker::Item
 
 // db/mod.rs: owns every SQL statement. Multi-row statements take their ids sorted.

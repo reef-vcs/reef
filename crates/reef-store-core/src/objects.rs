@@ -1,6 +1,7 @@
 //! Object verification, completeness edge rules and PUT validation (ADR 0127
 //! decisions 6, 7 and 8; ADR 0128).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -497,10 +498,7 @@ pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartSte
     if let Some(existing) = existing
         && existing.size != part.size
     {
-        return Err(object_invalid_id(
-            &part.id,
-            "the part's size differs from the partial upload's",
-        ));
+        return Err(object_invalid_id(&part.id, SIZE_DIFFERS));
     }
     let received = existing.map_or(0, |partial| partial.received);
     if part.data.is_empty() && part.offset == 0 {
@@ -516,6 +514,37 @@ pub fn part_step(existing: Option<&Partial>, part: &ValidPart) -> Result<PartSte
         Ok(PartStep::Append { received: after })
     }
 }
+
+/// Refuses parts whose sizes cannot go together, so that a call is refused
+/// for them before any of it is stored: two of one object that disagree, or
+/// one that disagrees with the caller's upload of it, whose sizes are
+/// `uploads`. Nothing is asked of a part whose object is `held`, stored
+/// already or by the call's whole objects: its size is not looked at.
+#[allow(
+    clippy::implicit_hasher,
+    reason = "callers hold their own maps, as for `batch_complete`"
+)]
+pub fn check_part_sizes(
+    parts: &[ValidPart],
+    uploads: &HashMap<ObjectId, u64>,
+    held: impl Fn(&ObjectId) -> bool,
+) -> Result<(), Status> {
+    let mut sizes: HashMap<ObjectId, u64> = HashMap::new();
+    for part in parts {
+        if held(&part.id) {
+            continue;
+        }
+        let size = sizes
+            .entry(part.id)
+            .or_insert_with(|| uploads.get(&part.id).copied().unwrap_or(part.size));
+        if *size != part.size {
+            return Err(object_invalid_id(&part.id, SIZE_DIFFERS));
+        }
+    }
+    Ok(())
+}
+
+const SIZE_DIFFERS: &str = "the part's size differs from the partial upload's";
 
 /// Whether `part` would complete the partial upload `existing`, by
 /// `part_step`'s own rule.
@@ -544,44 +573,56 @@ pub struct Known {
 }
 
 /// Computes the `complete` flag of every object in `new`, children first even
-/// when a parent precedes its child in one call.
+/// when a parent precedes its child in one call. Each edge is read once,
+/// whatever order the objects come in.
 #[allow(
     clippy::implicit_hasher,
     reason = "the sketch fixes HashMap; callers hold their own maps"
 )]
-pub fn batch_complete(new: &[Verified], known: &HashMap<ObjectId, Known>) -> Vec<bool> {
-    let mut complete = vec![false; new.len()];
+pub fn batch_complete<V: Borrow<Verified>>(
+    new: &[V],
+    known: &HashMap<ObjectId, Known>,
+) -> Vec<bool> {
     let index_of: HashMap<ObjectId, usize> = new
         .iter()
         .enumerate()
-        .map(|(index, object)| (object.id, index))
+        .map(|(index, object)| (object.borrow().id, index))
         .collect();
-    loop {
-        let mut changed = false;
-        for (index, object) in new.iter().enumerate() {
-            if complete[index] {
-                continue;
-            }
-            let ready = object.edges.iter().all(|edge| {
-                let (facts, child_complete) = if let Some(&child) = index_of.get(&edge.id) {
-                    (new[child].facts, complete[child])
-                } else if let Some(child) = known.get(&edge.id) {
-                    (child.facts, child.complete)
-                } else {
-                    return false;
-                };
-                child_complete && satisfies(edge.expect, &facts)
-            });
-            if ready {
-                complete[index] = true;
-                changed = true;
-            }
+    let mut complete: Vec<Option<bool>> = vec![None; new.len()];
+    // An explicit stack: a chain is as deep as it is long. An id is the hash
+    // of what names its children, so no object is under itself.
+    let mut stack: Vec<(usize, bool)> = (0..new.len()).map(|index| (index, false)).collect();
+    while let Some((index, children_done)) = stack.pop() {
+        if complete[index].is_some() {
+            continue;
         }
-        if !changed {
-            break;
+        let edges = &new[index].borrow().edges;
+        if !children_done {
+            stack.push((index, true));
+            stack.extend(
+                edges
+                    .iter()
+                    .filter_map(|edge| index_of.get(&edge.id))
+                    .filter(|child| complete[**child].is_none())
+                    .map(|child| (*child, false)),
+            );
+            continue;
         }
+        let ready = edges.iter().all(|edge| {
+            if let Some(&child) = index_of.get(&edge.id) {
+                complete[child] == Some(true) && satisfies(edge.expect, &new[child].borrow().facts)
+            } else {
+                known
+                    .get(&edge.id)
+                    .is_some_and(|child| child.complete && satisfies(edge.expect, &child.facts))
+            }
+        });
+        complete[index] = Some(ready);
     }
     complete
+        .into_iter()
+        .map(|complete| complete == Some(true))
+        .collect()
 }
 
 /// The `edges` column: 32-byte child ids in `references()` order.
@@ -845,6 +886,42 @@ mod tests {
         }));
         let parent = verify(&tree_other).expect("tree verifies");
         assert_eq!(batch_complete(&[parent], &known), vec![false]);
+    }
+
+    /// Each object waits for the one after it, so that going over the call's
+    /// objects until nothing changes reads them all once for each one.
+    #[test]
+    fn batch_complete_takes_a_chain_listed_parents_first() {
+        const LENGTH: u32 = 100_000;
+        let id = |at: u32| ObjectId::of(&at.to_le_bytes());
+        let chain: Vec<Verified> = (0..LENGTH)
+            .map(|at| Verified {
+                id: id(at),
+                encoding: Arc::from(Vec::new()),
+                facts: Facts {
+                    kind: Kind::Commit,
+                    content_size: None,
+                    level: None,
+                },
+                edges: (at + 1 < LENGTH)
+                    .then(|| Edge {
+                        id: id(at + 1),
+                        expect: Expect::Commit,
+                    })
+                    .into_iter()
+                    .collect(),
+                parent_count: 1,
+                change_id: None,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let complete = batch_complete(&chain, &HashMap::new());
+        assert!(complete.iter().all(|complete| *complete));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

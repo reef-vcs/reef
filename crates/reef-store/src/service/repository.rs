@@ -9,11 +9,12 @@ use reef_store_core::errors::exhausted;
 use reef_store_core::names::MAX_REPOSITORY_NAME_BYTES;
 use tonic::{Request, Response, Status};
 
-use crate::limits::Slots;
+use crate::limits::{Permit, Slots};
 use crate::metrics::Metrics;
 use crate::store::{RETRY_AFTER_MS, Store};
 
-/// What `RepositoryService` answers from.
+/// What the services answer from.
+#[derive(Clone)]
 pub(crate) struct Served {
     pub(crate) store: Arc<Store>,
     /// The write calls each repository has in flight, by the name or id the
@@ -22,8 +23,19 @@ pub(crate) struct Served {
     pub(crate) metrics: Arc<Metrics>,
 }
 
+impl Served {
+    /// One of the places a repository has for write calls in flight, under its
+    /// id, or under the name a creation gives it.
+    pub(super) fn write_permit(&self, repository: &str) -> Result<Permit, Status> {
+        self.writes.take(repository).ok_or_else(|| {
+            self.metrics.refused("writes_per_repository", None);
+            exhausted("writes_per_repository", RETRY_AFTER_MS)
+        })
+    }
+}
+
 /// The caller the auth layer put in the request.
-fn caller<T>(request: &Request<T>) -> Result<Caller, Status> {
+pub(super) fn caller<T>(request: &Request<T>) -> Result<Caller, Status> {
     request
         .extensions()
         .get::<Caller>()
@@ -49,11 +61,7 @@ impl RepositoryService for Served {
         let name = &request.get_ref().name;
         // A longer one names no repository, and is refused for that below.
         let _write = if name.len() <= MAX_REPOSITORY_NAME_BYTES {
-            let Some(permit) = self.writes.take(name) else {
-                self.metrics.refused("writes_per_repository", None);
-                return Err(exhausted("writes_per_repository", RETRY_AFTER_MS));
-            };
-            Some(permit)
+            Some(self.write_permit(name)?)
         } else {
             None
         };
