@@ -27,6 +27,9 @@ const STAGING: &str = ".jj/repo.migrating";
 /// here holds it there.
 const CONVERTING: &str = ".jj/repo/submodule_store/held";
 
+/// What a check is refused with while the daemon still has another.
+const BUSY: &str = "maintenance in progress (a migration check)";
+
 /// A daemon of its own, in a process, so it can be killed.
 struct Env {
     tmp: TempDir,
@@ -119,9 +122,18 @@ impl Env {
         output
     }
 
-    /// The check's report on `root`.
+    /// The check's report on `root`. The daemon is free a moment after the
+    /// repository of the check before is, so a refusal for that is asked again.
     fn check(&self, root: &Path) -> Value {
-        let output = self.reef(&["repo", "migrate", "--check", root.to_str().unwrap()]);
+        let args = ["repo", "migrate", "--check", root.to_str().unwrap()];
+        let mut output = None;
+        wait_for("the daemon to be free", || {
+            let answer = self.reef(&args);
+            let busy = stderr(&answer).contains(BUSY);
+            output = Some(answer);
+            !busy
+        });
+        let output = output.unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -215,15 +227,28 @@ impl Env {
     }
 
     /// Starts a check and returns once it is part way, where it stays until
-    /// what is returned is dropped.
+    /// what is returned is dropped. One the daemon refuses, because it still
+    /// has the one before, is started again.
     fn start_held_check(&self, root: &Path) -> (Child, std::fs::File) {
         let pipe = root.join(CONVERTING);
         make_pipe(&pipe);
-        let mut command =
-            self.reef_command(&["repo", "migrate", "--check", root.to_str().unwrap()]);
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
-        let check = command.spawn().unwrap();
-        (check, reached(&pipe))
+        let start = || {
+            let mut command =
+                self.reef_command(&["repo", "migrate", "--check", root.to_str().unwrap()]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let mut check = start();
+        let held = reached(&pipe, || {
+            if check.try_wait().unwrap().is_some() {
+                let mut said = String::new();
+                let mut stderr = check.stderr.take().unwrap();
+                stderr.read_to_string(&mut said).unwrap();
+                assert!(said.contains(BUSY), "{said}");
+                check = start();
+            }
+        });
+        (check, held)
     }
 
     /// The daemon's log, all of it.
@@ -271,14 +296,18 @@ fn make_pipe(at: &Path) {
 }
 
 /// Waits until a check is reading the named pipe `at`, and removes it. The
-/// check waits there until what is returned is dropped.
-fn reached(at: &Path) -> std::fs::File {
+/// check waits there until what is returned is dropped. `meanwhile` runs each
+/// time there is no reader yet.
+fn reached(at: &Path, mut meanwhile: impl FnMut()) -> std::fs::File {
     let mut options = std::fs::File::options();
     // Opens only once there is a reader.
     options.write(true).custom_flags(libc::O_NONBLOCK);
     let mut writer = None;
     wait_for("the check to reach the pipe", || {
         writer = options.open(at).ok();
+        if writer.is_none() {
+            meanwhile();
+        }
         writer.is_some()
     });
     std::fs::remove_file(at).unwrap();
@@ -1199,6 +1228,8 @@ fn progress_and_the_deadline_say_what_happens() {
     assert!(output.status.success(), "{}", stderr(&output));
     let said = stderr(&output);
     assert!(said.starts_with("reef: sizing"), "{said}");
+    // The first line the daemon sends: the client prints it whenever it comes.
+    assert!(said.contains("reef: converting objects: 1000/"), "{said}");
     let lines = u64::try_from(said.lines().count()).unwrap();
     assert!(lines <= 2 + seconds / 5, "{seconds} s: {said}");
 
@@ -1218,7 +1249,7 @@ fn progress_and_the_deadline_say_what_happens() {
         "{}",
         stderr(&late)
     );
-    let mut held = reached(&first_read);
+    let mut held = reached(&first_read, || ());
     // A file again for what reads it later.
     std::fs::write(&first_read, &kind).unwrap();
     wait_for("the daemon to cancel", || cancels(&env) == 1);
@@ -1606,9 +1637,11 @@ mod small_volume {
         assert_ready(&report);
         std::fs::remove_file(filler).unwrap();
 
-        // Full while it converts: the check is held while the volume fills.
+        // Full while it converts: the check is held while the volume fills. This
+        // much is left for the staging store to run out as it writes objects;
+        // with much less or more, its database is what says so.
         let (mut check, held) = env.start_held_check(&root);
-        let filler = volume.fill(64 << 10);
+        let filler = volume.fill(256 << 10);
         drop(held);
         let status = check.wait().unwrap();
         let mut said = String::new();
@@ -1623,10 +1656,7 @@ mod small_volume {
         let report: Value = serde_json::from_str(&said).unwrap();
         assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
         let message = report["blockers"][0]["message"].as_str().unwrap();
-        assert!(
-            message.contains("No space left") || message.contains("disk is full"),
-            "{said}"
-        );
+        assert!(message.contains("No space left"), "{said}");
         assert!(!root.join(STAGING).exists(), "{said}");
         std::fs::remove_file(filler).unwrap();
         assert_unchanged(&before, &root);
