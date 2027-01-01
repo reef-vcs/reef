@@ -43,6 +43,7 @@ hyper-util.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio-rustls.workspace = true
+# Also the task-local that says a revision was an old git id (R4.03).
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
 prost.workspace = true
 futures.workspace = true

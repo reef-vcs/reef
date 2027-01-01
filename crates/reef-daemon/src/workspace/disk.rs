@@ -291,7 +291,7 @@ impl Manager {
     /// exclusions.
     pub fn start_disk_loop(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         let manager = Arc::downgrade(self);
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             let mut tick = tokio::time::interval(TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut machine = tokio::time::interval(Duration::from_hours(1));

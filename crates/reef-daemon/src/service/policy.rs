@@ -26,6 +26,7 @@ use reef_evidence::{Envelope, Statement};
 use reef_lib::error::{Classify, ErrorKind};
 use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::files;
+use reef_lib::jj::git_check::checked_tree;
 use reef_lib::jj::log::Describer;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{CommitIdHex, ReadonlyRepo};
@@ -38,6 +39,7 @@ use crate::daemon::AppState;
 use crate::db::{EvidenceFilter, ProvenanceFilter};
 use crate::error::{Advice, Advise, status};
 use crate::model::Timestamp;
+use crate::old_ids;
 use crate::policy::Loaded;
 
 /// The most evidence rows on one tree an evaluation reads, newest first;
@@ -842,9 +844,12 @@ pub(crate) async fn read_evidence(
 pub(crate) async fn read_evidence_filtered(
     state: &AppState,
     repo: crate::model::RepoId,
-    filter: EvidenceFilter,
+    mut filter: EvidenceFilter,
 ) -> Result<EvidenceRead, Status> {
     {
+        if let Some(tree) = &filter.tree_id {
+            filter.tree_git_ids = old_ids::tree_names(state, repo, tree).await?;
+        }
         let mut cursor: Option<(Timestamp, String)> = None;
         let mut ignored = 0i64;
         let mut read = 0usize;
@@ -885,6 +890,15 @@ pub(crate) async fn read_evidence_filtered(
                 break;
             }
         }
+        // A behavioral diff's base counts when it is the judged one (R3.22),
+        // and an old object names it by its git id.
+        let bases = evidence
+            .iter_mut()
+            .filter(|e| e.digest == reef_evidence::statement::GIT_TREE)
+            .map(|e| &mut e.behavior.base_tree)
+            .filter(|base| !base.is_empty())
+            .collect();
+        old_ids::translate(state, repo, checked_tree, bases).await?;
         Ok(EvidenceRead {
             evidence,
             ignored,

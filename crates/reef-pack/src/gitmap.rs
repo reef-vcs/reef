@@ -124,6 +124,25 @@ impl<'a> GitMap<'a> {
         self.pairing(&writer, kind, git_id)
     }
 
+    /// How long the git ids of `kind` are, from a checked pairing or else a claim; `None`
+    /// when this cache pairs no git object of `kind` at all.
+    pub fn id_len(&self, kind: MapKind) -> Result<Option<usize>, CacheError> {
+        self.cache.flush_pairings()?;
+        let conn = self.cache.index.conn();
+        for query in [
+            "SELECT length(git_id) FROM git_map WHERE kind = ?1 LIMIT 1",
+            "SELECT length(git_id) FROM git_claims WHERE kind = ?1 LIMIT 1",
+        ] {
+            let found: Option<i64> = conn
+                .query_row(query, params![kind.as_u8()], |row| row.get(0))
+                .optional()?;
+            if let Some(len) = found {
+                return Ok(usize::try_from(len).ok());
+            }
+        }
+        Ok(None)
+    }
+
     /// The committed pairing, else the one waiting for this instance's flush.
     fn pairing(
         &self,

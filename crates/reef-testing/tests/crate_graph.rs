@@ -17,8 +17,8 @@
 //! the policy format and evaluator, follows `reef-evidence`'s rule: no Reef
 //! crate but `reef-error`, and no jj-lib, gRPC, tokio or SQLite; the daemon
 //! and `reef-vcs` depend on it (R3.07, ADR 0061). `reef-sync`, the store
-//! client the daemon will link, connects through `reef-client` and links no
-//! jj-lib and no `reef-lib` (R4.03, ADR 0127).
+//! client the daemon links and `reef` does not, connects through
+//! `reef-client` and links no jj-lib and no `reef-lib` (R4.03, ADR 0127).
 
 #![allow(
     clippy::expect_used,
@@ -58,7 +58,7 @@ const MEMBERS: [&str; 20] = [
 /// the jj layer, and what only they need (R2.05), including the web UI's
 /// assets (R2.18), and the remote listener's certificate generator
 /// (R2.08).
-const NOT_IN_THE_CLIENT: [&str; 16] = [
+const NOT_IN_THE_CLIENT: [&str; 17] = [
     "jj-lib",
     // The crates jj-lib 0.47 split out of itself, so a direct dependency on
     // one cannot bypass the jj-lib entry.
@@ -77,6 +77,7 @@ const NOT_IN_THE_CLIENT: [&str; 16] = [
     "tree-sitter",
     "reef-web",
     "rcgen",
+    "reef-sync",
 ];
 
 /// TLS backends no shipped binary may link (R2.08, ADR 0049): rustls runs on
@@ -396,6 +397,10 @@ fn crate_edges() {
     assert!(
         reef_dependencies(&metadata, "reef-daemon", &shipped).contains(&"reef-evidence".to_owned()),
         "the daemon checks evidence"
+    );
+    assert!(
+        reef_dependencies(&metadata, "reef-daemon", &shipped).contains(&"reef-sync".to_owned()),
+        "the daemon pushes to a store"
     );
     // R4.03: the local object cache depends on the object format and the shared error type.
     assert_eq!(

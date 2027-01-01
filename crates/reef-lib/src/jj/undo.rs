@@ -24,7 +24,9 @@ use jj_lib::transaction::TransactionCommitError;
 use jj_lib::working_copy::CheckoutError;
 
 use super::effects::{bookmarks_of, visible_difference};
-use super::oplog::{ATTR_UNDO, OpKind, OpLogError, OpMeta, UndoAttr, classify, entry};
+use super::oplog::{
+    ATTR_UNDO, OpKind, OpLogError, OpMeta, STORE_PUSH_PREFIX, UndoAttr, classify, entry,
+};
 
 pub use super::oplog::UndoneDependent;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, ReadError, Repo};
@@ -273,9 +275,12 @@ pub async fn undoable(op: &Operation, with_transitions: bool) -> Result<(), Undo
             "the landing service owns trial commits; withdraw a change to take it out of its batch",
         );
     }
-    // A publish pushed to a git remote (#258); undoing the bookmarks would
-    // not unpush it.
+    // A publish pushed to a git remote (#258), or a push to a store (R4.03);
+    // undoing the bookmarks would not unpush it.
     if classify(&entry(op)).kind == Some(OpKind::Publish) {
+        if op.metadata().description.starts_with(STORE_PUSH_PREFIX) {
+            return refuse("a push moved a bookmark on a store; move the bookmark and push again");
+        }
         return refuse(
             "a publish pushed to a git remote; publish again, or delete the branch on the host (`git push <remote> --delete <branch>`)",
         );

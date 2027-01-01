@@ -175,6 +175,8 @@ pub struct AppState {
     pub automatic: crate::landing::Automatic,
     /// The landing push workers (R3.17).
     pub pushes: crate::landing::Pushes,
+    /// The locks of pushes to a store (R4.03).
+    pub store_pushes: crate::sync::StorePushes,
     /// Comment locks and the instruction sweep's queue (R3.12).
     pub comments: Arc<crate::comments::Comments>,
     /// Resolver assignments' locks and follower (R3.27).
@@ -540,6 +542,7 @@ impl Daemon {
             landings: crate::landing::Landings::default(),
             automatic: crate::landing::Automatic::default(),
             pushes: crate::landing::Pushes::default(),
+            store_pushes: crate::sync::StorePushes::default(),
             comments: Arc::new(crate::comments::Comments::default()),
             assignments: Arc::new(crate::assign::Assignments::default()),
             build,

@@ -118,6 +118,26 @@ impl MigrationRecord {
     }
 }
 
+/// Copies the record in the store directory `dir`, if there is one, into `dest` with
+/// SQLite's backup API.
+pub(crate) fn backup(dir: &Path, dest: &Path) -> Result<(), CacheError> {
+    let source = dir.join(FILE);
+    if !source.try_exists()? {
+        return Ok(());
+    }
+    let source = index::connect(&source)?;
+    let mut target = index::connect(&dest.join(FILE))?;
+    let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
+    // One step, as the index's copy is made.
+    if backup.step(-1)? != rusqlite::backup::StepResult::Done {
+        return Err(CacheError::Busy(
+            "the migration record's backup did not finish in one step; run the backup again"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs SQLite's own check over the object index and the migrator's record in the store
 /// directory `dir`. A read by id answers from one b-tree, so a damaged one of the others shows
 /// only here.

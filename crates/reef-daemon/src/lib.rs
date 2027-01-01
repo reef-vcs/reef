@@ -39,6 +39,7 @@ pub mod maintenance;
 mod map;
 pub mod model;
 pub mod offline;
+mod old_ids;
 pub(crate) mod outbound;
 pub mod overlap;
 pub mod policy;
@@ -59,6 +60,7 @@ pub mod spec;
 pub mod store;
 pub mod subscribe;
 pub mod symbols;
+pub mod sync;
 pub mod test_changes;
 #[cfg(feature = "testing")]
 pub mod testing;

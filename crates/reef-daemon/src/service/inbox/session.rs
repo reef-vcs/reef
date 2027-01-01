@@ -55,7 +55,7 @@ pub(crate) struct Start {
 pub(crate) fn spawn(state: Arc<AppState>, start: Start) -> mpsc::Receiver<Frame> {
     let (tx, rx) = mpsc::channel(1);
     let marks = state.inbox.marks(&start.viewer);
-    tokio::spawn(async move {
+    crate::old_ids::spawn(async move {
         let Start {
             viewer,
             named,

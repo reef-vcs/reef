@@ -338,9 +338,12 @@ impl RepoHandle {
     ) -> impl Future<Output = Result<T, RepoThreadError>> + Send + 'static {
         let id = self.id;
         let (reply, result) = oneshot::channel();
+        let mark = crate::old_ids::Mark::current();
         let job = Box::new(move |head: &mut RepoHead| {
-            let (outcome, used) = crate::work::on_thread(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(head)))
+            let (outcome, used) = mark.run(|| {
+                crate::work::on_thread(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(head)))
+                })
             });
             let outcome = outcome.map_err(|_| {
                 tracing::error!(repo = %id, "repository job panicked");
