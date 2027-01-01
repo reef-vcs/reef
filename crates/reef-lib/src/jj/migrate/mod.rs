@@ -36,6 +36,8 @@ use super::reef_backend::{ReefBackend, write_git_hash};
 use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
+pub(in crate::jj) use source::parse_tree as parse_git_tree;
+
 pub use caller::{MigrationLock, Refusal, WorkingCopies, discard, hold, lock};
 pub use held::{Survey, UnheldHead, Unreadable, survey};
 #[cfg(feature = "testing")]

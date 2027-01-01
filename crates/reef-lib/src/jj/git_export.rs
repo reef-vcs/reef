@@ -11,6 +11,13 @@
 //! while the store is open. A restart empties it, and so does a garbage collection, which
 //! opens the store again.
 
+#[allow(
+    dead_code,
+    reason = "the directory export, in the next change, is its caller"
+)]
+mod pack;
+mod walk;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -29,6 +36,7 @@ use reef_objects::git::{
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, decode};
 use reef_pack::{CacheError, MapKind};
 
+pub use self::walk::{Exported, GitObjectSink};
 pub use super::git_check::OriginField;
 use super::git_check::{EMPTY_STRING_PLACEHOLDER, gix_hash, origin_difference, other};
 use super::git_tree::{file_id_of, symlink_id_of};
@@ -209,6 +217,20 @@ pub enum NotExportable {
         /// The path, from the root of the tree that was asked about.
         path: String,
     },
+    /// The commit's origin names a tree that git would not give its files, and no git
+    /// repository at hand holds that tree as the commit's files say.
+    #[error(
+        "it says it is git commit {git_id}, whose tree its files do not give at {paths:?}: git \
+         stored a tree there in an order or with a mode Reef cannot write, which only the git \
+         repository this was migrated from still holds, or the commit is not what it says"
+    )]
+    TreeDiffers {
+        /// The git commit it says it is.
+        git_id: gix::ObjectId,
+        /// The directory that differs, `.` for the root. Where it cannot be told which,
+        /// the directories the commit changes, of which one does.
+        paths: Vec<String>,
+    },
     /// git's encoding or hash failed.
     #[error("git cannot encode it: {0}")]
     Git(#[from] TreeError),
@@ -246,6 +268,9 @@ pub enum ExportError {
     /// jj's index failed.
     #[error("read the index")]
     Index(#[from] IndexError),
+    /// What was written to did not take an object.
+    #[error("write a git object")]
+    Write(#[from] std::io::Error),
 }
 
 /// A hash collision, or an id of no git hash's length.
@@ -324,6 +349,10 @@ pub struct Exporter<'a> {
     known: HashMap<(MapKind, ObjectId), gix::ObjectId>,
     /// What was computed and is not saved yet.
     computed: Vec<(MapKind, ObjectId, gix::ObjectId)>,
+    /// Git repositories that may still hold an old tree this rule cannot write.
+    originals: Vec<gix::Repository>,
+    /// Reef trees checked against the git tree of that id ([`walk`]).
+    verified: HashSet<(ObjectId, gix::ObjectId)>,
 }
 
 impl fmt::Debug for Exporter<'_> {
@@ -346,6 +375,8 @@ impl<'a> Exporter<'a> {
             gate: false,
             known: HashMap::new(),
             computed: Vec::new(),
+            originals: Vec::new(),
+            verified: HashSet::new(),
         })
     }
 
