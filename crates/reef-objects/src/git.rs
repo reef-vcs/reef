@@ -286,6 +286,16 @@ pub struct GitEntry<'a> {
 
 /// The id of a tree with `entries`, in git's order, each mode written as it is given.
 pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, TreeError> {
+    tree_body_id(kind, &tree_body(kind, entries)?)
+}
+
+/// The git tree id of a raw tree body, with git's `tree <len>\0` header.
+pub fn tree_body_id(kind: GitHash, body: &[u8]) -> Result<ObjectId, TreeError> {
+    hash_object(kind, "tree", body.len(), body, "a tree")
+}
+
+/// The body of a git tree with `entries`, in git's order, each mode written as it is given.
+pub fn tree_body(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<Vec<u8>, TreeError> {
     let id_len = kind.id_len();
     let mut ordered: Vec<(Vec<u8>, &GitEntry<'_>)> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -315,7 +325,7 @@ pub fn tree_id(kind: GitHash, entries: &[GitEntry<'_>]) -> Result<ObjectId, Tree
         body.push(0);
         body.extend_from_slice(entry.id);
     }
-    hash_object(kind, "tree", body.len(), &body, "a tree")
+    Ok(body)
 }
 
 /// The git commit id of a raw commit body, with git's `commit <len>\0` header.

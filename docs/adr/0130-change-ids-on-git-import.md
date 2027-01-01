@@ -58,3 +58,7 @@ Every git commit Reef writes carries the header. Reef builds jj's settings from 
 **Refuse commits without the header, or warn about them on import.** Rejected: every commit plain git makes is one, and their ids already agree between importers.
 
 **Carry change ids beside the commits, in git notes or a ref.** Rejected: other tools would not write it, and every push and fetch would have to carry it.
+
+## Amendment, 2027-01-01 (R4.16 PR 1): export does not compare change ids
+
+Export ([0131](0131-one-git-id-for-each-commit.md)) writes a commit that came from git as the bytes it came as, without comparing change ids, so a commit written without the header keeps its git id on every machine. Whoever imports it from git sees the derived id, as above, also after a repository that recorded another id for it has sent it out. A commit Reef wrote goes out with its `change-id` header.

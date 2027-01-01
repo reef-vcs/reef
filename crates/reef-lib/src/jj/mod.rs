@@ -27,6 +27,7 @@ pub mod files;
 pub mod gc;
 pub mod git;
 pub mod git_check;
+pub mod git_export;
 mod git_tip;
 mod git_tree;
 pub mod history;

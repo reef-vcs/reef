@@ -155,7 +155,7 @@ fn paired_of(
 }
 
 /// git's blob id of the file `id`'s content; `None` when the content is not of its size.
-async fn file_id_of(
+pub(super) async fn file_id_of(
     backend: &ReefBackend,
     id: ObjectId,
     hash: GitHash,
@@ -181,7 +181,7 @@ async fn file_id_of(
 }
 
 /// git's blob id of the symlink `id`'s target.
-async fn symlink_id_of(
+pub(super) async fn symlink_id_of(
     backend: &ReefBackend,
     id: ObjectId,
     hash: GitHash,

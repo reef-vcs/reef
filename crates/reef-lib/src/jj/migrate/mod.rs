@@ -32,7 +32,7 @@ use reef_pack::{CacheError, MigrationRecord, ObjectCache};
 use self::plan::Plan;
 use self::source::{Layout, Source};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
-use super::reef_backend::ReefBackend;
+use super::reef_backend::{ReefBackend, write_git_hash};
 use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -679,6 +679,9 @@ async fn run(
 
     let store = staging.join("store/reef");
     let cache = ObjectCache::init_unshared(&store)?;
+    // The store records the git hash of the repository it is made from (R4.16).
+    let git_hash = convert::git_hash(source.layout.git.object_hash());
+    write_git_hash(&store, git_hash).map_err(io_at(&store))?;
     let record = MigrationRecord::open(&store)?;
     let objects = convert::convert(&source, &plan, &cache, record, &mut watch).await?;
     // The read-back reads what is on disk, through a cache of its own.

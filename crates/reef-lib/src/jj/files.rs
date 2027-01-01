@@ -53,7 +53,7 @@ pub const MAX_HELD_BYTES: usize = 64 << 20;
 /// Path components an edit may not write, compared ignoring ASCII case: a
 /// tree holding them cannot be checked out (jj-lib refuses `.git` and
 /// `.jj`), and `git~1` is `.git`'s short name on NTFS.
-const RESERVED: [&str; 3] = [".git", ".jj", "git~1"];
+pub(super) const RESERVED: [&str; 3] = [".git", ".jj", "git~1"];
 
 /// `text` as a repository path: `/`-separated and relative, with no empty,
 /// `.` or `..` component and no NUL (R2.02's rules, and not empty). For an
