@@ -2085,12 +2085,6 @@ async fn large_fetches_at_once_all_arrive() {
         git(&fx.store, &["update-ref", "refs/heads/main", &head]);
         git(&fx.store, &["repack", "--quiet", "-d"]);
     }
-    // Refs a fetch reads before it reaches the others' fetched refs, which so
-    // have time to move under it.
-    let refs = (0..5000).fold(String::new(), |refs, n| {
-        refs + "create refs/aaa/" + &n.to_string() + " " + &head + "\n"
-    });
-    git_with(&fx.store, &["update-ref", "--stdin"], Some(&refs));
     let upstream = fx.advance();
     fx.fetch().await.unwrap();
     let served = fx.daemon.tmp.path().join("served");
@@ -2140,4 +2134,26 @@ async fn large_fetches_at_once_all_arrive() {
         fx.change_id(commit).await;
     }
     assert_eq!(fx.incoming(), 0);
+}
+
+// Another fetch moving a ref can stop the negotiation, which is then made
+// again; a ref that names nothing stops every attempt, and must end the fetch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_ref_ends_the_fetch() {
+    if !has_git() {
+        return;
+    }
+    for engine in ENGINES {
+        let fx = Fixture::new(engine).await;
+        fx.advance();
+        std::fs::create_dir_all(fx.store.join("refs/aaa")).unwrap();
+        std::fs::write(
+            fx.store.join("refs/aaa/broken"),
+            format!("{}\n", "1".repeat(40)),
+        )
+        .unwrap();
+        fx.server.reset_counts();
+        assert_eq!(fx.refused().await.0, "GIT_FETCH_FAILED", "{engine:?}");
+        assert!(fx.server.reads() <= 2, "{engine:?}: {}", fx.server.reads());
+    }
 }

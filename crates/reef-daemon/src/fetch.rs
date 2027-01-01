@@ -23,7 +23,7 @@ use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::fetch::{self, FetchError, FetchPlan, FetchedRefs, RecordedFetch};
 use reef_lib::jj::outcome::RemoteBranch;
 use reef_lib::jj::push::{self, GitFailure, PushError};
-use reef_lib::jj::{OpKind, OpMeta};
+use reef_lib::jj::{OpKind, OpMeta, out_of_pack_slots};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
@@ -502,11 +502,25 @@ async fn record(
         .call_async(move |head| {
             async move {
                 head.refresh().await.map_err(ManagerError::from)?;
-                Ok::<_, FetchFailure>(
-                    head.repo
+                // Other fetches add packs while this runs, and a store has
+                // room for only a few more than it opened with. A run that
+                // cannot read them records nothing, so it is made again on a
+                // new store.
+                let mut again = 4;
+                loop {
+                    match head
+                        .repo
                         .record_fetch_following(&fetched, &follow, &meta)
-                        .await?,
-                )
+                        .await
+                    {
+                        Err(error) if again > 0 && out_of_pack_slots(&error) => {
+                            again -= 1;
+                            head.note_packs_outgrown();
+                            head.reload().await.map_err(ManagerError::from)?;
+                        }
+                        recorded => return Ok::<_, FetchFailure>(recorded?),
+                    }
+                }
             }
             .boxed_local()
         })

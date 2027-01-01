@@ -104,8 +104,8 @@ impl RepoHead {
     }
 
     /// Records that the store has no room for the packs now there: the
-    /// thread reopens the repository on one that has.
-    pub(super) fn note_packs_outgrown(&mut self) {
+    /// next [`RepoHead::reload`] reopens the repository on one that has.
+    pub(crate) fn note_packs_outgrown(&mut self) {
         self.dirty = true;
         self.reopen = Some(Reopen::Packs);
     }

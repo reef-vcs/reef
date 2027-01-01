@@ -270,7 +270,7 @@ pub(crate) fn backend_kind_of(store: &Store) -> BackendKind {
 /// room is set when it is opened (gitoxide's index slots: 32, or a tenth more
 /// than the packs there then), so only a new store, from [`Repo::open`],
 /// reads them.
-pub fn out_of_pack_slots(error: &BackendError) -> bool {
+pub fn out_of_pack_slots(error: &(dyn std::error::Error + 'static)) -> bool {
     ErrorChain(error)
         .to_string()
         .contains("too few index slots")

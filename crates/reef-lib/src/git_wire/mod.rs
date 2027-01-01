@@ -227,7 +227,7 @@ fn run(request: &Request, env: Env<'_>) -> Response {
         repo: &repo,
         request,
         unpack_below,
-        raced: Cell::new(false),
+        raced: Cell::new(None),
     };
     let attempt = || {
         if target.is_http() {
@@ -237,10 +237,14 @@ fn run(request: &Request, env: Env<'_>) -> Response {
         }
     };
     let mut outcome = attempt();
-    for _ in 0..4 {
-        if !into.raced.take() {
+    let mut last = None;
+    while let Some(why) = into.raced.take() {
+        // The same failure twice is not another fetch's doing: a ref here
+        // names an object there is none of.
+        if last.as_ref() == Some(&why) {
             break;
         }
+        last = Some(why);
         outcome = attempt();
     }
     outcome
@@ -277,11 +281,11 @@ struct Destination<'a> {
     request: &'a Request,
     /// A pack of fewer objects is written loose.
     unpack_below: u64,
-    /// Set when an attempt may succeed if made again. gitoxide's negotiation
-    /// reads every ref and never lists the packs again, so a ref another
-    /// fetch moves to a pack of its own stops it; each such failure takes
-    /// another fetch to have ended meanwhile.
-    raced: Cell<bool>,
+    /// Why an attempt failed that may succeed if made again. gitoxide's
+    /// negotiation reads every ref and never lists the packs again, so a ref
+    /// another fetch moves to a pack of its own stops it, on an object a new
+    /// attempt can read.
+    raced: Cell<Option<String>>,
 }
 
 fn over_http(
@@ -531,7 +535,9 @@ fn fetch<T: Transport>(
         let outcome = prepare
             .receive(Said, &AtomicBool::new(false))
             .map_err(chain)
-            .inspect_err(|why| raced.set(why.contains("fetch negotiation")))?;
+            .inspect_err(|why| {
+                raced.set(why.contains("fetch negotiation").then(|| why.clone()));
+            })?;
         if let Status::Change {
             write_pack_bundle, ..
         } = outcome.status
