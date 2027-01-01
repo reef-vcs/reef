@@ -509,7 +509,7 @@ pub async fn withdraw(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
             state.comments.test_hold.step().await;

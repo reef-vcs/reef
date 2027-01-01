@@ -196,6 +196,7 @@ const ID_COLUMNS: &[IdColumn] = &[
         EARLIER_OFFER,
         ("landing/automatic/mod.rs", "key"),
         ("db/evidence.rs", "list_evidence"),
+        ("db/evidence.rs", "git_tree_ids"),
         ("db/evidence.rs", "doom_evidence"),
         ("db/evidence.rs", "delete_doomed_evidence"),
         ("db/artifacts.rs", "plan_artifacts"),

@@ -974,7 +974,7 @@ pub(crate) async fn push_and_record(
     deadline: Instant,
 ) -> Result<(Pushed, RecordedPush, u64), PublishError> {
     let state = Arc::clone(state);
-    let work = tokio::spawn(async move {
+    let work = crate::old_ids::spawn(async move {
         let _guard = guard;
         let pushing = {
             let (state, plan) = (Arc::clone(&state), plan.clone());

@@ -40,7 +40,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
     let weak = Arc::downgrade(state);
     let shutdown = state.shutdown.clone();
     let mut wakes = state.events.changes();
-    tokio::spawn(async move {
+    crate::old_ids::spawn(async move {
         let mut seen: HashMap<RepoId, String> = HashMap::new();
         loop {
             if let Some(state) = weak.upgrade() {

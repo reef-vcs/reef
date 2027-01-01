@@ -206,7 +206,7 @@ where
         return work.await;
     };
     let span = tracing::Span::current();
-    match tokio::spawn(
+    match crate::old_ids::spawn(
         async move {
             // A remote request's token slot stays held until its work ends,
             // even if the client resets the request first (#619).

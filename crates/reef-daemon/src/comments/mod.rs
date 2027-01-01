@@ -1263,7 +1263,7 @@ pub async fn create(
     let inner = Arc::clone(&state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    let mut outcome = tokio::spawn(
+    let mut outcome = crate::old_ids::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
             inner.comments.test_hold.step().await;
@@ -1785,7 +1785,7 @@ pub async fn update(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
             state.comments.test_hold.step().await;
@@ -1977,7 +1977,7 @@ pub async fn claim(
     let state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             #[cfg(any(test, feature = "testing"))]
             state.comments.test_hold.step().await;
@@ -2556,7 +2556,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
     };
     let weak = Arc::downgrade(state);
     let shutdown = state.shutdown.clone();
-    tokio::spawn(async move {
+    crate::old_ids::spawn(async move {
         let mut tick = tokio::time::interval(SWEEP_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -170,10 +170,10 @@ impl StoreService for StoresService {
         let repo_id = repo.id;
         // Its own task, so a client that disconnects does not cut the build
         // between its command and its seal or release.
-        let job = tokio::spawn(
+        let job = crate::old_ids::spawn(
             build::run(manager, build, lines, shutdown).instrument(tracing::Span::current()),
         );
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             // Ends once the build has dropped every sender: after its last
             // line. A line the client has no room for is dropped and
             // counted; once the client is gone the rest are drained, and

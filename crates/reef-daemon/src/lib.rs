@@ -39,6 +39,7 @@ pub mod maintenance;
 mod map;
 pub mod model;
 pub mod offline;
+mod old_ids;
 pub(crate) mod outbound;
 pub mod overlap;
 pub mod policy;

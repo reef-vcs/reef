@@ -370,7 +370,7 @@ impl Manager {
             crate::testing::rewrite_step(&cancelled).await;
             manager.rewrite_detached(request, held).await
         };
-        tokio::spawn(task.instrument(tracing::Span::current())).await?
+        crate::old_ids::spawn(task.instrument(tracing::Span::current())).await?
     }
 
     #[expect(clippy::too_many_lines, reason = "the write's steps, in order")]
