@@ -91,6 +91,8 @@ const SNAPSHOT_PREFIX: &str = "reef: snapshot workspace ";
 const FINAL_PREFIX: &str = "reef: final snapshot of workspace ";
 /// Prefix of move snapshot descriptions.
 const MOVE_PREFIX: &str = "reef: move workspace ";
+/// Prefix of the description of an operation that records a push to a store.
+pub const STORE_PUSH_PREFIX: &str = "reef: push bookmark ";
 /// Prefix of the jj workspace names of Reef workspaces.
 const WORKSPACE_PREFIX: &str = "reef-";
 

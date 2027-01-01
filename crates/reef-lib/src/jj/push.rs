@@ -318,6 +318,9 @@ pub enum PushError {
         /// The cap.
         max: usize,
     },
+    /// A commit the push names is not in this repository.
+    #[error("commit {0} is not held here")]
+    NotHeld(String),
     /// The repository has no git backend.
     #[error("the repository has no git backend")]
     NoGitBackend,
@@ -355,7 +358,10 @@ pub enum PushError {
     },
     /// The branch holds another change's commit, or the local bookmark is
     /// elsewhere.
-    #[error("branch {branch:?} holds commit {}, which is not part of this change", foreign.commit)]
+    #[error(
+        "branch {branch:?} holds commit {}, which is not part of this change; only force moves it",
+        foreign.commit
+    )]
     Diverged {
         /// The branch.
         branch: String,
@@ -440,9 +446,9 @@ impl Classify for PushError {
             PushError::Rewrite(error) => error.kind(),
             PushError::Revision(error) => error.kind(),
             PushError::InvalidRemote(_) | PushError::InvalidBranch(_) => ErrorKind::InvalidArgument,
-            PushError::RemoteNotFound { .. } | PushError::DestinationNotFound(_) => {
-                ErrorKind::NotFound
-            }
+            PushError::RemoteNotFound { .. }
+            | PushError::DestinationNotFound(_)
+            | PushError::NotHeld(_) => ErrorKind::NotFound,
             PushError::RemoteNotAllowed(_)
             | PushError::Git {
                 failure: GitFailure::Auth,
@@ -912,18 +918,18 @@ pub fn push_landed_description(plan: &PushPlan) -> String {
 
 /// The branch a plan publishes to, for [`branch_update`] and
 /// [`check_local`].
-struct BranchRef<'a> {
-    remote: &'a str,
-    branch: &'a str,
-    commit: &'a CommitId,
-    change: &'a ChangeIdHex,
-    force: bool,
+pub(super) struct BranchRef<'a> {
+    pub(super) remote: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) commit: &'a CommitId,
+    pub(super) change: &'a ChangeIdHex,
+    pub(super) force: bool,
 }
 
 /// The lease (the remote bookmark's target) and how the branch moves:
 /// [`PushUpdate::Rewritten`] only when the branch's commit's change is one
 /// of `changes` (the range's and the published commit's).
-async fn branch_update(
+pub(super) async fn branch_update(
     repo: &ReadonlyRepo,
     describer: &Describer<'_>,
     at: &BranchRef<'_>,
@@ -936,10 +942,28 @@ async fn branch_update(
         return Err(PushError::BranchConflicted(at.branch.to_owned()));
     }
     let previous = remote_ref.target.as_normal().cloned();
-    let update = match &previous {
+    let update = move_from(repo, describer, at, previous.as_ref(), changes).await?;
+    Ok((previous, update))
+}
+
+/// [`branch_update`]'s judgement of the move from `previous`, which the caller read. A
+/// `previous` the index lacks is no ancestor of anything.
+pub(super) async fn move_from(
+    repo: &ReadonlyRepo,
+    describer: &Describer<'_>,
+    at: &BranchRef<'_>,
+    previous: Option<&CommitId>,
+    changes: &HashSet<ChangeIdHex>,
+) -> Result<PushUpdate, PushError> {
+    Ok(match previous {
         None => PushUpdate::Created,
         Some(id) if id == at.commit => PushUpdate::UpToDate,
-        Some(id) if repo.index().is_ancestor(id, at.commit).await? => PushUpdate::FastForward,
+        Some(id)
+            if repo.index().has_id(id).await?
+                && repo.index().is_ancestor(id, at.commit).await? =>
+        {
+            PushUpdate::FastForward
+        }
         Some(id) => {
             let held = repo.store().get_commit_async(id).await?;
             if changes.contains(&ChangeIdHex::of(held.change_id())) {
@@ -953,8 +977,7 @@ async fn branch_update(
                 });
             }
         }
-    };
-    Ok((previous, update))
+    })
 }
 
 /// Refuses, without `force`, a local bookmark of the branch's name at a
@@ -994,7 +1017,7 @@ async fn check_local(
 
 /// `::commit ~ ::(every target of `remote`'s bookmarks | root())`, newest
 /// first, refusing more than `max` commits.
-async fn range(
+pub(super) async fn range(
     repo: &ReadonlyRepo,
     remote: &str,
     commit: &CommitId,

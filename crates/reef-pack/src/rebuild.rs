@@ -1291,7 +1291,9 @@ fn the_index_rebuilds_from_packs() {
     cache.insert(&blob_encoding, false).unwrap();
     cache.insert(&tree_encoding, true).unwrap();
     cache.insert(&commit_encoding, false).unwrap();
-    cache.mark_on_store(&[commit_id]).unwrap();
+    cache
+        .mark_on_store(&[commit_id], cache.clear_count().unwrap())
+        .unwrap();
     cache.flush().unwrap();
     drop(cache);
 

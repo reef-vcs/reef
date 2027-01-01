@@ -5,7 +5,7 @@
 //! A local miss asks the `ObjectSource` when one is configured, and otherwise is
 //! `ObjectNotFound`.
 
-mod convert;
+pub(super) mod convert;
 
 pub(crate) use convert::{jj_commit_to_encoding, reef_commit_to_jj};
 
