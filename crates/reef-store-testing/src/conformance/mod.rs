@@ -279,7 +279,7 @@ impl Report {
 }
 
 /// The case names, in the suite's order.
-pub const CASES: [&str; 18] = [
+pub const CASES: [&str; 19] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
     "object_states",
@@ -298,6 +298,7 @@ pub const CASES: [&str; 18] = [
     "anchored_outlives_its_ref_by_the_window",
     "a_reader_may_confirm",
     "a_have_skips_an_equal_file",
+    "change_ids_per_attestation",
 ];
 
 /// How the suite runs, including its per-call timeout.
@@ -358,6 +359,7 @@ async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
         }
         "a_reader_may_confirm" => holds::a_reader_may_confirm(suite).await,
         "a_have_skips_an_equal_file" => holds::a_have_skips_an_equal_file(suite).await,
+        "change_ids_per_attestation" => attestations::change_ids_per_attestation(suite).await,
         other => unreachable!("the suite has no case {other}"),
     }
 }
@@ -571,6 +573,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
             .put_attestations(
                 write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![broken],
                     change_ids: Vec::new(),
@@ -598,6 +601,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
             .put_attestations(
                 write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![att],
                     change_ids: Vec::new(),
@@ -629,6 +633,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
             .put_attestations(
                 write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![att],
                     change_ids: Vec::new(),
@@ -661,6 +666,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations: vec![unlinked.clone()],
                         change_ids: vec!["a".repeat(32), bad],
@@ -697,6 +703,7 @@ async fn forgeries_are_refused(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations: vec![attestation],
                         change_ids: Vec::new(),
@@ -959,6 +966,7 @@ async fn messages_fit(suite: &Suite) -> Result<(), CaseError> {
             .put_attestations(
                 write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id,
                     attestations,
                     change_ids: fixtures::change_ids(limits::MAX_CHANGE_IDS),

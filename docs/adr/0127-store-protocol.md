@@ -429,3 +429,8 @@ Keeping the first silently would let any writer keep out the signer's own certif
 
 **Decision 8: a have skips files.** `FetchObjects` skips a file or symlink, as it does a subtree, whose id equals the have's at the same path. That is safe only for a client that still holds the have's whole closure, as `closure` says, under the `path_prefixes` it asks for. It sends no other root as a have, since it would not be told about the files it lacks.
 
+## Amendment, 2027-01-01 (R4.03 PR 10c-2): change ids for each attestation
+
+Decision 11 gave a `PutAttestations` call one list of change ids, which every attestation of the call got. A daemon's push sends evidence and provenance that each belong to their own change, so with one list it has to make one call for each change: 1,000 calls for a first push of 1,000 commits that each have some. Nothing records a reason for the single list, and no store serves the call yet.
+
+`PutAttestationsRequest` gains `attestation_change_ids = 4`, a list of `ChangeIdList`, one for each attestation in the order of `attestations` (`STORE_REVISION` 4). An attestation is linked to the ids of its entry and to `change_ids`, each once. The field is empty or as long as `attestations`; another length is `INVALID_ARGUMENT` with an empty reason, as is a change id in either field that is not 32 lowercase hex digits, and nothing is stored. A refusal's `index` stays the attestation's position in `attestations`. The limit of 64 change ids an attestation holds is counted over both. `change_ids` keeps its meaning. R4.02's PR 5 serves both fields.

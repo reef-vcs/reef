@@ -1,7 +1,5 @@
 //! `PutAttestations` and `ListAttestations` (ADR 0127 decision 11).
 
-use std::collections::BTreeMap;
-
 use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
 use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
@@ -88,8 +86,8 @@ fn sent_bytes(attestation: &v1::Attestation) -> usize {
 impl Repository {
     /// Stores `rows` and answers their ids, in the rows' order.
     ///
-    /// A store takes one list of change ids per call, so rows are grouped by
-    /// theirs and sent in batches within the store's limits. A refused row
+    /// Rows are sent in batches within the store's limits, each with its own
+    /// change ids, so one call holds rows of different changes. A refused row
     /// fails its batch: [`SyncError::AttestationRefused`] names it, batches
     /// already sent stay stored, and sending a row again is harmless. A row
     /// with a change id that is not one, with more than the 64 an
@@ -100,7 +98,7 @@ impl Repository {
         rows: &[NewAttestation],
     ) -> Result<Vec<String>, SyncError> {
         let max_bytes = self.limits().max_batch_bytes;
-        let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
+        let mut change_ids = Vec::with_capacity(rows.len());
         for (row, new) in rows.iter().enumerate() {
             if let Some(bad) = new
                 .change_ids
@@ -125,42 +123,42 @@ impl Repository {
                     "attestation {row}: its envelope is not in canonical form"
                 )));
             }
-            let mut change_ids: Vec<&String> = new.change_ids.iter().collect();
-            change_ids.sort_unstable();
-            change_ids.dedup();
-            if change_ids.len() > MAX_CHANGE_IDS {
+            let mut own = new.change_ids.clone();
+            own.sort_unstable();
+            own.dedup();
+            if own.len() > MAX_CHANGE_IDS {
                 return Err(SyncError::Invalid(format!(
                     "attestation {row} has {} change ids; an attestation holds at most {MAX_CHANGE_IDS}",
-                    change_ids.len()
+                    own.len()
                 )));
             }
-            groups.entry(change_ids).or_default().push(row);
+            change_ids.push(v1::ChangeIdList { change_ids: own });
         }
         let mut ids = vec![String::new(); rows.len()];
-        for (change_ids, group) in groups {
-            let mut rest = group.as_slice();
-            while !rest.is_empty() {
-                let mut bytes = 0;
-                let take = rest
+        let all: Vec<usize> = (0..rows.len()).collect();
+        let mut rest = all.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let take = rest
+                .iter()
+                .take(MAX_ATTESTATIONS)
+                .take_while(|&&row| {
+                    bytes += sent_bytes(&rows[row].attestation);
+                    bytes <= max_bytes
+                })
+                .count();
+            let (batch, later) = rest.split_at(take);
+            rest = later;
+            let request = v1::PutAttestationsRequest {
+                repository: self.id().to_owned(),
+                attestations: batch
                     .iter()
-                    .take(MAX_ATTESTATIONS)
-                    .take_while(|&&row| {
-                        bytes += sent_bytes(&rows[row].attestation);
-                        bytes <= max_bytes
-                    })
-                    .count();
-                let (batch, later) = rest.split_at(take);
-                rest = later;
-                let request = v1::PutAttestationsRequest {
-                    repository: self.id().to_owned(),
-                    attestations: batch
-                        .iter()
-                        .map(|&row| rows[row].attestation.clone())
-                        .collect(),
-                    change_ids: change_ids.iter().map(|&id| id.clone()).collect(),
-                };
-                self.put_batch(request, batch, &mut ids).await?;
-            }
+                    .map(|&row| rows[row].attestation.clone())
+                    .collect(),
+                change_ids: Vec::new(),
+                attestation_change_ids: batch.iter().map(|&row| change_ids[row].clone()).collect(),
+            };
+            self.put_batch(request, batch, &mut ids).await?;
         }
         Ok(ids)
     }

@@ -25,6 +25,7 @@ pub(crate) async fn witness_caps(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository,
                         attestations: vec![att],
                         change_ids: Vec::new(),
@@ -305,6 +306,7 @@ async fn link_caps(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     &suite.tokens.write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository,
                         attestations,
                         change_ids,
@@ -402,6 +404,7 @@ async fn acknowledged_form(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     &suite.tokens.write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations: vec![spelled.clone()],
                         change_ids: Vec::new(),
@@ -449,6 +452,7 @@ async fn put_ok(
             .put_attestations(
                 &suite.tokens.write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.to_owned(),
                     attestations: attestations.iter().copied().cloned().collect(),
                     change_ids: change_ids.to_vec(),
@@ -618,6 +622,7 @@ async fn certificate_held(
             .put_attestations(
                 &suite.tokens.write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.to_owned(),
                     attestations: attestations.iter().copied().cloned().collect(),
                     change_ids: change_ids.to_vec(),
@@ -723,6 +728,7 @@ async fn one_sequence_per_put(suite: &Suite) -> Result<(), CaseError> {
                     repository: repo.clone(),
                     attestations: vec![certified(&bare, &signer, &authority), full],
                     change_ids: ids[limits::MAX_CHANGE_IDS..].to_vec(),
+                    attestation_change_ids: Vec::new(),
                 },
             )
             .await,
@@ -843,6 +849,7 @@ pub(crate) async fn large_listing_fits(suite: &Suite) -> Result<(), CaseError> {
                 .put_attestations(
                     &suite.tokens.write,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations,
                         change_ids: change_ids.clone(),
@@ -916,6 +923,7 @@ pub(crate) async fn provenance_subjects(suite: &Suite) -> Result<(), CaseError> 
             .put_attestations(
                 &suite.tokens.write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: attestations.clone(),
                     change_ids: Vec::new(),
@@ -960,4 +968,106 @@ pub(crate) async fn provenance_subjects(suite: &Suite) -> Result<(), CaseError> 
         )?;
     }
     Ok(())
+}
+
+/// `change_ids_per_attestation`: one call carries attestations of different changes, each
+/// linked to the ids of its own entry and to the call's, and a list of another length than
+/// the attestations stores nothing.
+pub(crate) async fn change_ids_per_attestation(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("per-change", "").await?;
+    let write = &suite.tokens.write;
+    let signer = fixtures::key(43);
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let ids = fixtures::change_ids(3);
+    let [shared, one, two] = [&ids[0], &ids[1], &ids[2]].map(Clone::clone);
+    let list = |change_ids: &[&String]| v1::ChangeIdList {
+        change_ids: change_ids.iter().map(|&id| id.clone()).collect(),
+    };
+    let rows: Vec<(String, v1::Attestation)> = ["of one", "of two", "of neither"]
+        .into_iter()
+        .map(|name| fixtures::evidence_attestation(&signer, tree, name))
+        .collect();
+    let stored = ok(
+        "PutAttestations with a list of change ids for each attestation",
+        suite
+            .put_attestations(
+                write,
+                v1::PutAttestationsRequest {
+                    repository: repo.id.clone(),
+                    attestations: rows.iter().map(|(_, att)| att.clone()).collect(),
+                    change_ids: vec![shared.clone()],
+                    // An id in both is linked once.
+                    attestation_change_ids: vec![list(&[&one]), list(&[&two, &shared]), list(&[])],
+                },
+            )
+            .await,
+    )?;
+    let expected = [
+        vec![shared.clone(), one.clone()],
+        vec![shared.clone(), two.clone()],
+        vec![shared.clone()],
+    ];
+    for (((id, _), expected), stored) in rows.iter().zip(expected).zip(&stored.stored) {
+        let mut linked = stored.change_ids.clone();
+        linked.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        ensure(
+            &stored.id == id && linked == expected,
+            format!("acknowledged {linked:?} for {id}, expected {expected:?}"),
+        )?;
+    }
+    let listed = ok(
+        "ListAttestations by one attestation's change id",
+        suite
+            .list_attestations(
+                &suite.tokens.read,
+                v1::ListAttestationsRequest {
+                    repository: repo.id.clone(),
+                    change_ids: vec![two.clone()],
+                    ..Default::default()
+                },
+            )
+            .await,
+    )?;
+    ensure(
+        listed.attestations.len() == 1 && listed.attestations[0].id == rows[1].0,
+        format!("listing by one change answered {:?}", listed.attestations),
+    )?;
+
+    let (unstored, att) = fixtures::evidence_attestation(&signer, tree, "refused");
+    let bad = [
+        ("a list shorter than the attestations", vec![list(&[&one])]),
+        (
+            "a list longer than the attestations",
+            vec![list(&[&one]), list(&[&two]), list(&[&two])],
+        ),
+        (
+            "a change id of one attestation that is not one",
+            vec![list(&[&one]), list(&[&"AB".repeat(16)])],
+        ),
+    ];
+    for (what, attestation_change_ids) in bad {
+        expect_error(
+            &format!("PutAttestations with {what}"),
+            suite
+                .put_attestations(
+                    write,
+                    v1::PutAttestationsRequest {
+                        repository: repo.id.clone(),
+                        attestations: vec![att.clone(), rows[0].1.clone()],
+                        change_ids: Vec::new(),
+                        attestation_change_ids,
+                    },
+                )
+                .await,
+            tonic::Code::InvalidArgument,
+            reef_api::v1::ErrorKind::InvalidArgument,
+            "",
+        )?;
+    }
+    ensure(
+        by_id(suite, &repo.id, &unstored).await?.is_empty(),
+        "a refused call stored an attestation",
+    )
 }
