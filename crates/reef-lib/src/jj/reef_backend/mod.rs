@@ -7,9 +7,9 @@
 
 pub(super) mod convert;
 
-pub(crate) use convert::{jj_commit_to_encoding, reef_commit_to_jj};
+pub(crate) use convert::{jj_commit_to_encoding, person_from_jj, reef_commit_to_jj};
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -50,7 +50,13 @@ pub struct ReefBackend {
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
+    /// Trees the landing gate found no name or submodule in that git cannot hold, this
+    /// run, so a landing reads only the trees that are new.
+    exportable_trees: Mutex<HashSet<ObjectId>>,
 }
+
+/// How many trees [`ReefBackend`] remembers as exportable before it starts over.
+const MAX_EXPORTABLE_TREES: usize = 500_000;
 
 /// What every read and write needs: the cache, an optional source and the
 /// semaphore bounding source requests.
@@ -350,7 +356,22 @@ impl ReefBackend {
             root_commit_id: CommitId::from_bytes(&[0; 32]),
             root_change_id: ChangeId::from_bytes(&[0; 16]),
             empty_tree_id: TreeId::from_bytes(ObjectId::EMPTY_TREE.as_bytes()),
+            exportable_trees: Mutex::default(),
         }
+    }
+
+    pub(super) fn is_exportable_tree(&self, id: &ObjectId) -> bool {
+        let trees = self.exportable_trees.lock();
+        trees.unwrap_or_else(PoisonError::into_inner).contains(id)
+    }
+
+    pub(super) fn add_exportable_trees(&self, ids: HashSet<ObjectId>) {
+        let trees = self.exportable_trees.lock();
+        let mut trees = trees.unwrap_or_else(PoisonError::into_inner);
+        if trees.len() + ids.len() > MAX_EXPORTABLE_TREES {
+            trees.clear();
+        }
+        trees.extend(ids);
     }
 
     /// This backend's local object cache.

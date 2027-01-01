@@ -373,3 +373,12 @@ A mark must also not outlive a clear that its answer predates, whoever cleared: 
 Every mark is cleared when the store no longer vouches for what it held (restored, rolled back, another repository, or no such repository), when a `store_remotes` row is made, and, for every repository of the database, when the daemon's state is restored.
 
 Decision 12's `store_remotes` has no column for the URL and pin a remote was made for. The daemon keeps them in `meta` when it makes the row, and a push sends nothing anywhere else, since `remote.toml` is in the repository and two stores can hand out one repository id.
+
+## Amendment, 2027-01-01 (R4.16 PR 1): how a commit goes out to git
+
+[0131](0131-one-git-id-for-each-commit.md) replaces decision 17's rule for export and answers the open question about it. Two of decision 17's sentences were wrong.
+
+- A commit is not written as its `git_origin` bytes because its pair is in `git_map`. It is when the origin says what the commit says, with the tree and parents computed from Reef's content, which depends on no pair and so is the same on every machine.
+- A commit whose origin says something else is **refused**, not written from its fields.
+
+The object index of decision 8 gains `git_exports`, a cache of computed git ids that grants nothing, added on open under the same schema version.

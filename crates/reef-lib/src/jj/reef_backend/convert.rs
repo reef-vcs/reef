@@ -245,7 +245,7 @@ pub(crate) fn jj_commit_to_encoding(
     Ok(encoding)
 }
 
-fn person_from_jj(signature: &Signature) -> Person<'_> {
+pub(crate) fn person_from_jj(signature: &Signature) -> Person<'_> {
     Person {
         name: &signature.name,
         email: &signature.email,

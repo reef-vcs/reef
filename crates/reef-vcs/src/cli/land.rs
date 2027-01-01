@@ -375,7 +375,8 @@ pub(crate) struct Landing {
     pub(crate) outcome: String,
     /// For blocked and dequeued: `policy`, `conflicted`, `unlanded_parents`,
     /// `amended`, `destination`, `busy`, `failed`, `checks`,
-    /// `unavailable`, `empty`, `alone` or `dependency` (R3.11).
+    /// `unavailable`, `empty`, `alone`, `dependency` (R3.11) or
+    /// `not_exportable` (R4.16).
     pub(crate) reason: Option<String>,
     /// The batch it is, or was last, in (R3.14).
     pub(crate) batch_id: Option<String>,
@@ -818,6 +819,7 @@ fn next_words(landing: &Landing) -> String {
         Some("dependency") => "A change below it in its stack was declined or withdrawn (its message names it and the `reef rebase` that moves this change off it): move it off, or withdraw it.".to_owned(),
         Some("alone") => "It changes reef-policy.toml or reef-checks.toml, which lands on its own: once the changes below it have landed, propose it again (`reef propose`) and land it.".to_owned(),
         Some("revert") => "It reverts landed work, so it lands only when a person asks, with their sign-off on its own commit approved by a passkey the destination's reef-policy.toml pins, even when its tree passed before (its message says what is missing): Accept it in the web UI (`reef ui`), or sign it off here with your passkey, then land it again.".to_owned(),
+        Some("not_exportable") => "git cannot hold what would land: its message names the commit, the path or field, and what to do. Do that, `reef propose` it again, then land.".to_owned(),
         Some("amended") => "The change moved since it was proposed: `reef propose` it again, then land.".to_owned(),
         Some("destination") => "The destination bookmark is gone or conflicted: fix it, or propose for another with `reef propose --to`.".to_owned(),
         Some("busy") => "The destination kept moving: land again.".to_owned(),

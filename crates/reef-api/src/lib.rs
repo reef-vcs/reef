@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, or to what a call answers beside it (response
 /// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 84;
+pub const API_REVISION: u32 = 85;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -330,6 +330,8 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 9d-1: the `reef-resolved-from` response metadata, which is no
     // part of the descriptors.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.16 PR 1: `LANDING_REASON_NOT_EXPORTABLE`.
+    "1a6dd9b80c967a7dc4d7b7c1f88a8ad7499c9f7dcfdb4d6417d4025a7ff459b6",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

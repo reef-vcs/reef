@@ -31,6 +31,7 @@ use jj_lib::rewrite::{
 };
 use jj_lib::transaction::TransactionCommitError;
 
+use super::git_export::{self, ExportError, NotExportable};
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -190,6 +191,15 @@ pub enum LandError {
     /// A tree id is not one of this repository's.
     #[error("no tree {0} in the store")]
     NoTree(String),
+    /// git cannot hold a commit that would land, so landed history could not leave for git
+    /// (R4.16, ADR 0131). Only a Reef-backend repository refuses this.
+    #[error("NOT_EXPORTABLE: commit {commit} cannot be written to git: {why}")]
+    NotExportable {
+        /// The commit at fault.
+        commit: CommitIdHex,
+        /// What git cannot hold, and what to do.
+        why: Box<NotExportable>,
+    },
     /// The store failed.
     #[error("read the repository")]
     Backend(#[from] BackendError),
@@ -220,7 +230,8 @@ impl Classify for LandError {
             | LandError::Conflicted(_)
             | LandError::AlreadyOnDestination(_)
             | LandError::RebaseConflicts
-            | LandError::Empty(_) => ErrorKind::Conflict,
+            | LandError::Empty(_)
+            | LandError::NotExportable { .. } => ErrorKind::Conflict,
             LandError::Resolve(_) | LandError::PlanMismatch { .. } | LandError::NoTree(_) => {
                 ErrorKind::Internal
             }
@@ -293,6 +304,30 @@ async fn checked_commit(
         }
     }
     Ok(commit)
+}
+
+/// The landing gate's question of `landed`, which is `queued` as it would land: whether git
+/// can hold it. A refusal names `queued`, the commit the caller knows, unless an ancestor
+/// is at fault.
+async fn exportable(
+    repo: &ReadonlyRepo,
+    landed: &CommitId,
+    queued: &CommitIdHex,
+) -> Result<(), LandError> {
+    match git_export::check_landable(repo, landed).await {
+        Ok(()) => Ok(()),
+        Err(ExportError::Refused { commit, why }) => Err(LandError::NotExportable {
+            commit: if commit.as_str() == landed.hex() {
+                queued.clone()
+            } else {
+                commit
+            },
+            why: Box::new(why),
+        }),
+        Err(ExportError::Backend(error)) => Err(error.into()),
+        Err(ExportError::Index(error)) => Err(error.into()),
+        Err(error @ ExportError::Cache(_)) => Err(BackendError::Other(Box::new(error)).into()),
+    }
 }
 
 /// The paths that differ from `from` to `to`, at most [`MAX_COMPARED_PATHS`],
@@ -571,7 +606,11 @@ pub async fn preview_above(
     }
     let commit = checked_commit(repo, target, &destination, &earlier).await?;
     drop(tx);
-    preview_onto(repo, &commit, &tip, destination).await
+    let (preview, landed) = preview_onto(repo, &commit, &tip, destination).await?;
+    if !preview.conflicted() && !preview.empty {
+        exportable(repo, &landed, &target.commit).await?;
+    }
+    Ok(preview)
 }
 
 /// What landing `commit` on `destination` would do, with none of
@@ -600,17 +639,19 @@ pub async fn preview_commit(
         });
     }
     let head = repo.store().get_commit_async(&destination.to_id()).await?;
-    preview_onto(repo, &commit, &head, destination.clone()).await
+    let (preview, _) = preview_onto(repo, &commit, &head, destination.clone()).await?;
+    Ok(preview)
 }
 
 /// What landing `commit` on `tip` would do: `tip` is the destination's head
-/// `destination`, or the last change of its stack landing before it.
+/// `destination`, or the last change of its stack landing before it. Also answers the commit
+/// it would land.
 async fn preview_onto(
     repo: &Arc<ReadonlyRepo>,
     commit: &Commit,
     tip: &Commit,
     destination: CommitIdHex,
-) -> Result<Preview, LandError> {
+) -> Result<(Preview, CommitId), LandError> {
     let mut tx = repo.start_transaction();
     let (landed, rebased) = rebased(tx.repo_mut(), commit, tip.id()).await?;
     let mut conflicts = Vec::new();
@@ -644,7 +685,7 @@ async fn preview_onto(
     } else {
         (Vec::new(), 0)
     };
-    Ok(Preview {
+    let preview = Preview {
         destination,
         rebased,
         landed_tree: landed.tree_ids().as_resolved().map(ObjectId::hex),
@@ -653,7 +694,8 @@ async fn preview_onto(
         overlap,
         overlap_total,
         empty,
-    })
+    };
+    Ok((preview, landed.id().clone()))
 }
 
 /// One change of a chain, as [`preview_chain`] found it (R3.14).
@@ -1151,6 +1193,7 @@ impl Repo {
                     actual: tree.unwrap_or_default(),
                 });
             }
+            exportable(&repo, landed.id(), &member.target.commit).await?;
             tip = landed.clone();
             pairs.push((commit, landed, rebased, summarized));
         }

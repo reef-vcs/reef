@@ -64,6 +64,18 @@ CREATE TABLE IF NOT EXISTS mark_clears (
 );
 ";
 
+/// git's ids that this machine computed (R4.16), a cache: deleting it changes no id, and it
+/// grants nothing. Added to existing indexes on open, like `mark_clears`.
+const GIT_EXPORTS: &str = "
+CREATE TABLE IF NOT EXISTS git_exports (
+  kind     INTEGER NOT NULL,
+  reef_id  BLOB NOT NULL,
+  git_id   BLOB NOT NULL,
+  PRIMARY KEY (kind, reef_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS git_exports_git ON git_exports(git_id);
+";
+
 /// One connection to `index.sqlite3`, shared under a mutex.
 #[derive(Debug)]
 pub(crate) struct Index {
@@ -89,6 +101,7 @@ impl Index {
         if let Err(error) = conn
             .execute_batch(SCHEMA)
             .and_then(|()| conn.execute_batch(MARK_CLEARS))
+            .and_then(|()| conn.execute_batch(GIT_EXPORTS))
         {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(error.into());
@@ -133,6 +146,7 @@ impl Index {
             )));
         }
         conn.execute_batch(MARK_CLEARS)?;
+        conn.execute_batch(GIT_EXPORTS)?;
         Ok(Index {
             path,
             conn: Mutex::new(conn),
