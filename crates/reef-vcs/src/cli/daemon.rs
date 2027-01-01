@@ -172,13 +172,13 @@ fn current(status: &Status) -> bool {
     status.api == "v1" && status.version == reef_client::VERSION
 }
 
-/// Refuses a daemon older than this reef before `reef backup` asks anything
-/// of it: the daemon does the copy, and 0.5.1's deletes files behind a
-/// symbolic link (#761). A daemon of another API fails the status call, so
-/// the usual restart replaces it.
-pub(crate) async fn refuse_older(global: &Global, ctx: &Ctx) -> Result<(), CliError> {
+/// Refuses a daemon that deletes files behind a symbolic link before `reef
+/// backup` asks anything of it, since the daemon does the copy (#761). A
+/// daemon of another API fails the status call, so the usual restart replaces
+/// it.
+pub(crate) async fn refuse_older(ctx: &Ctx) -> Result<(), CliError> {
     let daemon = ctx.call(ctx.client.daemon_status(true)).await?.version;
-    if !older(&daemon, reef_client::VERSION) {
+    if !has_the_deletion(&daemon, reef_client::VERSION) {
         return Ok(());
     }
     Err(CliError::Precheck {
@@ -188,21 +188,33 @@ pub(crate) async fn refuse_older(global: &Global, ctx: &Ctx) -> Result<(), CliEr
             "the running daemon is reef {daemon}, older than this reef {}: not backing up with it",
             reef_client::VERSION
         ),
-        advice: reef_error::Advice::run(
-            "Run `reef daemon stop`, then the backup again.",
-            global.daemon_stop(),
+        // No command to run: stopping it lets the next daemon migrate the database, so
+        // the way back has to come first.
+        advice: reef_error::Advice::hint(
+            "Before you stop this daemon, read \"Upgrading from 0.5\" in the changelog: the next one migrates the database.",
         ),
     })
+}
+
+/// The last release whose daemon has the deletion (#761).
+const LAST_WITH_THE_DELETION: [u64; 3] = [0, 5, 1];
+
+/// Whether a daemon of release `theirs` is too old for this reef, of release
+/// `ours`, to back up with. Its own release is not: the version does not tell
+/// a build of it with the fix from the release.
+fn has_the_deletion(theirs: &str, ours: &str) -> bool {
+    older(theirs, ours) && release(theirs).is_none_or(|it| it <= LAST_WITH_THE_DELETION)
+}
+
+fn release(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split(['-', '+']).next()?.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
 }
 
 /// Whether release `theirs` comes before `ours`. A version that cannot be
 /// read counts as before.
 fn older(theirs: &str, ours: &str) -> bool {
-    fn release(version: &str) -> Option<[u64; 3]> {
-        let mut parts = version.split(['-', '+']).next()?.split('.');
-        let mut next = || parts.next()?.parse().ok();
-        Some([next()?, next()?, next()?])
-    }
     release(theirs)
         .zip(release(ours))
         .is_none_or(|(theirs, ours)| theirs < ours)
@@ -259,7 +271,7 @@ async fn start(global: &Global, out: &Out, serve_remote: bool) -> Result<(), Cli
             }
         }
         Err(ClientError::Connect { .. }) => {
-            let started = autostart::start_with(global, &config, serve_remote).await?;
+            let started = autostart::start_with(global, out, &config, serve_remote).await?;
             if !started.spawned {
                 // The daemon that held the lock answered: report it as
                 // running, with `--serve-remote`'s check.
@@ -328,7 +340,7 @@ async fn wait_listening(global: &Global, socket: &Path, out: &Out) -> Result<Sta
 
 /// Stops the daemon and prints that it did.
 async fn stop(global: &Global, out: &Out, force: bool) -> Result<(), CliError> {
-    let pid = stop_daemon(global, force, None).await?;
+    let pid = stop_daemon(global, out, force, None).await?;
     out.done(
         &serde_json::json!({ "stopped": true, "pid": pid }),
         &format!("stopped daemon (pid {pid})"),
@@ -387,14 +399,14 @@ pub(crate) async fn restart(
                 .remote
                 .as_ref()
                 .is_some_and(|remote| remote.enabled_by.as_deref() == Some("flag"));
-            stop_daemon(global, false, Some(status.pid)).await?;
+            stop_daemon(global, out, false, Some(status.pid)).await?;
         }
         // Gone meanwhile: another CLI stopped it.
         Err(ClientError::Connect { .. }) => {}
         Err(error) => return Err(CliError::Daemon(error)),
     }
     let autostart::Started { client, pid, .. } =
-        autostart::start_with(global, &config, serve_remote).await?;
+        autostart::start_with(global, out, &config, serve_remote).await?;
     out.note(&format!(
         "reef: restarted the daemon (reef {daemon_version}, API {daemon_api}, was running)"
     ));
@@ -405,7 +417,12 @@ pub(crate) async fn restart(
 /// socket reports as its own, so a stale pid file never gets an unrelated
 /// process killed, and, when `only` is given, only that pid: a restart
 /// never signals a daemon other than the one it checked. The pid stopped.
-async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<u32, CliError> {
+async fn stop_daemon(
+    global: &Global,
+    out: &Out,
+    force: bool,
+    only: Option<u32>,
+) -> Result<u32, CliError> {
     let config = global.load_config()?;
     let socket = &config.socket;
     let pid_file = &config.pid;
@@ -417,10 +434,19 @@ async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<
                 pid_file.display()
             )
         });
+        let lock = config.state_dir.join(autostart::LOCK_FILE);
+        let holder = autostart::lock_held(&lock).then(|| autostart::holder_pid(&lock));
         return Err(CliError::Refused {
             kind: ErrorKind::NotFound,
             message: format!("no daemon answering at {}{detail}", socket.display()),
-            advice: None,
+            advice: holder.map(|pid| {
+                reef_error::Advice::hint(format!(
+                    "{} still holds {}: it is starting, or finishing file work before it exits; {}.",
+                    autostart::holder_name(pid),
+                    lock.display(),
+                    autostart::how_to_end(pid)
+                ))
+            }),
         });
     };
     let status = status_of(&client, global).await?;
@@ -439,10 +465,12 @@ async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<
     // The CLI's pid file, or, when `--socket` names a daemon on another
     // state directory, the one in the state directory it reports.
     let theirs = Path::new(&status.state_dir).join(PID_FILE);
-    let Some(agreed) = [pid_file.as_path(), theirs.as_path()]
-        .into_iter()
-        .find(|file| read_pid(file) == Some(status.pid))
-    else {
+    let Some((agreed, state_dir)) = [
+        (pid_file.as_path(), config.state_dir.as_path()),
+        (theirs.as_path(), Path::new(&status.state_dir)),
+    ]
+    .into_iter()
+    .find(|(file, _)| read_pid(file) == Some(status.pid)) else {
         let named =
             recorded.map_or_else(|| "has no pid".to_owned(), |pid| format!("names pid {pid}"));
         return Err(CliError::Refused {
@@ -456,9 +484,11 @@ async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<
             advice: None,
         });
     };
+    let lock = state_dir.join(autostart::LOCK_FILE);
     let gone = Exited {
         socket,
         pid_file: agreed,
+        lock: &lock,
     };
     let pid = Pid::from_raw(i32::try_from(status.pid).map_err(|_| CliError::Refused {
         kind: ErrorKind::Internal,
@@ -466,7 +496,12 @@ async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<
         advice: None,
     })?);
     signal(pid, Signal::SIGTERM)?;
-    if !gone.wait(pid, STOP_TIMEOUT).await {
+    let mut exited = gone.wait(pid, STOP_TIMEOUT).await;
+    if !exited && !force && gone.only_file_work_left() {
+        wait_for_file_work(out, &gone, pid).await?;
+        exited = true;
+    }
+    if !exited {
         if !force {
             return Err(CliError::Refused {
                 kind: ErrorKind::Unavailable,
@@ -477,16 +512,52 @@ async fn stop_daemon(global: &Global, force: bool, only: Option<u32>) -> Result<
                 advice: None,
             });
         }
-        signal(pid, Signal::SIGKILL)?;
-        if !gone.wait(pid, KILL_TIMEOUT).await {
-            return Err(CliError::Refused {
-                kind: ErrorKind::Internal,
-                message: format!("the daemon (pid {pid}) survived SIGKILL"),
-                advice: None,
-            });
-        }
+        kill_daemon(&gone, pid).await?;
     }
     Ok(status.pid)
+}
+
+/// `stop --force` once SIGTERM's wait has passed.
+async fn kill_daemon(gone: &Exited<'_>, pid: Pid) -> Result<(), CliError> {
+    signal(pid, Signal::SIGKILL)?;
+    if gone.wait(pid, KILL_TIMEOUT).await {
+        return Ok(());
+    }
+    Err(CliError::Refused {
+        kind: ErrorKind::Internal,
+        message: format!(
+            "the daemon (pid {pid}) survived SIGKILL: it is stuck on a disk that does not answer"
+        ),
+        advice: Some(reef_error::Advice::hint(
+            "Reconnect or force-unmount the disk, or restart this machine.".to_owned(),
+        )),
+    })
+}
+
+/// Waits past [`STOP_TIMEOUT`] for a daemon that has stopped serving and is
+/// finishing file work, which no shutdown cuts short (#786): the next
+/// daemon, or a restore, needs the lock it holds meanwhile.
+async fn wait_for_file_work(out: &Out, gone: &Exited<'_>, pid: Pid) -> Result<(), CliError> {
+    let more = autostart::DRAIN_WAIT.saturating_sub(STOP_TIMEOUT);
+    let how_to_end = autostart::how_to_end(u32::try_from(pid.as_raw()).ok());
+    out.note(&format!(
+        "reef: the daemon (pid {pid}) stopped serving and is finishing file work (removals, copies); waiting up to {}s more for it; {how_to_end}",
+        more.as_secs()
+    ));
+    if gone.wait(pid, more).await {
+        return Ok(());
+    }
+    Err(CliError::Refused {
+        kind: ErrorKind::Unavailable,
+        message: format!(
+            "the daemon (pid {pid}) is still finishing file work after {}s and holds {}",
+            autostart::DRAIN_WAIT.as_secs(),
+            gone.lock.display()
+        ),
+        advice: Some(reef_error::Advice::hint(format!(
+            "It exits when that ends; {how_to_end}."
+        ))),
+    })
 }
 
 /// The pid in the pid file, if it holds one.
@@ -514,21 +585,24 @@ fn signal(pid: Pid, signal: Signal) -> Result<(), CliError> {
 struct Exited<'a> {
     socket: &'a Path,
     pid_file: &'a Path,
+    lock: &'a Path,
 }
 
 impl Exited<'_> {
     /// Whether the daemon is gone within `timeout`: its pid no longer
-    /// exists, or its pid file is removed and its socket refuses. The
-    /// daemon removes both as the last step of shutdown, which covers a
-    /// daemon left as an unreaped zombie (a container without an init),
-    /// whose pid still exists.
+    /// exists, or its pid file is removed, its socket refuses and its lock is
+    /// free. That covers a daemon left as an unreaped zombie (a container
+    /// without an init), whose pid still exists.
     async fn wait(&self, pid: Pid, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if kill(pid, None) == Err(Errno::ESRCH) {
                 return true;
             }
-            if !self.pid_file.exists() && Client::connect(self.socket).await.is_err() {
+            if !self.pid_file.exists()
+                && Client::connect(self.socket).await.is_err()
+                && !autostart::lock_held(self.lock)
+            {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -537,11 +611,17 @@ impl Exited<'_> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// Whether the daemon stopped serving and still holds the lock: it
+    /// removes its pid file before it frees it.
+    fn only_file_work_left(&self) -> bool {
+        !self.pid_file.exists() && autostart::lock_held(self.lock)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::older;
+    use super::{has_the_deletion, older};
 
     #[test]
     fn a_daemon_is_older_by_its_release_numbers() {
@@ -550,5 +630,17 @@ mod tests {
         assert!(older("unknown", "0.5.1"));
         assert!(!older("0.5.1", "0.5.1"));
         assert!(!older("0.6.0", "0.5.9"));
+    }
+
+    #[test]
+    fn only_a_daemon_of_the_releases_with_the_deletion_is_refused() {
+        for theirs in ["0.1.0", "0.5.1", "0.5.1-rc.1", "unknown"] {
+            assert!(has_the_deletion(theirs, "0.6.0"), "{theirs}");
+        }
+        // Older than this reef, with the fix.
+        for theirs in ["0.5.2", "0.6.0", "0.9.0"] {
+            assert!(!has_the_deletion(theirs, "0.10.0"), "{theirs}");
+        }
+        assert!(!has_the_deletion("0.5.1", "0.5.1"));
     }
 }

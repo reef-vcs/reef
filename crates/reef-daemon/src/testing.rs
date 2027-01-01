@@ -9,6 +9,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -70,6 +71,32 @@ pub fn no_automatic_snapshots(config: &mut Config) {
     watcher.fallback_interval = Duration::from_hours(2);
     watcher.watched_fallback_interval = Duration::from_hours(2);
     watcher.notify_attach_background = false;
+}
+
+/// What [`on_backup_copy`] runs.
+type CopyHook = Box<dyn FnMut(&Path) + Send>;
+
+static BACKUP_COPY_HOOK: Mutex<Option<CopyHook>> = Mutex::new(None);
+
+/// Runs `hook` with each file a backup or a restore is about to copy, and with a backup's
+/// `git/` before a restore looks for it, on the thread that
+/// copies it, which waits: a test changes a repository at a known point of its copy.
+/// Nextest runs each test in its own process.
+pub fn on_backup_copy(hook: impl FnMut(&Path) + Send + 'static) {
+    *BACKUP_COPY_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+/// Runs the [`on_backup_copy`] hook on `path`.
+pub(crate) fn before_copy(path: &Path) {
+    if let Some(hook) = BACKUP_COPY_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        hook(path);
+    }
 }
 
 /// Where [`hold_creates`] holds a create.
@@ -525,6 +552,16 @@ pub fn unmount_below(path: &Path, itself: bool) {
 pub struct TestDir(TempDir);
 
 impl TestDir {
+    /// A new one in [`short_tmp`], so that a socket path under it fits.
+    pub fn create() -> TestDir {
+        TestDir(
+            tempfile::Builder::new()
+                .prefix("reef-")
+                .tempdir_in(short_tmp())
+                .expect("create a temporary directory"),
+        )
+    }
+
     /// The directory's path.
     pub fn path(&self) -> &Path {
         self.0.path()
@@ -615,12 +652,7 @@ impl TestDaemon {
     /// [`TestDaemon::start`] with the default configuration changed by
     /// `configure` first, such as shorter watcher intervals.
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> TestDaemon {
-        let tmp = TestDir(
-            tempfile::Builder::new()
-                .prefix("reef-")
-                .tempdir_in(short_tmp())
-                .expect("create a temporary directory"),
-        );
+        let tmp = TestDir::create();
         let paths = Paths::in_state_dir(&tmp.path().join("state")).expect("resolve paths");
         let mut config = Config::with_defaults(paths);
         // No timed GC partway through a long test; a test turns it on.

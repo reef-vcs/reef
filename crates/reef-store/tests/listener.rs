@@ -136,6 +136,7 @@ const GET: &str = "/reef.store.v1.RepositoryService/GetRepository";
 const INFO: &str = "/reef.store.v1.RepositoryService/GetStoreInfo";
 const CHECK: &str = "/reef.store.v1.ObjectService/CheckObjects";
 const PUT: &str = "/reef.store.v1.ObjectService/PutObjects";
+const CONFIRM: &str = "/reef.store.v1.ObjectService/ConfirmObjects";
 
 fn same<T: std::fmt::Debug>(got: Result<T, tonic::Status>, wanted: &tonic::Status) {
     let got = got.expect_err(wanted.message());
@@ -170,7 +171,7 @@ async fn every_served_call_asks_about_the_repository_it_names() {
             answered.push(path);
         }
     }
-    assert_eq!(answered, [CHECK, PUT, CREATE, GET, INFO]);
+    assert_eq!(answered, [CHECK, CONFIRM, PUT, CREATE, GET, INFO]);
 
     client::create(&channel, &admin, "kept").await.unwrap();
     let refused = client::create(&channel, &admin, "refused").await.unwrap();
@@ -209,6 +210,8 @@ async fn every_served_call_asks_about_the_repository_it_names() {
             let put = client::put(&channel, &admin, reference, Vec::new(), Vec::new());
             same(put.await, &wanted);
             asked(PUT, &[Resource::Unread, Resource::Repository(&id)]);
+            same(client::confirm(&channel, &admin, reference).await, &wanted);
+            asked(CONFIRM, &[Resource::Unread, Resource::Repository(&id)]);
         }
         same(
             client::get(&channel, &admin, "absent").await,

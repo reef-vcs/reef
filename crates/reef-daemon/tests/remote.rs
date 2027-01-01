@@ -23,8 +23,9 @@ use reef_api::v1::{
     self, CreateCommentRequest, CreateWorkspaceRequest, DescribeChangeRequest,
     GetDaemonStatusRequest, MoveWorkspaceRequest, PresenceKind, RemoteListenerState, RemoteScope,
     ReportPresenceRequest, SubscribeOperationsRequest, SubscribePresenceRequest,
-    TransitionChangeRequest,
+    TransitionChangeRequest, UploadArtifactRequest,
 };
+use reef_daemon::artifacts::ArtifactLock;
 use reef_daemon::client::remote::{RemoteTarget, RemoteUrl, TlsFailure, Token};
 use reef_daemon::client::{Client, ClientError};
 use reef_daemon::config::Config;
@@ -1837,6 +1838,112 @@ async fn reset_move_new_on_counts_until_its_snapshot_ends() {
         gone,
         hold,
         "move new_on snapshot",
+    )
+    .await;
+}
+
+/// Pauses whoever takes `lock` next, until the returned guard drops: the
+/// receiver says one is there.
+async fn pause_artifact_lock(
+    lock: &ArtifactLock,
+) -> (
+    tokio::sync::mpsc::Receiver<()>,
+    tokio::sync::OwnedRwLockWriteGuard<()>,
+) {
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let hold = Arc::clone(&gate).write_owned().await;
+    let (arrived, reached) = tokio::sync::mpsc::channel(1);
+    lock.set_hook(Some(Arc::new(move |_| {
+        let (arrived, gate) = (arrived.clone(), Arc::clone(&gate));
+        Box::pin(async move {
+            let _ = arrived.try_send(());
+            drop(gate.read().await);
+        })
+    })));
+    (reached, hold)
+}
+
+/// A repository's artifact of a few bytes, stored: its digest and size.
+async fn stored_artifact(daemon: &TestDaemon, repo: &SyntheticRepo) -> (String, u64) {
+    let data = b"check output".to_vec();
+    let sha = reef_evidence::sha256_hex(&data);
+    let size = u64::try_from(data.len()).unwrap();
+    let stored = daemon
+        .client
+        .upload_artifact(UploadArtifactRequest {
+            repo: repo.id.clone(),
+            sha256: sha.clone(),
+            size,
+            offset: 0,
+            data,
+        })
+        .await
+        .unwrap();
+    assert!(stored.created);
+    (sha, size)
+}
+
+/// #768: an upload a client resets keeps the token's request slot until the
+/// upload's task ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_upload_counts_until_its_task_ends() {
+    let (daemon, repo, remote, _) = limited_remote().await;
+    let (sha, size) = stored_artifact(&daemon, &repo).await;
+    let lock = daemon
+        .handle
+        .state()
+        .artifacts
+        .lock(repo.id.parse().unwrap());
+    let (mut reached, hold) = pause_artifact_lock(&lock).await;
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        remote.upload_artifact(UploadArtifactRequest {
+            repo: repo.id.clone(),
+            sha256: sha,
+            size,
+            offset: 0,
+            data: Vec::new(),
+        }),
+        async { reached.recv().await.unwrap() },
+        // Nothing signals this reset; long enough for it to arrive.
+        tokio::time::sleep(SECOND),
+        hold,
+        "upload",
+    )
+    .await;
+}
+
+/// #768: a read a client resets while the damaged artifact is being dropped
+/// keeps the token's request slot until that ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_damaged_read_counts_until_its_quarantine_ends() {
+    let (daemon, repo, remote, _) = limited_remote().await;
+    let (sha, size) = stored_artifact(&daemon, &repo).await;
+    let repo_id = repo.id.parse().unwrap();
+    let artifacts = &daemon.handle.state().artifacts;
+    let file = artifacts
+        .dir(repo_id)
+        .join("sha256")
+        .join(&sha[..2])
+        .join(&sha[2..]);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, vec![0; usize::try_from(size).unwrap()]).unwrap();
+    let lock = artifacts.lock(repo_id);
+    let (mut reached, hold) = pause_artifact_lock(&lock).await;
+    reset_holds_slot(
+        &remote,
+        Duration::from_secs(120),
+        async {
+            let mut stream = remote.read_artifact(&repo.id, &sha, 0, 0).await?;
+            while stream.message().await?.is_some() {}
+            Ok(())
+        },
+        async { reached.recv().await.unwrap() },
+        // Nothing signals this reset; long enough for it to arrive.
+        tokio::time::sleep(SECOND),
+        hold,
+        "read",
     )
     .await;
 }

@@ -19,14 +19,15 @@ use common::{
     spawn_daemon, terminate, test_settings, wait_until_listening,
 };
 use futures::FutureExt as _;
-use reef_api::v1::Backend;
+use reef_api::v1::{Backend, IfNotJj, UploadArtifactRequest};
+use reef_daemon::artifacts::StoreStep;
 use reef_daemon::client::Client;
 use reef_daemon::config::{Config, ConfigError, PathOverrides, Paths, SOCKET_PATH_MAX};
 use reef_daemon::db::{Db, SCHEMA_VERSION};
 use reef_daemon::lock::LockError;
 use reef_daemon::model::{RepoId, RepositoryRecord, Timestamp};
 use reef_daemon::repo::{RepoRegistry, RepoThreadError};
-use reef_daemon::{Daemon, StartError};
+use reef_daemon::{Daemon, StartError, run_then_free_lock};
 use reef_lib::jj::Repo;
 use reef_testing::synth::Preset;
 use serde_json::Value;
@@ -78,6 +79,91 @@ async fn second_instance_is_refused() {
     daemon.client.status().await.unwrap();
     assert!(daemon.config.paths.pid.exists());
     daemon.stop().await;
+}
+
+// #786: a garbage collection's unlink goes on after its daemon has stopped,
+// so the next daemon must not start until it has ended: it could store the
+// same bytes again and lose them to that unlink.
+#[test]
+fn a_stopped_daemon_keeps_the_lock_until_its_unlink_ends() {
+    let tmp = short_tempdir();
+    let root = tmp.path().join("repo");
+    init_synthetic_repo(&root, Preset::Small);
+    let mut config = Config::with_defaults(Paths::in_state_dir(&tmp.path().join("state")).unwrap());
+    config.file.gc.interval = Duration::ZERO;
+    config.file.gc.undo_window = Duration::ZERO;
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (stopped_tx, stopped) = std::sync::mpsc::channel();
+    let old = std::thread::spawn({
+        let config = config.clone();
+        move || {
+            run_then_free_lock(async |lock| {
+                let db = config.paths.db.clone();
+                let daemon = Daemon::start_keeping(config, lock).await.unwrap();
+                let client = Client::connect(daemon.socket_path()).await.unwrap();
+                let repo = client
+                    .register_repository(&root, IfNotJj::Fail)
+                    .await
+                    .unwrap()
+                    .repository
+                    .unwrap()
+                    .id;
+                let data = b"an artifact nothing names";
+                let uploaded = client
+                    .upload_artifact(UploadArtifactRequest {
+                        repo: repo.clone(),
+                        sha256: reef_evidence::sha256_hex(data),
+                        size: u64::try_from(data.len()).unwrap(),
+                        offset: 0,
+                        data: data.to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(uploaded.created);
+                // Past the upload grace, so GC deletes it.
+                rusqlite::Connection::open(db)
+                    .unwrap()
+                    .execute("UPDATE artifacts SET used_at = 0, stored_at = 0", [])
+                    .unwrap();
+                let released = std::sync::Mutex::new(released);
+                daemon
+                    .state()
+                    .artifacts
+                    .set_store_hold(Some(std::sync::Arc::new(move |step| {
+                        if step == StoreStep::Remove {
+                            reached_tx.send(()).unwrap();
+                            // Also ends when the test fails and drops `release`.
+                            let _ = released.lock().unwrap().recv();
+                        }
+                    })));
+                let collect =
+                    tokio::spawn(async move { client.collect_garbage(&repo, false).await });
+                reached.recv().await.unwrap();
+                // Resets the call; GC goes on in its own task.
+                collect.abort();
+                daemon.shutdown();
+                daemon.join().await.unwrap();
+                stopped_tx.send(()).unwrap();
+            })
+            .unwrap();
+        }
+    });
+    stopped.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let next = runtime.block_on(Daemon::start(config.clone()));
+    assert!(
+        matches!(next, Err(StartError::Lock(LockError::Held { .. }))),
+        "a second daemon while the unlink is held: {next:?}"
+    );
+    release.send(()).unwrap();
+    old.join().unwrap();
+    runtime.block_on(async {
+        let next = Daemon::start(config).await.unwrap();
+        next.shutdown();
+        next.join().await.unwrap();
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]

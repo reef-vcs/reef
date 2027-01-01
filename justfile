@@ -55,6 +55,13 @@ doc:
 deny:
     cargo deny check licenses bans sources
 
+# The root and shell/ lock files match their manifests, as the release's `--locked` builds need. A
+# cargo command without `--locked` rewrites a stale one and passes, so this runs before any other.
+# To fix a failure, run the failing line without `--locked` and commit the lock file.
+lock-check:
+    cargo metadata --locked --format-version 1 >/dev/null
+    cargo metadata --locked --format-version 1 --manifest-path shell/Cargo.toml >/dev/null
+
 # The API schema's lint and formatting (ADR 0029). Building never needs buf; this does.
 api:
     buf lint
@@ -305,21 +312,25 @@ changelog-check:
     scripts/test-release-notes.sh
     d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cp -R CHANGELOG.md changelog.d "$d"; scripts/changelog-fold.sh "$d"
 
+# When CI's macOS jobs run (scripts/ci-mac-plan.sh), tested on scratch repositories.
+ci-plan-check:
+    scripts/test-ci-mac-plan.sh
+
 # Every relative link in the repository's Markdown resolves (R1.24).
 doc-links:
     scripts/doc-links.sh
 
 # Everything CI runs, in CI order.
-ci: fmt-check api doc-links changelog-check lint build agent-files installer test doc deny
+ci: lock-check fmt-check api doc-links changelog-check ci-plan-check lint build agent-files installer test doc deny
 
-# Before pushing: rustfmt, the doc links, the changelog check, cargo deny and clippy, which are
-# CI's quick gates and cancel the rest of a pull request's run when they fail, then the agent
-# files and the installer lint. A minute or two warm, against the files in this directory. jj,
+# Before pushing: the lock files, rustfmt, the doc links, the changelog check, cargo deny and
+# clippy, which are CI's quick gates and cancel the rest of a pull request's run when they fail,
+# then the agent files and the installer lint. A minute or two warm, against the files in this directory. jj,
 # and so a Reef workspace, runs no git hooks, so the pre-commit hook does not catch these there.
 # Not covered: code compiled only on another platform (clippy on macOS skips the Linux code) and
 # the API schema's breaking check (`just api-breaking`). The API schema and the installer lint
 # need buf and shellcheck, and are skipped with a warning without them; CI still runs both.
-preflight: fmt-check doc-links changelog-check
+preflight: lock-check fmt-check doc-links changelog-check ci-plan-check
     if command -v shellcheck >/dev/null; then {{just_executable()}} installer-lint; else echo "preflight: shellcheck is not installed, so the installer was not linted" >&2; fi
     if command -v buf >/dev/null; then {{just_executable()}} api; else echo "preflight: buf is not installed, so the API schema was not checked (brew install bufbuild/buf/buf)" >&2; fi
     {{just_executable()}} deny lint doc agent-files

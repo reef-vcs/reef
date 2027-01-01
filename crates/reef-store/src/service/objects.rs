@@ -1,5 +1,5 @@
-//! `ObjectService` over [`crate::Store`]. The two download streams are not
-//! served yet.
+//! `ObjectService` over [`crate::Store`]. `ConfirmObjects` and the two
+//! download streams are not served yet.
 
 use reef_api::store::v1;
 use reef_api::store::v1::object_service_server::ObjectService;
@@ -10,6 +10,7 @@ use super::repository::{Served, caller};
 
 const CHECK_OBJECTS: &str = "/reef.store.v1.ObjectService/CheckObjects";
 const PUT_OBJECTS: &str = "/reef.store.v1.ObjectService/PutObjects";
+const CONFIRM_OBJECTS: &str = "/reef.store.v1.ObjectService/ConfirmObjects";
 
 #[tonic::async_trait]
 impl ObjectService for Served {
@@ -45,6 +46,21 @@ impl ObjectService for Served {
             .put_objects(&caller, &granted, request)
             .await
             .map(Response::new)
+    }
+
+    async fn confirm_objects(
+        &self,
+        request: Request<v1::ConfirmObjectsRequest>,
+    ) -> Result<Response<v1::ConfirmObjectsResponse>, Status> {
+        let caller = caller(&request)?;
+        // Who may not read the repository learns that, not what is served.
+        self.store
+            .replica
+            .repository(&caller, &request.into_inner().repository, CONFIRM_OBJECTS)
+            .await?;
+        Err(Status::unimplemented(
+            "this store does not serve ConfirmObjects yet",
+        ))
     }
 
     type FetchObjectsStream = BoxStream<v1::FetchObjectsResponse>;

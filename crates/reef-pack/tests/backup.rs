@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use common::{blob, pack_rows, pseudo_random};
-use reef_pack::ObjectCache;
 use reef_pack::testing::{self, HookPoint};
+use reef_pack::{CacheError, ObjectCache};
 
 // The testing hooks are process-wide; plain `cargo test` runs these tests on one process.
 static TEST_STATE: Mutex<()> = Mutex::new(());
@@ -129,4 +129,18 @@ fn a_backup_after_compaction_reopens_with_every_object() {
         Some(enc_two.as_slice())
     );
     common::assert_index_sound(&reopened, dest.path());
+}
+
+/// A destination whose parent went away is not made again on whatever is there now.
+#[test]
+fn a_copy_into_a_destination_that_went_away_makes_nothing() {
+    let _serial = serial();
+    let source = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(source.path()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let copied = cache.backup_to(&tmp.path().join("gone/reef"));
+
+    assert!(matches!(copied, Err(CacheError::Io(_))), "{copied:?}");
+    assert!(!tmp.path().join("gone").exists());
 }

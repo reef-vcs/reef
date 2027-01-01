@@ -123,6 +123,21 @@ pub(crate) async fn check(
         .map(tonic::Response::into_inner)
 }
 
+pub(crate) async fn confirm(
+    channel: &Channel,
+    token: &str,
+    repository: &str,
+) -> Result<v1::ConfirmObjectsResponse, Status> {
+    let message = v1::ConfirmObjectsRequest {
+        repository: repository.to_owned(),
+        ids: Vec::new(),
+    };
+    ObjectServiceClient::new(channel.clone())
+        .confirm_objects(request(message, token))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
 pub(crate) async fn put(
     channel: &Channel,
     token: &str,

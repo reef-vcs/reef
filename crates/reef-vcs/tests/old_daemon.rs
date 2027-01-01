@@ -10,6 +10,10 @@
 //!
 //! With `FAKE_V1_VERSION` set it serves `reef.api.v1.DaemonService` instead,
 //! as a daemon of that release would, for what `reef backup` refuses (#761).
+//!
+//! With `FAKE_LINGER_SECS` set it serves v1 as this release, holds the state
+//! directory's lock, and after SIGTERM removes its pid file and socket but
+//! keeps the lock that long, as a daemon with file work left does (#786).
 
 #![allow(
     clippy::unwrap_used,
@@ -46,6 +50,10 @@ const SOCKET_ENV: &str = "FAKE_V0_SOCKET";
 const STATE_ENV: &str = "FAKE_V0_STATE";
 const ACTIVE_ENV: &str = "FAKE_V0_ACTIVE";
 const V1_ENV: &str = "FAKE_V1_VERSION";
+const LINGER_ENV: &str = "FAKE_LINGER_SECS";
+/// Longer than the 15 s `reef daemon stop` and autostart give a daemon that
+/// is still serving.
+const LINGER: Duration = Duration::from_secs(17);
 /// What the fake reports, as 0.1.0 did.
 const FAKE_VERSION: &str = "0.1.0";
 
@@ -112,13 +120,27 @@ fn fake_v0_daemon() {
         .and_then(|text| text.parse().ok())
         .unwrap_or(0);
     let pid_file = Path::new(&state).join("daemon.pid");
+    let linger = std::env::var(LINGER_ENV)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .map(Duration::from_secs);
+    let lock = linger.map(|_| {
+        let path = Path::new(&state).join("daemon.lock");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        file.lock().unwrap();
+        file
+    });
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        let v1 = std::env::var(V1_ENV).ok().map(FakeV1);
+        let v1 = std::env::var(V1_ENV)
+            .ok()
+            .or_else(|| linger.map(|_| env!("CARGO_PKG_VERSION").to_owned()))
+            .map(FakeV1);
         let v0 = v1.is_none().then(|| Fake {
             socket: socket.clone(),
             state: state.clone(),
@@ -140,6 +162,10 @@ fn fake_v0_daemon() {
     // for.
     let _ = std::fs::remove_file(&pid_file);
     let _ = std::fs::remove_file(&socket);
+    if let Some(linger) = linger {
+        std::thread::sleep(linger);
+        drop(lock);
+    }
 }
 
 /// A running fake, reaped by a thread so `stop` sees its pid gone; killed
@@ -152,6 +178,10 @@ struct FakeDaemon {
 impl FakeDaemon {
     fn spawn(state: &Path, socket: &Path, active: u32) -> FakeDaemon {
         Self::start(state, socket, (ACTIVE_ENV, &active.to_string()))
+    }
+
+    fn lingering(state: &Path, socket: &Path) -> FakeDaemon {
+        Self::start(state, socket, (LINGER_ENV, &LINGER.as_secs().to_string()))
     }
 
     fn start(state: &Path, socket: &Path, (name, value): (&str, &str)) -> FakeDaemon {
@@ -258,6 +288,12 @@ impl Setup {
             .args(["-o", "json"])
             .args(args);
         command.output().unwrap()
+    }
+
+    /// Whether some process holds the state directory's lock.
+    fn locked(&self) -> bool {
+        let file = std::fs::File::open(self.state().join("daemon.lock")).unwrap();
+        file.try_lock().is_err()
     }
 
     /// `reef mcp` as [`Setup::reef`] runs a command, from the temporary
@@ -454,10 +490,58 @@ fn backup_refuses_an_older_daemon() {
     let error = unsupported(&setup.reef(&["backup", dest.to_str().unwrap()]));
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("reef 0.5.0, older than"), "{error}");
-    assert_eq!(
-        error["hint"],
-        "Run `reef daemon stop`, then the backup again."
+    let hint = error["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("\"Upgrading from 0.5\" in the changelog"),
+        "{error}"
     );
-    assert_eq!(error["next"], json!(["reef", "daemon", "stop"]), "{error}");
+    // Nothing to run: stopping the daemon comes after the way back.
+    assert_eq!(error["next"], json!(null), "{error}");
     assert!(!dest.exists());
+}
+
+/// #786: `stop` returns once the lock is free, not once the socket is gone,
+/// so a restore or a start right after it finds the state directory free.
+#[test]
+fn stop_waits_for_a_daemon_finishing_its_file_work() {
+    let setup = Setup::new();
+    let fake = FakeDaemon::lingering(&setup.state(), &setup.socket());
+    let output = setup.reef(&["daemon", "stop"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!setup.locked(), "stop returned while the lock was held");
+    assert!(
+        stderr(&output).contains("stopped serving and is finishing file work"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(fake.exits());
+}
+
+/// #786: a command after a daemon was told to stop waits for its lock, past
+/// the 15 s a silent holder gets, says so, and starts the next daemon.
+#[test]
+fn a_command_waits_for_a_daemon_finishing_its_file_work() {
+    let setup = Setup::new();
+    let fake = FakeDaemon::lingering(&setup.state(), &setup.socket());
+    kill(
+        Pid::from_raw(i32::try_from(fake.pid).unwrap()),
+        Signal::SIGTERM,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while setup.state().join("daemon.pid").exists() {
+        assert!(Instant::now() < deadline, "the fake did not stop serving");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = setup.reef(&["repo", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stderr(&output);
+    assert!(
+        text.contains(&format!(
+            "reef: waiting up to 300s for reef-daemon (pid {})",
+            fake.pid
+        )),
+        "{text}"
+    );
+    assert!(text.contains("reef: started daemon (pid "), "{text}");
 }
