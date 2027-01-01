@@ -139,6 +139,7 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0125](0125-the-selections-lookup-reads-the-judged-trees-versions.md) | The selection's reference lookup reads only the judged tree's file versions | accepted |
 | [0126](0126-init-local.md) | `reef init --local` sets Reef up for one user | accepted |
 | [0127](0127-store-protocol.md) | Store protocol | accepted (amended by [0129](0129-store-server.md)) |
-| [0128](0128-reef-object-backend.md) | Reef object backend | accepted |
+| [0128](0128-reef-object-backend.md) | Reef object backend | accepted (amended by [0131](0131-one-git-id-for-each-commit.md)) |
 | [0129](0129-store-server.md) | Store server | accepted |
-| [0130](0130-change-ids-on-git-import.md) | Change ids on git import | accepted |
+| [0130](0130-change-ids-on-git-import.md) | Change ids on git import | accepted (amended by [0131](0131-one-git-id-for-each-commit.md)) |
+| [0131](0131-one-git-id-for-each-commit.md) | One git id for each commit | accepted |

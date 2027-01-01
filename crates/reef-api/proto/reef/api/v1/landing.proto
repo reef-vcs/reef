@@ -242,6 +242,10 @@ enum LandingReason {
   // sign-off from before the revert; `message` says what it lacks. The
   // automatic service never lands a revert.
   LANDING_REASON_REVERT = 13;
+  // git cannot hold the commit that would land, so the history could not
+  // leave for git (R4.16): `message` names the commit, the path or field,
+  // and what to do. Only a repository on the Reef backend refuses this.
+  LANDING_REASON_NOT_EXPORTABLE = 14;
 }
 
 // One change of a landing.

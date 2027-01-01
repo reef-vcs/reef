@@ -694,6 +694,27 @@ fn every_next_step_runs_without_jj() {
     assert_ready(&env.follow(&root, &report));
 }
 
+// The check makes a Reef store, which records the git hash of the repository it is made
+// from (R4.16), and reads it back.
+#[test]
+fn a_sha256_repository_is_checked() {
+    let env = Env::start();
+    let root = env.dir().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    env.git(
+        &root,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    std::fs::write(root.join("first"), "one\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "first"]);
+    env.register(&root);
+
+    let report = env.check(&root);
+
+    assert_ready(&report);
+}
+
 // The converter's refusals of what git holds name commands that mend it.
 #[test]
 fn a_refused_source_names_git_commands_that_help() {
