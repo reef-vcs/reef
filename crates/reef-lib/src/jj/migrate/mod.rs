@@ -742,8 +742,15 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
         let entry = entry.map_err(io_at(repo_path))?;
         let (from, to) = (entry.path(), staging.join(entry.file_name()));
         match entry.file_name().to_str() {
+            // A lock of jj's, there while something syncs with git.
             Some(
-                "store" | "op_store" | "op_heads" | "index" | "workspace_store" | "submodule_store",
+                "store"
+                | "op_store"
+                | "op_heads"
+                | "index"
+                | "workspace_store"
+                | "submodule_store"
+                | "git_import_export.lock",
             ) => {}
             Some(name) if SETTINGS.contains(&name) => {
                 let link = entry.file_type().map_err(io_at(&from))?.is_symlink();

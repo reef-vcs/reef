@@ -112,6 +112,7 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                 imported_branches: response.imported_branches,
                 imported_tags: response.imported_tags,
                 imported_head: response.imported_head,
+                abandoned_commits: response.abandoned_commits,
             };
             if let Some(taken_in) = done.taken_in() {
                 ctx.out.note(&format!("reef: {taken_in}"));

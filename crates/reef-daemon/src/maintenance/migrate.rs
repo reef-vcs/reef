@@ -177,14 +177,18 @@ async fn inspect(
     report.free_bytes = estimate.free;
     report.required_bytes = typical.min(upper);
     report.recommended_bytes = typical.max(upper);
-    let short = estimate.free < report.required_bytes;
+    let mut short = estimate.free < report.required_bytes;
     // A full volume has no room for jj's lock files, and a run that converts nothing
     // needs no locks.
-    let _checkouts = if short {
-        None
-    } else {
-        Some(migrate::hold(root).await?)
-    };
+    let mut _checkouts = None;
+    if !short {
+        match migrate::hold(root).await {
+            Ok(held) => _checkouts = Some(held),
+            // APFS reports room when not one more file can be made.
+            Err(error) if out_of_space(&error) => short = true,
+            Err(error) => return Err(error.into()),
+        }
+    }
     let survey = migrate::survey(root).await?;
     report_survey(&survey, root, report);
     report
@@ -194,13 +198,21 @@ async fn inspect(
     if short {
         report.blockers.push(blocker(
             "LOW_DISK_SPACE",
-            format!(
-                "{} are free on the repository's volume, under the {} a migration needs, the \
-                 disk floor of {} included: make room",
-                bytes(estimate.free),
-                bytes(report.required_bytes),
-                bytes(floor)
-            ),
+            if estimate.free < report.required_bytes {
+                format!(
+                    "{} are free on the repository's volume, under the {} a migration needs, \
+                     the disk floor of {} included: make room",
+                    bytes(estimate.free),
+                    bytes(report.required_bytes),
+                    bytes(floor)
+                )
+            } else {
+                format!(
+                    "no file can be made on the repository's volume, which says {} are free: \
+                     make room",
+                    bytes(estimate.free)
+                )
+            },
             None,
         ));
         return Ok(());
@@ -225,6 +237,16 @@ async fn inspect(
     let left_in_git = survey.left_in_git(&migrated);
     report.losses = Some(losses(migrated, left_in_git));
     Ok(())
+}
+
+/// Whether `error` comes of a volume with no room.
+fn out_of_space(error: &MigrateError) -> bool {
+    let first: &dyn std::error::Error = error;
+    std::iter::successors(Some(first), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+    })
 }
 
 /// Removes the staging directory when a check ends, however it ends: a run

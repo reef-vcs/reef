@@ -244,6 +244,8 @@ pub struct GitImport {
     pub tags: usize,
     /// A `HEAD` git had moved.
     pub head: bool,
+    /// Commits git no longer reaches, which the import hid.
+    pub abandoned: usize,
 }
 
 impl RepoRegistry {

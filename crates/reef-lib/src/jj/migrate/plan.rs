@@ -498,16 +498,20 @@ fn foreign(path: &Path, repo_path: &Path, name: &str) -> Result<Option<String>> 
 /// meanwhile.
 fn forget_command(jj: &str, name: &str, path: Option<&Path>) -> String {
     let forget = format!("{jj} workspace forget -- {}", quoted(name));
-    let link = path
-        .map(|path| path.join(".git"))
-        .filter(|link| link.is_file());
-    let Some(link) = link else {
+    let Some(link) = path.map(|path| path.join(".git")) else {
         return forget;
     };
     let aside = link.with_file_name(".git.reef-aside");
+    // A run of this command that stopped halfway leaves the file aside.
+    if !link.is_file() && (link.exists() || !aside.is_file()) {
+        return forget;
+    }
     let link = quoted(&link.to_string_lossy()).into_owned();
     let aside = quoted(&aside.to_string_lossy()).into_owned();
-    format!("mv {link} {aside} && {{ {forget}; mv {aside} {link}; }}")
+    format!(
+        "[ -e {aside} ] && [ ! -e {link} ] || mv {link} {aside} && \
+         {{ {forget}; mv {aside} {link}; }}"
+    )
 }
 
 /// The trees the working copy of the workspace at `path` was last written from, which a

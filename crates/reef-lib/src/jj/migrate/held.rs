@@ -237,16 +237,17 @@ impl Survey {
             }
             for name in PSEUDO_REFS {
                 let path = dir.join(name);
-                let held = match std::fs::read_to_string(&path) {
+                // Bytes: `FETCH_HEAD` spells branch names as git has them.
+                let held = match std::fs::read(&path) {
                     Ok(held) => held,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(io_at(&path)(error)),
                 };
                 // `FETCH_HEAD` names a commit on each of its lines.
                 let commits = held
-                    .lines()
-                    .filter_map(|line| line.split_whitespace().next())
-                    .filter_map(|hex| gix::ObjectId::from_hex(hex.as_bytes()).ok());
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| line.split(u8::is_ascii_whitespace).next())
+                    .filter_map(|hex| gix::ObjectId::from_hex(hex).ok());
                 for commit in commits {
                     self.never_imported
                         .push((format!("{name}{of}"), Some(commit)));

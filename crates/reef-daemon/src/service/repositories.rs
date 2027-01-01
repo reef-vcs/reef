@@ -81,6 +81,7 @@ impl RepositoryService for RepositoriesService {
             imported_branches: count(registered.imported.branches),
             imported_tags: count(registered.imported.tags),
             imported_head: registered.imported.head,
+            abandoned_commits: count(registered.imported.abandoned),
         }))
     }
 

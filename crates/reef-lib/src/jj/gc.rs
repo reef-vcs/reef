@@ -1006,35 +1006,45 @@ pub(super) fn names_workspace(recorded: &str, name: &str) -> bool {
     recorded.is_empty() || recorded == name
 }
 
-/// Takes jj's working-copy lock in `state_path`, polling until `deadline`;
-/// `None` while another process holds it. The lock file is given the
-/// checkout's owner, as jj would have created it: a daemon running as root
-/// must not leave a file the user's `jj` cannot open, then or after a crash.
+/// Takes jj's working-copy lock in `state_path`, as [`lock_as_jj`] does.
 pub(super) fn lock_checkout(
     state_path: &Path,
     deadline: Instant,
 ) -> Result<Option<FileLock>, FileLockError> {
+    lock_as_jj(
+        &state_path.join("working_copy.lock"),
+        &state_path.join("checkout"),
+        deadline,
+    )
+}
+
+/// Takes jj's lock file at `lock_path`, polling until `deadline`; `None`
+/// while another process holds it. The file is given the owner of `owned`,
+/// as jj would have created it: a daemon running as root must not leave a
+/// file the user's `jj` cannot open, then or after a crash.
+pub(super) fn lock_as_jj(
+    lock_path: &Path,
+    owned: &Path,
+    deadline: Instant,
+) -> Result<Option<FileLock>, FileLockError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let lock_path = state_path.join("working_copy.lock");
     let lock = loop {
-        match FileLock::try_lock(lock_path.clone())? {
+        match FileLock::try_lock(lock_path.to_owned())? {
             Some(lock) => break lock,
             None if Instant::now() < deadline => std::thread::sleep(CHECKOUT_LOCK_POLL),
             None => return Ok(None),
         }
     };
-    if let (Ok(checkout), Ok(file)) = (
-        std::fs::metadata(state_path.join("checkout")),
-        std::fs::metadata(&lock_path),
-    ) && (file.uid(), file.gid()) != (checkout.uid(), checkout.gid())
+    if let (Ok(checkout), Ok(file)) = (std::fs::metadata(owned), std::fs::metadata(lock_path))
+        && (file.uid(), file.gid()) != (checkout.uid(), checkout.gid())
         && let Err(error) =
-            std::os::unix::fs::chown(&lock_path, Some(checkout.uid()), Some(checkout.gid()))
+            std::os::unix::fs::chown(lock_path, Some(checkout.uid()), Some(checkout.gid()))
     {
         tracing::warn!(
             path = %lock_path.display(),
             error = %error,
-            "cannot give jj's lock file the checkout's owner"
+            "cannot give jj's lock file its owner"
         );
     }
     Ok(Some(lock))

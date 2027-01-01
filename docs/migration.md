@@ -32,7 +32,7 @@ The converter stops at its first refusal, so there may be more behind it.
 
 `unimported_git_refs` lists them. The check imports nothing.
 
-- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Registering a repository the first time takes `HEAD` alone, so a first check usually says this.
+- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on. Registering a repository the first time takes `HEAD` alone, so a first check usually says this.
 - Another jj workspace's `HEAD`: only `jj` imports it. Run `jj -R <workspace> git import`.
 - A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit, which is then imported.
 
@@ -52,5 +52,6 @@ The check needs room for the converted copy while it runs. It does not convert w
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
 - `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So does `reef repo register` when git's `HEAD` moved: it says so and exits 6.
+- `reef repo register` takes the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, register says so and exits 6, and Reef's other commands leave git's refs for that `jj` command to import.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
 - Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.

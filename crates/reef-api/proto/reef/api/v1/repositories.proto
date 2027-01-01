@@ -17,8 +17,8 @@ service RepositoryService {
   // Registering a registered repository again succeeds with
   // `already_registered`, and takes in what git has that jj has not: its
   // branches and tags, and a `HEAD` git moved. It changes nothing else, and
-  // fails with UNAVAILABLE while a `jj` command or a migration check holds the
-  // working copy a moved `HEAD` needs. With IF_NOT_JJ_INIT_ALONGSIDE_GIT, a
+  // fails with UNAVAILABLE while a `jj` command is syncing with git, or while
+  // one or a migration check holds the working copy a moved `HEAD` needs. With IF_NOT_JJ_INIT_ALONGSIDE_GIT, a
   // git checkout without jj gets a colocated `.jj` first (R1.25).
   rpc RegisterRepository(RegisterRepositoryRequest) returns (RegisterRepositoryResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
@@ -108,6 +108,10 @@ message RegisterRepositoryResponse {
   uint32 imported_tags = 5;
   // With `already_registered`: it took in a `HEAD` that git had moved.
   bool imported_head = 6;
+  // With `already_registered`: commits git no longer reaches, which the call
+  // hid, as `jj` does. A workspace's working-copy commit is never one, nor
+  // what it builds on.
+  uint32 abandoned_commits = 7;
 }
 
 // Look a repository up.

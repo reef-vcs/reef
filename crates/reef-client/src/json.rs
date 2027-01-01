@@ -388,6 +388,8 @@ pub struct Registration {
     pub imported_tags: u32,
     /// Whether a `HEAD` git had moved was taken in.
     pub imported_head: bool,
+    /// Commits git no longer reaches, which the import hid.
+    pub abandoned_commits: u32,
 }
 
 impl Registration {
@@ -407,15 +409,15 @@ impl Registration {
         .into_iter()
         .flatten()
         .collect();
-        let Some(last) = parts.pop() else {
-            return Some("already registered; nothing new in git".to_owned());
+        let took = match parts.pop() {
+            None => "nothing new in git".to_owned(),
+            Some(last) if parts.is_empty() => format!("took in {last} from git"),
+            Some(last) => format!("took in {} and {last} from git", parts.join(", ")),
         };
-        let listed = if parts.is_empty() {
-            last
-        } else {
-            format!("{} and {last}", parts.join(", "))
-        };
-        Some(format!("already registered; took in {listed} from git"))
+        let hid = count(self.abandoned_commits, "commit", "commits")
+            .map(|hidden| format!("; hid {hidden} that git no longer reaches"))
+            .unwrap_or_default();
+        Some(format!("already registered; {took}{hid}"))
     }
 }
 

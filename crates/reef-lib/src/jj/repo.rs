@@ -512,7 +512,7 @@ impl Repo {
     /// [`ImportRefsError::WorkingCopyBusy`] while something else holds the working copy, or
     /// [`ImportRefsError::Head`].
     #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display()))]
-    pub async fn import_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
+    pub(super) async fn import_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
         let root = self.workspace.workspace_root().to_owned();
         let Ok(backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
             return Ok(false);

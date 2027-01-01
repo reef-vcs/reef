@@ -412,6 +412,75 @@ fn registering_again_takes_in_what_git_has_and_writes_no_file() {
     }
 }
 
+// `jj` moves git's `HEAD` before it records that it did, holding its lock on
+// syncing with git, which an import takes too.
+#[test]
+fn an_import_leaves_git_to_the_jj_command_that_holds_it() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    env.git(&root, &["branch", "side"]);
+    std::fs::write(root.join("third"), "three\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "third"]);
+    let unimported = serde_json::json!(["HEAD", "refs/heads/main", "refs/heads/side"]);
+    let lock = root.join(".jj/repo/git_import_export.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+
+    let busy = env.register_output(&root);
+    assert_eq!(busy.status.code(), Some(6), "{}", stderr(&busy));
+    assert!(stderr(&busy).contains("syncing"), "{}", stderr(&busy));
+    // Reef's own work goes on, and leaves git's refs to `jj`.
+    let path = root.to_str().unwrap();
+    let created = env.reef(&["ws", "create", "--repo", path]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    assert_eq!(env.check(&root)["unimported_git_refs"], unimported);
+
+    drop(held);
+    std::fs::remove_file(&lock).unwrap();
+    let output = env.register_output(&root);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        env.check(&root)["unimported_git_refs"],
+        serde_json::json!([])
+    );
+}
+
+// A branch git deletes takes no working copy with it, and what the import does
+// hide it says.
+#[test]
+fn an_import_keeps_what_a_working_copy_is_on_and_says_what_it_hid() {
+    if !jj_available() {
+        return;
+    }
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    let jj = |command: &str| {
+        env.paste(&format!("cd '{}' && {command}", root.display()));
+    };
+    let tree = "HEAD^{tree}";
+    let alone = env.git(&root, &["commit-tree", "-p", "HEAD", "-m", "alone", tree]);
+    env.git(&root, &["update-ref", "refs/heads/alone", &alone]);
+    std::fs::write(root.join("work"), "one\n").unwrap();
+    jj("jj describe -m work --quiet && jj bookmark set topic -r @ --quiet");
+    env.register(&root);
+    env.git(&root, &["branch", "-q", "-D", "topic", "alone"]);
+    // Not yet snapshotted by anything.
+    std::fs::write(root.join("work"), "two\n").unwrap();
+
+    let output = env.register_output(&root);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The working copy is not stale, and keeps its commit and its edit.
+    jj("jj st 2>status.err && ! grep -qi stale status.err && rm status.err");
+    jj("jj log -r @ --no-graph -T description | grep -q work");
+    assert_eq!(std::fs::read_to_string(root.join("work")).unwrap(), "two\n");
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(done["abandoned_commits"], 1, "{done}");
+    let said = "hid 1 commit that git no longer reaches";
+    assert!(stderr(&output).contains(said), "{}", stderr(&output));
+}
+
 // A `HEAD` is history the check did not read until jj has it, wherever git keeps it.
 #[test]
 fn a_head_jj_has_not_imported_blocks_the_check() {
@@ -503,6 +572,9 @@ fn what_only_git_holds_is_listed() {
     env.git(&root, &["stash", "-q"]);
     let merged = alone("merged");
     std::fs::write(root.join(".git/MERGE_HEAD"), format!("{merged}\n")).unwrap();
+    let mut fetched = format!("{}\t\tbranch 'caf", alone("fetched")).into_bytes();
+    fetched.extend_from_slice(b"\xe9' of elsewhere\n");
+    std::fs::write(root.join(".git/FETCH_HEAD"), fetched).unwrap();
     env.git(&root, &["worktree", "add", "-q", "--detach", "../other"]);
     let other = env.dir().join("other");
     env.git(
@@ -530,6 +602,7 @@ fn what_only_git_holds_is_listed() {
     assert_eq!(
         report["losses"]["git_only_refs"],
         serde_json::json!([
+            "FETCH_HEAD",
             "MERGE_HEAD",
             "refs/heads/z\u{fffd}",
             "refs/pull/1/head",
@@ -538,7 +611,7 @@ fn what_only_git_holds_is_listed() {
         ]),
         "{report}"
     );
-    assert_eq!(report["losses"]["git_only_ref_count"], 5);
+    assert_eq!(report["losses"]["git_only_ref_count"], 6);
 }
 
 // Each blocker's `next` is a step forward, with no `jj` to be had.
@@ -731,6 +804,9 @@ fn a_workspace_directory_that_is_another_repositorys_is_left_alone() {
     ));
     env.register(&copy);
     let before = snapshot(&beside);
+    // The printed command stopped after its first step: what is printed next
+    // puts the file back.
+    std::fs::rename(beside.join(".git"), beside.join(".git.reef-aside")).unwrap();
     let message = forget(&copy);
     assert!(
         message.contains("does not name this repository"),
@@ -1089,7 +1165,11 @@ mod small_volume {
 
         /// Mounts a new volume in the image `image` on the directory `at`.
         fn mount_at(image: &Path, at: PathBuf, size: &str) -> Self {
-            let args = ["create", "-size", size, "-fs", "HFS+", "-quiet"];
+            Self::mount_as(image, at, size, "HFS+")
+        }
+
+        fn mount_as(image: &Path, at: PathBuf, size: &str, filesystem: &str) -> Self {
+            let args = ["create", "-size", size, "-fs", filesystem, "-quiet"];
             let mut args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
             args.push(image.as_os_str());
             hdiutil(&args);
@@ -1220,6 +1300,30 @@ mod small_volume {
             }
         }
         dir
+    }
+
+    // APFS says it has room when not one more file can be made.
+    #[test]
+    fn a_completely_full_apfs_volume_is_too_little_space() {
+        let env = Env::start();
+        let at = env.dir().join("apfs");
+        std::fs::create_dir(&at).unwrap();
+        let volume = Volume::mount_as(&env.dir().join("apfs.dmg"), at, "64m", "APFS");
+        let root = volume.0.join("repo");
+        env.init(&root);
+        for n in 0..300 {
+            std::fs::write(root.join(format!("f{n}")), format!("file {n}\n")).unwrap();
+        }
+        env.git(&root, &["add", "-A"]);
+        env.git(&root, &["commit", "-qm", "files"]);
+        env.register(&root);
+        let before = snapshot(&root);
+        fill_up(&volume.0);
+
+        let report = env.check(&root);
+
+        assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
+        assert_unchanged(&before, &root);
     }
 
     // An external disk pulled out during a check: the check fails, the daemon does not.
