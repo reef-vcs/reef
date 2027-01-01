@@ -1299,6 +1299,11 @@ async fn the_gate_refuses_an_entry_only_where_it_is_brought_in() {
             git("e/git~1"),
         ),
         (vec![modules(), ("e", dir(&d))], git("e/git~1")),
+        // One tree twice: at `d`, where history had its entry, and new at `a`.
+        (
+            vec![modules(), ("a", dir(&kept)), ("d", dir(&kept))],
+            git("a/git~1"),
+        ),
         (
             vec![modules(), ("d", dir(&d)), ("git~1", text(&file))],
             git("git~1"),
@@ -1451,6 +1456,35 @@ async fn a_path_with_a_control_character_is_in_no_command() {
         assert!(!said.contains("`reef "), "{said}");
         assert!(!said.contains(char::is_control), "{said:?}");
     }
+}
+
+/// Recognizing git's bytes as a commit of ours stores no id: an export still refuses what it
+/// refused before.
+#[tokio::test]
+async fn recognizing_a_commit_does_not_export_it() {
+    let mut reef = Reef::new().await;
+    let base = reef.base.id().clone();
+    let base_git = reef.git_id(&base).await.unwrap();
+    let head = reef.repo.readonly();
+    let text = write_file(&head, HELLO).await;
+    let tree = write_tree(&head, vec![("git~1", plain_file(text, false))]).await;
+    let bad = reef.commit(&base, with_tree(tree.clone())).await;
+    // git's bytes of it, as a host would send them.
+    let (_, [hello, ..], _) = TREE[0];
+    let entries = [(entry("git~1", file(false)), git_oid(&raw(hello)))];
+    let git_tree = tree_body(GitHash::Sha1, &entries).unwrap();
+    let git_tree = git_oid(&tree_body_id(GitHash::Sha1, &git_tree).unwrap());
+    let head = reef.repo.readonly();
+    let encoded = encoding(&head, bad.id());
+    let commit = reef_commit(&encoded);
+    let body = commit_body(GitHash::Sha1, &commit, &[base_git], &git_tree).unwrap();
+    let mut exporter = Exporter::new(&head).unwrap();
+    let found = exporter
+        .recognize(&body, &tree, std::slice::from_ref(&base))
+        .await
+        .unwrap();
+    assert_eq!(found, [bad.id().clone()]);
+    reef.git_id(bad.id()).await.unwrap_err();
 }
 
 /// A pair in `git_map` says nothing about a tree's names: the migrator pairs trees without

@@ -434,7 +434,6 @@ impl<'a> Exporter<'a> {
             // From the candidate itself, whatever a row says of it.
             if commit_body(self.hash, &commit, &parent_ids, &tree_id).is_ok_and(|own| *own == *body)
             {
-                self.remember(MapKind::Commit, id, git);
                 found.push(CommitId::from_bytes(id.as_bytes()));
             }
         }
