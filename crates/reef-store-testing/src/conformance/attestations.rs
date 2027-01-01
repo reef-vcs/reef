@@ -971,14 +971,14 @@ pub(crate) async fn provenance_subjects(suite: &Suite) -> Result<(), CaseError> 
 }
 
 /// `change_ids_per_attestation`: one call carries attestations of different changes, each
-/// linked to the ids of its own entry and to the call's, and a list of another length than
-/// the attestations stores nothing.
+/// linked to the ids of its own entry. A list of another length than the attestations,
+/// a call that also sets `change_ids` and a 65th id are refused with nothing stored.
 pub(crate) async fn change_ids_per_attestation(suite: &Suite) -> Result<(), CaseError> {
     let repo = suite.fresh_repo("per-change", "").await?;
     let write = &suite.tokens.write;
     let signer = fixtures::key(43);
     let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    let ids = fixtures::change_ids(3);
+    let ids = fixtures::change_ids(limits::MAX_CHANGE_IDS + 1);
     let [shared, one, two] = [&ids[0], &ids[1], &ids[2]].map(Clone::clone);
     let list = |change_ids: &[&String]| v1::ChangeIdList {
         change_ids: change_ids.iter().map(|&id| id.clone()).collect(),
@@ -995,9 +995,13 @@ pub(crate) async fn change_ids_per_attestation(suite: &Suite) -> Result<(), Case
                 v1::PutAttestationsRequest {
                     repository: repo.id.clone(),
                     attestations: rows.iter().map(|(_, att)| att.clone()).collect(),
-                    change_ids: vec![shared.clone()],
-                    // An id in both is linked once.
-                    attestation_change_ids: vec![list(&[&one]), list(&[&two, &shared]), list(&[])],
+                    change_ids: Vec::new(),
+                    // An id twice in an entry is linked once.
+                    attestation_change_ids: vec![
+                        list(&[&one, &shared]),
+                        list(&[&two, &shared, &two]),
+                        list(&[]),
+                    ],
                 },
             )
             .await,
@@ -1005,8 +1009,12 @@ pub(crate) async fn change_ids_per_attestation(suite: &Suite) -> Result<(), Case
     let expected = [
         vec![shared.clone(), one.clone()],
         vec![shared.clone(), two.clone()],
-        vec![shared.clone()],
+        Vec::new(),
     ];
+    ensure(
+        stored.stored.len() == rows.len(),
+        format!("acknowledged {} of {}", stored.stored.len(), rows.len()),
+    )?;
     for (((id, _), expected), stored) in rows.iter().zip(expected).zip(&stored.stored) {
         let mut linked = stored.change_ids.clone();
         linked.sort_unstable();
@@ -1036,36 +1044,82 @@ pub(crate) async fn change_ids_per_attestation(suite: &Suite) -> Result<(), Case
     )?;
 
     let (unstored, att) = fixtures::evidence_attestation(&signer, tree, "refused");
+    let both = vec![att.clone(), rows[0].1.clone()];
+    let put = |attestations: Vec<v1::Attestation>,
+               change_ids: Vec<String>,
+               attestation_change_ids: Vec<v1::ChangeIdList>| {
+        suite.put_attestations(
+            write,
+            v1::PutAttestationsRequest {
+                repository: repo.id.clone(),
+                attestations,
+                change_ids,
+                attestation_change_ids,
+            },
+        )
+    };
     let bad = [
-        ("a list shorter than the attestations", vec![list(&[&one])]),
+        (
+            "a list shorter than the attestations",
+            Vec::new(),
+            vec![list(&[&one])],
+            None,
+        ),
         (
             "a list longer than the attestations",
+            Vec::new(),
             vec![list(&[&one]), list(&[&two]), list(&[&two])],
+            None,
         ),
         (
             "a change id of one attestation that is not one",
+            Vec::new(),
             vec![list(&[&one]), list(&[&"AB".repeat(16)])],
+            Some("1"),
+        ),
+        (
+            "both change_ids and attestation_change_ids",
+            vec![shared.clone()],
+            vec![list(&[&one]), list(&[])],
+            None,
         ),
     ];
-    for (what, attestation_change_ids) in bad {
-        expect_error(
-            &format!("PutAttestations with {what}"),
-            suite
-                .put_attestations(
-                    write,
-                    v1::PutAttestationsRequest {
-                        repository: repo.id.clone(),
-                        attestations: vec![att.clone(), rows[0].1.clone()],
-                        change_ids: Vec::new(),
-                        attestation_change_ids,
-                    },
-                )
-                .await,
+    for (what, change_ids, lists, index) in bad {
+        let what = format!("PutAttestations with {what}");
+        let detail = expect_error(
+            &what,
+            put(both.clone(), change_ids, lists).await,
             tonic::Code::InvalidArgument,
             reef_api::v1::ErrorKind::InvalidArgument,
             "",
         )?;
+        ensure(
+            detail.metadata.get("index").map(String::as_str) == index,
+            format!("{what}: metadata is {:?}", detail.metadata),
+        )?;
     }
+    // Named twice in one call, an attestation gets both lists, and the 64 are
+    // counted over them: the entry that brings a 65th is the one refused.
+    let list_of = |ids: &[String]| v1::ChangeIdList {
+        change_ids: ids.to_vec(),
+    };
+    let detail = expect_error(
+        "PutAttestations with 65 change ids over two entries of one attestation",
+        put(
+            vec![att.clone(), att.clone()],
+            Vec::new(),
+            vec![list_of(&ids[..40]), list_of(&ids[40..])],
+        )
+        .await,
+        tonic::Code::InvalidArgument,
+        reef_api::v1::ErrorKind::InvalidArgument,
+        reef_api::error::ATTESTATION_INVALID,
+    )?;
+    ensure(
+        detail.metadata.get("why").map(String::as_str) == Some("change_ids")
+            && detail.metadata.get("index").map(String::as_str) == Some("1"),
+        format!("65 ids over two entries: metadata is {:?}", detail.metadata),
+    )?;
     ensure(
         by_id(suite, &repo.id, &unstored).await?.is_empty(),
         "a refused call stored an attestation",

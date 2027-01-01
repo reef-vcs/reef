@@ -277,7 +277,7 @@ fn check_attestation(
 }
 
 /// The change ids the attestation at `index` of `request` is linked to: the
-/// call's, then its own.
+/// call's or its own, of which a valid request sets one field.
 pub fn change_ids_of(request: &v1::PutAttestationsRequest, index: usize) -> Vec<String> {
     let own = request.attestation_change_ids.get(index);
     request
@@ -312,6 +312,15 @@ pub fn validate_put(
         ));
     }
     let lists = request.attestation_change_ids.len();
+    // A client that fills both would link every attestation to every id, and no
+    // call removes a link.
+    if lists != 0 && !request.change_ids.is_empty() {
+        return Err(crate::errors::invalid_argument(
+            "",
+            "PutAttestations takes change_ids or attestation_change_ids, not both",
+            BTreeMap::new(),
+        ));
+    }
     if lists != 0 && lists != request.attestations.len() {
         return Err(crate::errors::invalid_argument(
             "",
@@ -346,7 +355,7 @@ pub fn validate_put(
                 format!(
                     "change id {index} of attestation {attestation} is not 32 lowercase hex digits"
                 ),
-                BTreeMap::new(),
+                BTreeMap::from([("index".to_owned(), attestation.to_string())]),
             ));
         }
     }

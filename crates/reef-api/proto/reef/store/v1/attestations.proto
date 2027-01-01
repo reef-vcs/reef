@@ -62,10 +62,11 @@ service AttestationService {
   // canonical form or a certificate over that in canonical form (`why`
   // `size`), which refuses the whole call; INVALID_ARGUMENT with
   // an empty reason for a change id, in `change_ids` or in an entry of
-  // `attestation_change_ids`, that is not 32 lowercase hex digits, and for an
-  // `attestation_change_ids` that is neither empty nor as long as
-  // `attestations`, and nothing is stored. The metadata `index` is always the
-  // attestation's position in `attestations`.
+  // `attestation_change_ids`, that is not 32 lowercase hex digits (the latter
+  // with metadata `index`), for an `attestation_change_ids` that is neither
+  // empty nor as long as `attestations`, and for a call that sets both fields,
+  // and nothing is stored. The metadata `index` is always the attestation's
+  // position in `attestations`.
   rpc PutAttestations(PutAttestationsRequest) returns (PutAttestationsResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
     option idempotency_level = IDEMPOTENT;
@@ -158,13 +159,16 @@ message PutAttestationsRequest {
   // 1 to 50 attestations; at most 3,145,728 bytes of their bytes fields
   // together.
   repeated Attestation attestations = 2;
-  // Links for every attestation in the call, each 32 lowercase hex digits.
-  // An attestation holds at most 64.
+  // One list of links for all the attestations in the call, each 32 lowercase
+  // hex digits. An attestation holds at most 64. Empty when
+  // `attestation_change_ids` is not.
   repeated string change_ids = 3;
-  // Links for one attestation each, in the order of `attestations`: empty, or
-  // exactly one entry for each attestation, an entry empty for one with none
-  // of its own. An attestation is linked to the ids of its entry and to
-  // `change_ids`, each once.
+  // Or one list for each attestation, in the order of `attestations`: empty,
+  // or exactly one entry for each attestation, an entry empty for one with
+  // none. A call sets `change_ids` or this field, not both. A store before
+  // revision 4 ignores this field and answers success: a client checks that
+  // each answered `change_ids` holds the ids it sent, and if not, sends the
+  // attestations again to a store at revision 4, which adds the links.
   repeated ChangeIdList attestation_change_ids = 4;
 }
 
