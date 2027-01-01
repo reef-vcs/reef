@@ -93,7 +93,11 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             };
             let deadline = ctx.timeout_flag.unwrap_or(REGISTER_TIMEOUT);
             let response = ctx
-                .call_within(deadline, ctx.client.register_repository(&path, if_not_jj))
+                .call_within(
+                    deadline,
+                    ctx.client
+                        .register_repository_taking_in_git(&path, if_not_jj),
+                )
                 .await?;
             let done = Registration::of(&response).ok_or_else(|| missing("repository"))?;
             if response.initialized_jj {

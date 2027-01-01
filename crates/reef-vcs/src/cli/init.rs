@@ -375,7 +375,7 @@ async fn register(global: &Global, out: &Out, path: &Path) -> Result<Repository,
         .call_within(
             ctx.timeout_flag.unwrap_or(REGISTER_TIMEOUT),
             ctx.client
-                .register_repository(path, IfNotJj::InitAlongsideGit),
+                .register_repository_taking_in_git(path, IfNotJj::InitAlongsideGit),
         )
         .await?;
     let done = Registration::of(&response).ok_or_else(|| repo::missing("repository"))?;

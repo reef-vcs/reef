@@ -15,7 +15,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use assert_cmd::assert::OutputAssertExt as _;
-use reef_daemon::testing::{TestDaemon, test_settings};
+use reef_daemon::testing::{
+    RegisterHold, TestDaemon, hold_registrations, registrations_reached, test_settings,
+};
 use reef_lib::jj::{OpKind, OpMeta, Repo};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -312,6 +314,118 @@ async fn first_init_passes_over_a_branch_git_cannot_read() {
         pairs(&[("AGENTS.md", "wrote")])
     );
     assert!(repo.read("AGENTS.md").contains("reef ws run"));
+}
+
+/// Four `reef log` that all find `repo` unregistered, so all four register it
+/// (#812).
+async fn four_first_logs(repo: &Fixture, daemon: &TestDaemon) -> Vec<Output> {
+    let hold = hold_registrations(RegisterHold::Arriving).await;
+    let logs: Vec<_> = (0..4)
+        .map(|_| {
+            let mut command = repo.reef(daemon.state_dir());
+            command.arg("log");
+            tokio::task::spawn_blocking(move || command.output().unwrap())
+        })
+        .collect();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        registrations_reached(RegisterHold::Arriving, 4),
+    )
+    .await
+    .expect("four registrations");
+    drop(hold);
+    let mut outputs = Vec::new();
+    for log in logs {
+        outputs.push(log.await.unwrap());
+    }
+    outputs
+}
+
+fn all_succeed(outputs: &[Output]) {
+    for output in outputs {
+        assert!(
+            output.status.success(),
+            "{:?}\n{}{}",
+            output.status.code(),
+            stdout(output),
+            stderr(output)
+        );
+    }
+}
+
+// Only `reef init` and `reef repo register` take in what git has: first
+// commands that register a repository together change nothing jj shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_commands_together_hide_no_commit() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let root = &repo.root;
+    let main = repo.read(".git/refs/heads/main").trim().to_owned();
+    let empty = reef_testing::git::raw_tree(root, &[]);
+    reef_testing::git::commit_tree(root, "refs/heads/gone", &empty, Some(&main));
+    jj_git_init(root).await;
+    fs::remove_file(root.join(".git/refs/heads/gone")).unwrap();
+    let op = || {
+        with_jj(root, async |root| {
+            let repo = Repo::open(root, &test_settings()).await.unwrap();
+            repo.op_id()
+        })
+    };
+    let before = op().await;
+
+    all_succeed(&four_first_logs(&repo, &daemon).await);
+
+    assert_eq!(op().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_commands_together_pass_over_a_branch_git_cannot_read() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    repo.write(".git/refs/heads/broken", "");
+
+    all_succeed(&four_first_logs(&repo, &daemon).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_commands_together_do_not_wait_for_jj() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    jj_git_init(&repo.root).await;
+    let lock = fs::File::create(repo.root.join(".jj/repo/git_import_export.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    all_succeed(&four_first_logs(&repo, &daemon).await);
+}
+
+// A command never finds a repository that is registered and not open (#812).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_during_a_first_registration_works() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let hold = hold_registrations(RegisterHold::BeforeRow).await;
+    let spawn = |args: &'static [&str]| {
+        let mut command = repo.reef(daemon.state_dir());
+        command.args(args);
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+    };
+    let first = spawn(&["repo", "register"]);
+    registrations_reached(RegisterHold::BeforeRow, 1).await;
+    registrations_reached(RegisterHold::Arriving, 1).await;
+
+    let mut create = spawn(&["ws", "create"]);
+    // It ends early, or it finds nothing registered and registers too.
+    let early = tokio::select! {
+        output = &mut create => Some(output.unwrap()),
+        () = registrations_reached(RegisterHold::Arriving, 1) => None,
+    };
+    drop(hold);
+    let created = match early {
+        Some(output) => output,
+        None => create.await.unwrap(),
+    };
+
+    all_succeed(&[first.await.unwrap(), created]);
 }
 
 /// #192: `--local` checks for its git working tree before it registers the

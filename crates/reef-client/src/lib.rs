@@ -948,9 +948,31 @@ impl Client {
         path: &Path,
         if_not_jj: IfNotJj,
     ) -> Result<RegisterRepositoryResponse, ClientError> {
+        self.register(path, if_not_jj, false).await
+    }
+
+    /// [`Client::register_repository`] with `take_in_git`: a repository
+    /// registered already also takes in what git has that jj lacks. For a
+    /// person's request to register, not a registration on the way to
+    /// something else.
+    pub async fn register_repository_taking_in_git(
+        &self,
+        path: &Path,
+        if_not_jj: IfNotJj,
+    ) -> Result<RegisterRepositoryResponse, ClientError> {
+        self.register(path, if_not_jj, true).await
+    }
+
+    async fn register(
+        &self,
+        path: &Path,
+        if_not_jj: IfNotJj,
+        take_in_git: bool,
+    ) -> Result<RegisterRepositoryResponse, ClientError> {
         let request = RegisterRepositoryRequest {
             path: path.display().to_string(),
             if_not_jj: if_not_jj.into(),
+            take_in_git,
         };
         self.call(
             "RegisterRepository",
