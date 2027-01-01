@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    # `labeled` so that adding the `macos` label runs the macOS legs while the self-hosted Mac is
-    # off (see `plan`). Any label restarts the run, so labels go on when a pull request is
+    # `labeled` so that adding the `macos` label starts a run with the macOS jobs, which `plan`
+    # may otherwise leave out. Any label restarts the run, so labels go on when a pull request is
     # opened. There is no `unlabeled`: removing `macos` takes effect at the next push, and a
     # re-run keeps its event's labels.
     types: [opened, synchronize, reopened, labeled]
@@ -13,7 +13,8 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR pushes stop; every commit on main keeps its result and saves its cache.
+  # Superseded PR pushes stop. A run on main is never stopped by a newer one, but GitHub keeps one
+  # run waiting per group: a merge replaces an older main run that has not started.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -36,13 +37,16 @@ permissions:
   contents: read
 
 jobs:
-  # Where the macOS legs (`check`, `python`, `typescript`) run, if at all. With the repository
-  # variable MACOS_RUNNER set to `self-hosted`, they run on every push to main, manual run and pull
-  # request, on the maintainer's Mac (scripts/mac-runner.sh): warm, and with no wait for GitHub's
-  # macOS capacity. The repository is public, so a pull request from a fork, or from Dependabot
-  # (whose build scripts are new upstream code), goes to GitHub's macos-15 instead, which runs on
-  # pushes to main, manual runs and pull requests labelled `macos`. Unset MACOS_RUNNER when the Mac
-  # is away, or its jobs wait for it: `gh variable delete MACOS_RUNNER`.
+  # Whether the macOS legs (`check`, `python`, `typescript`) and the desktop app's job run, and
+  # where; scripts/ci-mac-plan.sh decides. They run on every push to main and manual run. With the
+  # repository variable MACOS_RUNNER set to `self-hosted`, they run on the maintainer's Mac
+  # (scripts/mac-runner.sh): warm, with no wait for GitHub's macOS capacity, and one job at a time.
+  # A pull request from a branch of this repository takes them there only when it is labelled
+  # `macos` or changes a file that can behave differently on macOS. The repository is public, so a
+  # pull request from a fork, or from Dependabot (whose build scripts are new upstream code), goes
+  # to GitHub's macos-15 instead, as every run does while MACOS_RUNNER is unset, and there a pull
+  # request runs them only when labelled `macos`. Unset MACOS_RUNNER when the Mac is away, or its
+  # jobs wait for it: `gh variable delete MACOS_RUNNER`.
   plan:
     name: plan
     runs-on: ubuntu-24.04
@@ -52,6 +56,11 @@ jobs:
       os: ${{ steps.plan.outputs.os }}
       macos_runner: ${{ steps.plan.outputs.macos_runner }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its parents, between which are its changed files.
+          fetch-depth: 2
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -59,21 +68,7 @@ jobs:
           SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'macos') }}
-        run: |
-          if [[ "$MACOS_RUNNER" == self-hosted && "$SAME_REPO" == true && "$AUTHOR" != 'dependabot[bot]' ]]; then
-            macos=true
-            runner='["self-hosted", "macOS", "ARM64", "reef-mac"]'
-          else
-            macos=$([[ "$EVENT" != pull_request || "$LABELLED" == true ]] && echo true || echo false)
-            runner='"macos-15"'
-          fi
-          os=$([[ "$macos" == true ]] && echo '["ubuntu-24.04", "macos-15"]' || echo '["ubuntu-24.04"]')
-          echo "macOS legs: $macos, on $runner"
-          {
-            echo "macos=$macos"
-            echo "os=$os"
-            echo "macos_runner=$runner"
-          } >>"$GITHUB_OUTPUT"
+        run: scripts/ci-mac-plan.sh >>"$GITHUB_OUTPUT"
 
   fmt:
     name: rustfmt
@@ -92,6 +87,7 @@ jobs:
       - run: just fmt-check
       - run: just doc-links
       - run: just changelog-check
+      - run: just ci-plan-check
 
   # The API schema (R2.01, ADR 0029): lint, formatting, and, on a pull request, no breaking change
   # against the base. The breaking check needs v1 on the base, which R2.01's own PR does not have.
@@ -213,8 +209,8 @@ jobs:
     # that misses the cache (a lockfile or version change) about 8 more, so a
     # cold run is about 40 minutes.
     #
-    # On GitHub's runner, macOS runs on main after every merge, on a manual run, and on a pull
-    # request labelled `macos`, not on every pull request: its 25 to 45 minutes and GitHub's
+    # On GitHub's runner, macOS runs on main after merges, on a manual run, and on a pull request
+    # labelled `macos`, not on every pull request (see `plan`): its 25 to 45 minutes and GitHub's
     # macOS arm64 capacity (on 2026-11-02 one job went unassigned twice, cancelled after 15
     # minutes each time) held up every merge. release.yml runs only once a tag is pushed and
     # smoke-tests the binaries, so a tag waits for main's latest run, macOS included, to be
@@ -897,13 +893,17 @@ jobs:
           WEB_E2E: ${{ needs.web-e2e.result }}
           PYTHON: ${{ needs.python.result }}
           TYPESCRIPT: ${{ needs.typescript.result }}
-          # Skipped on a pull request without the `macos` label.
           EXECUTOR_MAC: ${{ needs.executor-sandbox-macos.result }}
           SHELL_MAC: ${{ needs.shell.result }}
+          # A macOS job may be skipped only when it was not expected to run: `executor sandbox`
+          # by its own `if`, the desktop app as `plan` decided.
+          EXECUTOR_EXPECTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos') }}
+          MACOS: ${{ needs.plan.outputs.macos }}
           SHELL_LINUX: ${{ needs.shell-linux.result }}
           STORE: ${{ needs.store.result }}
         run: |
           echo "$NEEDS"
           [[ "$PLAN" == "success" && "$FMT" == "success" &&"$API" == "success" && "$DENY" == "success" && "$LINT" == "success" && "$CHECK" == "success" && "$OVERLAYFS" == "success" && "$SYNTH" == "success" && "$CLI_SHAPE" == "success" && "$WEB" == "success" && "$WEB_E2E" == "success" && "$PYTHON" == "success" && "$TYPESCRIPT" == "success" && "$SHELL_LINUX" == "success" && "$STORE" == "success" ]]
-          [[ "$EXECUTOR_MAC" == "success" || "$EXECUTOR_MAC" == "skipped" ]]
-          [[ "$SHELL_MAC" == "success" || "$SHELL_MAC" == "skipped" ]]
+          [[ "$MACOS" == "true" || "$MACOS" == "false" ]]
+          [[ "$EXECUTOR_MAC" == "success" || ( "$EXECUTOR_EXPECTED" == "false" && "$EXECUTOR_MAC" == "skipped" ) ]]
+          [[ "$SHELL_MAC" == "success" || ( "$MACOS" == "false" && "$SHELL_MAC" == "skipped" ) ]]

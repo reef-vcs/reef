@@ -104,18 +104,23 @@ async fn run(mut command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) -> 
     output
 }
 
-/// A hook run: exits 0 and prints nothing, whatever happened.
-async fn hook(command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) {
-    let started = Instant::now();
-    let output = run(command, args, stdin).await;
+/// A hook run: exits 0 and prints nothing, whatever happened, within
+/// three seconds. Only the `reef` process is timed, not the test's own work
+/// around it.
+async fn hook(mut command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) {
+    command.args(args).write_stdin(stdin.into());
+    let (output, took) = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let output = command.output().unwrap();
+        (output, started.elapsed())
+    })
+    .await
+    .unwrap();
+    common::schema::check(args, &output);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{args:?}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{args:?} took {:?}",
-        started.elapsed()
-    );
+    assert!(took < Duration::from_secs(3), "{args:?} took {took:?}");
 }
 
 /// The live editing entries declared by clients (not the daemon's).

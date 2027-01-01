@@ -1,11 +1,14 @@
-//! `CheckObjects` and `PutObjects` (ADR 0127 decisions 6 and 7).
+//! `CheckObjects`, `ConfirmObjects` and `PutObjects` (ADR 0127 decisions 6
+//! and 7).
 
 use reef_api::store::v1;
 use reef_api::store::v1::object_service_client::ObjectServiceClient;
 use reef_objects::ObjectId;
+use tonic::Code;
 
 use crate::client::Repository;
 use crate::error::SyncError;
+use crate::position::Position;
 use crate::retry::Backoff;
 
 /// What a store says it holds of one object.
@@ -28,6 +31,39 @@ fn object_state(state: i32) -> Result<ObjectState, SyncError> {
             "{state} is not the state of an object"
         ))),
     }
+}
+
+/// What keeps an object on a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectHold {
+    /// Not stored.
+    Missing,
+    /// Stored, with no promise beyond its retention time.
+    Temporary,
+    /// The store keeps it fetchable until the later of one retention window
+    /// after this answer and one after the last ref stops reaching it.
+    Anchored,
+}
+
+fn object_hold(hold: i32) -> Result<ObjectHold, SyncError> {
+    match v1::ObjectHold::try_from(hold) {
+        Ok(v1::ObjectHold::None) => Ok(ObjectHold::Missing),
+        Ok(v1::ObjectHold::Temporary) => Ok(ObjectHold::Temporary),
+        Ok(v1::ObjectHold::Anchored) => Ok(ObjectHold::Anchored),
+        _ => Err(SyncError::Protocol(format!(
+            "{hold} is not the hold on an object"
+        ))),
+    }
+}
+
+/// A store's answer about what holds some objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    /// One hold per id asked about, in order.
+    pub holds: Vec<ObjectHold>,
+    /// Where the store was at its first answer: the epoch of every answer,
+    /// and a sequence no later one is behind.
+    pub position: Position,
 }
 
 /// The state of an object the store has just been sent.
@@ -70,6 +106,70 @@ impl Repository {
             }
         }
         Ok(states)
+    }
+
+    /// What keeps each of `ids` on the store, asked in as many calls as the
+    /// store's limit needs. `None` when the store cannot say, being older
+    /// than the question or not serving it yet: remove nothing then.
+    pub async fn confirm_objects(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Option<Confirmation>, SyncError> {
+        let mut holds = Vec::with_capacity(ids.len());
+        let mut first = None;
+        let mut rest = ids;
+        loop {
+            let (chunk, after) = rest.split_at(rest.len().min(self.limits().max_check_ids));
+            rest = after;
+            let request = v1::ConfirmObjectsRequest {
+                repository: self.id().to_owned(),
+                ids: chunk.iter().map(|id| id.as_bytes().to_vec()).collect(),
+            };
+            let asked = self
+                .connection()
+                .retried(
+                    &mut Backoff::new(),
+                    request,
+                    |channel, request| async move {
+                        ObjectServiceClient::new(channel)
+                            .confirm_objects(request)
+                            .await
+                    },
+                    || self.saved(),
+                )
+                .await;
+            let (sent, answer) = match asked {
+                Err(SyncError::Refused(refusal)) if refusal.code == Code::Unimplemented => {
+                    return Ok(None);
+                }
+                asked => asked?,
+            };
+            if answer.holds.len() != chunk.len() {
+                return Err(SyncError::Protocol(format!(
+                    "{} holds for {} ids",
+                    answer.holds.len(),
+                    chunk.len()
+                )));
+            }
+            let position = Position {
+                epoch: answer.epoch,
+                sequence: answer.head_sequence,
+            };
+            self.accept(sent, position)?;
+            // The saved position can be reset between two calls, and then
+            // passes an answer of another epoch.
+            let first = *first.get_or_insert(position);
+            Position::check(Some(first), position)?;
+            for hold in answer.holds {
+                holds.push(object_hold(hold)?);
+            }
+            if rest.is_empty() {
+                return Ok(Some(Confirmation {
+                    holds,
+                    position: first,
+                }));
+            }
+        }
     }
 
     /// Uploads `objects`, canonical encodings, in order and within the

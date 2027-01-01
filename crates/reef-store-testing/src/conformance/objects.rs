@@ -13,7 +13,7 @@ use crate::conformance::suite::{CaseError, Suite, ensure, expect_error, finish, 
 
 const PART: usize = 1 << 20;
 
-fn ts_ms(timestamp: Option<&prost_types::Timestamp>) -> Option<i64> {
+pub(crate) fn ts_ms(timestamp: Option<&prost_types::Timestamp>) -> Option<i64> {
     timestamp.map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000)
 }
 
@@ -470,15 +470,15 @@ pub(crate) async fn object_states(suite: &Suite) -> Result<(), CaseError> {
     Ok(())
 }
 
-struct Fetched {
-    messages: Vec<Vec<u8>>,
+pub(crate) struct Fetched {
+    pub(crate) messages: Vec<Vec<u8>>,
     frames: usize,
     requests: usize,
 }
 
 /// Collects whole objects from a `FetchObjects` stream, resuming after each
 /// frame when `cut` is set.
-async fn fetch_all_objects(
+pub(crate) async fn fetch_all_objects(
     suite: &Suite,
     request: &v1::FetchObjectsRequest,
     cut: bool,
