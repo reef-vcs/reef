@@ -60,6 +60,10 @@ impl Env {
             .env_remove("REEF_LOG")
             .env_remove("REEF_OUTPUT")
             .env_remove("REEF_AGENT")
+            // What says an agent runs this, which CI does not set.
+            .env_remove("AI_AGENT")
+            .env_remove("CLAUDECODE")
+            .env_remove("OPENCODE")
             .env("HOME", dir.join("home"))
             .env("REEF_STATE_DIR", dir.join("state"))
             .env("REEF_SOCKET", dir.join("state/daemon.sock"))
@@ -619,7 +623,8 @@ fn every_next_step_runs_without_jj() {
     let env = Env::start();
     let root = env.dir().join("repo");
     env.init(&root);
-    // A batch that waits keeps a landing queued.
+    // A batch waiting to fill keeps a landing queued, unless a person waits on it: so
+    // an agent proposes and lands.
     let policy = "version = 1\n\n[owners]\nidentities = [\"alice\"]\n\n[landing]\n\
                   checks = \"proposal\"\nbatch_wait = \"10m\"\nbatch_max = 4\n";
     std::fs::write(root.join("reef-policy.toml"), policy).unwrap();
@@ -638,8 +643,9 @@ fn every_next_step_runs_without_jj() {
     let workspace = created["path"].as_str().unwrap().to_owned();
     std::fs::write(Path::new(&workspace).join("added"), "a\n").unwrap();
     run(&["describe", "--workspace", &workspace, "-m", "added"]);
-    run(&["propose", "--workspace", &workspace]);
-    run(&["land", "--workspace", &workspace, "--no-wait"]);
+    let agent = ["--actor", "agent", "--workspace", &workspace];
+    run(&[&["propose"][..], &agent].concat());
+    run(&[&["land", "--no-wait"][..], &agent].concat());
     run(&[
         "job", "submit", "--repo", path, "--kind", "test", "-r", "main",
     ]);
@@ -661,6 +667,8 @@ fn every_next_step_runs_without_jj() {
 
     let report = env.check(&root);
 
+    // Each landing's outcome and why, should the queued one be missing.
+    let landings = run(&["landing", "list", "--repo", path, "-o", "json"]);
     assert_eq!(
         reasons(&report),
         [
@@ -670,7 +678,7 @@ fn every_next_step_runs_without_jj() {
             "GIT_REFS_NOT_IMPORTED",
             "MIGRATION_SOURCE_REPLACED",
         ],
-        "{report}"
+        "{report}\nlandings: {landings}"
     );
     assert_eq!(
         report["unimported_git_refs"],

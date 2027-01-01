@@ -485,12 +485,23 @@ impl Manager {
         })
         .await??;
         ensure_repo_dir(&self.config.paths.repo_dir(registered.record.id)).await;
-        // A first registration takes git in as well, or the next would report
-        // the branches and tags it left behind as news. It says nothing of it.
-        let taken = self.take_in_git(registered.record.id, caller).await?;
+        let id = registered.record.id;
         let imported = if registered.already_registered {
-            taken
+            self.take_in_git(id, caller).await?
         } else {
+            // A `.jj` made by this call has nothing to hide, and takes the
+            // branches and tags in, or the next registration would report
+            // them as news. A jj repository that was there before is jj's to
+            // import. The registration stands either way.
+            if registered.initialized_jj
+                && let Err(error) = self.take_in_git(id, caller).await
+            {
+                tracing::warn!(
+                    repo = %id,
+                    error = %ErrorChain(&error),
+                    "cannot take git's branches and tags into a new repository"
+                );
+            }
             GitImport::default()
         };
         Ok(Registered {

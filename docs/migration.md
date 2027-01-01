@@ -32,7 +32,7 @@ The converter stops at its first refusal, so there may be more behind it.
 
 `unimported_git_refs` lists them. The check imports nothing.
 
-- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on.
+- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on. The first registration of a jj repository imports nothing.
 - Another jj workspace's `HEAD`: only `jj` imports it. Run `jj -R <workspace> git import`.
 - A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit and imports it.
 
@@ -51,7 +51,7 @@ The check needs room for the converted copy while it runs. It does not convert w
 ## While it runs
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
-- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So do `reef repo register` and `reef init` when git's `HEAD` moved: they say so and exit 6.
-- `reef repo register` and `reef init` take the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, they say so and exit 6.
+- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. On a registered repository, so do `reef repo register` and `reef init` when git's `HEAD` moved: they say so and exit 6.
+- On a registered repository, `reef repo register` and `reef init` take the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, they say so and exit 6. A first registration does not fail for it.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
 - Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.
