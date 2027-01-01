@@ -17,22 +17,6 @@ use super::{MigrateError, Migrated, Result, git_command, io_at};
 use crate::jj::git_tip::{Tip, tip};
 use crate::jj::repo::CommitIdHex;
 
-/// The files in a worktree's git directory that hold commits and are no ref: what an
-/// operation in progress, or the last one, left.
-const PSEUDO_REFS: [&str; 7] = [
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "REBASE_HEAD",
-    "BISECT_HEAD",
-    "ORIG_HEAD",
-    "FETCH_HEAD",
-];
-
-/// The refs each worktree has for itself, which a walk of the repository's refs sees for one
-/// worktree only.
-const WORKTREE_REFS: [&str; 3] = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
-
 /// What the source holds that a caller reports or refuses.
 #[derive(Debug, Default)]
 pub struct Survey {
@@ -137,7 +121,7 @@ pub async fn survey(workspace_root: &Path) -> Result<Survey> {
     };
     let tips = survey.refs(git, &heads.views)?;
     let claimed = survey.workspace_heads(git, &heads.views, &heads.users, workspace_root)?;
-    survey.worktrees(git, &claimed, &tips)?;
+    survey.detached_heads(git, &claimed, &tips)?;
     Ok(survey)
 }
 
@@ -249,73 +233,39 @@ impl Survey {
         Ok(claimed)
     }
 
-    /// The other git worktrees' detached `HEAD`s, and what every worktree holds for itself.
-    /// A `HEAD` at one of `tips` is converted once its ref is imported, which is reported
-    /// for the ref.
-    fn worktrees(
+    /// The other git worktrees' detached `HEAD`s. A `HEAD` at one of `tips` is converted
+    /// once its ref is imported, which is reported for the ref.
+    fn detached_heads(
         &mut self,
         git: &gix::Repository,
         claimed: &HashSet<PathBuf>,
         tips: &HashSet<gix::ObjectId>,
     ) -> Result<()> {
         let trees = git.worktrees_including_main().map_err(MigrateError::git)?;
-        for (index, tree) in trees.enumerate() {
+        for tree in trees {
             let tree = tree.map_err(MigrateError::git)?;
-            let dir = tree.git_dir().to_owned();
-            let at = tree.workdir().unwrap_or(&dir).to_owned();
-            // The main worktree comes first, and its own refs are among the repository's.
-            let of = if index == 0 {
-                String::new()
-            } else {
-                format!(" of git worktree {}", at.display())
-            };
-            if !claimed.contains(&canonical(&dir)?)
-                && let Ok(head) = tree.head()
-                && head.is_detached()
-                && let Some(id) = head.id()
-                && !tips.contains(&id.detach())
-            {
-                match tip(&tree, &gix::refs::Target::Object(id.detach())) {
-                    Tip::Unreadable { id, missing } => {
-                        let at = format!("HEAD of git worktree {}", at.display());
-                        self.unreadable(at, id, missing);
-                    }
-                    _ => self.worktree_heads.push((at.clone(), id.detach())),
-                }
-            }
-            for name in PSEUDO_REFS {
-                let path = dir.join(name);
-                // Bytes: `FETCH_HEAD` spells branch names as git has them.
-                let held = match std::fs::read(&path) {
-                    Ok(held) => held,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(io_at(&path)(error)),
-                };
-                // `FETCH_HEAD` names a commit on each of its lines.
-                let commits = held
-                    .split(|byte| *byte == b'\n')
-                    .filter_map(|line| line.split(u8::is_ascii_whitespace).next())
-                    .filter_map(|hex| gix::ObjectId::from_hex(hex).ok());
-                for commit in commits {
-                    self.never_imported
-                        .push((format!("{name}{of}"), Some(commit)));
-                }
-            }
-            if index == 0 {
+            if claimed.contains(&canonical(tree.git_dir())?) {
                 continue;
             }
-            let references = tree.references().map_err(MigrateError::git)?;
-            for prefix in WORKTREE_REFS {
-                for reference in references.prefixed(prefix).map_err(MigrateError::git)? {
-                    let reference = reference.map_err(MigrateError::git)?;
-                    let name = reference.name().as_bstr().to_string();
-                    let commit = reference.into_fully_peeled_id().ok().map(gix::Id::detach);
-                    self.never_imported.push((format!("{name}{of}"), commit));
+            let Ok(head) = tree.head() else {
+                continue;
+            };
+            let Some(id) = head.id().filter(|_| head.is_detached()) else {
+                continue;
+            };
+            let id = id.detach();
+            if tips.contains(&id) {
+                continue;
+            }
+            let at = tree.workdir().unwrap_or(tree.git_dir()).to_owned();
+            match tip(&tree, &gix::refs::Target::Object(id)) {
+                Tip::Unreadable { id, missing } => {
+                    let at = format!("HEAD of git worktree {}", at.display());
+                    self.unreadable(at, id, missing);
                 }
+                _ => self.worktree_heads.push((at, id)),
             }
         }
-        self.never_imported.sort();
-        self.never_imported.dedup();
         Ok(())
     }
 }

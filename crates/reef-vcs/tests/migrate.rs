@@ -580,17 +580,12 @@ fn what_only_git_holds_is_listed() {
     env.git(&root, &["update-ref", "refs/pull/2/head", "HEAD"]);
     std::fs::write(root.join("first"), "changed\n").unwrap();
     env.git(&root, &["stash", "-q"]);
+    // An operation in progress is not listed, and what it wrote need not read.
     let merged = alone("merged");
     std::fs::write(root.join(".git/MERGE_HEAD"), format!("{merged}\n")).unwrap();
     let mut fetched = format!("{}\t\tbranch 'caf", alone("fetched")).into_bytes();
     fetched.extend_from_slice(b"\xe9' of elsewhere\n");
     std::fs::write(root.join(".git/FETCH_HEAD"), fetched).unwrap();
-    env.git(&root, &["worktree", "add", "-q", "--detach", "../other"]);
-    let other = env.dir().join("other");
-    env.git(
-        &other,
-        &["update-ref", "refs/worktree/kept", &alone("kept")],
-    );
     // A branch name that is not UTF-8, which this filesystem cannot hold as a file.
     env.git(&root, &["pack-refs", "--all"]);
     let mut packed = std::fs::read(root.join(".git/packed-refs")).unwrap();
@@ -608,20 +603,12 @@ fn what_only_git_holds_is_listed() {
     let report = env.check(&root);
 
     assert_ready(&report);
-    let other = format!(" of git worktree {}", other.display());
     assert_eq!(
         report["losses"]["git_only_refs"],
-        serde_json::json!([
-            "FETCH_HEAD",
-            "MERGE_HEAD",
-            "refs/heads/z\u{fffd}",
-            "refs/pull/1/head",
-            "refs/stash",
-            format!("refs/worktree/kept{other}"),
-        ]),
+        serde_json::json!(["refs/heads/z\u{fffd}", "refs/pull/1/head", "refs/stash"]),
         "{report}"
     );
-    assert_eq!(report["losses"]["git_only_ref_count"], 6);
+    assert_eq!(report["losses"]["git_only_ref_count"], 3);
 }
 
 // Each blocker's `next` is a step forward, with no `jj` to be had.

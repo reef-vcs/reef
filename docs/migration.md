@@ -40,7 +40,7 @@ The converter stops at its first refusal, so there may be more behind it.
 
 `fully_checked` is true when the whole repository was converted and nothing git holds was left unread. `losses`, present when it was converted, lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
 
-`git_only_refs` lists what jj never imports and the migrated repository would not have: `refs/stash`, refs outside branches and tags such as `refs/pull/`, a worktree's own refs, a branch whose name is not UTF-8, and the commits in files such as `MERGE_HEAD` and `ORIG_HEAD`. They stay in the git repository. Reflogs are not read, so older stashes are not listed.
+`git_only_refs` lists what jj never imports and the migrated repository would not have: `refs/stash`, refs outside branches and tags such as `refs/pull/`, and a branch whose name is not UTF-8. They stay in the git repository. So do the commits of an operation in progress (`MERGE_HEAD`, `ORIG_HEAD` and the like) and the refs a linked git worktree keeps for itself, which are not listed. Reflogs are not read, so older stashes are not listed either.
 
 The commits whose old ids will not resolve are the ones Reef cannot rebuild exactly as git has them. An export of history that includes them to a new git host, which Reef cannot do yet, would refuse them.
 
