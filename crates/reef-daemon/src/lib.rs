@@ -72,4 +72,4 @@ pub mod workspace;
 pub use reef_client as client;
 
 pub use daemon::{AppState, Daemon, DaemonHandle, StartError};
-pub use run::{DaemonArgs, exit_code, run_main};
+pub use run::{DaemonArgs, exit_code, run_main, run_then_free_lock};
