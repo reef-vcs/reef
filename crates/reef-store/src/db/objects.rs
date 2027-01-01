@@ -12,12 +12,14 @@
 //!
 //! A commit's `generation`, the longest path to it from the root, is written
 //! by the statement that sets its `complete`: [`insert`] or [`set_complete`].
-//! Every parent of a complete commit is a complete commit, so has one.
+//! Every parent of a complete commit is a complete commit, so has one, in a
+//! database that never held commits written before generations were.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use reef_objects::{Kind, ObjectId};
+use reef_store_core::fetch::{Commit, Read};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{Expect, Facts, Known, Partial, Verified, edge_ids};
 use tokio_postgres::GenericClient;
@@ -202,10 +204,6 @@ pub(crate) async fn stored(
         .collect()
 }
 
-/// A commit as a fetch's plan reads it: its parents, and its generation where
-/// it has one.
-pub(crate) type Commit = (Vec<ObjectId>, Option<u64>);
-
 /// The rows one fetch of a plan's query answers.
 const PORTAL_ROWS: usize = 500;
 
@@ -220,11 +218,12 @@ fn parents(bytes: &[u8]) -> Result<Vec<ObjectId>, DbError> {
     bytes.chunks(32).map(object_id).collect()
 }
 
-/// The commits of those of `ids` the repository holds, and their ancestors;
-/// `None` where the object is not a commit. The ids asked about are answered
-/// first, so `limit` is to be at least their number. No more than `limit` ids
-/// are looked up, parents that are not stored among them, so what one query
-/// does is bounded whatever the commits name.
+/// What `read` asks for: the commits of those of its ids the repository holds,
+/// and their ancestors down to its floor; `None` where the object is not a
+/// commit. The ids asked about are answered first, so its limit is to be at
+/// least their number. No more than that many ids are looked up, parents that
+/// are not stored among them, so what one query does is bounded whatever the
+/// commits name.
 ///
 /// The rows are read through a portal and go to `rows` some hundred at a
 /// time, until it answers `false`. Between two fetches no query runs, so
@@ -233,13 +232,13 @@ fn parents(bytes: &[u8]) -> Result<Vec<ObjectId>, DbError> {
 pub(crate) async fn ancestors(
     client: &mut tokio_postgres::Client,
     repo: RepoId,
-    ids: &[ObjectId],
-    limit: usize,
+    read: &Read,
     within: Duration,
     mut rows: impl FnMut(Vec<(ObjectId, Option<Commit>)>) -> bool,
 ) -> Result<(), DbError> {
-    let (repo, ids) = (repo.as_i64(), bytes_of(ids));
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let (repo, ids) = (repo.as_i64(), bytes_of(&read.from));
+    let limit = i64::try_from(read.limit).unwrap_or(i64::MAX);
+    let floor = i64::try_from(read.floor).unwrap_or(i64::MAX);
     let commit = i16::from(Kind::Commit.byte());
     let tx = client.build_transaction().read_only(true).start().await?;
     let timeout = format!("SET LOCAL statement_timeout = {}", within.as_millis());
@@ -260,6 +259,7 @@ pub(crate) async fn ancestors(
                      SELECT substring(edges FROM 1 FOR parent_count * 32) AS parents
                      FROM objects
                      WHERE repo_id = $1 AND object_id = walk.object_id AND kind = $4
+                       AND (generation IS NULL OR generation > $5)
                      OFFSET 0
                  ) AS held
                  CROSS JOIN LATERAL generate_series(0, length(held.parents) / 32 - 1) AS nth
@@ -274,7 +274,7 @@ pub(crate) async fn ancestors(
                  WHERE repo_id = $1 AND object_id = named.object_id
                  OFFSET 0
              ) AS found",
-            &[&repo, &ids, &limit, &commit],
+            &[&repo, &ids, &limit, &commit, &floor],
         )
         .await?;
     let most = i32::try_from(PORTAL_ROWS).unwrap_or(i32::MAX);

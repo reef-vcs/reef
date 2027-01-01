@@ -8,7 +8,7 @@
 //! step holds a database connection while it waits for the bucket or for the
 //! reader.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use reef_api::store::v1;
 use reef_objects::{Kind, ObjectId};
 use reef_store_core::errors::{beyond, exhausted, unavailable};
 use reef_store_core::fetch::{
-    CommitPlanner, Emit, Frame, ObjectFramer, Resume, ResumeTokens, TreeWalker, ValidFetchCommits,
-    ValidFetchObjects,
+    Commit, CommitPlanner, Emit, Frame, ObjectFramer, Read, ReadAhead, Resume, ResumeTokens,
+    TreeWalker, ValidFetchCommits, ValidFetchObjects, list_bytes,
 };
 use reef_store_core::limits::MAX_PART;
 use reef_store_core::names::RepoId;
@@ -30,7 +30,7 @@ use tonic::codegen::BoxStream;
 
 use super::reader::MERGE_GAP;
 use super::{RETRY_AFTER_MS, Replica};
-use crate::db::objects::{self, Commit, Stored};
+use crate::db::objects::{self, Stored};
 use crate::owner::STEP_LIMIT;
 use crate::segment::SegmentId;
 use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns};
@@ -53,11 +53,6 @@ const ROUND_SPAN: usize = 8 << 20;
 /// When Postgres ends a query of a commit plan: before the replica gives it up,
 /// so that it holds its place until it has ended.
 const QUERY_ENDS: Duration = STEP_LIMIT.saturating_sub(Duration::from_secs(1));
-/// The most commits one query of the planning answers, and what the first one
-/// does: each is four times the one before, so that a plan that stops at its
-/// haves reads no more of a history than it comes to.
-const ANCESTORS: usize = 10_000;
-const FIRST_ANCESTORS: usize = 64;
 /// A commit plan is wide too once it has looked at this much, which a walk to
 /// a branch point far below the haves does while it holds little.
 const WIDE_LOOKED: u64 = 1 << 19;
@@ -78,52 +73,6 @@ impl Plan {
         (self.items.capacity() + self.missing.capacity() + self.unknown_haves.capacity())
             * size_of::<ObjectId>()
     }
-}
-
-/// Commits read for the plan and not yet asked for, `None` for an object that
-/// is not a commit.
-#[derive(Default)]
-struct Ahead {
-    rows: HashMap<ObjectId, Option<Commit>>,
-    /// What the parent lists of `rows` hold.
-    lists: usize,
-}
-
-impl Ahead {
-    /// About what they hold in memory.
-    fn bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<(ObjectId, Option<Commit>)>() + self.lists
-    }
-
-    fn insert(&mut self, id: ObjectId, row: Option<Commit>) {
-        self.lists += list_bytes(row.as_ref());
-        if let Some(before) = self.rows.insert(id, row) {
-            self.lists -= list_bytes(before.as_ref());
-        }
-    }
-
-    #[allow(
-        clippy::option_option,
-        reason = "not read, and read as no commit, are told apart"
-    )]
-    fn remove(&mut self, id: ObjectId) -> Option<Option<Commit>> {
-        let row = self.rows.remove(&id)?;
-        self.lists -= list_bytes(row.as_ref());
-        Some(row)
-    }
-
-    /// Forgets all but `ids`.
-    fn keep(&mut self, ids: &[ObjectId]) {
-        let kept: HashSet<&ObjectId> = ids.iter().collect();
-        self.rows.retain(|id, _| kept.contains(id));
-        let rows = self.rows.values();
-        self.lists = rows.map(|row| list_bytes(row.as_ref())).sum();
-    }
-}
-
-/// What a commit's parent list holds.
-fn list_bytes(commit: Option<&Commit>) -> usize {
-    commit.map_or(0, |(parents, _)| parents.capacity() * size_of::<ObjectId>())
 }
 
 /// What a stream's task works with.
@@ -226,22 +175,21 @@ impl Fetch {
         .await
     }
 
-    /// One query's commits from `ids` down, at most `limit`, counted as they
-    /// arrive beside the `held` bytes of the plan.
+    /// What one query of the planning answers, counted as it arrives beside
+    /// the `held` bytes of the plan.
     async fn ancestors(
         &self,
-        ids: Vec<ObjectId>,
-        limit: usize,
+        read: Read,
         held: usize,
     ) -> Result<Vec<(ObjectId, Option<Commit>)>, Status> {
         let repo = self.repository();
         let entry = self.entry.clone();
         self.read_rows(move |replica| {
             Box::pin(async move {
-                let read = replica.pool.read_in_transaction(async |client| {
+                let answer = replica.pool.read_in_transaction(async |client| {
                     let (mut found, mut lists) = (Vec::new(), 0);
                     let mut refused = None;
-                    objects::ancestors(client, repo, &ids, limit, QUERY_ENDS, |rows| {
+                    objects::ancestors(client, repo, &read, QUERY_ENDS, |rows| {
                         let new = rows.iter().map(|(_, row)| list_bytes(row.as_ref()));
                         lists += new.sum::<usize>();
                         found.extend(rows);
@@ -252,7 +200,7 @@ impl Fetch {
                     .await?;
                     Ok(refused.map_or(Ok(found), Err))
                 });
-                read.await.map_err(|error| replica.failed(error))?
+                answer.await.map_err(|error| replica.failed(error))?
             })
         })
         .await
@@ -352,8 +300,7 @@ impl Fetch {
 
     async fn plan_commits(&self, valid: &ValidFetchCommits) -> Result<Plan, Status> {
         let mut planner = CommitPlanner::new(valid);
-        let mut ahead = Ahead::default();
-        let mut limit = FIRST_ANCESTORS;
+        let mut ahead = ReadAhead::new(valid);
         // The ids the plan asked for and the parents it was told of.
         let mut looked = 0_u64;
         // What `looked` was when the task last made way for others.
@@ -365,30 +312,16 @@ impl Fetch {
             if ids.is_empty() {
                 tokio::task::yield_now().await;
             }
-            let unread: Vec<ObjectId> = ids
-                .iter()
-                .filter(|id| !ahead.rows.contains_key(id))
-                .copied()
-                .collect();
-            if !unread.is_empty() {
-                if ahead.rows.len() > 4 * ANCESTORS {
-                    ahead.keep(&ids);
-                }
-                // A query answers the ids asked about before their ancestors,
-                // so no more of them than it may answer.
-                for some in unread.chunks(ANCESTORS / 2) {
-                    looked += ROUND_COST;
-                    let held = planner.held_bytes() + ahead.bytes();
-                    let most = limit.max(2 * some.len());
-                    for (id, row) in self.ancestors(some.to_vec(), most, held).await? {
-                        ahead.insert(id, row);
-                    }
-                    limit = ANCESTORS.min(4 * limit);
-                }
+            for read in ahead.reads(&planner, &ids) {
+                looked += ROUND_COST;
+                self.walked(looked)?;
+                let held = planner.held_bytes() + ahead.held_bytes();
+                let rows = self.ancestors(read.clone(), held).await?;
+                ahead.answered(&planner, &read, rows);
             }
             for id in ids {
                 looked += 1;
-                match ahead.remove(id) {
+                match ahead.take(id) {
                     Some(Some(commit)) => {
                         looked += commit.0.len() as u64;
                         planner.feed(id, Some(commit));
@@ -407,7 +340,8 @@ impl Fetch {
             if wide.is_none() && large {
                 wide = Some(self.wide_place().await?);
             }
-            self.entry.holds(planner.held_bytes() + ahead.bytes())?;
+            self.entry
+                .holds(planner.held_bytes() + ahead.held_bytes())?;
             rounds = rounds.wrapping_add(1);
             if rounds.is_multiple_of(256) {
                 tokio::task::yield_now().await;
@@ -746,28 +680,5 @@ impl Replica {
                 )
                 .await
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What is read ahead of a plan is counted with its parent lists, which
-    /// are most of it.
-    #[test]
-    fn commits_read_ahead_are_counted_with_their_parents() {
-        let parents = vec![ObjectId::ROOT_COMMIT; 1_024];
-        let mut ahead = Ahead::default();
-        for nth in 0..100_u32 {
-            let id = ObjectId::of(&nth.to_le_bytes());
-            ahead.insert(id, Some((parents.clone(), None)));
-        }
-        let lists = 100 * 1_024 * size_of::<ObjectId>();
-        assert!(ahead.bytes() >= lists, "{}", ahead.bytes());
-        let id = ObjectId::of(&7_u32.to_le_bytes());
-        assert!(ahead.remove(id).is_some());
-        ahead.keep(&[ObjectId::of(&8_u32.to_le_bytes())]);
-        assert_eq!(ahead.lists, 1_024 * size_of::<ObjectId>());
     }
 }

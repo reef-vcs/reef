@@ -1293,7 +1293,14 @@ async fn a_query_looks_up_no_more_ids_than_it_may_answer() {
     assert_eq!(found.len(), 2);
     // Postgres ends a query that runs too long, not the replica alone.
     let ended = asked(tip, Duration::from_millis(1)).await.unwrap_err();
-    assert!(ended.contains("statement timeout"), "{ended}");
+    // The client reads a bind or a fetch only until it has what it asked for:
+    // an end that comes right after is told to the next request, as a
+    // transaction that has failed.
+    let by_postgres = ["statement timeout", "transaction is aborted"];
+    assert!(
+        by_postgres.iter().any(|told| ended.contains(told)),
+        "{ended}"
+    );
     // And the fetch has the whole chain.
     let request = commits_request(&served.at.repo, &[tip], &[]);
     let got = of_commits(&served.at.commits(request).await.unwrap());
@@ -2035,6 +2042,67 @@ async fn a_long_history_is_fetched_from_with_haves() {
     beyond(&at.commits(clone).await.unwrap_err(), "fetch_memory");
     let branch: Vec<ObjectId> = old.iter().map(|(id, _)| *id).collect();
     assert_eq!(fetched(at, &[old[2].0], &[tip]).await, branch);
+}
+
+/// A history in which every merge brings a branch that left the trunk long
+/// before. The walk down to the haves comes to such branches one commit at a
+/// time, and each must not cost a query: the walk bound here is enough for
+/// about a hundred.
+#[tokio::test(flavor = "multi_thread")]
+async fn merges_of_old_branches_are_fetched_in_few_queries() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_walk_work: 2 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let at = &served.at;
+    let mut state = 821_u64;
+    let mut below = move |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from((state >> 33) % bound as u64).unwrap()
+    };
+    let mut all = line(ObjectId::ROOT_COMMIT, 1, "merged");
+    // The trunk's commits, and how many commits each one leaves behind it.
+    let mut trunk = vec![(all[0].0, 1)];
+    for merge in 0..7_000 {
+        let from = trunk.len() - 1 - below(trunk.len().min(2_000));
+        let branch = line(trunk[from].0, 1 + below(12), &format!("branch {merge}"));
+        let parents = [trunk[trunk.len() - 1].0, branch[branch.len() - 1].0];
+        all.extend(branch);
+        all.push(commit(
+            &parents,
+            ObjectId::EMPTY_TREE,
+            &format!("merge {merge}"),
+        ));
+        trunk.push((all[all.len() - 1].0, all.len()));
+    }
+    put_many(at, &all).await;
+
+    let tip = trunk[7_000].0;
+    let clone: &[(ObjectId, usize)] = &[];
+    for haves in [
+        clone,
+        &trunk[6_999..7_000],
+        &trunk[6_900..6_901],
+        &trunk[6_000..6_001],
+    ] {
+        // Each branch is merged by the merge made for it, so what a have on
+        // the trunk lacks is what was made after it.
+        let (ids, had): (Vec<ObjectId>, Vec<usize>) = haves.iter().copied().unzip();
+        let mut sent = fetched(at, &[tip], &ids).await;
+        let mut lacked: Vec<ObjectId> = all[had.first().copied().unwrap_or(0)..]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        sent.sort_unstable();
+        lacked.sort_unstable();
+        assert_eq!(sent, lacked, "{ids:?}");
+    }
 }
 
 /// A plan refused while its rows still arrive leaves its connection as it

@@ -11,8 +11,10 @@ use tonic::Status;
 use crate::names::special;
 use crate::tokens::{Cursor, Fingerprint};
 
+mod ahead;
 mod commits;
 
+pub use ahead::{Commit, Read, ReadAhead, list_bytes};
 pub use commits::{CommitPlan, CommitPlanner};
 
 /// Where a resume token says a stream goes on.

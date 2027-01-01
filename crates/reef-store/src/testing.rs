@@ -8,6 +8,7 @@ use std::time::Duration;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 use reef_objects::ObjectId;
+use reef_store_core::fetch::Read;
 
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
@@ -120,9 +121,10 @@ pub async fn ancestors(
     let database = Database::new(&config.database).expect("a database configuration");
     let pool = database.pool(1).expect("a pool");
     let repository = repository.parse().expect("a repository id");
+    let read = everything(ids);
     pool.read_in_transaction(async |client| {
         let mut found = Vec::new();
-        objects::ancestors(client, repository, ids, 10_000, within, |rows| {
+        objects::ancestors(client, repository, &read, within, |rows| {
             found.extend(rows.into_iter().map(|(id, _)| id));
             true
         })
@@ -152,16 +154,26 @@ pub async fn sessions_around_a_stopped_query(
         let row = client.query_one("SELECT pg_backend_pid()", &[]).await?;
         Ok(row.get(0))
     };
+    let read = everything(ids);
     let stopped = pool
         .read_in_transaction(async |client| {
             let stopped = session(client).await?;
             let within = Duration::from_secs(6);
-            objects::ancestors(client, repository, ids, 10_000, within, |_| false).await?;
+            objects::ancestors(client, repository, &read, within, |_| false).await?;
             Ok(stopped)
         })
         .await
         .expect("a query");
     (stopped, pool.read(session).await.expect("a query"))
+}
+
+/// A query for all that `ids` reach, as far as one goes.
+fn everything(ids: &[ObjectId]) -> Read {
+    Read {
+        from: ids.to_vec(),
+        floor: 0,
+        limit: 10_000,
+    }
 }
 
 /// Every pooled connection of one replica.

@@ -631,6 +631,7 @@ impl TreeWalker {
     pub fn next(&mut self) -> Option<Emit>;                          // DFS pre-order, entries in tree order
 }
 pub struct CommitPlanner { /* rows fed and not passed, which side reached them, a queue by generation */ }
+pub struct ReadAhead { /* rows a query away: read near the walk, held until fed */ }
 impl CommitPlanner {
     pub fn new(request: &ValidFetchCommits) -> CommitPlanner;
     pub fn wants(&mut self) -> Option<Vec<ObjectId>>;                // no ids: call again
