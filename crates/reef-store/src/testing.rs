@@ -8,6 +8,7 @@ use std::time::Duration;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 use reef_objects::ObjectId;
+use tokio::sync::Semaphore;
 
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
@@ -15,8 +16,8 @@ use crate::config::Config;
 use crate::db::{Database, DbError, Pooled, objects};
 use crate::metrics::StoreMetrics;
 use crate::owner::Tick;
-use crate::server::Seams;
 pub use crate::server::Timings;
+use crate::server::{Seams, ServerHandle};
 pub use crate::store::Knobs;
 use crate::store::{ObjectReader, Replica, StartError, Store, bucket_client};
 
@@ -192,6 +193,14 @@ impl Framing {
     pub fn cut_after(&self, frames: Option<u32>) {
         let frames = frames.map_or(usize::MAX, |frames| frames as usize);
         self.0.cut_after.store(frames, Ordering::Relaxed);
+    }
+}
+
+impl ServerHandle {
+    /// The places this server's fetch plans walk their trees in.
+    #[must_use]
+    pub fn walk_places(&self) -> Arc<Semaphore> {
+        self.walks.clone()
     }
 }
 

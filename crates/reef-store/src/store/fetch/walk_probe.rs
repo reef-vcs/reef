@@ -1,13 +1,14 @@
 //! The share of the walk limit that honest requests take, counted as a plan
-//! counts it, with no database and no bucket. A change to what a walk counts
-//! must leave each of them under the limit. For the table, with every shape at
-//! its full size:
+//! counts it, with no database and no bucket. Each row of the tables states
+//! it. A change to what a walk counts moves it, and has to be stated there,
+//! where one that is past the limit shows. The rows too slow to walk each time
+//! run with the rest when asked for:
 //!
 //! ```text
 //! REEF_WALK_PROBE_FULL=1 cargo test --release -p reef-store --lib walk_probe -- --nocapture
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use reef_api::store::v1;
 use reef_objects::{Entry, EntryValue, Kind, Object, ObjectId, Tree};
@@ -18,6 +19,11 @@ use super::Round;
 use crate::db::objects::Stored;
 use crate::segment::SegmentId;
 use crate::streams::{ROUND_COST, WALK_WORK};
+
+/// How far a row may be from what it states, in thousandths of the limit. The
+/// walks are the same on every host, and a weight doubled or halved moves some
+/// row by more.
+const MAY_MOVE: u64 = 5;
 
 /// What one `PutObjects` of a push takes.
 const BATCH_BYTES: usize = 3 << 20;
@@ -221,6 +227,54 @@ fn history(
     roots.into()
 }
 
+/// The roots of `commits` commits of a repository `levels` levels of
+/// directories deep, each with `dirs` directories but the deepest, and `files`
+/// files. A commit changes `changed` files, picked all over it, so that a
+/// clone of it reads trees that lie among files and other trees.
+fn busy(
+    repository: &mut Repository,
+    commits: usize,
+    (levels, dirs, files_each, changed): (u32, usize, usize, usize),
+) -> Vec<ObjectId> {
+    // The directory `at` has the directories `at * dirs + 1` and those after.
+    let all = (0..levels).map(|level| dirs.pow(level)).sum();
+    let mut held: Vec<Vec<(String, Child)>> =
+        (0..all).map(|_| files(repository, files_each)).collect();
+    let mut ids: Vec<Option<ObjectId>> = vec![None; all];
+    let mut dirty = BTreeSet::from_iter(0..all);
+    let mut picked = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = |bound: usize| {
+        picked ^= picked << 13;
+        picked ^= picked >> 7;
+        picked ^= picked << 17;
+        usize::try_from(picked % bound as u64).expect("below the bound")
+    };
+    let mut roots = Vec::new();
+    for _ in 0..commits {
+        while let Some(at) = dirty.pop_last() {
+            let mut entries: Vec<(String, Child)> = (1..=dirs)
+                .filter_map(|child| {
+                    let id = (*ids.get(at * dirs + child)?)?;
+                    Some((format!("d{child:06}"), Child::Tree(id)))
+                })
+                .collect();
+            entries.extend(held[at].iter().cloned());
+            ids[at] = Some(repository.tree(&entries));
+        }
+        roots.push(ids[0].expect("the root was made"));
+        for _ in 0..changed {
+            let mut at = pick(all);
+            let file = pick(files_each);
+            held[at][file].1 = Child::File(repository.file());
+            while dirty.insert(at) && at > 0 {
+                at = (at - 1) / dirs;
+            }
+        }
+    }
+    repository.seal();
+    roots
+}
+
 /// The last `new` of a history's roots, beside the 16 before them.
 fn up_to_date(roots: &[ObjectId], new: usize) -> Request {
     let (old, new) = roots.split_at(roots.len() - new);
@@ -255,7 +309,7 @@ fn walk(repository: &Repository, request: &Request) -> (u64, u64) {
             .iter()
             .filter_map(|id| Some((*id, *repository.rows.get(id)?)))
             .collect();
-        let round = Round::of(&mut walker, true, wanted, &rows);
+        let round = Round::of(true, wanted, &rows);
         for id in round.absent {
             walker.feed(id, None);
         }
@@ -268,139 +322,164 @@ fn walk(repository: &Repository, request: &Request) -> (u64, u64) {
     }
 }
 
-struct Shape {
+/// One request, and what its walk takes.
+struct Row {
     name: &'static str,
-    /// A test asks for this part of the roots and multiplies the share back,
-    /// since what a walk costs grows with them. `None` where a smaller walk
-    /// holds all it has read and this one does not: it runs at full size only.
-    part: Option<u64>,
-    build: fn(&mut Repository, usize) -> Request,
+    layout: Layout,
+    /// What it takes of the limit today, in thousandths.
+    takes: u64,
+    /// Walked only when the whole table is asked for.
+    slow: bool,
+    build: fn(&mut Repository) -> Request,
 }
 
-const SHAPES: &[Shape] = &[
-    Shape {
-        name: "a chain of 4,000 directories",
-        part: Some(1),
-        build: |repository, _| {
-            let mut root = repository.file();
-            let mut child = Child::File(root);
-            for _ in 0..4_000 {
-                root = repository.tree(&[("d".to_owned(), child)]);
-                child = Child::Tree(root);
-            }
-            repository.seal();
-            Request::files(vec![root])
-        },
-    },
-    Shape {
-        name: "10,000 roots, 2 levels of 1,500",
-        part: Some(10),
-        build: |repository, part| {
-            Request::files(history(repository, 10_000 / part, 1, 1_500, 1, 1))
-        },
-    },
-    Shape {
-        name: "10,000 roots, 1 level of 5,000, trees",
-        part: Some(10),
-        build: |repository, part| Request {
-            closure: v1::Closure::Trees,
-            ..Request::files(history(repository, 10_000 / part, 0, 5_000, 1, 1))
-        },
-    },
-    Shape {
-        name: "10,000 roots, 30 directories down",
-        part: Some(10),
-        build: |repository, part| Request::files(history(repository, 10_000 / part, 30, 8, 1, 1)),
-    },
-    Shape {
-        name: "one root, 100,000 directories of 6",
-        part: Some(1),
-        build: |repository, _| {
-            let entries: Vec<(String, Child)> = (0..100_000)
-                .map(|at| {
-                    let six = files(repository, 6);
-                    (format!("d{at:06}"), Child::Tree(repository.tree(&six)))
-                })
-                .collect();
-            let root = repository.tree(&entries);
-            repository.seal();
-            Request::files(vec![root])
-        },
-    },
-    Shape {
-        name: "16 haves, 1,150 commits, 2 of 1,500",
-        part: Some(10),
-        build: |repository, part| {
-            let new = 1_150 / part;
-            up_to_date(&history(repository, new + 16, 1, 1_500, 1, 1), new)
-        },
-    },
-    Shape {
-        name: "16 haves, 260 commits, 2 of 5,000",
-        part: None,
-        build: |repository, part| {
-            let new = 260 / part;
-            up_to_date(&history(repository, new + 16, 1, 5_000, 1, 1), new)
-        },
-    },
-    Shape {
-        name: "16 haves, 1,850 commits, 9 of 200",
-        part: Some(10),
-        build: |repository, part| {
-            let new = 1_850 / part;
-            up_to_date(&history(repository, new + 16, 8, 200, 1, 1), new)
-        },
-    },
-    Shape {
-        name: "16 haves, 500 commits, 20 of 500 dirs",
-        part: None,
-        build: |repository, part| {
-            let new = 500 / part;
-            up_to_date(&history(repository, new + 16, 1, 500, 500, 20), new)
-        },
-    },
-    Shape {
-        name: "16 haves, 20 commits, 50 of 200 dirs of 2,000",
-        part: None,
-        build: |repository, _| up_to_date(&history(repository, 36, 1, 2_000, 200, 50), 20),
-    },
+const PUSHED: Layout = Layout::Pushed { file: 4 << 10 };
+const PUSHED_10K: Layout = Layout::Pushed { file: 10 << 10 };
+const PUSHED_20K: Layout = Layout::Pushed { file: 20 << 10 };
+/// Each tree read alone, behind as much as a round reads along with it, or
+/// behind little.
+const FAR_APART: Layout = Layout::Apart { between: 63 << 10 };
+const APART: Layout = Layout::Apart { between: 1 << 10 };
+
+const fn row(
+    name: &'static str,
+    layout: Layout,
+    takes: u64,
+    build: fn(&mut Repository) -> Request,
+) -> Row {
+    Row {
+        name,
+        layout,
+        takes,
+        slow: false,
+        build,
+    }
+}
+
+const fn slow(mut row: Row) -> Row {
+    row.slow = true;
+    row
+}
+
+fn chain(repository: &mut Repository) -> Request {
+    let mut root = repository.file();
+    let mut child = Child::File(root);
+    for _ in 0..4_000 {
+        root = repository.tree(&[("d".to_owned(), child)]);
+        child = Child::Tree(root);
+    }
+    repository.seal();
+    Request::files(vec![root])
+}
+
+fn wide_root(repository: &mut Repository) -> Request {
+    let entries: Vec<(String, Child)> = (0..100_000)
+        .map(|at| {
+            let six = files(repository, 6);
+            (format!("d{at:06}"), Child::Tree(repository.tree(&six)))
+        })
+        .collect();
+    let root = repository.tree(&entries);
+    repository.seal();
+    Request::files(vec![root])
+}
+
+fn two_levels(repository: &mut Repository) -> Request {
+    Request::files(history(repository, 10_000, 1, 1_500, 1, 1))
+}
+
+fn one_level(repository: &mut Repository) -> Request {
+    Request {
+        closure: v1::Closure::Trees,
+        ..Request::files(history(repository, 10_000, 0, 5_000, 1, 1))
+    }
+}
+
+fn thirty_down(repository: &mut Repository) -> Request {
+    Request::files(history(repository, 10_000, 30, 8, 1, 1))
+}
+
+/// Clones of repositories in which each commit changes files all over.
+fn clone_of_3s(repository: &mut Repository) -> Request {
+    Request::files(busy(repository, 10_000, (8, 3, 10, 12)))
+}
+
+fn clone_of_5s(repository: &mut Repository) -> Request {
+    Request::files(busy(repository, 10_000, (7, 5, 10, 12)))
+}
+
+#[rustfmt::skip]
+const NO_HAVES: &[Row] = &[
+    row("a chain of 4,000 directories", PUSHED, 977, chain),
+    row("one root, 100,000 directories of 6", PUSHED, 195, wide_root),
+    row("10,000 roots, 2 levels of 1,500", PUSHED, 930, two_levels),
+    row("10,000 roots, 1 level of 5,000, trees", PUSHED, 931, one_level),
+    slow(row("10,000 roots, 30 directories down", PUSHED, 416, thirty_down)),
+    row("10,000 roots, 30 directories down", APART, 528, thirty_down),
+    slow(row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED, 445, clone_of_3s)),
+    row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED_10K, 492, clone_of_3s),
+    slow(row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED_20K, 499, clone_of_3s)),
+    slow(row("10,000 roots of 12 changes, 7 deep, 5 wide", PUSHED_10K, 540, clone_of_5s)),
+    row("10,000 roots of 12 changes, 7 deep, 5 wide", PUSHED_20K, 552, clone_of_5s),
 ];
 
-/// A share of the limit, in percent.
-fn share(work: u64, part: u64) -> u64 {
-    (work * part * 100).div_ceil(WALK_WORK)
+fn wide_directory(repository: &mut Repository) -> Request {
+    up_to_date(&history(repository, 1_166, 1, 1_500, 1, 1), 1_150)
 }
 
-fn every_shape_stays_within_the_limit(layout: Layout) {
+fn wider_directory(repository: &mut Repository) -> Request {
+    up_to_date(&history(repository, 276, 1, 5_000, 1, 1), 260)
+}
+
+fn deep(repository: &mut Repository) -> Request {
+    up_to_date(&history(repository, 1_866, 8, 200, 1, 1), 1_850)
+}
+
+fn many_directories(repository: &mut Repository) -> Request {
+    up_to_date(&history(repository, 516, 1, 500, 500, 20), 500)
+}
+
+fn many_changes(repository: &mut Repository) -> Request {
+    up_to_date(&history(repository, 36, 1, 2_000, 200, 50), 20)
+}
+
+/// Fetches of what is new by a client that has the 16 commits before.
+#[rustfmt::skip]
+const UP_TO_DATE: &[Row] = &[
+    row("1,150 commits, 2 of 1,500", PUSHED, 915, wide_directory),
+    slow(row("1,850 commits, 9 of 200", PUSHED, 946, deep)),
+    row("1,850 commits, 9 of 200", FAR_APART, 982, deep),
+    slow(row("20 commits, 50 of 200 dirs of 2,000", PUSHED, 703, many_changes)),
+    slow(row("260 commits, 2 of 5,000", PUSHED, 936, wider_directory)),
+    slow(row("500 commits, 20 of 500 dirs", PUSHED, 802, many_directories)),
+];
+
+/// Walks each of `rows`, and fails on one that does not take what it states.
+fn each_takes_what_it_states(rows: &[Row]) {
     let full = std::env::var_os("REEF_WALK_PROBE_FULL").is_some();
-    let mut over = Vec::new();
-    for shape in SHAPES {
-        let Some(part) = (if full { Some(1) } else { shape.part }) else {
-            continue;
-        };
-        let mut repository = Repository::new(layout);
-        let request = (shape.build)(&mut repository, usize::try_from(part).unwrap());
+    let mut moved = Vec::new();
+    for row in rows.iter().filter(|row| full || !row.slow) {
+        let mut repository = Repository::new(row.layout);
+        let request = (row.build)(&mut repository);
         let (work, rounds) = walk(&repository, &request);
-        let share = share(work, part);
+        let takes = (work * 1_000).div_ceil(WALK_WORK);
         println!(
-            "{:46} {layout:?}: {share:3}% in {} rounds",
-            shape.name,
-            rounds * part
+            "{:44} {:?}: {takes:4} thousandths in {rounds} rounds",
+            row.name, row.layout
         );
-        if share > 100 {
-            over.push((shape.name, share));
+        if takes > 1_000 || takes.abs_diff(row.takes) > MAY_MOVE {
+            moved.push((row.name, row.layout, row.takes, takes));
         }
     }
-    assert!(over.is_empty(), "refused: {over:?}");
+    assert!(moved.is_empty(), "stated and taken: {moved:#?}");
 }
 
 #[test]
-fn honest_walks_of_a_pushed_repository_stay_within_the_limit() {
-    every_shape_stays_within_the_limit(Layout::Pushed { file: 4 << 10 });
+fn honest_walks_take_their_share_of_the_limit() {
+    each_takes_what_it_states(NO_HAVES);
 }
 
-/// The most a walk can read between its trees.
 #[test]
-fn honest_walks_of_trees_that_lie_apart_stay_within_the_limit() {
-    every_shape_stays_within_the_limit(Layout::Apart { between: 63 << 10 });
+fn honest_walks_of_an_up_to_date_client_take_their_share_of_the_limit() {
+    each_takes_what_it_states(UP_TO_DATE);
 }

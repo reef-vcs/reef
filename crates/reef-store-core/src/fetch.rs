@@ -734,12 +734,6 @@ impl TreeWalker {
         self.keep(id, Loaded::Leaf);
     }
 
-    /// Counts bytes read between the trees and chunk lists fed, which one
-    /// read of many of them takes along.
-    pub fn read_between(&mut self, bytes: usize) {
-        self.work += bytes as u64 / READ_BYTES;
-    }
-
     /// About what the walk holds in memory.
     pub fn held_bytes(&self) -> usize {
         (self.emitted.capacity() + self.walked.capacity() + self.read.capacity())

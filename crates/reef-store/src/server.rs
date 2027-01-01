@@ -283,8 +283,11 @@ impl Server {
                 reads: config.database.max_connections / 2,
             },
         );
+        let streams = Arc::new(streams);
+        #[cfg(feature = "testing")]
+        let walks = streams.walks.clone();
         let served_by = Served {
-            streams: Arc::new(streams),
+            streams,
             store: store.clone(),
             writes: Slots::new(timings.writes_per_repository),
             metrics: metrics.clone(),
@@ -325,6 +328,8 @@ impl Server {
             served,
             task: task.abort_handle(),
             limits: config.shutdown,
+            #[cfg(feature = "testing")]
+            walks,
         })
     }
 }
@@ -494,6 +499,9 @@ pub struct ServerHandle {
     served: CancellationToken,
     task: AbortHandle,
     limits: ShutdownConfig,
+    /// The places fetch plans walk their trees in, for a test to take.
+    #[cfg(feature = "testing")]
+    pub(crate) walks: Arc<Semaphore>,
 }
 
 impl ServerHandle {

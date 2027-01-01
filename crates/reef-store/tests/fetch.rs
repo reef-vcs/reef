@@ -1860,52 +1860,30 @@ async fn a_round_counts_what_it_reads_not_what_lies_between() {
     assert_eq!(got.objects.len(), 1 + trees.len());
 }
 
-/// What a round reads between its trees costs the walk as their own bytes do.
+/// A plan walks its trees in one of the replica's places, and gives it back.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_a_round_reads_between_the_trees_counts() {
+async fn a_plan_walks_in_a_place_and_gives_it_back() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    // The walk takes three rounds, and reads 11 MiB between its trees.
     let timings = Timings {
-        stream_walk_work: 5 * (1 << 14),
+        stream_walk_places: 1,
         ..Timings::default()
     };
     let served = Served::timed(&services, timings).await;
-    let mut trees = Vec::new();
-    for segment in 0..9_u32 {
-        let files: Vec<Encoded> = (0..150_u32)
-            .map(|at| blob(&(segment * 150 + at).to_le_bytes().repeat(3 << 10)))
-            .collect();
-        let small: Vec<Encoded> = (0..100_u32)
-            .map(|at| {
-                let absent = blob(&[segment.to_le_bytes(), at.to_le_bytes()].concat());
-                tree(&[("f", file(&absent))])
-            })
-            .collect();
-        let bytes = files.iter().chain(&small).map(|(_, b)| b.clone()).collect();
-        client::put(
-            &served.at.channel,
-            &served.at.token,
-            &served.at.repo,
-            bytes,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        trees.extend(small);
-    }
-    let names: Vec<String> = (0..trees.len()).map(|at| format!("d{at:03}")).collect();
-    let entries: Vec<(&str, EntryValue<'_>)> = names
-        .iter()
-        .zip(&trees)
-        .map(|(name, (id, _))| (name.as_str(), EntryValue::Tree(*id)))
-        .collect();
-    let root = tree(&entries);
+    let (root, blobs) = wide(20, 1);
+    put_many(&served.at, &blobs).await;
     served.at.put(&[&root]).await;
-    let request = objects_request(&served.at.repo, &[root.0], TREES, &[], &[]);
-    let status = served.at.objects(request).await.unwrap_err();
-    beyond(&status, "fetch_walk");
+
+    let places = served.server.walk_places();
+    let held = places.clone().try_acquire_owned().expect("the only place");
+    let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &[]);
+    let mut fetch = std::pin::pin!(served.at.objects(request));
+    let early = timeout(Duration::from_secs(1), &mut fetch).await;
+    assert!(early.is_err(), "planned without the place");
+    drop(held);
+    assert_eq!(of_objects(&fetch.await.unwrap()).objects.len(), 21);
+    assert_eq!(places.available_permits(), 1);
 }
 
 /// A large object is counted twice while it is read: the bytes, and the copy
