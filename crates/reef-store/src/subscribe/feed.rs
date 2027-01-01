@@ -1,13 +1,19 @@
 //! The replica's `LISTEN` connection and what it has the replica read again:
-//! the tokens and the signing key. Each is also read on a timer, so a notice
-//! that is lost only delays it. A connection stays with the server it was made
-//! to, also one that a failover has left, so the reading keeps none: each pass
-//! makes its own, outside the pool, which goes where the database's address
-//! points now. Where none can be made it takes a pooled one. A replica whose
+//! the tokens, the notes of revoked tokens, and the signing key. The tokens and
+//! the key are also read on a timer, so a notice that is lost only delays them.
+//! A connection stays with the server it was made to, also one that a failover
+//! has left, so the reading keeps none: each pass makes its own, outside the
+//! pool, which goes where the database's address points now. Where none can be made it takes a pooled one. A replica whose
 //! last good read is old refuses every call.
+//!
+//! A connection that was lost may have missed a revocation, and the database it
+//! comes back to may have been put back to before one. So the bucket's notes
+//! are listed again before a read of the tokens is judged by, and before every
+//! such read while nothing listens. Where they cannot be listed the tokens are
+//! not taken, and age until every call is refused.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use prometheus_client::metrics::counter::Counter;
@@ -17,11 +23,14 @@ use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use crate::auth::{READ_LIMIT, Tokens};
+use crate::bucket::BucketError;
 use crate::clock::Clock;
 use crate::db::tokens::TokenRow;
 use crate::db::{self, Database, DbError, Pool, Session};
+use crate::kept::Kept;
 use crate::keys::Keks;
 use crate::owner::{Held, LEASE, Owner, STEP_LIMIT};
+use crate::store::system_time;
 
 /// The channel every notice is sent on.
 const CHANNEL: &str = "reef_store";
@@ -43,14 +52,19 @@ const OWN_CONNECTION_WAIT: Duration = Duration::from_secs(2);
 pub(crate) struct Notices {
     tokens: Notify,
     key: Notify,
-    listening: AtomicBool,
+    /// Which connection listens, counted from 1; 0 while none does.
+    connection: AtomicU64,
     key_unusable: AtomicBool,
 }
 
 impl Notices {
     /// Whether the connection that listens is up.
     pub(crate) fn listening(&self) -> bool {
-        self.listening.load(Ordering::Relaxed)
+        self.connection() != 0
+    }
+
+    fn connection(&self) -> u64 {
+        self.connection.load(Ordering::Relaxed)
     }
 
     /// Whether the signing key could be opened when it was last read.
@@ -69,13 +83,15 @@ pub(crate) async fn listen(
 ) {
     let mut wait = FIRST_RETRY;
     let mut failing = false;
+    let mut made = 0;
     loop {
         match database.listen(CHANNEL).await {
             Ok((session, mut payloads)) => {
                 wait = FIRST_RETRY;
                 failing = false;
                 connections.inc();
-                notices.listening.store(true, Ordering::Relaxed);
+                made += 1;
+                notices.connection.store(made, Ordering::Relaxed);
                 // Whatever was sent while nothing listened.
                 notices.tokens.notify_one();
                 notices.key.notify_one();
@@ -95,7 +111,7 @@ pub(crate) async fn listen(
                         }
                     }
                 }
-                notices.listening.store(false, Ordering::Relaxed);
+                notices.connection.store(0, Ordering::Relaxed);
                 tracing::warn!("the connection that listens for notices ended");
             }
             // Said once: the tries come a second apart.
@@ -214,11 +230,39 @@ pub(crate) struct Reload {
     pub(crate) pool: Pool,
     pub(crate) owner: Arc<Owner>,
     pub(crate) keks: Arc<Keks>,
+    pub(crate) kept: Kept,
     pub(crate) tokens: Arc<Tokens>,
     pub(crate) notices: Arc<Notices>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) token_poll: Duration,
     pub(crate) key_poll: Duration,
+}
+
+/// Why the tokens were not taken.
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    #[error("the notes of revoked tokens could not be listed: {0}")]
+    Notes(#[from] BucketError),
+    #[error(transparent)]
+    Table(#[from] DbError),
+    /// They were read, and the notes have to be listed again before them.
+    #[error("the connection that listens for notices changed under the read")]
+    Dropped,
+}
+
+/// Says which tokens are refused that the database holds as live, where that
+/// has changed since it was last said.
+pub(crate) fn say_forgotten(tokens: &Tokens, clock: &dyn Clock, said: &mut Vec<String>) {
+    let forgotten = tokens.forgotten(system_time(clock.now_ms()));
+    if forgotten != *said && !forgotten.is_empty() {
+        tracing::warn!(
+            token_count = forgotten.len(),
+            "refusing tokens that were revoked and that the database holds as live, as after a \
+             restore: {}",
+            forgotten.join(", ")
+        );
+    }
+    *said = forgotten;
 }
 
 /// Reads the tokens and the key again, on a notice and when the store's clock
@@ -230,8 +274,12 @@ pub(crate) async fn reload(from: Reload) {
     let mut key_read = tokens_read;
     let (mut tokens_due, mut key_due) = (false, true);
     // What was last said, so that each change is said once.
-    let mut tokens_unread = false;
+    let mut tokens_unread = None;
     let mut key = Key::Usable;
+    // What the server said as it started.
+    let mut forgotten = from.tokens.forgotten(system_time(from.clock.now_ms()));
+    // The connection that listened when the notes were last listed.
+    let mut listed = 0;
     loop {
         tokio::select! {
             () = from.notices.tokens.notified() => tokens_due = true,
@@ -252,20 +300,39 @@ pub(crate) async fn reload(from: Reload) {
         // of the idle ones, so the pool is not taken from at all then.
         let pool = (held.is_some() && from.owner.record_unchanged() < LEASE).then_some(&from.pool);
         if tokens_due {
-            let read = async |client: &mut tokio_postgres::Client| {
-                tokens(&from.owner, held.as_ref(), client).await
+            let connection = from.notices.connection();
+            let taken = async {
+                if connection == 0 || connection != listed {
+                    from.tokens.remember(from.kept.revoked_tokens().await?);
+                    listed = connection;
+                }
+                // What the listing took is no age of the rows.
+                let began = from.clock.boot_now();
+                let read = async |client: &mut tokio_postgres::Client| {
+                    tokens(&from.owner, held.as_ref(), client).await
+                };
+                let rows = over(&from.database, pool, &mut session, read).await?;
+                Ok::<_, Unread>((rows, began))
             };
-            match over(&from.database, pool, &mut session, read).await {
-                Ok(rows) => {
-                    from.tokens.replace(rows, now);
+            let taken = taken.await.and_then(|read| {
+                let same = from.notices.connection() == connection;
+                same.then_some(read).ok_or(Unread::Dropped)
+            });
+            match taken {
+                Ok((rows, began)) => {
+                    from.tokens.replace(rows, began);
                     (tokens_read, tokens_due) = (now, false);
-                    if std::mem::take(&mut tokens_unread) {
+                    if tokens_unread.take().is_some() {
                         tracing::info!("the tokens are read again");
                     }
+                    say_forgotten(&from.tokens, &*from.clock, &mut forgotten);
                 }
                 Err(error) => {
-                    failed = true;
-                    if !std::mem::replace(&mut tokens_unread, true) {
+                    failed = matches!(error, Unread::Table(_));
+                    // Once for each kind of reason, so that the log never
+                    // names one that has passed while calls are refused.
+                    let why = std::mem::discriminant(&error);
+                    if tokens_unread.replace(why) != Some(why) {
                         tracing::warn!(error = %error, "the tokens could not be read again");
                     }
                 }
