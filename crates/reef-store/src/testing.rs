@@ -12,7 +12,7 @@ use reef_objects::ObjectId;
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
-use crate::db::{Database, Pooled, objects};
+use crate::db::{Database, DbError, Pooled, objects};
 use crate::metrics::StoreMetrics;
 use crate::owner::Tick;
 use crate::server::Seams;
@@ -125,6 +125,36 @@ pub async fn ancestors(config: &Config, repository: &str, ids: &[ObjectId]) -> V
     })
     .await
     .expect("a query")
+}
+
+/// The Postgres sessions of one pooled connection's worth of a replica: the one
+/// that ran a planning query whose caller wanted no row past the first, and the
+/// one that ran the read after it.
+#[allow(
+    clippy::expect_used,
+    reason = "a test's helper: a panic is the failure report"
+)]
+pub async fn sessions_around_a_stopped_query(
+    config: &Config,
+    repository: &str,
+    ids: &[ObjectId],
+) -> (i32, i32) {
+    let database = Database::new(&config.database).expect("a database configuration");
+    let pool = database.pool(1).expect("a pool");
+    let repository = repository.parse().expect("a repository id");
+    let session = async |client: &tokio_postgres::Client| -> Result<i32, DbError> {
+        let row = client.query_one("SELECT pg_backend_pid()", &[]).await?;
+        Ok(row.get(0))
+    };
+    let stopped = pool
+        .read_part(async |client| {
+            let stopped = session(client).await?;
+            let whole = objects::ancestors(client, repository, ids, 10_000, |_, _| false).await?;
+            Ok((stopped, whole))
+        })
+        .await
+        .expect("a query");
+    (stopped, pool.read(session).await.expect("a query"))
 }
 
 /// Every pooled connection of one replica.

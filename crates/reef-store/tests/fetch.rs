@@ -1297,6 +1297,31 @@ async fn a_query_follows_no_commit_of_many_parents() {
     assert_eq!(got.objects.len(), 18);
 }
 
+/// A planning query that is stopped early leaves rows on their way, and its
+/// connection is not the next caller's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_stopped_early_does_not_keep_its_connection() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let commits = [0, 1].map(|nth| {
+        commit(
+            &[ObjectId::ROOT_COMMIT],
+            ObjectId::EMPTY_TREE,
+            &nth.to_string(),
+        )
+    });
+    served.at.put(&[&commits[0], &commits[1]]).await;
+    let (stopped, next) = reef_store::testing::sessions_around_a_stopped_query(
+        &served.store.config,
+        &served.at.repo,
+        &[commits[0].0, commits[1].0],
+    )
+    .await;
+    assert_ne!(stopped, next);
+}
+
 /// The parents a commit plan looks up count against the walk, whether the
 /// store holds them or not.
 #[tokio::test(flavor = "multi_thread")]

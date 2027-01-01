@@ -405,6 +405,25 @@ impl Pool {
         .await
     }
 
+    /// [`Self::read`], for a read that may stop before its answer ends, and
+    /// says beside what it read whether it got there. A connection with rows
+    /// still on their way is closed, which also ends the query: the next
+    /// caller's would wait behind them.
+    pub(crate) async fn read_part<T>(
+        &self,
+        read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<(T, bool), DbError>,
+    ) -> Result<T, DbError> {
+        self.in_time(async {
+            let client = self.get().await?;
+            let answer = read(&client).await;
+            if !matches!(answer, Ok((_, false))) {
+                client.answered();
+            }
+            answer.map(|(answer, _)| answer)
+        })
+        .await
+    }
+
     /// What `work` answers, or an error after [`STEP_LIMIT`]: a server that
     /// has stopped answering enforces no timeout of its own, and a commit has
     /// none. A [`Pooled`] that `work` holds is closed with it, as the idle

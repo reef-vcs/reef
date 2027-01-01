@@ -208,15 +208,16 @@ const FOLLOWED: i32 = 16;
 /// The commits of those of `ids` the repository holds, each with its parents,
 /// and their ancestors, as many as `limit` rows; `None` for parents where the
 /// object is not a commit. The ids asked about are answered first, so `limit`
-/// is to be at least their number. Each row goes to `row` as it arrives, and
-/// no more are kept once it answers `false`.
+/// is to be at least their number. Each row goes to `row` as it arrives, until
+/// it answers `false`. Answers whether the query's rows all arrived: where they
+/// did not, the connection is not one to use again.
 pub(crate) async fn ancestors(
     client: &impl GenericClient,
     repo: RepoId,
     ids: &[ObjectId],
     limit: usize,
     mut row: impl FnMut(ObjectId, Option<Vec<ObjectId>>) -> bool,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     // The parents of a commit lead its edges. The step looks one id up for
     // each: a join would leave the planner, which expects one row of a
     // repository it has no statistics for, to compare every row with every id.
@@ -258,10 +259,10 @@ pub(crate) async fn ancestors(
             .map(|parents| parents.chunks(32).map(object_id).collect())
             .transpose()?;
         if !row(object_id(next.get(0))?, parents) {
-            break;
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The sizes of the caller's partial uploads of those of `ids` it has one of.

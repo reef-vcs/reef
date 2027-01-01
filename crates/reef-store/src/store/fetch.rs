@@ -187,21 +187,27 @@ impl Fetch {
         let entry = self.entry.clone();
         self.read_rows(move |replica| {
             Box::pin(async move {
-                let read = replica.pool.read(async |client| {
+                let read = replica.pool.read_part(async |client| {
                     let (mut found, mut received, mut counted) = (Vec::new(), 0, 0);
                     let mut refused = None;
-                    objects::ancestors(client, repo, &ids, ANCESTORS, |id, parents: Parents| {
-                        let named = parents.as_ref().map_or(0, Vec::len);
-                        received += (named + 2) * size_of::<ObjectId>();
-                        found.push((id, parents));
-                        if received - counted >= COUNTED_EVERY {
-                            counted = received;
-                            refused = entry.holds(held + received).err();
-                        }
-                        refused.is_none()
-                    })
+                    let whole = objects::ancestors(
+                        client,
+                        repo,
+                        &ids,
+                        ANCESTORS,
+                        |id, parents: Parents| {
+                            let named = parents.as_ref().map_or(0, Vec::len);
+                            received += (named + 2) * size_of::<ObjectId>();
+                            found.push((id, parents));
+                            if received - counted >= COUNTED_EVERY {
+                                counted = received;
+                                refused = entry.holds(held + received).err();
+                            }
+                            refused.is_none()
+                        },
+                    )
                     .await?;
-                    Ok(refused.map_or(Ok(found), Err))
+                    Ok((refused.map_or(Ok(found), Err), whole))
                 });
                 read.await.map_err(|error| replica.failed(error))?
             })
