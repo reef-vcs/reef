@@ -264,6 +264,11 @@ const KEPT_BYTES: usize = 16 << 20;
 /// The most a round looks ahead of the walk: places it will come to, and the
 /// entries of the trees it reads there.
 const AHEAD: usize = 1 << 16;
+/// The most entries of the haves' trees a round reads as it looks ahead. They
+/// do not shorten how far it sees, which would cost an up-to-date client many
+/// more rounds, and haves no wider than the trees they are beside stay under
+/// this.
+const AHEAD_BESIDE: usize = crate::limits::MAX_HAVE_IDS * AHEAD;
 /// How many places looked ahead at, and how many bytes of a tree or chunk list
 /// read, count as one tree entry of [`TreeWalker::work`]. A look costs little
 /// beside an entry walked, and counted in full it would refuse wide histories.
@@ -273,6 +278,11 @@ const AHEAD: usize = 1 << 16;
 const LOOKS: u64 = 16;
 const READ_BYTES: u64 = 256;
 const READ_AGAIN_BYTES: u64 = 16;
+/// How many entries of the haves' trees read in looking ahead count as one.
+/// An up-to-date client's haves are nearly the trees beside them, and are read
+/// again in every round: at [`LOOKS`] to one, its fetches of a long history
+/// would be refused.
+const LOOKS_BESIDE: u64 = 256;
 
 impl At {
     fn bytes(&self) -> usize {
@@ -502,6 +512,8 @@ pub struct TreeWalker {
     /// The bytes of what the stack's trees hold beside their places.
     have_bytes: usize,
     work: u64,
+    /// Once `work` is past this, [`TreeWalker::next`] gives nothing more.
+    stop_past: u64,
 }
 
 impl TreeWalker {
@@ -529,6 +541,7 @@ impl TreeWalker {
                 .sum(),
             have_bytes: 0,
             work: 0,
+            stop_past: u64::MAX,
             prefixes,
         };
         for id in request.ids.iter().rev() {
@@ -556,8 +569,8 @@ impl TreeWalker {
     /// Looking ahead takes as long as the walk itself can, and what it looks
     /// at counts toward [`TreeWalker::work`].
     pub fn wants(&mut self) -> Vec<ObjectId> {
-        let (mut wanted, comes_to, looked) = self.look_ahead();
-        self.work += looked as u64 / LOOKS;
+        let (mut wanted, comes_to, looked, beside) = self.look_ahead();
+        self.work += looked as u64 / LOOKS + beside as u64 / LOOKS_BESIDE;
         if self.loaded.len() > KEPT || self.loaded_bytes > KEPT_BYTES {
             self.keep_first(&comes_to);
         }
@@ -596,7 +609,10 @@ impl TreeWalker {
     /// What the walk comes to from here, as far as it can tell: the ids it
     /// still has to be fed, at most [`WANTED`], and all it will need, each in
     /// its own order.
-    fn look_ahead(&self) -> (Vec<ObjectId>, Vec<ObjectId>, usize) {
+    ///
+    /// The two counts are of the places and entries looked at, and of the
+    /// entries of the haves' trees read beside them.
+    fn look_ahead(&self) -> (Vec<ObjectId>, Vec<ObjectId>, usize, usize) {
         let mut wanted = Vec::new();
         let mut comes_to = Vec::new();
         let mut named = HashSet::new();
@@ -604,8 +620,8 @@ impl TreeWalker {
         let mut entered = HashSet::new();
         let mut below: Vec<Visit> = Vec::new();
         let mut stack = self.stack.iter().rev();
-        let mut looked = 0;
-        while wanted.len() < WANTED && looked < AHEAD {
+        let (mut looked, mut beside) = (0, 0);
+        while wanted.len() < WANTED && looked < AHEAD && beside < AHEAD_BESIDE {
             let found;
             let visit = if let Some(visit) = below.pop() {
                 found = visit;
@@ -652,6 +668,7 @@ impl TreeWalker {
                                 _ => None,
                             })
                             .collect();
+                        beside += theirs.iter().map(|tree| tree.entries.len()).sum::<usize>();
                         let files = self.closure == v1::Closure::Files;
                         let push = |visit| below.push(visit);
                         self.prefixes.below(tree, at.within, &theirs, files, push);
@@ -666,7 +683,7 @@ impl TreeWalker {
                 _ => {}
             }
         }
-        (wanted, comes_to, looked)
+        (wanted, comes_to, looked, beside)
     }
 
     /// Supplies the encoding for a wanted id; `None` when not stored. Only
@@ -717,6 +734,12 @@ impl TreeWalker {
         self.keep(id, Loaded::Leaf);
     }
 
+    /// Counts bytes read between the trees and chunk lists fed, which one
+    /// read of many of them takes along.
+    pub fn read_between(&mut self, bytes: usize) {
+        self.work += bytes as u64 / READ_BYTES;
+    }
+
     /// About what the walk holds in memory.
     pub fn held_bytes(&self) -> usize {
         (self.emitted.capacity() + self.walked.capacity() + self.read.capacity())
@@ -730,10 +753,16 @@ impl TreeWalker {
     }
 
     /// What the walk has cost, in tree entries looked at: the entries of the
-    /// trees it went through, with its looking ahead and the bytes it was fed
-    /// counted as so many of them.
+    /// trees it went through and of the haves' trees beside them, with its
+    /// looking ahead and the bytes read for it counted as so many of them.
     pub fn work(&self) -> u64 {
         self.work
+    }
+
+    /// Has [`TreeWalker::next`] give nothing more once [`TreeWalker::work`] is
+    /// past `work`: one call of it can go through every tree the walk holds.
+    pub fn stop_past(&mut self, work: u64) {
+        self.stop_past = work;
     }
 
     fn keep(&mut self, id: ObjectId, loaded: Loaded) {
@@ -843,13 +872,17 @@ impl TreeWalker {
         }
     }
 
-    /// The next emit, or `None` when blocked on [`TreeWalker::wants`] or done.
+    /// The next emit, or `None` when blocked on [`TreeWalker::wants`], done,
+    /// or past [`TreeWalker::stop_past`].
     #[allow(
         clippy::should_implement_trait,
         reason = "the sketch's sans-IO state-machine name; it is not an Iterator"
     )]
     pub fn next(&mut self) -> Option<Emit> {
         loop {
+            if self.work > self.stop_past {
+                return None;
+            }
             let visit = self.stack.last()?;
             let id = visit.id;
             if self.passed(visit) {
@@ -1353,6 +1386,7 @@ mod tests {
     use reef_objects::{Commit, EntryValue, Object, ObjectId, Person, Tree};
 
     use super::*;
+    use crate::limits::MAX_HAVE_IDS;
 
     fn encode(object: &Object<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -1565,6 +1599,93 @@ mod tests {
         while walker.next().is_some() {}
         walker.wants();
         assert!(walker.work() >= before + 1_000 + 1_000 / LOOKS);
+    }
+
+    /// `count` trees that each name one file, and a have of `wide` names of
+    /// it, so that none of them has anything below it to load.
+    fn trees_beside_a_wide_have(
+        store: &mut Store,
+        count: usize,
+        wide: usize,
+    ) -> (Vec<ObjectId>, ObjectId) {
+        let file = EntryValue::File {
+            id: ObjectId::of(b"never stored"),
+            executable: false,
+            size: 1,
+        };
+        let names: Vec<String> = (0..wide).map(|at| format!("f{at:06}")).collect();
+        let entries: Vec<(&str, EntryValue<'_>)> = names
+            .iter()
+            .map(|name| (name.as_str(), file.clone()))
+            .collect();
+        let have = tree_of(store, &entries);
+        let trees = names[..count]
+            .iter()
+            .map(|name| tree_of(store, &[(name.as_str(), file.clone())]))
+            .collect();
+        (trees, have)
+    }
+
+    /// A walk for `ids` and `have`, with `fed` fed.
+    fn walker_with(
+        store: &Store,
+        ids: &[ObjectId],
+        have: ObjectId,
+        fed: &[ObjectId],
+    ) -> TreeWalker {
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: ids.iter().map(|id| id.as_bytes().to_vec()).collect(),
+            closure: v1::Closure::Files.into(),
+            path_prefixes: Vec::new(),
+            have_ids: vec![have.as_bytes().to_vec()],
+            resume_token: String::new(),
+        })
+        .expect("a valid fetch");
+        let mut walker = TreeWalker::new(&valid);
+        for id in fed {
+            walker.feed(*id, store.get(id).map(Vec::as_slice));
+        }
+        walker
+    }
+
+    /// Looking ahead reads the haves' trees beside each tree it goes into:
+    /// they are work, and one round reads only so much of them.
+    #[test]
+    fn a_look_ahead_counts_the_haves_trees_and_reads_only_so_many() {
+        const WIDE: usize = 100_000;
+        let mut store = Store::new();
+        let (trees, have) = trees_beside_a_wide_have(&mut store, 40, WIDE);
+        // The walk waits for the first id, and looks at the others meanwhile.
+        let first = ObjectId::of(b"not yet fed");
+        let ids = [&[first][..], &trees].concat();
+        let fed = [&[have][..], &trees].concat();
+        let mut walker = walker_with(&store, &ids, have, &fed);
+        let before = walker.work();
+        assert_eq!(walker.wants(), vec![first]);
+        let looked = walker.work() - before;
+        let a_round = ((MAX_HAVE_IDS * AHEAD + WIDE) as u64) / LOOKS_BESIDE + 100;
+        assert!(
+            looked >= (WIDE as u64) / LOOKS_BESIDE,
+            "{looked}: the have is work"
+        );
+        assert!(looked <= a_round, "{looked} in one round");
+    }
+
+    /// One call of `next` can go through every tree it holds.
+    #[test]
+    fn next_stops_once_the_work_is_past_what_it_may_be() {
+        const WIDE: usize = 10_000;
+        let mut store = Store::new();
+        let (trees, have) = trees_beside_a_wide_have(&mut store, 20, WIDE);
+        let fed = [&[have][..], &trees].concat();
+        let mut walker = walker_with(&store, &trees, have, &fed);
+        let most = walker.work() + 3 * WIDE as u64;
+        walker.stop_past(most);
+        while walker.next().is_some() {}
+        let work = walker.work();
+        assert!(work > most, "{work}: stopped short of {most}");
+        assert!(work <= most + WIDE as u64 + 1, "{work}: past {most}");
     }
 
     /// A file nobody stored is asked for once, however many names it has.

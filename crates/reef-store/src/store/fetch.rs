@@ -33,7 +33,10 @@ use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Stored};
 use crate::owner::STEP_LIMIT;
 use crate::segment::SegmentId;
-use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns};
+use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns, Walking};
+
+#[cfg(test)]
+mod walk_probe;
 
 /// The object bytes of one frame, short of an object that is larger. A stream
 /// has several messages' worth of buffers under way, each as large as its
@@ -76,6 +79,54 @@ impl Plan {
     }
 }
 
+/// What one round of a walk's plan does about the ids it wants.
+struct Round {
+    /// Those the store lacks.
+    absent: Vec<ObjectId>,
+    /// Those the walk only has to know are stored.
+    leaves: Vec<ObjectId>,
+    /// The trees and chunk lists read now, their bytes, and what the reader
+    /// reads for them.
+    chosen: HashMap<ObjectId, Stored>,
+    bytes: usize,
+    span: Span,
+}
+
+impl Round {
+    /// Chooses the round, and counts what its reads take along as `walker`'s
+    /// work.
+    fn of(
+        walker: &mut TreeWalker,
+        walks: bool,
+        wanted: Vec<ObjectId>,
+        rows: &HashMap<ObjectId, Stored>,
+    ) -> Self {
+        let mut round = Self {
+            absent: Vec::new(),
+            leaves: Vec::new(),
+            chosen: HashMap::new(),
+            bytes: 0,
+            span: Span::default(),
+        };
+        for id in wanted {
+            match rows.get(&id) {
+                None => round.absent.push(id),
+                Some(row) if walks && matches!(row.facts.kind, Kind::Tree | Kind::ChunkList) => {
+                    // One past the bound is asked for again.
+                    if round.chosen.is_empty() || round.span.with(row) <= ROUND_SPAN {
+                        round.span.add(row);
+                        round.bytes += row.size as usize;
+                        round.chosen.insert(id, *row);
+                    }
+                }
+                Some(_) => round.leaves.push(id),
+            }
+        }
+        walker.read_between(round.span.bytes.saturating_sub(round.bytes));
+        round
+    }
+}
+
 /// A commit read for the plan: its parents, or `None` for an object that is
 /// not a commit.
 type Parents = Option<Vec<ObjectId>>;
@@ -89,6 +140,7 @@ struct Fetch {
     turns: Arc<Turns>,
     decoding: Decoding,
     wide: Arc<Semaphore>,
+    walking: Walking,
     wide_wait: Duration,
     wide_round: u64,
     walk_work: u64,
@@ -250,7 +302,11 @@ impl Fetch {
         loop {
             // Looking ahead takes as long as walking, so it is done here too.
             let wanted;
+            walker.stop_past(self.walk_work.saturating_sub(rounds * ROUND_COST));
+            // Held until the step ends, whatever becomes of its stream.
+            let place = self.walking.place().await?;
             (walker, plan, wanted) = off_thread(&self.entry, move || {
+                let _place = place;
                 for (id, encoding) in fed {
                     walker.feed(id, encoding.as_deref());
                 }
@@ -275,25 +331,17 @@ impl Fetch {
                 return Ok(plan);
             }
             let rows = self.rows(wanted.clone()).await?;
-            (fed, leaves) = (Vec::new(), Vec::new());
-            let mut chosen = HashMap::new();
-            let (mut bytes, mut span) = (0, Span::default());
-            for id in wanted {
-                match rows.get(&id) {
-                    None => fed.push((id, None)),
-                    Some(row)
-                        if walks && matches!(row.facts.kind, Kind::Tree | Kind::ChunkList) =>
-                    {
-                        // One past the bound is asked for again.
-                        if chosen.is_empty() || span.with(row) <= ROUND_SPAN {
-                            span.add(row);
-                            bytes += row.size as usize;
-                            chosen.insert(id, *row);
-                        }
-                    }
-                    Some(_) => leaves.push(id),
-                }
-            }
+            let Round {
+                absent,
+                leaves: named,
+                chosen,
+                bytes,
+                span,
+            } = Round::of(&mut walker, walks, wanted, &rows);
+            // Refused before the round's bytes are read.
+            self.walked(walker.work() + rounds * ROUND_COST)?;
+            fed = absent.into_iter().map(|id| (id, None)).collect();
+            leaves = named;
             // Before the part of `decoding`, whose holders wait for nothing.
             let large = span.bytes as u64 >= self.wide_round || walker.held_bytes() >= WIDE_HELD;
             if wide.is_none() && large {
@@ -648,6 +696,7 @@ impl Replica {
             turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
+            walking: opened.walking.clone(),
             wide_wait: opened.wide_wait,
             wide_round: opened.wide_round,
             walk_work: opened.walk_work,
@@ -687,6 +736,7 @@ impl Replica {
             turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
+            walking: opened.walking.clone(),
             wide_wait: opened.wide_wait,
             wide_round: opened.wide_round,
             walk_work: opened.walk_work,

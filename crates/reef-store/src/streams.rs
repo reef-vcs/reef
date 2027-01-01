@@ -82,6 +82,12 @@ pub(crate) const ROUND_COST: u64 = 1 << 14;
 /// Between two looks at whether a stream may go on.
 const JUDGE_EVERY: Duration = Duration::from_secs(1);
 
+/// How many plans walk their trees at once: half the host's cores, so that the
+/// other calls keep the rest.
+pub(crate) fn walk_places() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
 /// The bytes the streams hold, in all and by token.
 struct Budget {
     most: usize,
@@ -168,6 +174,30 @@ pub(crate) struct Turns {
     pub(crate) reads: Arc<Semaphore>,
     /// Its one place among the wide plans.
     pub(crate) wide: Arc<Semaphore>,
+    /// Its share of the places to walk in.
+    walk: Arc<Semaphore>,
+}
+
+/// A stream's way to a place to walk its trees in.
+#[derive(Clone)]
+pub(crate) struct Walking {
+    own: Arc<Semaphore>,
+    all: Arc<Semaphore>,
+}
+
+impl Walking {
+    /// A place, once there is one, held until dropped. A token waits for one of
+    /// its share first, and the replica's go to those waiting in the order they
+    /// came, so that they go round between tokens.
+    pub(crate) async fn place(
+        &self,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Status> {
+        let take = async |places: &Arc<Semaphore>| {
+            let place = places.clone().acquire_owned().await;
+            place.map_err(|_| unavailable(RETRY_AFTER_MS))
+        };
+        Ok((take(&self.own).await?, take(&self.all).await?))
+    }
 }
 
 /// Why a stream ends before its last frame.
@@ -249,6 +279,10 @@ pub(crate) struct Streams {
     turns: Mutex<HashMap<String, Weak<Turns>>>,
     decoding: Decoding,
     wide: Arc<Semaphore>,
+    /// The places plans walk their trees in.
+    walks: Arc<Semaphore>,
+    /// How many of `walks` one token's plans may have.
+    own_walks: usize,
     judge: Arc<Judge>,
     metrics: StoreMetrics,
     stall: Duration,
@@ -268,6 +302,7 @@ pub(crate) struct Bounds {
     pub(crate) reads: usize,
     pub(crate) wide_wait: Duration,
     pub(crate) wide_round: u64,
+    pub(crate) walk_places: usize,
 }
 
 /// The replica's part for trees being decoded, in KiB.
@@ -332,6 +367,7 @@ pub(crate) struct Opened {
     pub(crate) decoding: Decoding,
     /// The places of wide plans.
     pub(crate) wide: Arc<Semaphore>,
+    pub(crate) walking: Walking,
     pub(crate) wide_wait: Duration,
     pub(crate) wide_round: u64,
     /// The most tree entries its plan may look at.
@@ -358,6 +394,8 @@ impl Streams {
             turns: Mutex::default(),
             decoding: Decoding::new(),
             wide: Arc::new(Semaphore::new(WIDE_PLANS)),
+            walks: Arc::new(Semaphore::new(bounds.walk_places.max(1))),
+            own_walks: (bounds.walk_places / 2).max(1),
             judge: Arc::new(judge),
             metrics,
             stall: bounds.stall,
@@ -377,6 +415,7 @@ impl Streams {
         let turns = Arc::new(Turns {
             reads: Arc::new(Semaphore::new(self.own_reads)),
             wide: Arc::new(Semaphore::new(1)),
+            walk: Arc::new(Semaphore::new(self.own_walks)),
         });
         all.insert(token_id.to_owned(), Arc::downgrade(&turns));
         turns
@@ -415,7 +454,12 @@ impl Streams {
         };
         entry.holds(0)?;
         let turns = self.turns_of(&entry.caller.token_id);
+        let walking = Walking {
+            own: turns.walk.clone(),
+            all: self.walks.clone(),
+        };
         Ok(Opened {
+            walking,
             turns,
             entry: Arc::new(entry),
             reads: self.reads.clone(),
@@ -585,7 +629,64 @@ impl<T> Stream for Body<T> {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+    use prometheus_client::registry::Registry;
+    use reef_api::store::auth::{Scope, ScopeAuthorizer};
+
     use super::*;
+
+    /// One token has half the places at most, and with one place, another
+    /// token's plan walks before the first token's next.
+    #[tokio::test]
+    async fn the_places_to_walk_in_go_round_between_tokens() {
+        let (one, other) = two_tokens(2);
+        let held = one.place().now_or_never().expect("the first place");
+        assert!(one.place().now_or_never().is_none(), "a token had both");
+        assert!(other.place().now_or_never().is_some());
+        drop(held);
+
+        let (one, other) = two_tokens(1);
+        let held = one.place().now_or_never().expect("the only place");
+        let mut next = std::pin::pin!(one.place());
+        let mut others = std::pin::pin!(other.place());
+        assert!((&mut next).now_or_never().is_none());
+        assert!((&mut others).now_or_never().is_none());
+        drop(held);
+        assert!((&mut next).now_or_never().is_none(), "ahead of the other");
+        assert!(others.now_or_never().is_some());
+    }
+
+    /// What a stream of each of two tokens walks by, on a replica with so many
+    /// places.
+    fn two_tokens(walk_places: usize) -> (Walking, Walking) {
+        let judge = Judge {
+            age: None,
+            authorizer: Arc::new(ScopeAuthorizer),
+            ended: CancellationToken::new(),
+        };
+        let bounds = Bounds {
+            memory: MEMORY,
+            stall: STALL,
+            grace: GRACE,
+            walk_work: WALK_WORK,
+            reads: 1,
+            wide_wait: WIDE_WAIT,
+            wide_round: WIDE_ROUND,
+            walk_places,
+        };
+        let metrics = StoreMetrics::register(&mut Registry::default());
+        let streams = Streams::new(judge, metrics, bounds);
+        let walking = |token: &str| {
+            let caller = Caller {
+                token_id: token.to_owned(),
+                identity_id: None,
+                scope: Scope::Read,
+            };
+            let opened = streams.open(caller, RepoId(1), "FetchObjects", None);
+            opened.expect("a stream").walking
+        };
+        (walking("one"), walking("other"))
+    }
 
     /// A read of the widest tree takes a part; one that takes more than there
     /// is takes all of it, and the next waits for it.

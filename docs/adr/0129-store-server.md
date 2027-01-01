@@ -1393,3 +1393,19 @@ These are peak footprints, and most of the last is memory the allocator kept aft
 
 **Not changed (issue #794).** The receive buffer of accepted sockets stays the system's. Uploads over one connection moved 227 MiB/s at no delay, 20 MiB/s at 40 ms of round trip and 8 MiB/s at 100 ms, which is the HTTP/2 connection window of 1 MiB. A buffer under that would lower it further, and on Linux setting one also ends the kernel's autotuning. What a smaller buffer does to throughput at a real round trip was not measured: that needs a delay in the kernel. The header list limit stays 16 KiB: the cost the issue gives was not reproduced.
 
+
+## Amendment, 2027-01-01 (R4.02): all the work of a tree walk
+
+Two kinds of work were not counted, and one call of the walker could pass the limit several times over before it was checked (issue #814).
+
+**The haves' trees read in looking ahead count, 256 entries as one.** Looking ahead reads the haves' trees beside each tree it goes into, and 900 trees of one file beside 16 haves of 900 entries made rounds of most of a second that counted as nothing. A tree's own entries count 16 as one there. The haves' cannot: an up-to-date client's haves are nearly the trees beside them and are read again in every round, and at 16 to one an honest fetch of 1,850 commits, 8 directories of 200 entries down, went from 94% of the limit to 119%. A round reads at most 1,048,576 of them. They do not shorten how far a round sees: counted against the look-ahead's reach, such clients took about ten times the rounds and were refused.
+
+**What a round reads between its trees counts, 256 bytes as one,** as a tree's bytes read once do. A round's reads join objects under 64 KiB apart, so by the limits one request could read about 32 GiB to get a few small trees. It can read about 11 GiB now. Both figures are computed.
+
+**The walker stops at the limit,** not at the end of a round.
+
+**Walks take places.** What harms other callers is not how long one request goes on but how many cores the requests take at once. Fetch plans walk their trees on half the host's cores at most, at least one, and one token has half of those places at most, at least one. Those waiting are served in the order they came, so the places go round between tokens. Measured on a Mac, release build, with 4 server threads and 2 places, as a host of 4 cores has: beside 16 streams of one token with the trees above, another token's small fetch took 5 ms at worst and its wide one 7 ms, and the streams used one core. Before, they used 16. Beside 4 such tokens the small fetch took at most 454 ms. The wide one was refused `fetch_memory`, before and after, since 64 streams fill the streams' memory.
+
+**What one request can still take.** The worst shape built, the one above, is refused after about 4 minutes of one core, where by the count it did not end.
+
+**Honest requests.** `store::fetch::walk_probe` holds the shapes an honest client asks for and fails when one is over the limit. The highest is at 99% of it, where it was 98%. Anything newly counted takes from that margin, so a request within a few percent of the limit can now be refused. An up-to-date client pays for its haves: the store reads the whole of each have's tree at every path it compares, so 16 haves that differ by a file at each level cost 17 trees where one would do. That is left for a later change.
