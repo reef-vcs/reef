@@ -18,6 +18,9 @@ const MOST_ANSWERED: u64 = 64 << 10;
 /// The helpers of one URL, and why they gave no credentials.
 pub(super) struct Helpers<'a> {
     settings: settings::Credentials,
+    /// The username and password the remote's URL names, when they are for
+    /// this URL: no helper is asked for them, and all are told of them.
+    own: Option<(String, String)>,
     askpass: Option<&'static str>,
     env: Env<'a>,
     url: String,
@@ -32,12 +35,14 @@ impl<'a> Helpers<'a> {
     /// would have git ask a program when they give nothing.
     pub(super) fn new(
         settings: settings::Credentials,
+        own: Option<(String, String)>,
         askpass: Option<&'static str>,
         env: Env<'a>,
         url: &str,
     ) -> Helpers<'a> {
         Helpers {
             settings,
+            own,
             askpass,
             env,
             url: url.to_owned(),
@@ -81,6 +86,9 @@ impl<'a> Helpers<'a> {
             .destructure_url_in_place(self.settings.use_http_path)
             .map_err(|_| self.cannot_read("Username"))?;
         context.url = None;
+        if let Some((username, password)) = self.own.clone() {
+            (context.username, context.password) = (Some(username), Some(password));
+        }
         if context.username.is_none() {
             context.username.clone_from(&self.settings.username);
         }

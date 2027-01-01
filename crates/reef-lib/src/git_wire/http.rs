@@ -177,6 +177,19 @@ impl Url {
     }
 }
 
+/// Whether both URLs name one scheme, host and port: where git sends the
+/// password the remote's URL names.
+pub(super) fn same_origin(one: &str, other: &str) -> bool {
+    let origin = |text: &str| Url::parse(text).map(|url| url.origin);
+    origin(one).is_some_and(|one| origin(other) == Some(one))
+}
+
+/// The user name `url` names, as written.
+fn user_of(url: &str) -> Option<&str> {
+    let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    authority.rsplit_once('@').map(|(user, _)| user)
+}
+
 /// A request's body: held whole, so a redirect can send it again, or written
 /// as it goes.
 enum Upload {
@@ -674,6 +687,8 @@ impl Shared {
             Upload::Streamed(_) => None,
         };
         let mut upload = std::mem::replace(&mut exchange.upload, Upload::Whole(None));
+        // Whether every `Location` so far named a path alone.
+        let mut relative = true;
         for _ in 0..=MOST_REDIRECTS {
             let (response, connection) = self.send(exchange, &url, upload).await?;
             let status = response.status().as_u16();
@@ -722,7 +737,14 @@ impl Shared {
                             "fatal: unable to access '{shown}': refusing a redirect from https to http"
                         )));
                     }
-                    self.move_base(exchange, &next)?;
+                    let scheme = if next.origin.https { "https" } else { "http" };
+                    if self.settings.no_redirect_to.contains(&scheme) {
+                        return Err(Failed::With(format!(
+                            "fatal: unable to access '{shown}': Protocol \"{scheme}\" disabled (in redirect)"
+                        )));
+                    }
+                    relative &= !location.contains("://") && !location.starts_with("//");
+                    self.move_base(exchange, &next, relative)?;
                     (url, upload) = (next, again);
                 }
                 _ => return Err(refused()),
@@ -735,8 +757,9 @@ impl Shared {
     }
 
     /// Takes the base URL a redirect to `next` moved the remote to: git
-    /// insists that the rest of the URL stays.
-    fn move_base(&self, exchange: &Exchange, next: &Url) -> Result<(), Failed> {
+    /// insists that the rest of the URL stays, and keeps the user name while
+    /// the redirects are `relative`.
+    fn move_base(&self, exchange: &Exchange, next: &Url, relative: bool) -> Result<(), Failed> {
         let moved = || {
             let base = Url::parse(&exchange.base)?;
             let (from, to) = (exchange.url.text(), next.text());
@@ -749,7 +772,10 @@ impl Shared {
                 base_shown(next)
             ))
         };
-        let base = moved().ok_or_else(unable)?;
+        let mut base = moved().ok_or_else(unable)?;
+        if relative && let Some(user) = user_of(&exchange.base) {
+            base = base.replacen("://", &format!("://{user}@"), 1);
+        }
         let parsed = gix::url::parse(base.as_str()).map_err(|_| unable())?;
         (self.check_url)(&parsed).map_err(Failed::Unsupported)?;
         self.lock().redirected = Some(base);

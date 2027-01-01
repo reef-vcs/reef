@@ -460,12 +460,17 @@ fn fetched_refs(repo: &ReadonlyRepo, plan: &FetchPlan) -> Result<FetchedRefs, Fe
         .iter()
         .map(|branch| {
             let name = format!("{FETCHED_NAMESPACE}{}/{branch}", plan.remote);
+            // The id the ref holds, with no object read: this store may have
+            // no room for the pack that arrived with it, and a branch it
+            // cannot read is not one the remote lacks.
             let commit = git
                 .try_find_reference(name.as_str())
                 .ok()
                 .flatten()
-                .and_then(|mut reference| reference.peel_to_id().ok())
-                .and_then(|id| CommitIdHex::try_of_bytes(id.as_bytes()));
+                .and_then(|reference| {
+                    let id = reference.try_id()?;
+                    CommitIdHex::try_of_bytes(id.as_bytes())
+                });
             FetchedRef {
                 branch: branch.clone(),
                 commit,

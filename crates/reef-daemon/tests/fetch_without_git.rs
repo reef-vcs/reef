@@ -346,6 +346,20 @@ impl Fixture {
         found
     }
 
+    /// How many fetches have a directory of their own beside `objects`.
+    fn incoming(&self) -> usize {
+        std::fs::read_dir(&self.store)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("reef-incoming")
+            })
+            .count()
+    }
+
     /// A commit of `tree` on the served `branch`'s `parents`.
     fn commit(&self, branch: &str, tree: &str, parents: &[&str], message: &str) -> String {
         let mut args = vec!["commit-tree", tree, "-m", message];
@@ -1538,7 +1552,7 @@ async fn an_ended_fetch_leaves_no_pack_behind() {
                 // Removed once the guard returns, which may be just after
                 // the answer.
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while fx.store.join("reef-incoming").exists() {
+                while fx.incoming() > 0 {
                     assert!(Instant::now() < deadline, "cut {cut}: left behind");
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1810,7 +1824,7 @@ async fn a_remote_that_hangs_delays_no_other() {
             let started = Instant::now();
             let fetched = fx.fetch().await;
             // The other's pack stays where it is while it runs.
-            let held = std::fs::read_dir(fx.store.join("reef-incoming")).map_or(0, Iterator::count);
+            let held = fx.incoming();
             (fetched, started.elapsed(), held)
         };
         let (stalled, (fetched, took, held)) = tokio::join!(stalled, quick);
@@ -1821,7 +1835,7 @@ async fn a_remote_that_hangs_delays_no_other() {
         if engine == Engine::Own {
             assert_eq!(held, 1);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while fx.store.join("reef-incoming").exists() {
+            while fx.incoming() > 0 {
                 assert!(Instant::now() < deadline, "left behind");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2049,4 +2063,81 @@ async fn a_repository_whose_packs_are_elsewhere_fetches() {
         }
         git(&fx.store, &["fsck", "--connectivity-only"]);
     }
+}
+
+// Fetches from several remotes run side by side, each adding a pack under the
+// others, to a repository whose stores open with little room for more.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_fetches_at_once_all_arrive() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    fx.config("transfer.unpackLimit", "1");
+    let tree = git(&fx.store, &["rev-parse", "HEAD^{tree}"]);
+    let mut head = git(&fx.store, &["rev-parse", "HEAD"]);
+    for n in 0..30 {
+        let message = format!("local {n}");
+        head = git(
+            &fx.store,
+            &["commit-tree", &tree, "-p", &head, "-m", &message],
+        );
+        git(&fx.store, &["update-ref", "refs/heads/main", &head]);
+        git(&fx.store, &["repack", "--quiet", "-d"]);
+    }
+    // Refs a fetch reads before it reaches the others' fetched refs, which so
+    // have time to move under it.
+    let refs = (0..5000).fold(String::new(), |refs, n| {
+        refs + "create refs/aaa/" + &n.to_string() + " " + &head + "\n"
+    });
+    git_with(&fx.store, &["update-ref", "--stdin"], Some(&refs));
+    let upstream = fx.advance();
+    fx.fetch().await.unwrap();
+    let served = fx.daemon.tmp.path().join("served");
+    let mut remotes = Vec::new();
+    for n in 0..8 {
+        let name = format!("r{n}");
+        let bare = served.join(format!("{name}.git"));
+        git(
+            &fx.store,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                fx.remote.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let blob = git_with(&bare, &["hash-object", "-w", "--stdin"], Some(&name));
+        let tree = git_with(
+            &bare,
+            &["mktree"],
+            Some(&format!("100644 blob {blob}\t{name}\n")),
+        );
+        let commit = git(&bare, &["commit-tree", &tree, "-p", &upstream, "-m", &name]);
+        git(&bare, &["update-ref", "refs/heads/main", &commit]);
+        let url = fx.server.url(&format!("{name}.git"));
+        git(&fx.store, &["remote", "add", &name, &url]);
+        remotes.push((name, commit));
+    }
+    let fetches = remotes.iter().map(|(name, _)| {
+        fx.daemon.client.fetch_git_remote(FetchGitRemoteRequest {
+            repo: fx.repo.clone(),
+            git_remote: name.clone(),
+            branches: vec!["main".to_owned()],
+            ..FetchGitRemoteRequest::default()
+        })
+    });
+    let answers = futures::future::join_all(fetches).await;
+    for ((name, commit), answer) in remotes.iter().zip(answers) {
+        let response = answer.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let branch = &response.fetched.unwrap().branches[0];
+        assert_eq!(
+            (&branch.commit_id, branch.missing),
+            (commit, false),
+            "{name}"
+        );
+        fx.change_id(commit).await;
+    }
+    assert_eq!(fx.incoming(), 0);
 }

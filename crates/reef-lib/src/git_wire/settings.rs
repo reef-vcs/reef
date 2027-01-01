@@ -13,7 +13,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gix::bstr::ByteSlice as _;
 use gix::url::Scheme;
+
+use super::Failure;
 
 /// The process environment, as [`std::env::var_os`] reads it.
 pub(super) type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -94,12 +97,13 @@ const TABLE: &[(&str, &str, Rule)] = &[
     ("protocol", "version", Rule::OneOf(&["0", "1", "2"])),
     ("transfer", "credentialsinurl", Rule::Followed),
     ("transfer", "fsckobjects", Rule::Bool(false)),
-    ("transfer", "unpacklimit", Rule::Harmless),
+    ("transfer", "unpacklimit", Rule::Followed),
     ("transfer", "advertisesid", Rule::Harmless),
     ("transfer", "advertiseobjectinfo", Rule::Harmless),
     ("transfer", "bundleuri", Rule::Harmless),
     ("transfer", "hiderefs", Rule::Harmless),
     ("fetch", "fsckobjects", Rule::Bool(false)),
+    ("fetch", "unpacklimit", Rule::Followed),
 ];
 
 /// The sections in which a setting missing from [`TABLE`] is refused.
@@ -192,6 +196,16 @@ impl Target {
     }
 }
 
+/// Who named the URL a protocol is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    /// The person's own configuration.
+    ByPerson,
+    /// A server's `Location`, which `protocol.<name>.allow = user` does not
+    /// trust.
+    ByRedirect,
+}
+
 /// What an HTTP connection follows.
 #[derive(Debug, Default)]
 pub(super) struct Http {
@@ -199,6 +213,8 @@ pub(super) struct Http {
     pub(super) user_agent: Option<String>,
     pub(super) redirects: Redirects,
     pub(super) ca_info: Option<PathBuf>,
+    /// The protocols a redirect may not lead to.
+    pub(super) no_redirect_to: Vec<&'static str>,
 }
 
 /// `http.followRedirects`.
@@ -516,6 +532,10 @@ impl Config {
             ca_info: variable("GIT_SSL_CAINFO")
                 .map(PathBuf::from)
                 .or_else(|| text("sslcainfo").map(|path| expand_home(&path, env))),
+            no_redirect_to: ["http", "https"]
+                .into_iter()
+                .filter(|scheme| !self.allows_protocol(scheme, Asked::ByRedirect, env))
+                .collect(),
         }
     }
 
@@ -535,8 +555,34 @@ impl Config {
         }
     }
 
+    /// git's `fetch.unpackLimit`, else `transfer.unpackLimit`, else 100: a
+    /// fetch of fewer objects is written loose. With 0 every fetch is, and a
+    /// negative value counts as unset.
+    pub(super) fn unpack_below(&self) -> Result<u64, Failure> {
+        let limit = |section: &str| -> Result<Option<u64>, Failure> {
+            let Some(value) = self.last(section, "unpacklimit") else {
+                return Ok(None);
+            };
+            let number = gix::config::Integer::try_from(value.as_bytes().as_bstr())
+                .ok()
+                .and_then(|number| number.to_decimal())
+                .ok_or_else(|| {
+                    Failure::git(format!(
+                        "fatal: bad numeric config value '{value}' for '{section}.unpacklimit': invalid unit"
+                    ))
+                })?;
+            Ok(u64::try_from(number).ok())
+        };
+        // Both are read, so that git's refusal of either holds.
+        let (fetch, transfer) = (limit("fetch")?, limit("transfer")?);
+        Ok(match fetch.or(transfer).unwrap_or(100) {
+            0 => u64::MAX,
+            limit => limit,
+        })
+    }
+
     /// Whether git would fetch over `scheme` at all.
-    pub(super) fn allows_protocol(&self, scheme: &str, env: Env<'_>) -> bool {
+    pub(super) fn allows_protocol(&self, scheme: &str, asked: Asked, env: Env<'_>) -> bool {
         if let Some(list) = env("GIT_ALLOW_PROTOCOL") {
             return list.to_string_lossy().split(':').any(|name| name == scheme);
         }
@@ -545,8 +591,11 @@ impl Config {
             .or_else(|| self.last("protocol", "allow"));
         match allow.map(str::to_ascii_lowercase).as_deref() {
             None | Some("always") => true,
-            Some("user") => env("GIT_PROTOCOL_FROM_USER")
-                .is_none_or(|value| boolean(Some(&value.to_string_lossy()))),
+            Some("user") => {
+                asked == Asked::ByPerson
+                    && env("GIT_PROTOCOL_FROM_USER")
+                        .is_none_or(|value| boolean(Some(&value.to_string_lossy())))
+            }
             Some(_) => false,
         }
     }

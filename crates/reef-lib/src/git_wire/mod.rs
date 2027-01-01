@@ -15,6 +15,7 @@ mod quarantine;
 mod settings;
 mod ssh;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,13 +33,21 @@ use gix::url::Scheme;
 use serde::{Deserialize, Serialize};
 
 use quarantine::Quarantine;
-use settings::{Config, Env, Target, Unsupported};
+use settings::{Asked, Config, Env, Target, Unsupported};
 
 pub(crate) use quarantine::sweep;
 
 /// The variable that makes a process run one fetch. Its value is a
 /// [`Request`].
 pub const ENV: &str = "REEF_GIT_ENGINE";
+
+/// Room for packs in this process's stores. gitoxide fixes it when a store
+/// opens, at a tenth more than the packs there and 32 at least, and other
+/// fetches add packs while one runs.
+const SLOTS: gix::odb::store::init::Slots = gix::odb::store::init::Slots::AsNeededByDiskState {
+    multiplier: 1.1,
+    minimum: 1024,
+};
 
 /// What one fetch is asked to do.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,6 +184,7 @@ fn fatal(error: impl std::fmt::Display) -> Failure {
 fn run(request: &Request, env: Env<'_>) -> Response {
     let options = gix::open::Options::default()
         .open_path_as_is(true)
+        .object_store_slots(SLOTS)
         .config_overrides([
             // For a reflog; and a server that is shallow is refused.
             "committer.name=reef",
@@ -191,12 +201,13 @@ fn run(request: &Request, env: Env<'_>) -> Response {
     }
     let target = target(&config, &request.remote)?;
     let scheme = target.url.scheme.as_str();
-    if !config.allows_protocol(scheme, env) {
+    if !config.allows_protocol(scheme, Asked::ByPerson, env) {
         return Err(Failure::git(format!(
             "fatal: transport '{scheme}' not allowed"
         )));
     }
     config.check(&request.remote, &target, env)?;
+    let unpack_below = config.unpack_below()?;
     if target.url.password().is_some()
         && config
             .last("transfer", "credentialsinurl")
@@ -212,11 +223,27 @@ fn run(request: &Request, env: Env<'_>) -> Response {
         Some("1") => Protocol::V1,
         _ => Protocol::V2,
     };
-    if target.is_http() {
-        over_http(&repo, &config, request, &target, version, env)
-    } else {
-        over_ssh(&repo, &config, request, &target, version, env)
+    let into = Destination {
+        repo: &repo,
+        request,
+        unpack_below,
+        raced: Cell::new(false),
+    };
+    let attempt = || {
+        if target.is_http() {
+            over_http(&into, &config, &target, version, env)
+        } else {
+            over_ssh(&into, &config, &target, version, env)
+        }
+    };
+    let mut outcome = attempt();
+    for _ in 0..4 {
+        if !into.raced.take() {
+            break;
+        }
+        outcome = attempt();
     }
+    outcome
 }
 
 /// Where `remote` is fetched from, when Reef can go there.
@@ -244,10 +271,22 @@ fn target(config: &Config, remote: &str) -> Result<Target, Failure> {
     }
 }
 
+/// What a fetch writes into, and how.
+struct Destination<'a> {
+    repo: &'a gix::Repository,
+    request: &'a Request,
+    /// A pack of fewer objects is written loose.
+    unpack_below: u64,
+    /// Set when an attempt may succeed if made again. gitoxide's negotiation
+    /// reads every ref and never lists the packs again, so a ref another
+    /// fetch moves to a pack of its own stops it; each such failure takes
+    /// another fetch to have ended meanwhile.
+    raced: Cell<bool>,
+}
+
 fn over_http(
-    repo: &gix::Repository,
+    into: &Destination<'_>,
     config: &Arc<Config>,
-    request: &Request,
     target: &Target,
     version: Protocol,
     env: Env<'_>,
@@ -270,7 +309,7 @@ fn over_http(
     let client = http::Client::new(
         &target.text,
         settings,
-        config.url_check(&request.remote, env),
+        config.url_check(&into.request.remote, env),
         http::LowSpeed::default(),
     )?;
     let failed = client.failure();
@@ -278,6 +317,10 @@ fn over_http(
     // its settings are that URL's.
     let mut helpers = None;
     let askpass = askpass(config, env);
+    // git sends a password the URL names only once a server asks, and only to
+    // the URL's own scheme, host and port; gitoxide would send it first.
+    let mut url = target.url.clone();
+    let password = url.set_password(None);
     let mut authenticate = |action: gix::credentials::helper::Action| {
         if let gix::credentials::helper::Action::Get(context) = &action {
             let url = context
@@ -285,8 +328,13 @@ fn over_http(
                 .as_ref()
                 .map_or_else(|| target.text.clone(), ToString::to_string);
             let parsed = gix::url::parse(url.as_str()).unwrap_or_else(|_| target.url.clone());
+            let own = password
+                .clone()
+                .filter(|_| http::same_origin(&url, &target.text))
+                .map(|password| (target.url.user().unwrap_or_default().to_owned(), password));
             helpers = Some(credentials::Helpers::new(
                 config.credentials(&parsed),
+                own,
                 askpass,
                 env,
                 &crate::jj::push::redact(&url),
@@ -297,8 +345,8 @@ fn over_http(
             None => Ok(None),
         }
     };
-    let transport = HttpTransport::new_http(client, target.url.clone(), version, false);
-    let fetched = fetch(repo, request, target, transport, Some(&mut authenticate));
+    let transport = HttpTransport::new_http(client, url, version, false);
+    let fetched = fetch(into, target, transport, Some(&mut authenticate));
     fetched.map_err(|why| {
         let (refused, passwords) = match helpers {
             Some(helpers) => (helpers.failure, helpers.secrets),
@@ -315,15 +363,14 @@ fn over_http(
 }
 
 fn over_ssh(
-    repo: &gix::Repository,
+    into: &Destination<'_>,
     config: &Config,
-    request: &Request,
     target: &Target,
     version: Protocol,
     env: Env<'_>,
 ) -> Response {
     let (mut stream, session) = ssh::connect(config, target, version, env)?;
-    match fetch(repo, request, target, &mut stream, None) {
+    match fetch(into, target, &mut stream, None) {
         Ok(()) => {
             drop(stream);
             session.end();
@@ -343,15 +390,18 @@ fn over_ssh(
 }
 
 /// The setting that would have git ask a program for a password. git takes
-/// `GIT_ASKPASS`, empty or not, before `core.askPass`.
+/// the first of `GIT_ASKPASS`, `core.askPass` and `SSH_ASKPASS` that is set,
+/// empty or not.
 fn askpass(config: &Config, env: Env<'_>) -> Option<&'static str> {
-    match env("GIT_ASKPASS") {
-        Some(value) => (!value.is_empty()).then_some("GIT_ASKPASS"),
-        None => config
-            .last("core", "askpass")
-            .filter(|value| !value.is_empty())
-            .map(|_| "core.askPass"),
-    }
+    let (name, set) = if let Some(value) = env("GIT_ASKPASS") {
+        ("GIT_ASKPASS", !value.is_empty())
+    } else if let Some(value) = config.last("core", "askpass") {
+        ("core.askPass", !value.is_empty())
+    } else {
+        let value = env("SSH_ASKPASS")?;
+        ("SSH_ASKPASS", !value.is_empty())
+    };
+    set.then_some(name)
 }
 
 fn redacted(failure: Failure, secrets: &[String]) -> Failure {
@@ -425,12 +475,17 @@ type Authenticate<'a> =
 /// Lists the remote's branches, takes the pack, checks it and moves the refs.
 /// `Err` is why, as gitoxide or the check words it.
 fn fetch<T: Transport>(
-    repo: &gix::Repository,
-    request: &Request,
+    into: &Destination<'_>,
     target: &Target,
     transport: T,
     authenticate: Option<Authenticate<'_>>,
 ) -> Result<(), String> {
+    let &Destination {
+        repo,
+        request,
+        unpack_below,
+        ref raced,
+    } = into;
     let wanted: Vec<String> = request
         .branches
         .iter()
@@ -475,7 +530,8 @@ fn fetch<T: Transport>(
     if !tips.is_empty() {
         let outcome = prepare
             .receive(Said, &AtomicBool::new(false))
-            .map_err(chain)?;
+            .map_err(chain)
+            .inspect_err(|why| raced.set(why.contains("fetch negotiation")))?;
         if let Status::Change {
             write_pack_bundle, ..
         } = outcome.status
@@ -486,6 +542,12 @@ fn fetch<T: Transport>(
     connected::check(&incoming, &tips)
         .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
     let keep = match pack {
+        // A pack for each small fetch would fill the object store of whoever
+        // keeps the repository open, with no git to merge them.
+        Some(pack) if u64::from(pack.index.num_objects) < unpack_below => {
+            quarantine.unpack(repo, &pack)?;
+            None
+        }
         Some(pack) => quarantine.admit(pack).map_err(chain)?,
         None => None,
     };
