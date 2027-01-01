@@ -31,6 +31,7 @@ use tonic::codegen::BoxStream;
 use super::reader::MERGE_GAP;
 use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Stored};
+use crate::owner::STEP_LIMIT;
 use crate::segment::SegmentId;
 use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns};
 
@@ -49,6 +50,9 @@ const ROWS: usize = 1_000;
 /// The most one round of the planning reads of its segments, the gaps between
 /// its trees and chunk lists included, at least one object's.
 const ROUND_SPAN: usize = 8 << 20;
+/// When Postgres ends a query of a commit plan: before the replica gives it up,
+/// so that it holds its place until it has ended.
+const QUERY_ENDS: Duration = STEP_LIMIT.saturating_sub(Duration::from_secs(1));
 /// The most commits one query of the planning answers.
 const ANCESTORS: usize = 10_000;
 /// How much of a query's answer arrives before it is counted again.
@@ -195,6 +199,7 @@ impl Fetch {
                         repo,
                         &ids,
                         ANCESTORS,
+                        QUERY_ENDS,
                         |id, parents: Parents| {
                             let named = parents.as_ref().map_or(0, Vec::len);
                             received += (named + 2) * size_of::<ObjectId>();

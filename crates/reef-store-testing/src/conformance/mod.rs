@@ -1,6 +1,6 @@
 //! The store conformance suite (R4.01, ADR 0127 decisions 9 and 16).
 //!
-//! [`run`] runs the suite's 21 named cases against any `reef.store.v1`
+//! [`run`] runs the suite's 22 named cases against any `reef.store.v1`
 //! endpoint and reports each failure or skip; [`run_with`] takes [`Options`]
 //! (a configurable per-call timeout). `tests/conformance.rs` runs it against
 //! `MemoryStore`; R4.02 runs the same function against its server.
@@ -287,7 +287,7 @@ impl Report {
 }
 
 /// The case names, in the suite's order.
-pub const CASES: [&str; 21] = [
+pub const CASES: [&str; 22] = [
     "every_rpc_answers",
     "every_reason_is_reachable",
     "object_states",
@@ -309,6 +309,7 @@ pub const CASES: [&str; 21] = [
     "a_resume_after_an_upload_leaves_nothing_out",
     "a_resume_after_a_lost_tree_leaves_nothing_out",
     "a_corrupt_object_is_listed_before_a_token_passes_it",
+    "commits_over_the_limits_are_refused",
 ];
 
 /// How the suite runs, including its per-call timeout.
@@ -371,6 +372,9 @@ async fn run_case(suite: &Suite, name: &'static str) -> Result<(), CaseError> {
         "a_have_skips_an_equal_file" => holds::a_have_skips_an_equal_file(suite).await,
         "a_resume_after_an_upload_leaves_nothing_out" => resume::after_an_upload(suite).await,
         "a_resume_after_a_lost_tree_leaves_nothing_out" => resume::after_a_lost_tree(suite).await,
+        "commits_over_the_limits_are_refused" => {
+            objects::commits_over_the_limits_are_refused(suite).await
+        }
         "a_corrupt_object_is_listed_before_a_token_passes_it" => {
             resume::past_a_corrupt_object(suite).await
         }

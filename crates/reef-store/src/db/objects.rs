@@ -200,55 +200,64 @@ pub(crate) async fn stored(
         .collect()
 }
 
-/// The most parents of a commit a query follows. Those of a commit that names
-/// more are asked for by name, so that the lookups of one query are bounded by
-/// the rows it may answer.
-const FOLLOWED: i32 = 16;
-
 /// The commits of those of `ids` the repository holds, each with its parents,
-/// and their ancestors, as many as `limit` rows; `None` for parents where the
-/// object is not a commit. The ids asked about are answered first, so `limit`
-/// is to be at least their number. Each row goes to `row` as it arrives, until
-/// it answers `false`. Answers whether the query's rows all arrived: where they
-/// did not, the connection is not one to use again.
+/// and their ancestors; `None` for parents where the object is not a commit.
+/// The ids asked about are answered first, so `limit` is to be at least their
+/// number. No more than `limit` ids are looked up, parents that are not stored
+/// among them, so what one query does is bounded whatever the commits name.
+///
+/// Each row goes to `row` as it arrives, until it answers `false`. Answers
+/// whether the query's rows all arrived. Postgres ends the query after
+/// `within`, so that it does not go on once its caller has given it up. Unless
+/// the answer is `true`, the connection is in the middle of a transaction and
+/// is not one to use again.
 pub(crate) async fn ancestors(
     client: &impl GenericClient,
     repo: RepoId,
     ids: &[ObjectId],
     limit: usize,
+    within: Duration,
     mut row: impl FnMut(ObjectId, Option<Vec<ObjectId>>) -> bool,
 ) -> Result<bool, DbError> {
-    // The parents of a commit lead its edges. The step looks one id up for
-    // each: a join would leave the planner, which expects one row of a
-    // repository it has no statistics for, to compare every row with every id.
     let (repo, ids) = (repo.as_i64(), bytes_of(ids));
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let commit = i16::from(Kind::Commit.byte());
-    let followed = FOLLOWED * 32;
-    let parameters: [&(dyn ToSql + Sync); 5] = [&repo, &ids, &limit, &commit, &followed];
+    let parameters: [&(dyn ToSql + Sync); 4] = [&repo, &ids, &limit, &commit];
+    let begin = format!(
+        "BEGIN READ ONLY; SET LOCAL statement_timeout = {}",
+        within.as_millis()
+    );
+    client.batch_execute(&begin).await?;
+    // The parents of a commit lead its edges. Only ids go through the
+    // recursion, so that Postgres holds little for it and nothing on disk; the
+    // parents are read again as the rows are answered. Each step looks one id
+    // up at a time: a join would leave the planner, which expects one row of a
+    // repository it has no statistics for, to compare every row with every id.
     let found = client
         .query_raw(
-            "WITH RECURSIVE walk (object_id, parents) AS (
+            "WITH RECURSIVE walk (object_id) AS (
+                 SELECT object_id FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
+               UNION
+                 SELECT substring(held.parents FROM nth * 32 + 1 FOR 32)
+                 FROM walk
+                 CROSS JOIN LATERAL (
+                     SELECT substring(edges FROM 1 FOR parent_count * 32) AS parents
+                     FROM objects
+                     WHERE repo_id = $1 AND object_id = walk.object_id AND kind = $4
+                     OFFSET 0
+                 ) AS held
+                 CROSS JOIN LATERAL generate_series(0, length(held.parents) / 32 - 1) AS nth
+             )
+             SELECT found.object_id, found.parents
+             FROM (SELECT object_id FROM walk LIMIT $3) AS named
+             CROSS JOIN LATERAL (
                  SELECT object_id, CASE WHEN kind = $4 THEN
                             COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
-                        END
-                 FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
-               UNION
-                 SELECT parent.object_id, parent.parents
-                 FROM walk
-                 CROSS JOIN LATERAL generate_series(0, CASE WHEN length(walk.parents) <= $5
-                            THEN length(walk.parents) / 32 - 1 END) AS nth
-                 CROSS JOIN LATERAL (
-                     SELECT object_id, CASE WHEN kind = $4 THEN
-                                COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
-                            END AS parents
-                     FROM objects
-                     WHERE repo_id = $1
-                       AND object_id = substring(walk.parents FROM nth * 32 + 1 FOR 32)
-                     OFFSET 0
-                 ) AS parent
-             )
-             SELECT object_id, parents FROM walk LIMIT $3",
+                        END AS parents
+                 FROM objects
+                 WHERE repo_id = $1 AND object_id = named.object_id
+                 OFFSET 0
+             ) AS found",
             parameters,
         )
         .await?;
@@ -262,6 +271,7 @@ pub(crate) async fn ancestors(
             return Ok(false);
         }
     }
+    client.batch_execute("COMMIT").await?;
     Ok(true)
 }
 

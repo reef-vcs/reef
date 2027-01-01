@@ -22,7 +22,7 @@ use support::client;
 use support::control::ServerControl;
 use support::store::TestStore;
 
-const OBJECT_CASES: [&str; 7] = [
+const OBJECT_CASES: [&str; 8] = [
     "streams_resume",
     "large_objects_in_parts",
     "partial_uploads_are_per_caller",
@@ -30,6 +30,7 @@ const OBJECT_CASES: [&str; 7] = [
     "a_resume_after_an_upload_leaves_nothing_out",
     "a_resume_after_a_lost_tree_leaves_nothing_out",
     "a_corrupt_object_is_listed_before_a_token_passes_it",
+    "commits_over_the_limits_are_refused",
 ];
 
 #[tokio::test(flavor = "multi_thread")]

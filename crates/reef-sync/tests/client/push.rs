@@ -940,6 +940,33 @@ async fn an_absent_object_stops_the_push() {
     assert_eq!(bookmarks(&fixture.repository).await, []);
 }
 
+/// A commit of more parents than a store takes is refused for good, and the
+/// push says which commit it is.
+#[tokio::test(start_paused = true)]
+async fn a_commit_of_too_many_parents_stops_the_push() {
+    let fixture = fixture().await;
+    let mut local = Local::new();
+    let parents: Vec<ObjectId> = (0..1_025).map(|_| local.commit(&[ROOT], 1)).collect();
+    let tip = local.commit(&parents, 1);
+    let host = Host::new(&local);
+
+    let error = push(&fixture, &local, &host, &to("main", None, tip))
+        .await
+        .expect_err("too many parents");
+
+    let PushError::Store(SyncError::Refused(refusal)) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(refusal.code, tonic::Code::InvalidArgument);
+    assert_eq!(
+        refusal.metadata.get("limit").map(String::as_str),
+        Some("commit_parents")
+    );
+    assert_eq!(refusal.metadata.get("id"), Some(&tip.hex()));
+    assert!(refusal.to_string().contains(&tip.hex()), "{refusal}");
+    assert_eq!(bookmarks(&fixture.repository).await, []);
+}
+
 /// A first commit of eight objects, marked, and five commits on it.
 fn on_a_marked_commit() -> (Local, ObjectId, ObjectId) {
     let mut local = Local::new();

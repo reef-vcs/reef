@@ -105,26 +105,32 @@ pub async fn read_objects(
         .collect()
 }
 
-/// The ids one query of a fetch's planning answers when it starts at `ids`.
+/// The ids one query of a fetch's planning answers when it starts at `ids`,
+/// or why Postgres ended it, which it does after `within`.
 #[allow(
     clippy::expect_used,
     reason = "a test's helper: a panic is the failure report"
 )]
-pub async fn ancestors(config: &Config, repository: &str, ids: &[ObjectId]) -> Vec<ObjectId> {
+pub async fn ancestors(
+    config: &Config,
+    repository: &str,
+    ids: &[ObjectId],
+    within: Duration,
+) -> Result<Vec<ObjectId>, String> {
     let database = Database::new(&config.database).expect("a database configuration");
     let pool = database.pool(1).expect("a pool");
     let repository = repository.parse().expect("a repository id");
-    pool.read(async |client| {
+    pool.read_part(async |client| {
         let mut found = Vec::new();
-        objects::ancestors(client, repository, ids, 10_000, |id, _| {
+        let whole = objects::ancestors(client, repository, ids, 10_000, within, |id, _| {
             found.push(id);
             true
         })
         .await?;
-        Ok(found)
+        Ok((found, whole))
     })
     .await
-    .expect("a query")
+    .map_err(|error| error.to_string())
 }
 
 /// The Postgres sessions of one pooled connection's worth of a replica: the one
@@ -149,7 +155,9 @@ pub async fn sessions_around_a_stopped_query(
     let stopped = pool
         .read_part(async |client| {
             let stopped = session(client).await?;
-            let whole = objects::ancestors(client, repository, ids, 10_000, |_, _| false).await?;
+            let within = Duration::from_secs(6);
+            let whole =
+                objects::ancestors(client, repository, ids, 10_000, within, |_, _| false).await?;
             Ok((stopped, whole))
         })
         .await

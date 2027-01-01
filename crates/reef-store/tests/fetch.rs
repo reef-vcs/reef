@@ -1262,64 +1262,41 @@ async fn a_stopping_server_ends_its_streams() {
     assert!(ended.is_some(), "the stream ended as if it were whole");
 }
 
-/// A query of the planning follows no commit that names many parents: they are
-/// asked for by name, as many at a time as any other ids.
+/// One query follows every parent of the commits it finds, and looks no more
+/// ids up than the rows it may answer, absent parents among them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_query_follows_no_commit_of_many_parents() {
+async fn a_query_looks_up_no_more_ids_than_it_may_answer() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let served = Served::start(&services).await;
-    let parents: Vec<Encoded> = (0..17)
-        .map(|at| {
-            commit(
-                &[ObjectId::ROOT_COMMIT],
-                ObjectId::EMPTY_TREE,
-                &at.to_string(),
-            )
-        })
-        .collect();
-    let ids: Vec<ObjectId> = parents.iter().map(|(id, _)| *id).collect();
-    let few = commit(&ids[..16], ObjectId::EMPTY_TREE, "sixteen");
-    let many = commit(&ids, ObjectId::EMPTY_TREE, "seventeen");
-    served.at.put(&parents.iter().collect::<Vec<_>>()).await;
-    served.at.put(&[&few, &many]).await;
-    let asked = async |id| {
-        let found =
-            reef_store::testing::ancestors(&served.store.config, &served.at.repo, &[id]).await;
-        found.len()
+    // A chain of 11 commits, each naming 1,023 parents that are not stored.
+    // 10,000 ids take the walk through all but the last.
+    let mut links = vec![commit(&[ObjectId::ROOT_COMMIT], ObjectId::EMPTY_TREE, "0")];
+    for nth in 1..11_u32 {
+        let mut parents: Vec<ObjectId> = (0..1_023_u32)
+            .map(|at| ObjectId::of(&[nth.to_le_bytes(), at.to_le_bytes()].concat()))
+            .collect();
+        parents.push(links.last().unwrap().0);
+        links.push(commit(&parents, ObjectId::EMPTY_TREE, &nth.to_string()));
+    }
+    served.at.put(&links.iter().collect::<Vec<_>>()).await;
+    let asked = async |id, within| {
+        let (config, repo) = (&served.store.config, &served.at.repo);
+        reef_store::testing::ancestors(config, repo, &[id], within).await
     };
-    assert_eq!(asked(few.0).await, 17);
-    assert_eq!(asked(many.0).await, 1);
-    // And the fetch has them all the same.
-    let request = commits_request(&served.at.repo, &[many.0], &[]);
+    let tip = links.last().unwrap().0;
+    let found = asked(tip, Duration::from_secs(6)).await.unwrap();
+    assert_eq!(found.len(), 10);
+    let found = asked(links[1].0, Duration::from_secs(6)).await.unwrap();
+    assert_eq!(found.len(), 2);
+    // Postgres ends a query that runs too long, not the replica alone.
+    let ended = asked(tip, Duration::from_millis(1)).await.unwrap_err();
+    assert!(ended.contains("statement timeout"), "{ended}");
+    // And the fetch has the whole chain.
+    let request = commits_request(&served.at.repo, &[tip], &[]);
     let got = of_commits(&served.at.commits(request).await.unwrap());
-    assert_eq!(got.objects.len(), 18);
-}
-
-/// A planning query that is stopped early leaves rows on their way, and its
-/// connection is not the next caller's.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_query_stopped_early_does_not_keep_its_connection() {
-    let Some(services) = TestServices::from_env() else {
-        return;
-    };
-    let served = Served::start(&services).await;
-    let commits = [0, 1].map(|nth| {
-        commit(
-            &[ObjectId::ROOT_COMMIT],
-            ObjectId::EMPTY_TREE,
-            &nth.to_string(),
-        )
-    });
-    served.at.put(&[&commits[0], &commits[1]]).await;
-    let (stopped, next) = reef_store::testing::sessions_around_a_stopped_query(
-        &served.store.config,
-        &served.at.repo,
-        &[commits[0].0, commits[1].0],
-    )
-    .await;
-    assert_ne!(stopped, next);
+    assert_eq!(got.objects.len(), 11);
 }
 
 /// The parents a commit plan looks up count against the walk, whether the
@@ -1334,12 +1311,18 @@ async fn a_commit_s_absent_parents_count_toward_its_walk() {
         ..Timings::default()
     };
     let served = Served::timed(&services, timings).await;
-    let absent: Vec<ObjectId> = (0..100_001_u32)
-        .map(|at| ObjectId::of(&at.to_le_bytes()))
+    // 100,352 parents between them, none of them stored.
+    let wide: Vec<Encoded> = (0..98_u32)
+        .map(|nth| {
+            let absent: Vec<ObjectId> = (0..1_024_u32)
+                .map(|at| ObjectId::of(&[nth.to_le_bytes(), at.to_le_bytes()].concat()))
+                .collect();
+            commit(&absent, ObjectId::EMPTY_TREE, &nth.to_string())
+        })
         .collect();
-    let wide = commit(&absent, ObjectId::EMPTY_TREE, "wide");
-    served.at.put_large(&wide).await;
-    let request = commits_request(&served.at.repo, &[wide.0], &[]);
+    served.at.put(&wide.iter().collect::<Vec<_>>()).await;
+    let wants: Vec<ObjectId> = wide.iter().map(|(id, _)| *id).collect();
+    let request = commits_request(&served.at.repo, &wants, &[]);
     let status = served.at.commits(request).await.unwrap_err();
     beyond(&status, "fetch_walk");
 }

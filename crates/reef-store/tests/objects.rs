@@ -1794,53 +1794,42 @@ async fn concurrent_uploads_never_flag_a_parent_over_an_unflagged_child() {
     }
 }
 
-/// The widest commit the format allows: the column holds its parents.
+/// A commit of as many parents as a store takes is stored, and its row counts
+/// them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_commit_of_as_many_parents_as_fit_is_stored() {
+async fn a_commit_of_as_many_parents_as_a_store_takes_is_stored() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let served = Served::start(&services).await;
-    let of = |parents: u32, description: &str| {
-        let person = Person {
-            name: "A Test",
-            email: "test@example.test",
-            millis: 1,
-            tz_minutes: 0,
-        };
-        encode(&Object::Commit(Commit {
-            parents: (0..parents)
-                .map(|at| ObjectId::of(&at.to_le_bytes()))
-                .collect(),
-            predecessors: Vec::new(),
-            trees: vec![ObjectId::EMPTY_TREE],
-            labels: Vec::new(),
-            change_id: [7; 16],
-            description,
-            author: person.clone(),
-            committer: person,
-            git_origin: &[],
-            signature: &[],
-        }))
+    let person = Person {
+        name: "A Test",
+        email: "test@example.test",
+        millis: 1,
+        tz_minutes: 0,
     };
-    let parents = 524_000;
-    // Up to exactly 16 MiB, the largest object, by the description.
-    // The description's length takes one byte more once it is not empty.
-    let pad = (16 << 20) - of(parents, "").1.len() - 1;
-    let widest = of(parents, &"x".repeat(pad));
-    assert_eq!(widest.1.len(), 16 << 20);
-    let put = put_in_parts(&served, &widest).await;
-    assert_eq!((put.received, put.state), (16 << 20, PRESENT));
+    let widest = encode(&Object::Commit(Commit {
+        parents: (0..1_024_u32)
+            .map(|at| ObjectId::of(&at.to_le_bytes()))
+            .collect(),
+        predecessors: Vec::new(),
+        trees: vec![ObjectId::EMPTY_TREE],
+        labels: Vec::new(),
+        change_id: [7; 16],
+        description: "",
+        author: person.clone(),
+        committer: person,
+        git_origin: &[],
+        signature: &[],
+    }));
+    served.put(&[&widest]).await;
     let row = served
         .sql()
         .await
-        .query_one("SELECT parent_count, size FROM objects", &[])
+        .query_one("SELECT parent_count FROM objects", &[])
         .await
         .unwrap();
-    assert_eq!(
-        (row.get::<_, i32>(0), row.get::<_, i32>(1)),
-        (parents as i32, 16 << 20)
-    );
+    assert_eq!(row.get::<_, i32>(0), 1_024);
 }
 
 /// The most bytes a chunk list can declare: the format's integers have 63
