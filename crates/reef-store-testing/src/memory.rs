@@ -1057,6 +1057,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![att.clone()],
                     change_ids: Vec::new(),
@@ -1098,6 +1099,7 @@ mod tests {
                 .put_attestations(
                     ADMIN,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations: vec![again],
                         change_ids: Vec::new(),
@@ -1115,6 +1117,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![bad],
                     change_ids: Vec::new(),
@@ -1152,6 +1155,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![mismatched],
                     change_ids: Vec::new(),
@@ -1182,6 +1186,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id,
                     attestations: vec![foreign_att],
                     change_ids: Vec::new(),
@@ -1460,6 +1465,7 @@ mod tests {
                         ..Default::default()
                     }],
                     change_ids: Vec::new(),
+                    attestation_change_ids: Vec::new(),
                 },
             )
             .await

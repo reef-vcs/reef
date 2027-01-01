@@ -8,7 +8,7 @@
 //! step holds a database connection while it waits for the bucket or for the
 //! reader.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use reef_api::store::v1;
 use reef_objects::{Kind, ObjectId};
 use reef_store_core::errors::{beyond, exhausted, unavailable};
 use reef_store_core::fetch::{
-    CommitPlanner, Emit, Frame, ObjectFramer, Resume, ResumeTokens, TreeWalker, ValidFetchCommits,
-    ValidFetchObjects,
+    Commit, CommitPlanner, Emit, Frame, ObjectFramer, Read, ReadAhead, Resume, ResumeTokens,
+    TreeWalker, ValidFetchCommits, ValidFetchObjects, list_bytes,
 };
 use reef_store_core::limits::MAX_PART;
 use reef_store_core::names::RepoId;
@@ -56,10 +56,9 @@ const ROUND_SPAN: usize = 8 << 20;
 /// When Postgres ends a query of a commit plan: before the replica gives it up,
 /// so that it holds its place until it has ended.
 const QUERY_ENDS: Duration = STEP_LIMIT.saturating_sub(Duration::from_secs(1));
-/// The most commits one query of the planning answers.
-const ANCESTORS: usize = 10_000;
-/// How much of a query's answer arrives before it is counted again.
-const COUNTED_EVERY: usize = 256 << 10;
+/// A commit plan is wide too once it has looked at this much, which a walk to
+/// a branch point far below the haves does while it holds little.
+const WIDE_LOOKED: u64 = 1 << 19;
 /// A plan is wide once it holds this much: more than the trees a walk keeps
 /// ahead of itself.
 const WIDE_HELD: usize = 24 << 20;
@@ -123,7 +122,7 @@ impl Round {
 /// its encoding, if it has one, the ids only known to be stored, and the part
 /// of the decoding memory the encodings are in.
 #[derive(Default)]
-struct Read {
+struct RoundRead {
     fed: Vec<(ObjectId, Option<Arc<[u8]>>)>,
     leaves: Vec<ObjectId>,
     part: Option<Part>,
@@ -141,10 +140,10 @@ async fn walk_on(
     entry: &Arc<Entry>,
     mut walker: TreeWalker,
     mut plan: Plan,
-    read: Read,
+    read: RoundRead,
     most: u64,
 ) -> Result<(TreeWalker, Plan, Vec<ObjectId>), Status> {
-    let Read { fed, leaves, part } = read;
+    let RoundRead { fed, leaves, part } = read;
     let held;
     (walker, held) = off_thread(entry, move || {
         for (id, encoding) in fed {
@@ -183,10 +182,6 @@ async fn walk_on(
         }
     }
 }
-
-/// A commit read for the plan: its parents, or `None` for an object that is
-/// not a commit.
-type Parents = Option<Vec<ObjectId>>;
 
 /// What a stream's task works with.
 struct Fetch {
@@ -289,41 +284,32 @@ impl Fetch {
         .await
     }
 
-    /// One query's commits from `ids` down, counted as they arrive beside the
-    /// `held` bytes of the plan.
+    /// What one query of the planning answers, counted as it arrives beside
+    /// the `held` bytes of the plan.
     async fn ancestors(
         &self,
-        ids: Vec<ObjectId>,
+        read: Read,
         held: usize,
-    ) -> Result<Vec<(ObjectId, Parents)>, Status> {
+    ) -> Result<Vec<(ObjectId, Option<Commit>)>, Status> {
         let repo = self.repository();
         let entry = self.entry.clone();
         self.read_rows(move |replica| {
             Box::pin(async move {
-                let read = replica.pool.read_part(async |client| {
-                    let (mut found, mut received, mut counted) = (Vec::new(), 0, 0);
+                let answer = replica.pool.read_in_transaction(async |client| {
+                    let (mut found, mut lists) = (Vec::new(), 0);
                     let mut refused = None;
-                    let whole = objects::ancestors(
-                        client,
-                        repo,
-                        &ids,
-                        ANCESTORS,
-                        QUERY_ENDS,
-                        |id, parents: Parents| {
-                            let named = parents.as_ref().map_or(0, Vec::len);
-                            received += (named + 2) * size_of::<ObjectId>();
-                            found.push((id, parents));
-                            if received - counted >= COUNTED_EVERY {
-                                counted = received;
-                                refused = entry.holds(held + received).err();
-                            }
-                            refused.is_none()
-                        },
-                    )
+                    objects::ancestors(client, repo, &read, QUERY_ENDS, |rows| {
+                        let new = rows.iter().map(|(_, row)| list_bytes(row.as_ref()));
+                        lists += new.sum::<usize>();
+                        found.extend(rows);
+                        let taken = found.capacity() * size_of::<(ObjectId, Option<Commit>)>();
+                        refused = entry.holds(held + taken + lists).err();
+                        refused.is_none()
+                    })
                     .await?;
-                    Ok((refused.map_or(Ok(found), Err), whole))
+                    Ok(refused.map_or(Ok(found), Err))
                 });
-                read.await.map_err(|error| replica.failed(error))?
+                answer.await.map_err(|error| replica.failed(error))?
             })
         })
         .await
@@ -364,7 +350,7 @@ impl Fetch {
                 &self.entry,
                 walker,
                 plan,
-                Read {
+                RoundRead {
                     fed,
                     leaves,
                     part: part.take(),
@@ -408,8 +394,7 @@ impl Fetch {
 
     async fn plan_commits(&self, valid: &ValidFetchCommits) -> Result<Plan, Status> {
         let mut planner = CommitPlanner::new(valid);
-        // Commits read and not yet asked for.
-        let mut graph: HashMap<ObjectId, Parents> = HashMap::new();
+        let mut ahead = ReadAhead::new(valid);
         // The ids the plan asked for and the parents it was told of.
         let mut looked = 0_u64;
         // What `looked` was when the task last made way for others.
@@ -417,30 +402,23 @@ impl Fetch {
         let mut rounds = 0_u32;
         let mut wide = None;
         while let Some(ids) = planner.wants() {
-            let unread: Vec<ObjectId> = ids
-                .iter()
-                .filter(|id| !graph.contains_key(id))
-                .copied()
-                .collect();
-            if !unread.is_empty() {
-                if graph.len() > 4 * ANCESTORS {
-                    let asked: HashSet<&ObjectId> = ids.iter().collect();
-                    graph.retain(|id, _| asked.contains(id));
-                }
-                // A query answers the ids asked about before their ancestors,
-                // so no more of them than it may answer.
-                for some in unread.chunks(ANCESTORS / 2) {
-                    looked += ROUND_COST;
-                    let held = planned(&planner) + graph_bytes(&graph);
-                    graph.extend(self.ancestors(some.to_vec(), held).await?);
-                }
+            // A round with no ids is a share of the planner's own work.
+            if ids.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            for read in ahead.reads(&planner, &ids) {
+                looked += ROUND_COST;
+                self.walked(looked)?;
+                let held = planner.held_bytes() + ahead.held_bytes();
+                let rows = self.ancestors(read.clone(), held).await?;
+                ahead.answered(&planner, &read, rows);
             }
             for id in ids {
                 looked += 1;
-                match graph.remove(&id) {
-                    Some(Some(parents)) => {
-                        looked += parents.len() as u64;
-                        planner.feed(id, Some((parents, None)));
+                match ahead.take(id) {
+                    Some(Some(commit)) => {
+                        looked += commit.0.len() as u64;
+                        planner.feed(id, Some(commit));
                     }
                     Some(None) => planner.feed_other(id),
                     None => planner.feed(id, None),
@@ -452,10 +430,14 @@ impl Fetch {
                 }
             }
             self.walked(looked)?;
-            if wide.is_none() && planner.held_bytes() >= WIDE_HELD {
+            // Counted before a place is waited for, so that what the plan holds
+            // meanwhile is bounded.
+            self.entry
+                .holds(planner.held_bytes() + ahead.held_bytes())?;
+            let large = planner.held_bytes() >= WIDE_HELD || looked >= WIDE_LOOKED;
+            if wide.is_none() && large {
                 wide = Some(self.wide_place().await?);
             }
-            self.entry.holds(planned(&planner) + graph_bytes(&graph))?;
             rounds = rounds.wrapping_add(1);
             if rounds.is_multiple_of(256) {
                 tokio::task::yield_now().await;
@@ -566,17 +548,6 @@ struct Place {
     /// The items sent or passed over, the one in hand among them.
     at: usize,
     total: usize,
-}
-
-/// What a commit plan is counted as holding: the graph, and what finishing it
-/// takes.
-fn planned(planner: &CommitPlanner) -> usize {
-    planner.held_bytes() + planner.finish_bytes()
-}
-
-/// About what the commits read ahead of the plan hold in memory.
-fn graph_bytes(graph: &HashMap<ObjectId, Parents>) -> usize {
-    graph.capacity() * 2 * size_of::<ObjectId>()
 }
 
 /// What reading some of a repository's objects takes from its segments: the
@@ -869,7 +840,7 @@ mod tests {
         let (one, other) = two_tokens(1);
         // All of its token's share, which leaves no room for another as large.
         let share = async |decoding: &Decoding| decoding.part(64 << 20, 64 << 20, false).await;
-        let read = Read {
+        let read = RoundRead {
             fed: trees.into_iter().chain(haves).collect(),
             leaves: Vec::new(),
             part: Some(share(&one.decoding).await.expect("a part")),

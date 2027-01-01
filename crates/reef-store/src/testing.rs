@@ -8,6 +8,7 @@ use std::time::Duration;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 use reef_objects::ObjectId;
+use reef_store_core::fetch::Read;
 use tokio::sync::Semaphore;
 
 use crate::bucket::Bucket;
@@ -121,22 +122,23 @@ pub async fn ancestors(
     let database = Database::new(&config.database).expect("a database configuration");
     let pool = database.pool(1).expect("a pool");
     let repository = repository.parse().expect("a repository id");
-    pool.read_part(async |client| {
+    let read = everything(ids);
+    pool.read_in_transaction(async |client| {
         let mut found = Vec::new();
-        let whole = objects::ancestors(client, repository, ids, 10_000, within, |id, _| {
-            found.push(id);
+        objects::ancestors(client, repository, &read, within, |rows| {
+            found.extend(rows.into_iter().map(|(id, _)| id));
             true
         })
         .await?;
-        Ok((found, whole))
+        Ok(found)
     })
     .await
     .map_err(|error| error.to_string())
 }
 
 /// The Postgres sessions of one pooled connection's worth of a replica: the one
-/// that ran a planning query whose caller wanted no row past the first, and the
-/// one that ran the read after it.
+/// that ran a planning query whose caller wanted no more than its first rows,
+/// and the one that ran the read after it.
 #[allow(
     clippy::expect_used,
     reason = "a test's helper: a panic is the failure report"
@@ -153,17 +155,26 @@ pub async fn sessions_around_a_stopped_query(
         let row = client.query_one("SELECT pg_backend_pid()", &[]).await?;
         Ok(row.get(0))
     };
+    let read = everything(ids);
     let stopped = pool
-        .read_part(async |client| {
+        .read_in_transaction(async |client| {
             let stopped = session(client).await?;
             let within = Duration::from_secs(6);
-            let whole =
-                objects::ancestors(client, repository, ids, 10_000, within, |_, _| false).await?;
-            Ok((stopped, whole))
+            objects::ancestors(client, repository, &read, within, |_| false).await?;
+            Ok(stopped)
         })
         .await
         .expect("a query");
     (stopped, pool.read(session).await.expect("a query"))
+}
+
+/// A query for all that `ids` reach, as far as one goes.
+fn everything(ids: &[ObjectId]) -> Read {
+    Read {
+        from: ids.to_vec(),
+        floor: 0,
+        limit: 10_000,
+    }
 }
 
 /// Every pooled connection of one replica.

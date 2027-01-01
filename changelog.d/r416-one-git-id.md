@@ -1,0 +1,3 @@
+section: Changed
+
+- A landing on a Reef-backend repository is refused, as `not_exportable`, when git could not hold the commit: a `<`, `>`, newline or NUL in a name or email, a time before 1970 or a zone over 99:59, a NUL in the message, a recorded git origin that says something else, or, among what the commit itself brings in, a path git reads as `.git`, a `.gitmodules` that is not a file, a `.gitattributes` that is a directory or submodule, or a submodule that names no commit. History that already holds such a path does not stop later commits. The message names the commit, the path or field, and what to type, so that landed history can always leave for git. The repository records whether its git ids are SHA-1 or SHA-256 (R4.16, API revision 86).

@@ -27,6 +27,8 @@ pub mod files;
 pub mod gc;
 pub mod git;
 pub mod git_check;
+pub mod git_export;
+mod git_tip;
 mod git_tree;
 pub mod history;
 pub mod ignore;
@@ -51,6 +53,7 @@ pub mod rewrite;
 pub mod settings;
 pub mod snapshot;
 pub mod spec;
+mod take_in;
 pub mod tree_names;
 pub mod undo;
 pub mod workspace;
@@ -75,6 +78,7 @@ pub use snapshot::{
     Behind, CameFrom, FullScanReason, PendingSnapshot, ScannedTree, SnapshotCommit, SnapshotError,
     SnapshotPlan, StartedOn, Unfinished, commit_snapshot,
 };
+pub use take_in::{TakeInError, TakenIn};
 pub use tree_names::{CheckedTrees, TreeNameError, check_git_head_tree_names};
 
 // Watchman (R1.14): jj-lib's monitor, and the client crate at the version

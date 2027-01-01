@@ -1293,7 +1293,14 @@ async fn a_query_looks_up_no_more_ids_than_it_may_answer() {
     assert_eq!(found.len(), 2);
     // Postgres ends a query that runs too long, not the replica alone.
     let ended = asked(tip, Duration::from_millis(1)).await.unwrap_err();
-    assert!(ended.contains("statement timeout"), "{ended}");
+    // The client reads a bind or a fetch only until it has what it asked for:
+    // an end that comes right after is told to the next request, as a
+    // transaction that has failed.
+    let by_postgres = ["statement timeout", "transaction is aborted"];
+    assert!(
+        by_postgres.iter().any(|told| ended.contains(told)),
+        "{ended}"
+    );
     // And the fetch has the whole chain.
     let request = commits_request(&served.at.repo, &[tip], &[]);
     let got = of_commits(&served.at.commits(request).await.unwrap());
@@ -1909,4 +1916,291 @@ async fn a_large_object_is_counted_twice_while_it_is_read() {
     let request = objects_request(&served.at.repo, &[large.0], EXACT, &[], &[]);
     let status = served.at.objects(request).await.unwrap_err();
     assert_eq!(metadata(&status, "limit"), "fetch_memory", "{status:?}");
+}
+
+/// `length` commits in a line from `parent`.
+fn line(mut parent: ObjectId, length: usize, name: &str) -> Vec<Encoded> {
+    (0..length)
+        .map(|at| {
+            let next = commit(&[parent], ObjectId::EMPTY_TREE, &format!("{name} {at}"));
+            parent = next.0;
+            next
+        })
+        .collect()
+}
+
+/// What `FetchCommits` sends, by id, in the order sent.
+async fn fetched(at: &At, wants: &[ObjectId], haves: &[ObjectId]) -> Vec<ObjectId> {
+    let request = commits_request(&at.repo, wants, haves);
+    let got = of_commits(&at.commits(request).await.unwrap());
+    got.objects
+        .iter()
+        .map(|(bytes, _)| ObjectId::of(bytes))
+        .collect()
+}
+
+/// Each commit row's generation, by id.
+async fn generations(served: &Served, commits: &[Encoded]) -> Vec<Option<i64>> {
+    let sql = served.store.sql().await;
+    let mut found = Vec::new();
+    for (id, _) in commits {
+        let row = sql
+            .query_one(
+                "SELECT generation FROM objects WHERE object_id = $1",
+                &[&id.as_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
+        found.push(row.get(0));
+    }
+    found
+}
+
+async fn check(at: &At, ids: &[ObjectId]) {
+    let request = v1::CheckObjectsRequest {
+        repository: at.repo.clone(),
+        ids: raw(ids),
+    };
+    let request = client::request(request, &at.token);
+    at.client().check_objects(request).await.unwrap();
+}
+
+/// A commit's generation is the longest path to it from the root, and is
+/// stored once its closure is: as it is put, as a part completes it, or as a
+/// walk finds it whole. A fetch is in the same order with or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_has_its_generation_once_it_is_complete() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let at = &served.at;
+
+    // Parents first: a line of 3, a branch of 1 and a merge too large to be
+    // put whole.
+    let trunk = line(ObjectId::ROOT_COMMIT, 3, "trunk");
+    let side = line(trunk[0].0, 1, "side");
+    let merge = commit(
+        &[side[0].0, trunk[2].0],
+        ObjectId::EMPTY_TREE,
+        &"m".repeat(PART + 10),
+    );
+    at.put(&trunk.iter().chain(&side).collect::<Vec<_>>()).await;
+    at.put_large(&merge).await;
+    assert_eq!(
+        generations(&served, &trunk).await,
+        [Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(generations(&served, &side).await, [Some(2)]);
+    assert_eq!(
+        generations(&served, std::slice::from_ref(&merge)).await,
+        [Some(4)]
+    );
+
+    // Children first: none is whole, until all of them are asked about.
+    let late = line(merge.0, 2_000, "late");
+    let backwards: Vec<Encoded> = late.iter().rev().cloned().collect();
+    for some in backwards.chunks(700) {
+        put_many(at, some).await;
+    }
+    // The oldest 600 were put last, on a parent that was there.
+    let stored = generations(&served, &late[599..=600]).await;
+    assert_eq!(stored, [Some(604), None]);
+    let tip = late[1_999].0;
+    let before = fetched(at, &[tip], &[side[0].0]).await;
+    let part = fetched(at, &[tip], &[late[1_000].0]).await;
+
+    check(at, &late.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await;
+    let expected: Vec<Option<i64>> = (5..2_005).map(Some).collect();
+    assert_eq!(generations(&served, &late).await, expected);
+
+    let mut sent: Vec<ObjectId> = vec![trunk[1].0, trunk[2].0, merge.0];
+    sent.extend(late.iter().map(|(id, _)| *id));
+    assert_eq!(before, sent);
+    assert_eq!(fetched(at, &[tip], &[side[0].0]).await, sent);
+    assert_eq!(part, sent[3 + 1_001..]);
+    assert_eq!(fetched(at, &[tip], &[late[1_000].0]).await, part);
+}
+
+/// The tuples of `objects` that Postgres has read, through its indexes or not.
+async fn tuples_read(sql: &tokio_postgres::Client) -> i64 {
+    // A backend reports what it read once it has been idle a second.
+    sleep(Duration::from_secs(2)).await;
+    sql.query_one(
+        "SELECT (SELECT COALESCE(sum(idx_tup_read), 0)::bigint FROM pg_stat_user_indexes
+                 WHERE relname = 'objects'),
+                (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'objects')",
+        &[],
+    )
+    .await
+    .map(|row| row.get::<_, i64>(0) + row.get::<_, i64>(1))
+    .unwrap()
+}
+
+/// One new commit on a history of 200,000 reads a few rows of it. And a
+/// stream that may hold 6 MiB of plan, which that history does not fit: a
+/// client with haves still fetches from it, one that is up to date and one
+/// that asks for an old branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_history_is_fetched_from_with_haves() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_memory: 20 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let at = &served.at;
+    let trunk = line(ObjectId::ROOT_COMMIT, 200_000, "long");
+    let old = line(trunk[4].0, 3, "old branch");
+    put_many(at, &trunk).await;
+    put_many(at, &old).await;
+    let tip = trunk[199_999].0;
+    let sql = served.store.sql().await;
+
+    let before = tuples_read(&sql).await;
+    assert_eq!(fetched(at, &[tip], &[trunk[199_998].0]).await, [tip]);
+    let tuples = tuples_read(&sql).await - before;
+    assert!(tuples < 500, "{tuples} tuples read");
+
+    let clone = commits_request(&at.repo, &[tip], &[]);
+    beyond(&at.commits(clone).await.unwrap_err(), "fetch_memory");
+    let branch: Vec<ObjectId> = old.iter().map(|(id, _)| *id).collect();
+    assert_eq!(fetched(at, &[old[2].0], &[tip]).await, branch);
+}
+
+/// A history in which every merge brings a branch that left the trunk long
+/// before. The walk down to the haves comes to such branches one commit at a
+/// time, and each must not cost a query: the walk bound here is enough for
+/// about a hundred.
+#[tokio::test(flavor = "multi_thread")]
+async fn merges_of_old_branches_are_fetched_in_few_queries() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_walk_work: 2 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let at = &served.at;
+    let mut state = 821_u64;
+    let mut below = move |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from((state >> 33) % bound as u64).unwrap()
+    };
+    let mut all = line(ObjectId::ROOT_COMMIT, 1, "merged");
+    // The trunk's commits, and how many commits each one leaves behind it.
+    let mut trunk = vec![(all[0].0, 1)];
+    for merge in 0..7_000 {
+        let from = trunk.len() - 1 - below(trunk.len().min(2_000));
+        let branch = line(trunk[from].0, 1 + below(12), &format!("branch {merge}"));
+        let parents = [trunk[trunk.len() - 1].0, branch[branch.len() - 1].0];
+        all.extend(branch);
+        all.push(commit(
+            &parents,
+            ObjectId::EMPTY_TREE,
+            &format!("merge {merge}"),
+        ));
+        trunk.push((all[all.len() - 1].0, all.len()));
+    }
+    put_many(at, &all).await;
+
+    let tip = trunk[7_000].0;
+    let clone: &[(ObjectId, usize)] = &[];
+    for haves in [
+        clone,
+        &trunk[6_999..7_000],
+        &trunk[6_900..6_901],
+        &trunk[6_000..6_001],
+    ] {
+        // Each branch is merged by the merge made for it, so what a have on
+        // the trunk lacks is what was made after it.
+        let (ids, had): (Vec<ObjectId>, Vec<usize>) = haves.iter().copied().unzip();
+        let mut sent = fetched(at, &[tip], &ids).await;
+        let mut lacked: Vec<ObjectId> = all[had.first().copied().unwrap_or(0)..]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        sent.sort_unstable();
+        lacked.sort_unstable();
+        assert_eq!(sent, lacked, "{ids:?}");
+    }
+}
+
+/// A plan refused while its rows still arrive leaves its connection as it
+/// was: a token that asks again and again costs Postgres no new session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_commit_plan_costs_no_session() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_memory: 9 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    // 100 commits that name the same 1,023 parents, none stored: their rows
+    // are 3 MiB, and the stream may hold half of one.
+    let parents: Vec<ObjectId> = (0..1_023_u32)
+        .map(|at| ObjectId::of(&at.to_le_bytes()))
+        .collect();
+    let commits: Vec<Encoded> = (0..100)
+        .map(|at| commit(&parents, ObjectId::EMPTY_TREE, &at.to_string()))
+        .collect();
+    for some in commits.chunks(50) {
+        put_many(&served.at, some).await;
+    }
+    let wants: Vec<ObjectId> = commits.iter().map(|(id, _)| *id).collect();
+    let sql = served.store.sql().await;
+    let sessions = async || {
+        let rows = sql
+            .query(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = 'reef-store'
+                   AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<std::collections::HashSet<i32>>()
+    };
+    let mut seen = sessions().await;
+    let before = seen.len();
+    for _ in 0..50 {
+        let request = commits_request(&served.at.repo, &wants, &[]);
+        beyond(
+            &served.at.commits(request).await.unwrap_err(),
+            "fetch_memory",
+        );
+        seen.extend(sessions().await);
+    }
+    // The pool may open a connection or two for what runs beside the fetches.
+    assert!(
+        seen.len() <= before + 4,
+        "{before} sessions, {} seen",
+        seen.len()
+    );
+    let active = sql
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND application_name = 'reef-store'
+               AND state = 'active' AND query LIKE 'WITH RECURSIVE%'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(active.get::<_, i64>(0), 0);
+    let (stopped, next) = reef_store::testing::sessions_around_a_stopped_query(
+        &served.store.config,
+        &served.at.repo,
+        &wants,
+    )
+    .await;
+    assert_eq!(stopped, next);
 }

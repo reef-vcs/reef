@@ -572,6 +572,7 @@ fn every_landing_reason_has_words() {
         "empty",
         "alone",
         "dependency",
+        "not_exportable",
     ];
     for text in all {
         let reason = crate::landing::Reason::parse(text).unwrap_or_else(|| panic!("{text}"));

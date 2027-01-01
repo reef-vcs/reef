@@ -2507,7 +2507,8 @@ async fn refused(
         ManagerError::Land(
             LandError::UnlandedParents { commit, .. }
             | LandError::Conflicted(commit)
-            | LandError::AlreadyOnDestination(commit),
+            | LandError::AlreadyOnDestination(commit)
+            | LandError::NotExportable { commit, .. },
         ) => by_commit(commit),
         _ => None,
     };
@@ -2519,6 +2520,7 @@ async fn refused(
         }
         ManagerError::Land(LandError::UnlandedParents { .. }) => Reason::UnlandedParents,
         ManagerError::Land(LandError::Empty(_)) => Reason::Empty,
+        ManagerError::Land(LandError::NotExportable { .. }) => Reason::NotExportable,
         ManagerError::Land(
             LandError::DestinationNotFound(_)
             | LandError::DestinationConflicted(_)

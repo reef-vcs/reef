@@ -7,12 +7,12 @@
 
 pub(super) mod convert;
 
-pub(crate) use convert::{jj_commit_to_encoding, reef_commit_to_jj};
+pub(crate) use convert::{jj_commit_to_encoding, person_from_jj, reef_commit_to_jj};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,9 +32,12 @@ use jj_lib::backend::{
 };
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use reef_objects::git::GitHash;
 use reef_objects::id::ObjectId;
 use reef_objects::{CHUNK_MAX, Entry, EntryValue, FileWriter, MAX_OBJECT, Object, decode};
 use reef_pack::{Closure, ObjectCache, ObjectSink, ObjectSource, Want};
+
+use super::git_export::GateMemory;
 
 /// The most concurrent requests a backend with a remote source sends.
 const SOURCE_CONCURRENCY: usize = 64;
@@ -50,7 +53,14 @@ pub struct ReefBackend {
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
+    /// The git hash of this repository's git ids, as its store records it (R4.16).
+    git_hash: GitHash,
+    /// What the landing gate worked out this run.
+    gate: GateMemory,
 }
+
+/// The file in the store that records [`ReefBackend::git_hash`].
+const GIT_HASH: &str = "git-hash";
 
 /// What every read and write needs: the cache, an optional source and the
 /// semaphore bounding source requests.
@@ -316,18 +326,73 @@ async fn load_object(
     Err(not_found(object_type, id.hex()))
 }
 
+/// Writes `git_hash` to the store directory `dir`, unless it records it already. It is
+/// written once: another hash there is an error.
+pub(super) fn write_git_hash(dir: &Path, git_hash: GitHash) -> io::Result<()> {
+    let path = dir.join(GIT_HASH);
+    match read_git_hash(dir) {
+        Ok(found) if found == git_hash => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already records another git hash", path.display()),
+            ));
+        }
+        Err(error) => return Err(error),
+    }
+    let temporary = dir.join("git-hash.tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(match git_hash {
+        GitHash::Sha1 => b"sha1\n",
+        GitHash::Sha256 => b"sha256\n",
+    })?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, &path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The git hash the store directory `dir` records.
+fn read_git_hash(dir: &Path) -> io::Result<GitHash> {
+    let path = dir.join(GIT_HASH);
+    let missing = |kind, why: &str| {
+        let path = path.display();
+        io::Error::new(
+            kind,
+            format!("{path} {why}: it says whether this repository's git ids are SHA-1 or SHA-256"),
+        )
+    };
+    match std::fs::read(&path) {
+        Ok(text) if text == b"sha1\n" => Ok(GitHash::Sha1),
+        Ok(text) if text == b"sha256\n" => Ok(GitHash::Sha256),
+        Ok(_) => Err(missing(
+            io::ErrorKind::InvalidData,
+            "says neither sha1 nor sha256",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(missing(error.kind(), "is missing"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl ReefBackend {
     /// The backend's name in `.jj/repo/store/type`.
     pub const NAME: &'static str = "reef";
 
     /// Creates a Reef store under `store_path` (the `.jj/repo/store` directory), in its
-    /// `reef/` subdirectory (ADR 0128 decision 8).
+    /// `reef/` subdirectory (ADR 0128 decision 8). `git_hash` is the hash of the
+    /// repository's git ids for good: that of the git repository it is migrated from, SHA-1
+    /// for one made without git history.
     pub fn init(
         store_path: &Path,
         source: Option<Arc<dyn ObjectSource>>,
+        git_hash: GitHash,
     ) -> Result<Self, BackendInitError> {
-        let cache = ObjectCache::init(&store_path.join("reef")).map_err(BackendInitError::new)?;
-        Ok(Self::with_cache(Arc::new(cache), source))
+        let dir = store_path.join("reef");
+        let cache = ObjectCache::init(&dir).map_err(BackendInitError::new)?;
+        write_git_hash(&dir, git_hash).map_err(BackendInitError::new)?;
+        Ok(Self::with_cache(Arc::new(cache), source, git_hash))
     }
 
     /// Opens the Reef store under `store_path` (the `.jj/repo/store` directory), recovering any
@@ -336,11 +401,26 @@ impl ReefBackend {
         store_path: &Path,
         source: Option<Arc<dyn ObjectSource>>,
     ) -> Result<Self, BackendLoadError> {
-        let cache = ObjectCache::open(&store_path.join("reef")).map_err(BackendLoadError::new)?;
-        Ok(Self::with_cache(Arc::new(cache), source))
+        let dir = store_path.join("reef");
+        let cache = ObjectCache::open(&dir).map_err(BackendLoadError::new)?;
+        let git_hash = read_git_hash(&dir).map_err(BackendLoadError::new)?;
+        Ok(Self::with_cache(Arc::new(cache), source, git_hash))
     }
 
-    fn with_cache(cache: Arc<ObjectCache>, source: Option<Arc<dyn ObjectSource>>) -> Self {
+    /// [`ReefBackend::load`] of a store no other process has open, whose index is then not
+    /// mapped: migration's staging store.
+    pub(crate) fn load_unshared(store_path: &Path) -> Result<Self, BackendLoadError> {
+        let dir = store_path.join("reef");
+        let cache = ObjectCache::open_unshared(&dir).map_err(BackendLoadError::new)?;
+        let git_hash = read_git_hash(&dir).map_err(BackendLoadError::new)?;
+        Ok(Self::with_cache(Arc::new(cache), None, git_hash))
+    }
+
+    fn with_cache(
+        cache: Arc<ObjectCache>,
+        source: Option<Arc<dyn ObjectSource>>,
+        git_hash: GitHash,
+    ) -> Self {
         Self {
             store: Arc::new(StoreAccess {
                 cache,
@@ -350,7 +430,18 @@ impl ReefBackend {
             root_commit_id: CommitId::from_bytes(&[0; 32]),
             root_change_id: ChangeId::from_bytes(&[0; 16]),
             empty_tree_id: TreeId::from_bytes(ObjectId::EMPTY_TREE.as_bytes()),
+            git_hash,
+            gate: GateMemory::default(),
         }
+    }
+
+    /// The hash of this repository's git ids, SHA-1 or SHA-256, set when its store was made.
+    pub fn git_hash(&self) -> GitHash {
+        self.git_hash
+    }
+
+    pub(super) fn gate(&self) -> &GateMemory {
+        &self.gate
     }
 
     /// This backend's local object cache.
