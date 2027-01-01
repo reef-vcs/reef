@@ -630,10 +630,10 @@ impl TreeWalker {
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>);
     pub fn next(&mut self) -> Option<Emit>;                          // DFS pre-order, entries in tree order
 }
-pub struct CommitPlanner { /* wants, haves, parents, generations */ }
+pub struct CommitPlanner { /* rows fed and not passed, which side reached them, a queue by generation */ }
 impl CommitPlanner {
     pub fn new(request: &ValidFetchCommits) -> CommitPlanner;
-    pub fn wants(&mut self) -> Option<Vec<ObjectId>>;
+    pub fn wants(&mut self) -> Option<Vec<ObjectId>>;                // no ids: call again
     pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>); // parents, stored generation; None: not a stored commit
     pub fn feed_other(&mut self, id: ObjectId);                      // stored, not a commit (a parent id naming a blob or tree)
     pub fn finish(self) -> CommitPlan;                               // ordered by (generation, id)

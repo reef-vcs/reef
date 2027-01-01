@@ -405,23 +405,19 @@ impl Pool {
         .await
     }
 
-    /// [`Self::read`], for a read that may stop before its answer ends, and
-    /// says beside what it read whether it got there. Where it did not, or
-    /// failed, the connection is closed: with rows still on their way the next
-    /// caller's query would wait behind them, and closing it also ends this
-    /// one's. [`STEP_LIMIT`] starts once there is a connection, so that a read
-    /// that Postgres ends sooner is ended by Postgres.
-    pub(crate) async fn read_part<T>(
+    /// [`Self::read`], for a read that begins a transaction of its own.
+    /// [`STEP_LIMIT`] starts once there is a connection, so that a query that
+    /// Postgres ends sooner is ended by Postgres. An unfinished transaction is
+    /// rolled back before the connection's next query.
+    pub(crate) async fn read_in_transaction<T>(
         &self,
-        read: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<(T, bool), DbError>,
+        read: impl AsyncFnOnce(&mut tokio_postgres::Client) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let client = self.get().await?;
+        let mut client = self.get().await?;
         self.in_time(async move {
-            let answer = read(&client).await;
-            if matches!(answer, Ok((_, true))) {
-                client.answered();
-            }
-            answer.map(|(answer, _)| answer)
+            let answer = read(&mut client).await;
+            client.answered();
+            answer
         })
         .await
     }

@@ -120,22 +120,22 @@ pub async fn ancestors(
     let database = Database::new(&config.database).expect("a database configuration");
     let pool = database.pool(1).expect("a pool");
     let repository = repository.parse().expect("a repository id");
-    pool.read_part(async |client| {
+    pool.read_in_transaction(async |client| {
         let mut found = Vec::new();
-        let whole = objects::ancestors(client, repository, ids, 10_000, within, |id, _| {
-            found.push(id);
+        objects::ancestors(client, repository, ids, 10_000, within, |rows| {
+            found.extend(rows.into_iter().map(|(id, _)| id));
             true
         })
         .await?;
-        Ok((found, whole))
+        Ok(found)
     })
     .await
     .map_err(|error| error.to_string())
 }
 
 /// The Postgres sessions of one pooled connection's worth of a replica: the one
-/// that ran a planning query whose caller wanted no row past the first, and the
-/// one that ran the read after it.
+/// that ran a planning query whose caller wanted no more than its first rows,
+/// and the one that ran the read after it.
 #[allow(
     clippy::expect_used,
     reason = "a test's helper: a panic is the failure report"
@@ -153,12 +153,11 @@ pub async fn sessions_around_a_stopped_query(
         Ok(row.get(0))
     };
     let stopped = pool
-        .read_part(async |client| {
+        .read_in_transaction(async |client| {
             let stopped = session(client).await?;
             let within = Duration::from_secs(6);
-            let whole =
-                objects::ancestors(client, repository, ids, 10_000, within, |_, _| false).await?;
-            Ok((stopped, whole))
+            objects::ancestors(client, repository, ids, 10_000, within, |_| false).await?;
+            Ok(stopped)
         })
         .await
         .expect("a query");
