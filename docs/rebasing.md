@@ -45,7 +45,7 @@ Through the remote listener a rebase never fetches (the note says so), and `reef
 
 Where git is installed, Reef uses it, and nothing below applies. Where the daemon finds no `git` on its `PATH`, it fetches with its own code, over HTTPS (and plain HTTP) and SSH, and `reef here` says so. macOS's `/usr/bin/git` counts only once the developer tools behind it are installed. A git named in `[gc] git_executable` is never replaced: when it is missing, the fetch fails with `GIT_NOT_FOUND`. Publishing and landing pushes still need git.
 
-It moves the same refs to the same commits, under the same guard, limits, reasons and texts. No ref moves unless every object it reaches is here, counting what a ref already reaches as complete, as git does. A pack is taken into a directory of the fetch's own (`reef-incoming-…`, beside `objects`) and moved in once it is checked, and what an ended fetch left there is removed by the next. A small fetch that is ended while it writes can leave loose objects that no ref names; the next fetch asks for whatever is missing under them. A pack and its index are synced to disk before a ref names them. SSH goes through your `ssh` program, as git's does, so its configuration, agents, keys and jump hosts keep working; without one, the fetch fails with `SSH_NOT_FOUND`.
+It moves the same refs to the same commits, under the same guard, limits, reasons and texts. No ref moves unless every object it reaches is here, counting what a ref already reaches as complete, as git does. A pack is taken into a directory of the fetch's own (`reef-incoming-…`, beside `objects`) and moved in once it is checked, and what an ended fetch left there is removed by the next. The process that fetches is the one a timeout, the memory limit or a cancel ends, and it moves no ref: the daemon moves them after it has answered, so ending a fetch leaves no lock of git's behind. A daemon that is told to stop moves them first; one that is killed leaves the objects, and the next fetch moves the refs. A small fetch that is ended while it writes can leave loose objects that no ref names; the next fetch asks for whatever is missing under them. A pack and its index are synced to disk before a ref names them. SSH goes through your `ssh` program, as git's does, so its configuration, agents, keys and jump hosts keep working; without one, the fetch fails with `SSH_NOT_FOUND`.
 
 It follows these, from the system's, your and the repository's git configuration and the daemon's environment:
 
@@ -66,6 +66,16 @@ A credential helper that starts with `!` or is a path runs through the shell, as
 **Nothing tidies the repository without git.** A fetch of fewer objects than `fetch.unpackLimit` (100 by default) writes each as a file of its own, and a larger one keeps the server's pack, as git does. git merges and prunes these in `git gc`. Without git nothing does, and jj's snapshots add such files too. Fetching goes on working: the daemon opens the repository again when it holds more packs than before. What grows is the disk they take and the time to find an object. When either matters, install git (on macOS, the developer tools) and run `git gc` in the repository. Do it before `.git/objects/pack` holds 30,000 packs: gitoxide, which Reef and jj read with, opens no more than 32,767.
 
 Four things only git does, and are refused with `GIT_REQUIRED` and `needs`: a `shallow` repository, a `partial` clone, a remote that is a path on this machine (`local_remote`), and `git://` or a remote helper (`protocol`).
+
+### A repository that lost objects
+
+A power cut, a full disk or a removed file can leave a ref that names a commit the repository no longer has, or an empty pack. Reef's own code then fails with `GIT_FETCH_FAILED`, and the hint says what is gone is to be mended with git. Install git (on macOS, the developer tools) on that machine, or copy the repository to one that has it, and in the repository's git directory (`.git`, or the path the hint names):
+
+1. Remove the files that have nothing in them, and the index over all packs: `find .git/objects -type f \( -size 0 -o -name multi-pack-index \) -delete`.
+2. Fetch everything again: `git --git-dir .git fetch --refetch origin`.
+3. If git answers `bad object <ref>`, the remote no longer has what that ref names. Remove the ref with `git --git-dir .git update-ref -d '<ref>'` and go back to step 2.
+
+What only this repository had, such as commits never pushed, cannot be brought back this way. Restore those from a backup.
 
 ## Conflicts
 

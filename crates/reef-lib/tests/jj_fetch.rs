@@ -186,7 +186,7 @@ impl Fixture {
                     .env("PATH", self.dir.path().join("no-git"))
                     .env("GIT_CONFIG_NOSYSTEM", "1");
                 let response = self.dir.path().join("response");
-                fetch::fetch_own(repo, plan, &|_| None, command, &response)
+                fetch::fetch_own(repo, plan, &|_| None, command, &response)?.move_refs(repo)
             }
         }
     }

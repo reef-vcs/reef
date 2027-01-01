@@ -28,10 +28,11 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use gix::ObjectId;
 use jj_lib::backend::{BackendError, CommitId};
 use jj_lib::commit::Commit;
 use jj_lib::git::{GitFetch, GitFetchError, GitFetchRefExpression, GitImportOptions};
@@ -175,6 +176,18 @@ pub enum FetchError {
     /// The `ssh` program is not there.
     #[error("cannot run {0}: an SSH remote needs an ssh program")]
     SshNotFound(String),
+    /// The repository has lost something a fetch reads.
+    #[error("the repository has lost objects: {lost}")]
+    Damaged {
+        /// What is gone.
+        lost: String,
+        /// How git would report the failure it caused, redacted.
+        stderr: String,
+        /// The git directory.
+        git_dir: PathBuf,
+        /// The remote fetched from.
+        remote: String,
+    },
     /// Git refused to update a fetched ref.
     #[error("git refused to update {0}")]
     Rejected(String),
@@ -211,6 +224,7 @@ impl Classify for FetchError {
             FetchError::Git { .. }
             | FetchError::GitNotFound(_)
             | FetchError::SshNotFound(_)
+            | FetchError::Damaged { .. }
             | FetchError::Rejected(_) => ErrorKind::Unavailable,
             FetchError::Import(error) | FetchError::Backend(error) => classify_by_source(error),
             FetchError::Index(error) => classify_by_source(error),
@@ -386,40 +400,79 @@ pub fn fetch(
     fetched_refs(repo, plan)
 }
 
+/// What Reef's own git code brought: the objects are in the repository and
+/// jj's fetched refs are not moved yet. Dropped unmoved, it leaves only
+/// objects no ref names.
+pub struct Taken {
+    refs: FetchedRefs,
+    branches: Vec<String>,
+    commits: Vec<Option<ObjectId>>,
+    /// Keeps the pack from a repack until the refs name what it holds.
+    held: git_wire::Quarantine,
+}
+
+impl Taken {
+    /// Moves jj's fetched refs to what was fetched, and lets the pack go. It
+    /// takes git's locks, so run it where nothing ends the process.
+    pub fn move_refs(self, repo: &ReadonlyRepo) -> Result<FetchedRefs, FetchError> {
+        let git = jj_lib::git::get_git_repo(repo.store()).map_err(|_| PushError::NoGitBackend)?;
+        git_wire::move_refs(&git, &self.refs.remote, &self.branches, &self.commits).map_err(
+            |why| {
+                let stderr = push::redact(&format!("fatal: {why}"));
+                FetchError::Git {
+                    failure: push::classify_stderr(&stderr),
+                    stderr,
+                }
+            },
+        )?;
+        git_wire::step("moved");
+        drop(self.held);
+        Ok(self.refs)
+    }
+}
+
 /// [`fetch`] with Reef's own git code ([`git_wire`]), for a machine without a
 /// git program: `command` must run [`git_wire::serve`], which answers in
-/// `response`. git's objects and jj's fetched refs change, the view does
-/// not. Its environment is [`fetch`]'s over the process environment `env`
-/// reads. Blocks on the process.
+/// `response`. git's objects change; [`Taken::move_refs`] then moves jj's
+/// fetched refs. The view does not change. Its environment is [`fetch`]'s
+/// over the process environment `env` reads. Blocks on the process.
 pub fn fetch_own(
     repo: &Arc<ReadonlyRepo>,
     plan: &FetchPlan,
     env: &dyn Fn(&str) -> Option<OsString>,
     mut command: Command,
     response: &Path,
-) -> Result<FetchedRefs, FetchError> {
+) -> Result<Taken, FetchError> {
     if backend_kind_of(repo.store()) == BackendKind::Reef {
         return Err(FetchError::Plan(PushError::NoGitBackend));
     }
-    let request = git_wire::Request {
-        git_dir: jj_lib::git::get_git_backend(repo.store())
-            .map_err(|_| PushError::NoGitBackend)?
-            .git_repo_path()
-            .to_owned(),
-        remote: plan.remote.clone(),
-        branches: plan.branches.clone(),
-        response: response.to_owned(),
-    };
+    let git_dir = jj_lib::git::get_git_backend(repo.store())
+        .map_err(|_| PushError::NoGitBackend)?
+        .git_repo_path()
+        .to_owned();
     let objects = jj_lib::git::get_git_repo(repo.store())
         .map_err(|_| PushError::NoGitBackend)?
         .objects
         .store_ref()
         .path()
         .to_owned();
-    let request = serde_json::to_string(&request).map_err(|error| FetchError::Git {
-        failure: GitFailure::Other,
-        stderr: format!("fatal: the repository's path: {error}"),
-    })?;
+    let failed = |stderr: &str| FetchError::Git {
+        failure: push::classify_stderr(stderr),
+        stderr: push::redact(stderr),
+    };
+    // Held here, so that what an ended process leaves is removed, and no
+    // other fetch takes it for abandoned before the refs have moved.
+    let held = git_wire::Quarantine::hold(&objects)
+        .map_err(|error| failed(&format!("fatal: cannot take a fetch in: {error}")))?;
+    let request = git_wire::Request {
+        git_dir: git_dir.clone(),
+        remote: plan.remote.clone(),
+        branches: plan.branches.clone(),
+        response: response.to_owned(),
+        quarantine: held.path().to_owned(),
+    };
+    let request = serde_json::to_string(&request)
+        .map_err(|error| failed(&format!("fatal: the repository's path: {error}")))?;
     let program = command.get_program().to_string_lossy().into_owned();
     let output = command
         .envs(push::push_environment(
@@ -434,19 +487,45 @@ pub fn fetch_own(
         .ok()
         .and_then(|text| serde_json::from_slice::<git_wire::Response>(&text).ok());
     let _ = std::fs::remove_file(response);
-    if answered.is_none() {
-        git_wire::sweep(&objects);
-    }
-    let failed = |stderr: &str| FetchError::Git {
-        failure: push::classify_stderr(stderr),
-        stderr: push::redact(stderr),
-    };
     match answered {
-        Some(Ok(())) => fetched_refs(repo, plan),
+        Some(Ok(commits)) => {
+            let commits: Vec<Option<ObjectId>> = commits
+                .iter()
+                .map(|commit| {
+                    commit
+                        .as_deref()
+                        .and_then(|hex| ObjectId::from_hex(hex.as_bytes()).ok())
+                })
+                .collect();
+            let refs = plan
+                .branches
+                .iter()
+                .zip(&commits)
+                .map(|(branch, commit)| FetchedRef {
+                    branch: branch.clone(),
+                    commit: commit.and_then(|id| CommitIdHex::try_of_bytes(id.as_bytes())),
+                })
+                .collect();
+            Ok(Taken {
+                refs: FetchedRefs {
+                    remote: plan.remote.clone(),
+                    refs,
+                },
+                branches: plan.branches.clone(),
+                commits,
+                held,
+            })
+        }
         Some(Err(Failure::Git(stderr))) => Err(failed(&stderr)),
         Some(Err(Failure::Setting(name))) => Err(FetchError::Setting(name)),
         Some(Err(Failure::Required(what))) => Err(FetchError::Required(what)),
         Some(Err(Failure::NoSsh(program))) => Err(FetchError::SshNotFound(program)),
+        Some(Err(Failure::Damaged { lost, stderr })) => Err(FetchError::Damaged {
+            lost,
+            stderr: push::redact(&stderr),
+            git_dir,
+            remote: plan.remote.clone(),
+        }),
         // It was ended, or it failed before it could answer.
         None => Err(failed(&String::from_utf8_lossy(&output.stderr))),
     }

@@ -125,6 +125,8 @@ struct Daemon {
     tmp: tempfile::TempDir,
     child: Child,
     client: Client,
+    /// The variables it runs with, and no others.
+    env: Vec<(String, String)>,
 }
 
 impl Daemon {
@@ -159,30 +161,48 @@ impl Daemon {
             ),
         )
         .unwrap();
-        let state = tmp.path().join("state");
-        let socket = tmp.path().join("daemon.sock");
-        let mut command = Command::new(bin.join("reef-daemon"));
-        command
-            .env_clear()
-            .env("HOME", &home)
-            .env("PATH", path)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("REEF_STATE_DIR", &state)
-            .env("REEF_SOCKET", &socket)
-            .env("REEF_CONFIG", tmp.path().join("config.toml"));
-        for (name, value) in &setup.env {
-            command.env(
-                name,
-                value.replace("{tmp}", &tmp.path().display().to_string()),
-            );
+        let shown = |path: PathBuf| path.display().to_string();
+        let mut env = vec![
+            ("HOME".to_owned(), shown(home)),
+            ("PATH".to_owned(), path),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("REEF_STATE_DIR".to_owned(), shown(tmp.path().join("state"))),
+            (
+                "REEF_SOCKET".to_owned(),
+                shown(tmp.path().join("daemon.sock")),
+            ),
+            (
+                "REEF_CONFIG".to_owned(),
+                shown(tmp.path().join("config.toml")),
+            ),
+        ];
+        let in_tmp = shown(tmp.path().to_owned());
+        env.extend(
+            setup
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), value.replace("{tmp}", &in_tmp))),
+        );
+        let (child, client) = Daemon::run(tmp.path(), &env).await;
+        Daemon {
+            tmp,
+            child,
+            client,
+            env,
         }
-        let log = std::fs::File::create(tmp.path().join("daemon.stderr")).unwrap();
-        let mut child = command
+    }
+
+    async fn run(tmp: &Path, env: &[(String, String)]) -> (Child, Client) {
+        let log = std::fs::File::create(tmp.join("daemon.stderr")).unwrap();
+        let mut child = Command::new(tmp.join("bin/reef-daemon"))
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
             .unwrap();
+        let socket = tmp.join("daemon.sock");
         let deadline = Instant::now() + Duration::from_secs(60);
         let client = loop {
             if let Ok(client) = Client::connect(&socket).await {
@@ -191,11 +211,17 @@ impl Daemon {
             assert!(
                 child.try_wait().unwrap().is_none() && Instant::now() < deadline,
                 "the daemon did not start: {}",
-                std::fs::read_to_string(tmp.path().join("daemon.stderr")).unwrap()
+                std::fs::read_to_string(tmp.join("daemon.stderr")).unwrap()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        Daemon { tmp, child, client }
+        (child, client)
+    }
+
+    /// Starts one again where this one ended.
+    async fn restart(&mut self) {
+        let _ = self.child.wait();
+        (self.child, self.client) = Daemon::run(self.tmp.path(), &self.env).await;
     }
 
     /// Stops the daemon, so its log and database are whole.
@@ -2462,4 +2488,313 @@ async fn an_object_a_power_cut_emptied_is_written_again() {
     let fetched = fx.fetch().await.unwrap();
     assert_eq!(fetched.branches[0].commit_id, child);
     git(&fx.store, &["fsck", "--full"]);
+}
+
+/// Every lock file of git's under `dir`.
+fn git_locks(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(git_locks(&path));
+        } else if path.extension().is_some_and(|kind| kind == "lock") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The variable that names the file in which a test says where the next
+/// fetch is to stop or wait.
+fn stopping() -> Setup {
+    Setup {
+        env: vec![("REEF_TEST_FETCH_STEP".to_owned(), "{tmp}/step".to_owned())],
+        ..Setup::default()
+    }
+}
+
+impl Fixture {
+    /// A fetch brings `upstream`, and a snapshot and a new workspace work.
+    async fn works_again(&self, upstream: &str, at: &str) {
+        let fetched = self.fetch().await;
+        let fetched = fetched.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert_eq!(fetched.branches[0].commit_id, upstream, "{at}");
+        self.snapshot_a_workspace().await;
+        git(&self.store, &["fsck", "--connectivity-only"]);
+    }
+}
+
+// The process a limit may kill moves no ref, so it holds no lock of git's
+// wherever it ends. The last two kills are of the daemon itself, before it
+// moves the refs and just after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_killed_at_any_step_leaves_the_repository_working() {
+    if !has_git() {
+        return;
+    }
+    // Each step, and whether the fetch keeps its pack.
+    for (step, keeps_pack) in [
+        ("listed", false),
+        ("received", false),
+        ("unpacked", false),
+        ("kept", true),
+        ("admitted", true),
+        ("answering", false),
+        ("answered", true),
+        ("moved", true),
+    ] {
+        let mut fx = Fixture::with(Engine::Own, &stopping()).await;
+        if keeps_pack {
+            fx.config("transfer.unpackLimit", "1");
+        }
+        git(&fx.store, &["pack-refs", "--all"]);
+        let upstream = fx.advance();
+        let asked = fx.daemon.tmp.path().join("step");
+        std::fs::write(&asked, step).unwrap();
+        let ended = fx.fetch().await;
+        // One that has written its answer has done its part, and the daemon
+        // moves the refs.
+        assert_eq!(ended.is_ok(), step == "answering", "{step}: {ended:?}");
+        assert!(!asked.exists(), "{step}: never reached");
+        if matches!(step, "answered" | "moved") {
+            fx.daemon.restart().await;
+            // The daemon's to remove, and it ended first.
+            assert_eq!((packed(&fx, ".keep"), fx.incoming()), (1, 1), "{step}");
+        }
+        assert_eq!(git_locks(&fx.store), Vec::<PathBuf>::new(), "{step}");
+        fx.works_again(&upstream, step).await;
+        assert_eq!((packed(&fx, ".keep"), fx.incoming()), (0, 0), "{step}");
+    }
+}
+
+// git's engine, ended where a server can end it: before it moves a ref. While
+// it moves them it holds its own locks, as in any `git fetch`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_fetch_ended_by_its_limit_leaves_the_repository_working() {
+    if !has_git() {
+        return;
+    }
+    let setup = Setup {
+        config: "[fetch]\ntimeout = \"10s\"\n".to_owned(),
+        ..Setup::default()
+    };
+    for (mode, cut) in [
+        (Mode::HangRead, false),
+        (Mode::StallAfterPack, true),
+        (Mode::StallAfterPack, false),
+    ] {
+        let fx = Fixture::with(Engine::Git, &setup).await;
+        fx.config("transfer.unpackLimit", "1");
+        git(&fx.store, &["pack-refs", "--all"]);
+        let upstream = fx.advance();
+        let mut pack = whole_pack(&fx);
+        if cut {
+            pack.truncate(pack.len() - 30);
+        }
+        fx.server.send_pack(pack);
+        fx.server.set(mode.clone());
+        let at = format!("{mode:?} cut {cut}");
+        assert!(fx.fetch().await.is_err(), "{at}");
+        fx.server.set(Mode::Serve);
+        fx.server.send_pack(whole_pack(&fx));
+        fx.works_again(&upstream, &at).await;
+    }
+}
+
+// The server waits for the requests it is answering. A fetch goes on after its
+// request is gone, and the daemon waits for that too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_a_fetch_to_move_its_refs() {
+    if !has_git() {
+        return;
+    }
+    let mut fx = Fixture::with(Engine::Own, &stopping()).await;
+    fx.config("transfer.unpackLimit", "1");
+    let upstream = fx.advance();
+    let asked = fx.daemon.tmp.path().join("step");
+    std::fs::write(&asked, "answered 5000").unwrap();
+    let held = async {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while asked.exists() {
+            assert!(Instant::now() < deadline, "never held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // Given up, as by a person who presses Ctrl-C.
+    tokio::select! {
+        ended = fx.fetch() => panic!("not held: {ended:?}"),
+        () = held => {}
+    }
+    assert!(!fx.fetched_refs().contains(&upstream), "moved too soon");
+    fx.daemon.stop();
+    assert!(fx.fetched_refs().contains(&upstream));
+    assert_eq!((packed(&fx, ".keep"), fx.incoming()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_cannot_be_moved_in_leaves_no_keep() {
+    use std::fmt::Write as _;
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    fx.config("transfer.unpackLimit", "1");
+    fx.advance();
+    let pack = whole_pack(&fx);
+    let name = pack[pack.len() - 20..]
+        .iter()
+        .fold("pack-".to_owned(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        });
+    // A directory with something in it, where the pack would go.
+    let blocked = fx.store.join("objects/pack").join(format!("{name}.pack"));
+    std::fs::create_dir_all(blocked.join("full")).unwrap();
+    fx.server.send_pack(pack);
+    assert_eq!(fx.refused().await.0, "GIT_FETCH_FAILED");
+    assert_eq!((packed(&fx, ".keep"), fx.incoming()), (0, 0));
+}
+
+// `refs/replace` shows one object in place of another, which says nothing of
+// whether the other is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_does_not_stand_in_for_an_object_that_is_not_here() {
+    if !has_git() {
+        return;
+    }
+    for replaced in ["commit", "file"] {
+        let fx = Fixture::new(Engine::Own).await;
+        let upstream = fx.advance();
+        let (missing, instead) = match replaced {
+            "commit" => (upstream.clone(), fx.head("main~1")),
+            _ => (fx.head("main:more"), fx.head("main~1:README.md")),
+        };
+        std::fs::create_dir_all(fx.store.join("refs/replace")).unwrap();
+        let name = fx.store.join("refs/replace").join(missing);
+        std::fs::write(name, format!("{instead}\n")).unwrap();
+        let fetched = fx.fetch().await;
+        let fetched = fetched.unwrap_or_else(|e| panic!("{replaced}: {e:?}"));
+        assert_eq!(fetched.branches[0].commit_id, upstream, "{replaced}");
+        git(&fx.store, &["--no-replace-objects", "fsck", "--full"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ssh_remote_asked_for_protocol_v1_is_asked_for_v0() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    let upstream = fx.advance();
+    let ssh = fake_ssh(fx.daemon.tmp.path(), "");
+    fx.config("core.sshCommand", ssh.to_str().unwrap());
+    fx.config("protocol.version", "1");
+    fx.remote_url(&format!("ssh://pat@example.invalid{}", fx.remote.display()));
+    let fetched = fx.fetch().await.unwrap();
+    assert_eq!(fetched.branches[0].commit_id, upstream);
+}
+
+/// Runs `command` as a person would type it, with none of the machine's
+/// git configuration.
+fn typed(command: &str) -> std::process::Output {
+    Command::new("sh")
+        .args(["-c", command])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
+/// Runs the commands a hint gives, as it says to.
+fn mend_as_told(hint: &str) {
+    let commands: Vec<&str> = hint.split('`').skip(1).step_by(2).collect();
+    let [remove, refetch, _, forget] = commands[..] else {
+        panic!("{hint}");
+    };
+    assert!(typed(remove).status.success(), "{remove}");
+    for _ in 0..10 {
+        let fetched = typed(refetch);
+        if fetched.status.success() {
+            return;
+        }
+        let said = String::from_utf8_lossy(&fetched.stderr).into_owned();
+        let name = said
+            .split_once("bad object ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("{refetch}: {said}"));
+        let forget = forget.replace("<ref>", name);
+        assert!(typed(&forget).status.success(), "{forget}");
+    }
+    panic!("{refetch} still fails");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hint_mends_a_repository_that_lost_objects() {
+    if !has_git() {
+        return;
+    }
+    // What was lost of what the last fetch brought, and whether the remote
+    // has since moved on from it or rewritten it.
+    for (lost, then) in [
+        ("pack emptied", "same"),
+        ("pack emptied", "moved"),
+        ("pack emptied", "rewritten"),
+        ("pack gone", "same"),
+        ("pack gone", "moved"),
+        ("tree gone", "moved"),
+    ] {
+        let at = format!("{lost}, {then}");
+        let fx = Fixture::new(Engine::Own).await;
+        if lost.starts_with("pack") {
+            fx.config("transfer.unpackLimit", "1");
+        }
+        let base = fx.head("main");
+        let first = fx.advance();
+        let before = fx.packs();
+        fx.fetch().await.unwrap();
+        let added: Vec<PathBuf> = fx
+            .packs()
+            .into_iter()
+            .filter(|pack| !before.contains(pack))
+            .map(|(name, _)| fx.store.join("objects/pack").join(name))
+            .collect();
+        match lost {
+            "pack emptied" => {
+                let pack = added
+                    .iter()
+                    .find(|path| path.extension().is_some_and(|kind| kind == "pack"))
+                    .unwrap();
+                std::fs::set_permissions(pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+                std::fs::write(pack, "").unwrap();
+            }
+            "pack gone" => {
+                for path in &added {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            _ => {
+                let tree = fx.head(&format!("{first}^{{tree}}"));
+                std::fs::remove_file(loose(&fx.store, &tree)).unwrap();
+            }
+        }
+        let upstream = match then {
+            "same" => first,
+            "moved" => {
+                let tree = git(&fx.remote, &["rev-parse", &format!("{base}^{{tree}}")]);
+                fx.commit("main", &tree, &[&first], "later")
+            }
+            _ => {
+                let tree = git(&fx.remote, &["rev-parse", &format!("{base}^{{tree}}")]);
+                fx.commit("main", &tree, &[&base], "instead")
+            }
+        };
+        let error = fx.fetch().await.expect_err(&at);
+        let hint = error.advice().map(|advice| advice.hint).unwrap_or_default();
+        assert_eq!(reason(error), "GIT_FETCH_FAILED", "{at}");
+        assert!(hint.contains("is gone"), "{at}: {hint}");
+        mend_as_told(&hint);
+        fx.works_again(&upstream, &at).await;
+        git(&fx.store, &["fsck", "--full"]);
+    }
 }

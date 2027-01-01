@@ -171,6 +171,10 @@ fn fetch_reason(error: &FetchError) -> Option<(&'static str, Vec<(&'static str, 
             vec![("needs", what.as_str().to_owned())],
         ),
         FetchError::SshNotFound(program) => (reason::SSH_NOT_FOUND, vec![("ssh", program.clone())]),
+        FetchError::Damaged { stderr, .. } => (
+            reason::GIT_FETCH_FAILED,
+            vec![("git_stderr", stderr.clone())],
+        ),
         _ => return None,
     })
 }
@@ -260,8 +264,22 @@ fn fetch_advice(error: &FetchError) -> Option<Advice> {
         FetchError::SshNotFound(_) => Some(Advice::hint(
             "Install OpenSSH, or name your ssh program in git's core.sshCommand.",
         )),
+        FetchError::Damaged {
+            git_dir, remote, ..
+        } => Some(Advice::hint(mend(git_dir, remote))),
         _ => None,
     }
+}
+
+/// How to mend a repository that lost objects, as a power cut can leave it
+/// (docs/rebasing.md, "A repository that lost objects"). The commands are run
+/// as written by `fetch_without_git::the_hint_mends_a_repository_that_lost_objects`.
+fn mend(git_dir: &std::path::Path, remote: &str) -> String {
+    // In single quotes, as a shell reads it back.
+    let git_dir = git_dir.display().to_string().replace('\'', "'\\''");
+    format!(
+        "Something this repository held is gone, as after a power cut. With git installed, run `find '{git_dir}/objects' -type f \\( -size 0 -o -name multi-pack-index \\) -delete`, then `git --git-dir '{git_dir}' fetch --refetch {remote}`. If git answers `bad object <ref>`, the remote no longer has what that ref names: remove it with `git --git-dir '{git_dir}' update-ref -d '<ref>'` and fetch again. What only this repository had cannot be brought back."
+    )
 }
 
 type LockKey = (RepoId, String);
@@ -334,6 +352,14 @@ pub async fn fetch(
     }
 }
 
+/// What the fetch's step brought.
+enum Step {
+    /// git moved jj's fetched refs itself.
+    Moved(FetchedRefs),
+    /// Reef's own git code moved none: [`move_refs`] does.
+    Taken(Box<fetch::Taken>),
+}
+
 /// Fetches and records in a task that holds the remote's lock until it
 /// ends.
 fn fetch_and_record(
@@ -348,11 +374,23 @@ fn fetch_and_record(
     let input = input.clone();
     tokio::spawn(async move {
         let _guard = guard;
+        // Held until the refs name what was fetched, which a shutdown waits
+        // for.
+        let moving = Arc::clone(&state.moving).read_owned().await;
         let fetching = {
             let state = Arc::clone(&state);
             tokio::task::spawn_blocking(move || fetch_guarded(&state, &readonly, &plan, deadline))
         };
-        let fetched = fetching.await.map_err(|_| FetchFailure::Panicked)??;
+        let fetched = match fetching.await.map_err(|_| FetchFailure::Panicked)?? {
+            Step::Moved(fetched) => fetched,
+            Step::Taken(taken) => {
+                if let Some(wait) = reef_lib::git_wire::asked("answered") {
+                    tokio::time::sleep(wait).await;
+                }
+                move_refs(&state, &input, *taken).await?
+            }
+        };
+        drop(moving);
         record(&state, &input, &fetched).await
     })
 }
@@ -364,7 +402,7 @@ fn fetch_guarded(
     readonly: &Arc<reef_lib::jj::ReadonlyRepo>,
     plan: &FetchPlan,
     deadline: Instant,
-) -> Result<FetchedRefs, FetchFailure> {
+) -> Result<Step, FetchFailure> {
     let mut tried = false;
     // Chosen once, before anything connects.
     let own = Guards::uses_own_git(&state.config);
@@ -374,11 +412,11 @@ fn fetch_guarded(
             let (command, response) = (step.command(), step.response());
             let env = &crate::publish::env;
             let fetched = fetch::fetch_own(readonly, plan, env, command, &response);
-            (step, fetched)
+            (step, fetched.map(|taken| Step::Taken(Box::new(taken))))
         } else {
             let step = state.git.step(&state.config, deadline);
             let fetched = fetch::fetch(readonly, plan, &crate::publish::env, &step.runner);
-            (step, fetched)
+            (step, fetched.map(Step::Moved))
         };
         let error = match fetched {
             Ok(fetched) => return Ok(fetched),
@@ -409,6 +447,25 @@ fn fetch_guarded(
         tried = true;
         tracing::info!(git_remote = %plan.remote, "the connection dropped; fetching once more");
     }
+}
+
+/// Moves jj's fetched refs to what Reef's own git code fetched, on the
+/// repository's thread, as the daemon's other ref edits are made. No timeout
+/// or cancel ends it: a lock of git's left behind would stop the repository.
+async fn move_refs(
+    state: &AppState,
+    input: &FetchInput,
+    taken: fetch::Taken,
+) -> Result<FetchedRefs, FetchFailure> {
+    let create_lock = state.manager.repo_lock(input.repo);
+    let _shared = create_lock.read().await;
+    input
+        .handle
+        .call_async(move |head| {
+            async move { Ok::<_, FetchFailure>(taken.move_refs(&head.repo.readonly())?) }
+                .boxed_local()
+        })
+        .await?
 }
 
 /// The plan job on the repository thread, under the create lock shared:

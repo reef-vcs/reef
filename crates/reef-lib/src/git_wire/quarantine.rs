@@ -26,17 +26,24 @@ const QUARANTINE: &str = "reef-incoming";
 /// A place for a fetch's objects until they are known to be whole, so that
 /// one that is refused or ended leaves nothing in the repository: no later
 /// fetch finds a commit whose files never came.
-pub(super) struct Quarantine {
+///
+/// Who asked for the fetch [holds](Quarantine::hold) it until the refs name
+/// what arrived, and the process that fetches only [opens](Quarantine::open)
+/// it. So what that process leaves, however it ends, is removed here.
+pub(crate) struct Quarantine {
     /// The repository's objects directory.
     objects: PathBuf,
     dir: PathBuf,
-    /// Held while this exists, so that no other fetch removes `dir`.
-    _lock: File,
+    /// Held so that no other fetch removes `dir`; `None` in the process
+    /// that fetches, which removes nothing.
+    lock: Option<File>,
 }
 
 impl Quarantine {
-    pub(super) fn new(repo: &gix::Repository) -> io::Result<Quarantine> {
-        let objects = repo.objects.store_ref().path().canonicalize()?;
+    /// A new directory beside `objects`, removed with what it holds off the
+    /// repack of when this is dropped.
+    pub(crate) fn hold(objects: &Path) -> io::Result<Quarantine> {
+        let objects = objects.canonicalize()?;
         std::fs::create_dir_all(objects.join("pack"))?;
         let beside = beside(&objects)?;
         let (dir, lock) = {
@@ -52,7 +59,7 @@ impl Quarantine {
         let quarantine = Quarantine {
             objects,
             dir,
-            _lock: lock,
+            lock: Some(lock),
         };
         std::fs::create_dir(quarantine.dir.join("pack"))?;
         std::fs::create_dir(quarantine.dir.join("info"))?;
@@ -60,6 +67,19 @@ impl Quarantine {
         alternates.push(b'\n');
         std::fs::write(quarantine.dir.join("info/alternates"), alternates)?;
         Ok(quarantine)
+    }
+
+    /// The directory `dir` another process holds for `repo`.
+    pub(super) fn open(dir: &Path, repo: &gix::Repository) -> io::Result<Quarantine> {
+        Ok(Quarantine {
+            objects: repo.objects.store_ref().path().canonicalize()?,
+            dir: dir.to_owned(),
+            lock: None,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
     }
 
     /// `repo`, writing new objects here and reading its own too, with the
@@ -152,18 +172,19 @@ impl Quarantine {
             if sync {
                 sync_directory(&to).map_err(chain)?;
             }
+            super::step("unpacked");
         }
         Ok(())
     }
 
     /// Moves a checked pack into the repository, the `.keep` that holds off a
-    /// repack first. Returns that `.keep`, to remove once the refs name what
-    /// the pack holds. The pack and its index are on the disk before they
-    /// have their names, as git writes them by default, so that a ref never
-    /// outlives the pack it names.
-    pub(super) fn admit(&self, pack: Pack) -> io::Result<Option<PathBuf>> {
+    /// repack first, which stays until whoever holds this has moved the refs.
+    /// The pack and its index are on the disk before they have their names,
+    /// as git writes them by default, so that a ref never outlives the pack
+    /// it names.
+    pub(super) fn admit(&self, pack: Pack) -> io::Result<()> {
         let (Some(data), Some(index)) = (pack.data_path, pack.index_path) else {
-            return Ok(None);
+            return Ok(());
         };
         let mode = self.mode()?;
         let packs = self.objects.join("pack");
@@ -179,27 +200,24 @@ impl Quarantine {
         // It says which fetch made it, so that what one that was ended left
         // is told from another's.
         let keep = named(&data)?.with_extension("keep");
-        let ours = match File::options()
+        match File::options()
             .write(true)
             .create_new(true)
             .mode(0o444)
             .open(&keep)
         {
-            Ok(mut file) => {
-                file.write_all(self.mark().as_bytes())?;
-                true
-            }
+            Ok(mut file) => file.write_all(self.mark().as_bytes())?,
             // Another's, which is theirs to remove.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
-        };
+        }
+        super::step("kept");
         // Written over one already here: a pack is named by what it holds,
         // so that one is the same, or was cut short.
         for from in [data, index] {
             self.move_into(&from, &named(&from)?)?;
         }
-        sync_directory(&packs)?;
-        Ok(ours.then_some(keep))
+        sync_directory(&packs)
     }
 
     /// This fetch's name, which its `.keep` and temporary files carry.
@@ -212,7 +230,7 @@ impl Quarantine {
 
     /// Renames `from` to `to`. Where `to` is on another disk, as a linked
     /// `objects/pack` may be, it is copied there first, under a name that
-    /// git's prune and [`sweep`] know for a temporary one.
+    /// git's prune knows for a temporary one, and [`release`] for this fetch's.
     fn move_into(&self, from: &Path, to: &Path) -> io::Result<()> {
         match std::fs::rename(from, to) {
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
@@ -241,7 +259,9 @@ impl Quarantine {
 
 impl Drop for Quarantine {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.lock.is_some() {
+            release(&self.objects, &self.dir);
+        }
     }
 }
 
@@ -281,9 +301,8 @@ fn new_dir(beside: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Removes each directory no fetch holds, which one that was ended left,
-/// with the `.keep` it had made, which would hold its pack for good, and any
-/// copy it had not named yet. The caller holds the [`gate`].
+/// Removes each directory no fetch holds, which one whose holder was ended
+/// left. The caller holds the [`gate`].
 fn sweep_held(objects: &Path) {
     let Ok(beside) = beside(objects) else {
         return;
@@ -297,23 +316,29 @@ fn sweep_held(objects: &Path) {
         let Ok(lock) = File::open(&dir) else {
             continue;
         };
-        if lock.try_lock().is_err() {
-            continue;
+        if lock.try_lock().is_ok() {
+            release(objects, &dir);
         }
-        let staged = [b"tmp_", name.as_bytes(), b"_"].concat();
-        let packs = std::fs::read_dir(objects.join("pack"));
-        for left in packs.into_iter().flatten().flatten() {
-            let path = left.path();
-            let keep = path
-                .extension()
-                .is_some_and(|extension| extension == "keep")
-                && std::fs::read(&path).is_ok_and(|mark| mark == name.as_bytes());
-            if keep || left.file_name().as_bytes().starts_with(&staged) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Removes the fetch's directory `dir`, and before it the `.keep` it made,
+/// which would hold its pack for good, and any copy it had not named yet.
+fn release(objects: &Path, dir: &Path) {
+    let name = dir.file_name().unwrap_or_default().as_bytes();
+    let staged = [b"tmp_", name, b"_"].concat();
+    let packs = std::fs::read_dir(objects.join("pack"));
+    for left in packs.into_iter().flatten().flatten() {
+        let path = left.path();
+        let keep = path
+            .extension()
+            .is_some_and(|extension| extension == "keep")
+            && std::fs::read(&path).is_ok_and(|mark| mark == name);
+        if keep || left.file_name().as_bytes().starts_with(&staged) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Makes the names in `directory` last a power cut.
@@ -349,20 +374,9 @@ fn named_first(naming: &BTreeMap<ObjectId, Vec<ObjectId>>) -> Vec<ObjectId> {
     order
 }
 
-/// Removes what fetches that were ended left of the packs they were taking
-/// into `objects`.
-pub(crate) fn sweep(objects: &Path) {
-    let Ok(objects) = objects.canonicalize() else {
-        return;
-    };
-    if let Ok(_gate) = gate(&objects) {
-        sweep_held(&objects);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::sweep;
+    use super::Quarantine;
 
     // A fetch ended between moving its pack in and moving the refs would
     // otherwise leave a `.keep` that holds that pack for good.
@@ -394,7 +408,7 @@ mod tests {
             names
         };
 
-        sweep(&tmp.path().join("objects"));
+        drop(Quarantine::hold(&tmp.path().join("objects")).unwrap());
 
         assert!(!ended.exists());
         assert!(running.exists());
@@ -408,7 +422,7 @@ mod tests {
         );
 
         drop(held);
-        sweep(&tmp.path().join("objects"));
+        drop(Quarantine::hold(&tmp.path().join("objects")).unwrap());
 
         assert!(!running.exists());
         assert_eq!(left(), ["pack-another.keep"]);

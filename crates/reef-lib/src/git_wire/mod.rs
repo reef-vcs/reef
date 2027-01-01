@@ -4,9 +4,10 @@
 //!
 //! It runs as a process of its own ([`serve`]), so that the deadline, the
 //! memory limit and the daemon's stop end it, its helpers and its `ssh` as
-//! they end git. It writes git's objects and jj's fetched refs, as
-//! `git fetch` does for jj, and no ref moves unless everything it reaches is
-//! here.
+//! they end git. It writes git's objects, checks that everything each commit
+//! reaches is here, and answers with the commits. It moves no ref: a process
+//! that may be killed must never hold one of git's locks, which would stay and
+//! stop the repository. Who asked moves jj's fetched refs (`move_refs`).
 
 mod connected;
 mod credentials;
@@ -20,6 +21,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gix::ObjectId;
 use gix::protocol::transport::Protocol;
@@ -30,10 +32,10 @@ use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::url::Scheme;
 use serde::{Deserialize, Serialize};
 
-use quarantine::Quarantine;
+use crate::jj::push::GitFailure;
 use settings::{Asked, Config, Env, Target, Unsupported};
 
-pub(crate) use quarantine::sweep;
+pub(crate) use quarantine::Quarantine;
 
 /// The variable that makes a process run one fetch. Its value is a
 /// [`Request`].
@@ -58,10 +60,13 @@ pub struct Request {
     pub branches: Vec<String>,
     /// Where the [`Response`] is written.
     pub response: PathBuf,
+    /// The directory, made and held by who asks, that the pack is taken into.
+    pub quarantine: PathBuf,
 }
 
-/// What one fetch answers.
-pub type Response = Result<(), Failure>;
+/// What one fetch answers: the commit the remote has at each branch asked for,
+/// as hexadecimal, and `None` where it has no such branch.
+pub type Response = Result<Vec<Option<String>>, Failure>;
 
 /// Why Reef's own fetch did not move the refs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,13 @@ pub enum Failure {
     Required(Requirement),
     /// The `ssh` program is not there.
     NoSsh(String),
+    /// The repository has lost something a fetch reads.
+    Damaged {
+        /// What is gone.
+        lost: String,
+        /// As git would report the failure it caused.
+        stderr: String,
+    },
 }
 
 /// What Reef's own code leaves to git.
@@ -133,6 +145,36 @@ impl From<Unsupported> for Failure {
     }
 }
 
+/// With the `testing` feature, what a test asks of the fetch that reaches
+/// `step`. `REEF_TEST_FETCH_STEP` names a file: `<step>` there ends the
+/// process as a kill would, and `<step> <milliseconds>` asks it to wait that
+/// long. The file is removed, so that one fetch alone does either.
+#[doc(hidden)]
+pub fn asked(step: &str) -> Option<Duration> {
+    if !cfg!(feature = "testing") {
+        return None;
+    }
+    let file = std::env::var_os("REEF_TEST_FETCH_STEP")?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    let mut words = text.split_whitespace();
+    if words.next() != Some(step) {
+        return None;
+    }
+    let _ = std::fs::remove_file(file);
+    match words.next() {
+        Some(milliseconds) => milliseconds.parse().ok().map(Duration::from_millis),
+        // No destructor runs, as none does in a killed process.
+        None => std::process::exit(137),
+    }
+}
+
+/// [`asked`], waiting here.
+pub(crate) fn step(step: &str) {
+    if let Some(wait) = asked(step) {
+        std::thread::sleep(wait);
+    }
+}
+
 /// Whether this process was started to run a fetch.
 pub fn requested() -> bool {
     std::env::var_os(ENV).is_some()
@@ -147,7 +189,9 @@ pub fn serve() -> ExitCode {
     let outcome = request.and_then(|request| {
         let response = run(&request, &|name| std::env::var_os(name));
         let text = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
-        std::fs::write(&request.response, text).map_err(|error| error.to_string())
+        std::fs::write(&request.response, text).map_err(|error| error.to_string())?;
+        step("answering");
+        Ok(())
     });
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -188,6 +232,9 @@ fn run(request: &Request, env: Env<'_>) -> Response {
             "committer.name=reef",
             "committer.email=reef@localhost",
             "clone.rejectShallow=true",
+            // Every read here asks what is stored, not what `refs/replace`
+            // shows in its place.
+            "core.useReplaceRefs=false",
         ]);
     let repo = gix::open_opts(&request.git_dir, options).map_err(fatal)?;
     let config = Arc::new(Config::of(&repo));
@@ -227,10 +274,65 @@ fn run(request: &Request, env: Env<'_>) -> Response {
         unpack_below,
         sync_loose: config.syncs_loose_objects(),
     };
-    if target.is_http() {
+    let outcome = if target.is_http() {
         over_http(&into, &config, &target, version, env)
     } else {
         over_ssh(&into, &config, &target, version, env)
+    };
+    match outcome {
+        Ok(commits) => Ok(commits
+            .into_iter()
+            .map(|commit| commit.map(|id| id.to_string()))
+            .collect()),
+        // A failure with no cause of its own in git's words: say so where the
+        // repository has lost something.
+        Err(Failure::Git(stderr))
+            if crate::jj::push::classify_stderr(&stderr) == GitFailure::Other =>
+        {
+            Err(match lost(&repo) {
+                Some(lost) => Failure::Damaged { lost, stderr },
+                None => Failure::Git(stderr),
+            })
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+/// What `repo` has lost that a fetch reads: a pack or index with nothing in
+/// it, or the commit a ref names, or that commit's tree. A power cut can leave
+/// any of them. `None` when all are there.
+fn lost(repo: &gix::Repository) -> Option<String> {
+    let packs = repo.objects.store_ref().path().join("pack");
+    for entry in std::fs::read_dir(packs).into_iter().flatten().flatten() {
+        let named = entry.file_name();
+        let named = Path::new(&named);
+        if named
+            .extension()
+            .is_some_and(|extension| extension == "pack" || extension == "idx")
+            && entry.metadata().is_ok_and(|meta| meta.len() == 0)
+        {
+            return Some(format!("objects/pack/{} is empty", named.display()));
+        }
+    }
+    quarantine::list_packs(repo);
+    let references = repo.references().ok()?;
+    references.all().ok()?.flatten().find_map(|reference| {
+        let id = reference.try_id()?.detach();
+        (!readable(repo, id))
+            .then(|| format!("what {} names cannot be read", reference.name().as_bstr()))
+    })
+}
+
+/// Whether the object `id` is there, and the tree too if it is a commit.
+fn readable(repo: &gix::Repository, id: ObjectId) -> bool {
+    match repo.try_find_header(id) {
+        Ok(Some(header)) if header.kind() == gix::object::Kind::Commit => repo
+            .find_commit(id)
+            .ok()
+            .and_then(|commit| commit.tree_id().ok().map(gix::Id::detach))
+            .is_some_and(|tree| matches!(repo.try_find_header(tree), Ok(Some(_)))),
+        Ok(Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -275,7 +377,7 @@ fn over_http(
     target: &Target,
     version: Protocol,
     env: Env<'_>,
-) -> Response {
+) -> Result<Vec<Option<ObjectId>>, Failure> {
     let settings = config.http(&target.url, env);
     let mut secrets: Vec<String> = settings
         .extra_headers
@@ -353,13 +455,18 @@ fn over_ssh(
     target: &Target,
     version: Protocol,
     env: Env<'_>,
-) -> Response {
+) -> Result<Vec<Option<ObjectId>>, Failure> {
+    // gitoxide cannot read version 1 over SSH; version 0 says the same.
+    let version = match version {
+        Protocol::V1 => Protocol::V0,
+        other => other,
+    };
     let (mut stream, session) = ssh::connect(config, target, version, env)?;
     match fetch(into, &mut stream, None) {
-        Ok(()) => {
+        Ok(commits) => {
             drop(stream);
             session.end();
-            Ok(())
+            Ok(commits)
         }
         Err(why) => {
             drop(stream);
@@ -457,13 +564,14 @@ type Authenticate<'a> =
         gix::credentials::helper::Action,
     ) -> gix::Result<Option<gix::credentials::protocol::Outcome>>;
 
-/// Lists the remote's branches, takes the pack, checks it and moves the refs.
-/// `Err` is why, as gitoxide or the check words it.
+/// Lists the remote's branches, takes the pack, checks it and writes it in,
+/// and answers with the commits. `Err` is why, as gitoxide or the check words
+/// it.
 fn fetch<T: Transport>(
     into: &Destination<'_>,
     transport: T,
     authenticate: Option<Authenticate<'_>>,
-) -> Result<(), String> {
+) -> Result<Vec<Option<ObjectId>>, String> {
     let &Destination {
         repo,
         request,
@@ -475,10 +583,11 @@ fn fetch<T: Transport>(
         .iter()
         .map(|branch| format!("refs/heads/{branch}"))
         .collect();
-    let quarantine = Quarantine::new(repo).map_err(chain)?;
+    let quarantine = Quarantine::open(&request.quarantine, repo).map_err(chain)?;
     let incoming = quarantine.repository(repo).map_err(chain)?;
     let mut transport = transport;
     let (ref_map, mut handshake) = receive::list(&mut transport, authenticate, &wanted)?;
+    step("listed");
     // Only the names asked for: a server's other names go nowhere.
     let advertised: Vec<Option<ObjectId>> = wanted
         .iter()
@@ -524,6 +633,7 @@ fn fetch<T: Transport>(
             &mut transport,
             Said,
         )?;
+        step("received");
     }
     if handshake.server_protocol_version == Protocol::V2 {
         // So that a server that waits for more ends; one already gone is no
@@ -537,21 +647,17 @@ fn fetch<T: Transport>(
         connected::check(&incoming, &tips)
             .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
     }
-    let keep = match pack {
+    match pack {
         // A pack for each small fetch would fill the object store of whoever
         // keeps the repository open, with no git to merge them.
         Some(pack) if u64::from(pack.index.num_objects) < unpack_below => {
             quarantine.unpack(repo, &pack, sync_loose)?;
-            None
         }
         Some(pack) => quarantine.admit(pack).map_err(chain)?,
-        None => None,
-    };
-    let moved = update_refs(repo, request, &advertised);
-    if let Some(keep) = keep {
-        let _ = std::fs::remove_file(keep);
+        None => {}
     }
-    moved
+    step("admitted");
+    Ok(advertised)
 }
 
 fn chain(error: impl std::error::Error + 'static) -> String {
@@ -559,19 +665,17 @@ fn chain(error: impl std::error::Error + 'static) -> String {
 }
 
 /// Sets each branch's fetched ref to the commit the remote has, and deletes
-/// that of a branch the remote lacks, all or none.
-fn update_refs(
+/// that of a branch the remote lacks, all or none. It takes git's locks, so
+/// run it where nothing kills the process.
+pub(crate) fn move_refs(
     repo: &gix::Repository,
-    request: &Request,
-    advertised: &[Option<ObjectId>],
+    remote: &str,
+    branches: &[String],
+    commits: &[Option<ObjectId>],
 ) -> Result<(), String> {
     let mut edits = Vec::new();
-    for (branch, commit) in request.branches.iter().zip(advertised) {
-        let name = format!(
-            "{}{}/{branch}",
-            crate::jj::fetch::FETCHED_NAMESPACE,
-            request.remote
-        );
+    for (branch, commit) in branches.iter().zip(commits) {
+        let name = format!("{}{remote}/{branch}", crate::jj::fetch::FETCHED_NAMESPACE);
         let name: gix::refs::FullName = name.as_str().try_into().map_err(chain)?;
         let change = match commit {
             Some(commit) => Change::Update {
