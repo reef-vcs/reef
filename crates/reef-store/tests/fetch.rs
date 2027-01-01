@@ -1547,8 +1547,11 @@ struct Gate {
     inner: Arc<dyn Bucket>,
     held: std::sync::Mutex<Option<String>>,
     open: tokio::sync::watch::Sender<bool>,
-    reading: AtomicU64,
-    most: AtomicU64,
+    /// The ranges and bytes of segments asked for since [`Gate::hold_one`].
+    ranges: AtomicU64,
+    asked: AtomicU64,
+    /// Which of those ranges waits for [`Gate::open`], counting from 1.
+    waits: AtomicU64,
 }
 
 impl Gate {
@@ -1557,13 +1560,22 @@ impl Gate {
             inner,
             held: std::sync::Mutex::default(),
             open: tokio::sync::watch::Sender::new(false),
-            reading: AtomicU64::new(0),
-            most: AtomicU64::new(0),
+            ranges: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
         })
     }
 
     fn hold(&self, repository: &str) {
         *self.held.lock().unwrap() = Some(format!("r/{repository}/"));
+    }
+
+    /// Holds the `nth` range asked for from now, which keeps the round it
+    /// belongs to from ending. The others are still asked for.
+    fn hold_one(&self, nth: u64) {
+        self.ranges.store(0, Ordering::Relaxed);
+        self.asked.store(0, Ordering::Relaxed);
+        self.waits.store(nth, Ordering::Relaxed);
     }
 
     fn open(&self) {
@@ -1591,18 +1603,16 @@ impl Bucket for Gate {
             return self.inner.get(key, range).await;
         };
         let held = self.held.lock().unwrap().clone();
-        if held.is_some_and(|held| key.as_str().contains(&held)) {
+        self.asked
+            .fetch_add(wanted.end - wanted.start, Ordering::Relaxed);
+        let nth = self.ranges.fetch_add(1, Ordering::Relaxed) + 1;
+        if held.is_some_and(|held| key.as_str().contains(&held))
+            || nth == self.waits.load(Ordering::Relaxed)
+        {
             let mut open = self.open.subscribe();
             let _ = open.wait_for(|open| *open).await;
         }
-        let length = wanted.end - wanted.start;
-        let now = self.reading.fetch_add(length, Ordering::Relaxed) + length;
-        self.most.fetch_max(now, Ordering::Relaxed);
-        // Long enough for the reads of one round to be under way together.
-        sleep(Duration::from_millis(100)).await;
-        let read = self.inner.get(key, range).await;
-        self.reading.fetch_sub(length, Ordering::Relaxed);
-        read
+        self.inner.get(key, range).await
     }
 
     async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
@@ -1754,11 +1764,11 @@ async fn a_round_of_planning_reads_only_so_much_of_the_segments() {
     };
     let (served, gate) = gated(&services, Timings::default()).await;
     let mut trees = Vec::new();
-    for segment in 0..6_u32 {
-        let files: Vec<Encoded> = (0..14_u32)
-            .map(|at| blob(&[(segment * 14 + at).to_le_bytes().repeat(50 << 10)].concat()))
+    for segment in 0..9_u32 {
+        let files: Vec<Encoded> = (0..150_u32)
+            .map(|at| blob(&(segment * 150 + at).to_le_bytes().repeat(3 << 10)))
             .collect();
-        let small: Vec<Encoded> = (0..8_u32)
+        let small: Vec<Encoded> = (0..100_u32)
             .map(|at| {
                 let absent = blob(&[segment.to_le_bytes(), at.to_le_bytes()].concat());
                 tree(&[("f", file(&absent))])
@@ -1784,12 +1794,23 @@ async fn a_round_of_planning_reads_only_so_much_of_the_segments() {
         .collect();
     let root = tree(&entries);
     served.at.put(&[&root]).await;
-    gate.most.store(0, Ordering::Relaxed);
-    let request = objects_request(&served.at.repo, &[root.0], TREES, &[], &[]);
-    let got = of_objects(&served.at.objects(request).await.unwrap());
+    // The first range is the root's. The second is of the round after it,
+    // which would read every tree if nothing bounded it.
+    gate.hold_one(2);
+    let fetch = fetching(&served.at, &served.at.token, root.0);
+    let mut asked = 0;
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        let now = gate.asked.load(Ordering::Relaxed);
+        if now == asked && gate.ranges.load(Ordering::Relaxed) > 1 {
+            break;
+        }
+        asked = now;
+    }
+    assert!(asked <= 10 << 20, "{asked} bytes for one round");
+    gate.open();
+    let got = of_objects(&fetch.await.unwrap().unwrap());
     assert_eq!(got.objects.len(), 1 + trees.len());
-    let most = gate.most.load(Ordering::Relaxed);
-    assert!(most <= 12 << 20, "{most} bytes read at once");
 }
 
 /// A large object is counted twice while it is read: the bytes, and the copy
