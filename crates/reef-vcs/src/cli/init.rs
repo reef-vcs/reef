@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use reef_api::v1::IfNotJj;
-use reef_client::json::{Registration, Repository};
+use reef_client::json::Repository;
 use reef_error::Advice;
 use reef_error::ErrorKind;
 use serde::Serialize;
@@ -366,30 +366,33 @@ fn harnesses(args: &Args) -> Result<Option<Vec<Harness>>, CliError> {
     Ok(Some(unique))
 }
 
-/// Registers the repository containing `path` as `repo register` does,
-/// with the stderr line implicit registration prints. Already registered
-/// is not a failure here.
+/// Registers the repository containing `path`, with the stderr line
+/// implicit registration prints. Already registered is not a failure here,
+/// and nothing is taken in from git then: another first command may have
+/// registered it a moment ago (#812).
 async fn register(global: &Global, out: &Out, path: &Path) -> Result<Repository, CliError> {
     let ctx = connect(global, out).await?;
     let response = ctx
         .call_within(
             ctx.timeout_flag.unwrap_or(REGISTER_TIMEOUT),
             ctx.client
-                .register_repository_taking_in_git(path, IfNotJj::InitAlongsideGit),
+                .register_repository(path, IfNotJj::InitAlongsideGit),
         )
         .await?;
-    let done = Registration::of(&response).ok_or_else(|| repo::missing("repository"))?;
+    let repository = response
+        .repository
+        .as_ref()
+        .map(Repository::from)
+        .ok_or_else(|| repo::missing("repository"))?;
     if response.initialized_jj {
         out.note(&format!(
             "reef: registered {} and initialized jj alongside git",
-            done.repository.root
+            repository.root
         ));
     } else if !response.already_registered {
-        out.note(&format!("reef: registered {}", done.repository.root));
-    } else if let Some(taken_in) = done.taken_in().filter(|_| done.changed()) {
-        out.note(&format!("reef: {taken_in}"));
+        out.note(&format!("reef: registered {}", repository.root));
     }
-    Ok(done.repository)
+    Ok(repository)
 }
 
 /// The nearest directory from `path` up with `.jj` or `.git`, else `path`.

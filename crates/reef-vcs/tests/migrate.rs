@@ -998,11 +998,18 @@ fn what_git_cannot_read_is_named_and_its_next_steps_end() {
         "{done}"
     );
 
-    // `reef init` on a registered repository says what it took in.
+    // `reef init` on a registered repository takes nothing in; registering it
+    // again does, and says so.
     env.git(&root, &["checkout", "-q", "main"]);
     env.git(&root, &["branch", "later"]);
     let output = env.reef(&["init", path]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("already registered"),
+        "{}",
+        stderr(&output)
+    );
+    let output = env.register_output(&root);
     let said = "already registered; updated 1 branch from git";
     assert!(stderr(&output).contains(said), "{}", stderr(&output));
 }

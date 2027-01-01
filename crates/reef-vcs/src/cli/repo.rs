@@ -20,6 +20,10 @@ const MIGRATE_TIMEOUT: Duration = Duration::from_hours(1);
 /// How often a check's progress is a new line when stderr is no terminal.
 const PROGRESS_LINES: Duration = Duration::from_secs(5);
 
+/// The API revision from which a daemon looks in git when a repository is
+/// registered again.
+const LOOKS_IN_GIT: u32 = 85;
+
 /// `reef repo`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -107,7 +111,19 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
                 ));
             }
             if let Some(taken_in) = done.taken_in() {
-                ctx.out.note(&format!("reef: {taken_in}"));
+                // An older daemon's answer reads as nothing new.
+                let looked = done.changed()
+                    || !ctx
+                        .call(ctx.client.daemon_status(true))
+                        .await
+                        .is_ok_and(|daemon| daemon.api_revision < LOOKS_IN_GIT);
+                ctx.out.note(&if looked {
+                    format!("reef: {taken_in}")
+                } else {
+                    "reef: already registered; the daemon is older than this `reef` and did not \
+                     look in git. Restart it (`reef daemon stop`), then run this again"
+                        .to_owned()
+                });
             }
             ctx.out.object(&done)
         }

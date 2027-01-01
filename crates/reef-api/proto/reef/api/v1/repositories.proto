@@ -93,8 +93,8 @@ message RegisterRepositoryRequest {
   IfNotJj if_not_jj = 2;
   // For a repository registered already: take in the branches, tags and `HEAD`
   // that git has and jj does not, which hides commits git no longer reaches.
-  // For a call a person makes to register, as `reef init` and `reef repo
-  // register` are; one made on the way to another command leaves it false.
+  // For a call a person makes to register, as `reef repo register` is; one
+  // made on the way to something else, as `reef init` is, leaves it false.
   // A `.jj` this call creates takes git's branches and tags in either way.
   bool take_in_git = 3;
 }

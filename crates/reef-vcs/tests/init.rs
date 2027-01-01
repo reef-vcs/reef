@@ -316,6 +316,68 @@ async fn first_init_passes_over_a_branch_git_cannot_read() {
     assert!(repo.read("AGENTS.md").contains("reef ws run"));
 }
 
+/// `reef init` in `repo`, registered before: it writes its files and says
+/// nothing of git.
+async fn init_on_a_registered_repository(repo: &Fixture, daemon: &TestDaemon) {
+    let output = reef_at(repo, daemon, &["init"]).await;
+
+    assert_eq!(
+        actions(&json(&output), &repo.root),
+        pairs(&[("AGENTS.md", "wrote")])
+    );
+    assert_eq!(stderr(&output), "reef: files written, not committed\n");
+    assert!(repo.read("AGENTS.md").contains("reef ws run"));
+}
+
+// Only `reef repo register` takes in git for a repository registered before:
+// `reef init` may be one of several first commands, and another registers.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_on_a_registered_repository_hides_no_commit() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let root = &repo.root;
+    let main = repo.read(".git/refs/heads/main").trim().to_owned();
+    let empty = reef_testing::git::raw_tree(root, &[]);
+    reef_testing::git::commit_tree(root, "refs/heads/gone", &empty, Some(&main));
+    jj_git_init(root).await;
+    json(&reef_at(&repo, &daemon, &["repo", "register"]).await);
+    fs::remove_file(root.join(".git/refs/heads/gone")).unwrap();
+    let op = || {
+        with_jj(root, async |root| {
+            let repo = Repo::open(root, &test_settings()).await.unwrap();
+            repo.op_id()
+        })
+    };
+    let before = op().await;
+
+    init_on_a_registered_repository(&repo, &daemon).await;
+
+    assert_eq!(op().await, before);
+    let output = reef_at(&repo, &daemon, &["repo", "register"]).await;
+    assert_eq!(json(&output)["abandoned_commits"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_on_a_registered_repository_passes_over_a_branch_git_cannot_read() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    json(&reef_at(&repo, &daemon, &["repo", "register"]).await);
+    repo.write(".git/refs/heads/broken", "");
+
+    init_on_a_registered_repository(&repo, &daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_on_a_registered_repository_does_not_wait_for_jj() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    json(&reef_at(&repo, &daemon, &["repo", "register"]).await);
+    let lock = fs::File::create(repo.root.join(".jj/repo/git_import_export.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    init_on_a_registered_repository(&repo, &daemon).await;
+}
+
 /// Four `reef log` that all find `repo` unregistered, so all four register it
 /// (#812).
 async fn four_first_logs(repo: &Fixture, daemon: &TestDaemon) -> Vec<Output> {
@@ -353,8 +415,8 @@ fn all_succeed(outputs: &[Output]) {
     }
 }
 
-// Only `reef init` and `reef repo register` take in what git has: first
-// commands that register a repository together change nothing jj shows.
+// Commands that register a repository by themselves take nothing in from git:
+// several that start together change nothing jj shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn first_commands_together_hide_no_commit() {
     let daemon = TestDaemon::start().await;
