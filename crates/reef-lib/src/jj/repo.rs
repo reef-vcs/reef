@@ -28,6 +28,7 @@ use super::factories::{BackendKind, NoSources, store_factories};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
 use super::gc::{CHECKOUT_LOCK_WAIT, lock_checkout};
 use super::git::ImportRefsError;
+use super::git_tip::{Tip, tip};
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use super::reef_backend::ReefBackend;
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -504,21 +505,32 @@ impl Repo {
     /// Takes in git's `HEAD` where git moved it, as `jj` does before a command in a
     /// colocated workspace: a new empty change on it becomes the working-copy commit, and
     /// its tree the working-copy state, with no file written. Returns whether jj's record
-    /// changed. Nothing is done where this workspace's directory is no git worktree of the
-    /// repository.
+    /// changed, and `HEAD`'s name if it is detached at a commit git cannot read. Nothing
+    /// is done where this workspace's directory is no git worktree of the repository, or
+    /// `HEAD`'s commit cannot be read, which jj would take for an unborn one.
     ///
     /// # Errors
     ///
     /// [`ImportRefsError::WorkingCopyBusy`] while something else holds the working copy, or
     /// [`ImportRefsError::Head`].
     #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display()))]
-    pub(super) async fn import_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
+    pub(super) async fn import_git_head(
+        &mut self,
+        meta: &OpMeta,
+    ) -> Result<(bool, Option<String>), ImportRefsError> {
         let root = self.workspace.workspace_root().to_owned();
         let Ok(backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
-            return Ok(false);
+            return Ok((false, None));
         };
-        if backend.open_git_repo_at_workdir(&root).is_err() {
-            return Ok(false);
+        let Ok(git) = backend.open_git_repo_at_workdir(&root) else {
+            return Ok((false, None));
+        };
+        if let Ok(Some(head)) = git.try_find_reference("HEAD")
+            && matches!(tip(&git, &head.inner.target), Tip::Unreadable { .. })
+        {
+            // A branch `HEAD` is on is reported as that branch.
+            let detached = head.target().try_id().is_some();
+            return Ok((false, detached.then(|| "HEAD".to_owned())));
         }
         crate::jj::check_git_head_tree_names(&root)
             .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
@@ -531,10 +543,12 @@ impl Repo {
             return Err(ImportRefsError::WorkingCopyBusy { path: root });
         }
         drop(free);
-        self.check_out_git_head(meta)
+        let moved = self
+            .check_out_git_head(meta)
             .await
             .map_err(ImportRefsError::Head)
-            .inspect_err(|error| crate::log_failure!(error))
+            .inspect_err(|error| crate::log_failure!(error))?;
+        Ok((moved, None))
     }
 
     /// Moves this workspace's working-copy commit onto a new empty change

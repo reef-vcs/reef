@@ -329,9 +329,9 @@ pub const API_DIGESTS: &[&str] = &[
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
     // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
     // `MigrateAction`, and `MigrateStep`; `RegisterRepositoryResponse`'s
-    // `imported_branches`, `imported_tags`, `imported_head` and
-    // `abandoned_commits`.
-    "e2f59ce01707c47a67078cc42e2b0dd1210ef5d2d4b52516323720d5f649dfb0",
+    // `imported_branches`, `imported_tags`, `imported_head`,
+    // `abandoned_commits` and `unreadable_refs`.
+    "32fbdac46f4abb2ca014f06bb5d0fd1b4eec5dfb1b84f5d46441ee0e5d548521",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:

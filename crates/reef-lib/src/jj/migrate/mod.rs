@@ -37,7 +37,7 @@ use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
 pub use caller::{MigrationLock, Refusal, WorkingCopies, discard, hold, lock};
-pub use held::{Survey, UnheldHead, survey};
+pub use held::{Survey, UnheldHead, Unreadable, survey};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use staging::SYNCED;

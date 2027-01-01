@@ -14,6 +14,7 @@ use super::caller::Heads;
 use super::plan::checked_out;
 use super::source::Layout;
 use super::{MigrateError, Migrated, Result, git_command, io_at};
+use crate::jj::git_tip::{Tip, tip};
 use crate::jj::repo::CommitIdHex;
 
 /// The files in a worktree's git directory that hold commits and are no ref: what an
@@ -42,6 +43,8 @@ pub struct Survey {
     pub unimported_refs: Vec<String>,
     /// The other jj workspaces whose `HEAD` jj has not imported, with their directories.
     pub unimported_heads: Vec<(String, PathBuf)>,
+    /// The refs jj imports, and detached `HEAD`s, whose commit git cannot read.
+    pub unreadable: Vec<Unreadable>,
     /// The jj workspaces named as Reef's own that a head view names.
     pub reef_workspaces: Vec<String>,
     /// The detached `HEAD`s of git worktrees that are no jj workspace.
@@ -50,6 +53,17 @@ pub struct Survey {
     never_imported: Vec<(String, Option<gix::ObjectId>)>,
     /// `git` naming the repository.
     git: String,
+}
+
+/// Something git holds and cannot read: what it reaches cannot be checked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The ref, or the `HEAD` and where it is.
+    pub name: String,
+    /// The object that does not read.
+    pub id: String,
+    /// It is not in the repository, rather than there and damaged.
+    pub missing: bool,
 }
 
 /// A git worktree, no jj workspace, whose detached `HEAD` a run does not convert.
@@ -64,6 +78,19 @@ pub struct UnheldHead {
 }
 
 impl Survey {
+    /// The command that names what does not read.
+    pub fn fsck(&self) -> String {
+        format!("{} fsck", self.git)
+    }
+
+    fn unreadable(&mut self, name: String, id: gix::ObjectId, missing: bool) {
+        self.unreadable.push(Unreadable {
+            name,
+            id: id.to_string(),
+            missing,
+        });
+    }
+
     /// The git worktrees whose detached `HEAD` `migrated` does not hold.
     pub fn unheld_heads(&self, migrated: &Migrated) -> Vec<UnheldHead> {
         self.worktree_heads
@@ -138,21 +165,22 @@ impl Survey {
                 continue;
             }
             // jj follows symbolic branches.
-            let commit = reference
-                .into_fully_peeled_id()
-                .ok()
-                .map(gix::Id::detach)
-                .filter(|id| is_commit(git, *id));
-            match (imported, commit) {
+            let held = tip(git, &reference.inner.target);
+            match (imported, held) {
                 // A ref to a missing object, a tree or a blob is one jj takes as absent.
-                (Some(name), Some(id)) => {
+                (Some(name), Tip::Commit(id)) => {
                     seen.insert(name.to_owned());
                     tips.insert(id);
                     if !records(views, |view| view.git_refs.get(GitRefName::new(name)), &id) {
                         found.insert(name.to_owned());
                     }
                 }
-                _ => self.never_imported.push((bytes.to_string(), commit)),
+                (Some(name), Tip::Unreadable { id, missing }) => {
+                    seen.insert(name.to_owned());
+                    self.unreadable(name.to_owned(), id, missing);
+                }
+                (_, Tip::Commit(id)) => self.never_imported.push((bytes.to_string(), Some(id))),
+                _ => self.never_imported.push((bytes.to_string(), None)),
             }
         }
         for view in views {
@@ -190,10 +218,24 @@ impl Survey {
                 continue;
             }
             claimed.insert(canonical(here.git_dir())?);
-            let Ok(head) = here.head_id() else {
+            let Ok(Some(head)) = here.try_find_reference("HEAD") else {
                 continue;
             };
-            if records(views, |view| view.git_heads.get(name), &head.detach()) {
+            let id = match tip(&here, &head.inner.target) {
+                Tip::Commit(id) => id,
+                // A branch `HEAD` is on is listed as that branch.
+                Tip::Unreadable { id, missing } if head.target().try_id().is_some() => {
+                    let at = if *name == main {
+                        "HEAD".to_owned()
+                    } else {
+                        format!("HEAD in jj workspace {}", name.as_str())
+                    };
+                    self.unreadable(at, id, missing);
+                    continue;
+                }
+                _ => continue,
+            };
+            if records(views, |view| view.git_heads.get(name), &id) {
                 continue;
             }
             if *name == main {
@@ -233,7 +275,13 @@ impl Survey {
                 && let Some(id) = head.id()
                 && !tips.contains(&id.detach())
             {
-                self.worktree_heads.push((at.clone(), id.detach()));
+                match tip(&tree, &gix::refs::Target::Object(id.detach())) {
+                    Tip::Unreadable { id, missing } => {
+                        let at = format!("HEAD of git worktree {}", at.display());
+                        self.unreadable(at, id, missing);
+                    }
+                    _ => self.worktree_heads.push((at.clone(), id.detach())),
+                }
             }
             for name in PSEUDO_REFS {
                 let path = dir.join(name);
@@ -274,13 +322,6 @@ impl Survey {
 
 fn canonical(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(io_at(path))
-}
-
-fn is_commit(git: &gix::Repository, id: gix::ObjectId) -> bool {
-    git.try_find_header(id)
-        .ok()
-        .flatten()
-        .is_some_and(|header| header.kind() == gix::objs::Kind::Commit)
 }
 
 /// Whether one of `views` records `id` at the target `at` picks of it.

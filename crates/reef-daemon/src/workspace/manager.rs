@@ -524,6 +524,7 @@ impl Manager {
                         tags: imported.tags,
                         head: moved,
                         abandoned: imported.abandoned_commits,
+                        unreadable: imported.unreadable,
                     })
                 }
                 .boxed_local()

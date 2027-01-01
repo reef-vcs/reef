@@ -724,21 +724,121 @@ fn a_refused_source_names_git_commands_that_help() {
     }
 }
 
+/// Leaves `bytes` where git keeps the object `id`, as a crash or a bad disk
+/// does, or nothing at all.
+fn damage(root: &Path, id: &str, bytes: Option<&[u8]>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if path.exists() {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    match bytes {
+        Some(bytes) => std::fs::write(path, bytes).unwrap(),
+        None => std::fs::remove_file(path).unwrap(),
+    }
+}
+
+// jj takes a branch whose commit it cannot read for deleted, so the check does
+// not offer to import it, and an import leaves it.
+#[test]
+fn a_branch_git_cannot_read_blocks_the_check_and_is_left_by_an_import() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    // A commit on `branch`, on top of `parent`.
+    let commit = |branch: &str, parent: &str, message: &str| {
+        let tree = "HEAD^{tree}";
+        let id = env.git(&root, &["commit-tree", "-p", parent, "-m", message, tree]);
+        let name = format!("refs/heads/{branch}");
+        env.git(&root, &["update-ref", &name, &id]);
+        id
+    };
+    let blocked = |reason: &str, name: &str| {
+        let report = env.check(&root);
+        assert_eq!(report["ready"], false, "{report}");
+        assert!(reasons(&report).contains(&reason), "{report}");
+        let unimported = report["unimported_git_refs"].as_array().unwrap();
+        assert!(!unimported.contains(&Value::from(name)), "{report}");
+        let blocker = report["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|blocker| blocker["reason"] == reason)
+            .unwrap();
+        assert!(
+            blocker["message"].as_str().unwrap().contains(name),
+            "{report}"
+        );
+        assert!(
+            blocker["next"].as_str().unwrap().ends_with(" fsck"),
+            "{report}"
+        );
+    };
+    let registered = || -> Value {
+        let output = env.register_output(&root);
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Four commits jj has not seen, the last one damaged, then gone.
+    let mut work = "HEAD".to_owned();
+    for n in 0..4 {
+        work = commit("work", &work, &format!("work {n}"));
+    }
+    damage(&root, &work, Some(b""));
+    blocked("MIGRATION_SOURCE_CORRUPT", "refs/heads/work");
+    damage(&root, &work, None);
+    blocked("MIGRATION_SOURCE_INCOMPLETE", "refs/heads/work");
+    env.git(&root, &["update-ref", "-d", "refs/heads/work"]);
+
+    // Three commits jj has, and a fourth it cannot read.
+    let mut kept = "HEAD".to_owned();
+    for n in 0..3 {
+        kept = commit("kept", &kept, &format!("kept {n}"));
+    }
+    assert_eq!(registered()["imported_branches"], 1);
+    let last = commit("kept", &kept, "kept 3");
+    damage(&root, &last, Some(b""));
+    blocked("MIGRATION_SOURCE_CORRUPT", "refs/heads/kept");
+    let done = registered();
+    assert_eq!(done["imported_branches"], 0, "{done}");
+    assert_eq!(done["abandoned_commits"], 0, "{done}");
+    assert_eq!(
+        done["unreadable_refs"],
+        serde_json::json!(["refs/heads/kept"])
+    );
+    blocked("MIGRATION_SOURCE_CORRUPT", "refs/heads/kept");
+    if jj_available() {
+        env.paste(&format!(
+            "cd '{}' && jj log --ignore-working-copy -r kept --no-graph -T commit_id \
+             | grep -q {kept}",
+            root.display()
+        ));
+    }
+    env.git(&root, &["update-ref", "refs/heads/kept", &kept]);
+
+    // The branch that is checked out.
+    std::fs::write(root.join("third"), "three\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "third"]);
+    let head = env.git(&root, &["rev-parse", "HEAD"]);
+    damage(&root, &head, Some(b""));
+    blocked("MIGRATION_SOURCE_CORRUPT", "refs/heads/main");
+    let done = registered();
+    assert_eq!(
+        done["unreadable_refs"],
+        serde_json::json!(["refs/heads/main"])
+    );
+    assert_eq!(done["imported_head"], false, "{done}");
+    assert_eq!(done["abandoned_commits"], 0, "{done}");
+}
+
 // An object that does not read is the converter's to report, if the history needs it.
 #[test]
 fn a_damaged_object_does_not_end_the_check_unexplained() {
     let env = Env::start();
     let root = env.repository("repo", 1);
-    let object = |id: &str| root.join(".git/objects").join(&id[..2]).join(&id[2..]);
-    let damage = |id: &str, bytes: &[u8]| {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = object(id);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        if path.exists() {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        std::fs::write(path, bytes).unwrap();
-    };
+    let damage = |id: &str, bytes: &[u8]| damage(&root, id, Some(bytes));
 
     // As a crash leaves one that nothing names.
     damage("0123456789012345678901234567890123456789", b"");

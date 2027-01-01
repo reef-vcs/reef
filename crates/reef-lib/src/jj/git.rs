@@ -17,14 +17,16 @@ use std::time::Instant;
 
 use jj_lib::backend::BackendError;
 use jj_lib::config::ConfigGetError;
-use jj_lib::git::{GitImportError, GitImportOptions, GitImportStats, GitSettings};
+use jj_lib::git::{GitImportError, GitImportOptions, GitImportStats, GitRefKind, GitSettings};
 use jj_lib::lock::{FileLock, FileLockError};
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
-use jj_lib::ref_name::RefNameBuf;
+use jj_lib::ref_name::{GitRefName, RefNameBuf, RemoteRefSymbolBuf};
 use jj_lib::repo::{MutableRepo, Repo as _};
 use jj_lib::transaction::TransactionCommitError;
 
 use super::gc::{CHECKOUT_LOCK_WAIT, lock_as_jj};
+use super::git_tip::{Tip, tip};
 use super::oplog::OpMeta;
 use super::repo::{OpenError, OperationIdHex, Repo};
 use super::workspace::REEF_WORKSPACE_PREFIX;
@@ -45,6 +47,9 @@ pub struct ImportRefsOutcome {
     pub branches: usize,
     /// Tags that the import changed.
     pub tags: usize,
+    /// Branches and tags, by full git name, and a detached `HEAD`, whose commit git
+    /// cannot read: left as jj had them, where jj would take them for deleted.
+    pub unreadable: Vec<String>,
 }
 
 /// Failure to import git refs.
@@ -88,6 +93,9 @@ pub enum ImportRefsError {
     /// jj's lock on syncing with git could not be taken.
     #[error("failed to lock the repository against other git imports")]
     Lock(#[from] FileLockError),
+    /// Git's refs could not be listed.
+    #[error("failed to read git's refs")]
+    Refs(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The repository could not be loaded at its newest operation.
     #[error("failed to reload the repository")]
     Reload(#[source] Box<OpenError>),
@@ -102,7 +110,7 @@ impl Classify for ImportRefsError {
             Self::Import(error) => classify_by_source(error),
             Self::Backend(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
-            Self::Head(error) => classify_by_source(error.as_ref()),
+            Self::Head(error) | Self::Refs(error) => classify_by_source(error.as_ref()),
             Self::WorkingCopyBusy { .. } | Self::GitSyncBusy { .. } => ErrorKind::Unavailable,
             Self::Lock(error) => classify_by_source(error),
             Self::Reload(error) => error.kind(),
@@ -151,10 +159,11 @@ impl Repo {
         refs: &OpMeta,
     ) -> Result<(bool, ImportRefsOutcome), ImportRefsError> {
         let _sync = self.lock_git_sync().await?;
-        let moved = self.import_git_head(head).await?;
-        let refs = self
+        let (moved, unreadable_head) = self.import_git_head(head).await?;
+        let mut refs = self
             .import_git_refs_locked(refs, Keep::EveryWorkspace)
             .await?;
+        refs.unreadable.extend(unreadable_head);
         Ok((moved, refs))
     }
 
@@ -211,7 +220,8 @@ impl Repo {
             remote_auto_track_bookmarks: std::collections::HashMap::new(),
         };
         let mut tx = self.repo.start_transaction();
-        let stats = import_pinning_workspaces(tx.repo_mut(), &options, keep).await?;
+        let unreadable = self.unreadable_refs()?;
+        let stats = import_pinning_workspaces(tx.repo_mut(), &options, keep, &unreadable).await?;
         let branches = stats.changed_remote_bookmarks.len();
         let tags = stats.changed_remote_tags.len();
         let failed_refs = stats
@@ -226,6 +236,7 @@ impl Repo {
                 failed_refs,
                 branches: 0,
                 tags: 0,
+                unreadable: names(unreadable),
             });
         }
         tx.repo_mut().rebase_descendants().await?;
@@ -236,8 +247,61 @@ impl Repo {
             failed_refs,
             branches,
             tags,
+            unreadable: names(unreadable),
         })
     }
+
+    /// The refs jj imports whose commit git cannot read, among those git has moved: jj
+    /// reads nothing of a ref that is where it recorded it.
+    fn unreadable_refs(&self) -> Result<Vec<Unreadable>, ImportRefsError> {
+        let Ok(git) = jj_lib::git::get_git_repo(self.repo.store()) else {
+            return Ok(Vec::new());
+        };
+        let recorded = self.repo.view().git_refs();
+        let references = git
+            .references()
+            .map_err(|error| ImportRefsError::Refs(Box::new(error)))?;
+        let mut unreadable = Vec::new();
+        let all = references
+            .all()
+            .map_err(|error| ImportRefsError::Refs(Box::new(error)))?;
+        for reference in all {
+            let reference = reference.map_err(|error| ImportRefsError::Refs(error.into()))?;
+            let Ok(name) = std::str::from_utf8(reference.name().as_bstr()) else {
+                continue;
+            };
+            let Some((kind, symbol)) = jj_lib::git::parse_git_ref(GitRefName::new(name)) else {
+                continue;
+            };
+            let known = recorded
+                .get(GitRefName::new(name))
+                .and_then(|target| target.as_normal());
+            let unmoved = reference
+                .target()
+                .try_id()
+                .zip(known)
+                .is_some_and(|(id, known)| id.as_bytes() == known.as_bytes());
+            if !unmoved && matches!(tip(&git, &reference.inner.target), Tip::Unreadable { .. }) {
+                unreadable.push(Unreadable {
+                    name: name.to_owned(),
+                    kind,
+                    symbol: symbol.to_owned(),
+                });
+            }
+        }
+        Ok(unreadable)
+    }
+}
+
+/// A ref left out of an import, as its name and as jj's filter knows it.
+struct Unreadable {
+    name: String,
+    kind: GitRefKind,
+    symbol: RemoteRefSymbolBuf,
+}
+
+fn names(unreadable: Vec<Unreadable>) -> Vec<String> {
+    unreadable.into_iter().map(|left| left.name).collect()
 }
 
 /// Whose working-copy commits, and what they build on, an import keeps.
@@ -256,6 +320,7 @@ async fn import_pinning_workspaces(
     repo: &mut MutableRepo,
     options: &GitImportOptions,
     keep: Keep,
+    leave: &[Unreadable],
 ) -> Result<GitImportStats, GitImportError> {
     let pins: Vec<(RefNameBuf, RefTarget)> = repo
         .view()
@@ -279,7 +344,12 @@ async fn import_pinning_workspaces(
             (name, before)
         })
         .collect();
-    let stats = jj_lib::git::import_refs(repo, options).await;
+    let stats = jj_lib::git::import_some_refs(repo, options, |kind, symbol| {
+        !leave
+            .iter()
+            .any(|left| left.kind == kind && left.symbol.as_ref() == symbol)
+    })
+    .await;
     for (name, before) in restore {
         repo.set_local_tag_target(&name, before);
     }

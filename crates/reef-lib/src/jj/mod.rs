@@ -27,6 +27,7 @@ pub mod files;
 pub mod gc;
 pub mod git;
 mod git_check;
+mod git_tip;
 pub mod history;
 pub mod ignore;
 pub mod land;

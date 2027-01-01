@@ -112,6 +112,10 @@ message RegisterRepositoryResponse {
   // hid, as `jj` does. A workspace's working-copy commit is never one, nor
   // what it builds on.
   uint32 abandoned_commits = 7;
+  // With `already_registered`: branches and tags, by full git name, and a
+  // detached `HEAD`, whose commit git cannot read. The call left them as they
+  // were; `jj` would take them for deleted.
+  repeated string unreadable_refs = 8;
 }
 
 // Look a repository up.

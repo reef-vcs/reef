@@ -236,7 +236,7 @@ pub struct Registered {
 }
 
 /// What registering a registered repository again takes in from git.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitImport {
     /// Branches, the remotes' included.
     pub branches: usize,
@@ -246,6 +246,8 @@ pub struct GitImport {
     pub head: bool,
     /// Commits git no longer reaches, which the import hid.
     pub abandoned: usize,
+    /// Refs and `HEAD`s left as they were: git cannot read their commits.
+    pub unreadable: Vec<String>,
 }
 
 impl RepoRegistry {

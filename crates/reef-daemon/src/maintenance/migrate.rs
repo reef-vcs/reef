@@ -387,10 +387,7 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
     }
     let refs = &survey.unimported_refs;
     if !refs.is_empty() {
-        let mut named = refs[..refs.len().min(NAMED)].join(", ");
-        if refs.len() > NAMED {
-            named = format!("{named} and {} more", refs.len() - NAMED);
-        }
+        let named = listed(refs);
         report.blockers.push(not_imported(
             format!(
                 "jj has not imported {named}, so what only git holds there was not checked: \
@@ -402,6 +399,33 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
             )),
         ));
         report.unimported_git_refs.clone_from(refs);
+    }
+    // Not for `reef repo register`: `jj` takes a ref it cannot read for deleted.
+    for missing in [true, false] {
+        let found: Vec<_> = survey
+            .unreadable
+            .iter()
+            .filter(|held| held.missing == missing)
+            .map(|held| format!("{} ({:.12})", held.name, held.id))
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let (reason, why) = if missing {
+            ("MIGRATION_SOURCE_INCOMPLETE", "is not in the repository")
+        } else {
+            ("MIGRATION_SOURCE_CORRUPT", "does not read back")
+        };
+        let fsck = survey.fsck();
+        report.blockers.push(blocker(
+            reason,
+            format!(
+                "git cannot read what {} names, which {why}: what it reaches was not checked. \
+                 Restore it, as `{fsck}` names it, or delete the ref",
+                listed(&found)
+            ),
+            Some(fsck),
+        ));
     }
     for (name, path) in &survey.unimported_heads {
         report
@@ -417,6 +441,15 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
             ),
             None,
         ));
+    }
+}
+
+/// The first [`NAMED`] of `names`, and how many more there are.
+fn listed(names: &[String]) -> String {
+    let shown = names[..names.len().min(NAMED)].join(", ");
+    match names.len().checked_sub(NAMED) {
+        Some(more) if more > 0 => format!("{shown} and {more} more"),
+        _ => shown,
     }
 }
 

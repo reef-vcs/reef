@@ -390,6 +390,9 @@ pub struct Registration {
     pub imported_head: bool,
     /// Commits git no longer reaches, which the import hid.
     pub abandoned_commits: u32,
+    /// Refs and a detached `HEAD` whose commit git cannot read, left as
+    /// they were.
+    pub unreadable_refs: Vec<String>,
 }
 
 impl Registration {
@@ -417,7 +420,14 @@ impl Registration {
         let hid = count(self.abandoned_commits, "commit", "commits")
             .map(|hidden| format!("; hid {hidden} that git no longer reaches"))
             .unwrap_or_default();
-        Some(format!("already registered; {took}{hid}"))
+        let left = match self.unreadable_refs.as_slice() {
+            [] => String::new(),
+            names => format!(
+                "; left {} as it was, since git cannot read its commit: run `git fsck`",
+                names.join(", ")
+            ),
+        };
+        Some(format!("already registered; {took}{hid}{left}"))
     }
 }
 
