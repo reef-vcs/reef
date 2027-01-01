@@ -2302,3 +2302,55 @@ async fn a_fetch_ended_between_two_commits_leaves_the_next_one_working() {
     assert_eq!(fetched.branches[0].commit_id, child);
     git(&fx.store, &["fsck", "--connectivity-only"]);
 }
+
+/// A directory on another disk than the test's files: `/dev/shm` on Linux,
+/// or what `REEF_TEST_OTHER_DISK` names.
+fn other_disk() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let named = std::env::var_os("REEF_TEST_OTHER_DISK").map(PathBuf::from);
+    let found = named.unwrap_or_else(|| PathBuf::from("/dev/shm"));
+    let device = |path: &Path| path.metadata().map(|meta| meta.dev()).ok();
+    let elsewhere =
+        device(&found).is_some_and(|one| Some(one) != device(&reef_daemon::testing::short_tmp()));
+    if !elsewhere {
+        eprintln!("skipping: no directory on a second disk");
+    }
+    elsewhere.then_some(found)
+}
+
+// `objects/pack` may be a link to another disk, which nothing can be renamed
+// across.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_whose_packs_are_on_another_disk_fetches() {
+    if !has_git() {
+        return;
+    }
+    let Some(disk) = other_disk() else {
+        return;
+    };
+    for engine in ENGINES {
+        let packs = tempfile::tempdir_in(&disk).unwrap();
+        let fx = Fixture::new(engine).await;
+        fx.config("transfer.unpackLimit", "1");
+        std::fs::remove_dir_all(fx.store.join("objects/pack")).ok();
+        std::os::unix::fs::symlink(packs.path(), fx.store.join("objects/pack")).unwrap();
+        for _ in 0..2 {
+            let upstream = fx.advance();
+            let fetched = fx.fetch().await;
+            let fetched = fetched.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
+            assert_eq!(fetched.branches[0].commit_id, upstream, "{engine:?}");
+        }
+        git(&fx.store, &["fsck", "--connectivity-only"]);
+        let kinds = |kind: &str| packed(&fx, kind);
+        assert_eq!((kinds(".keep"), fx.incoming()), (0, 0), "{engine:?}");
+        assert!(kinds(".pack") > 0, "{engine:?}");
+        assert!(
+            std::fs::read_dir(packs.path()).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("tmp_")),
+            "{engine:?}"
+        );
+    }
+}

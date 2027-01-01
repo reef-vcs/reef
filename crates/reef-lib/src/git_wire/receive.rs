@@ -16,7 +16,59 @@ use gix::odb::pack::bundle::write::Outcome as Pack;
 use gix::progress::DynNestedProgress;
 use gix::protocol::Handshake;
 use gix::protocol::fetch::{self, Negotiate, RefMap, Shallow, Tags, negotiate};
+use gix::protocol::transport::Service;
 use gix::protocol::transport::client::blocking_io::Transport;
+use gix::refspec::parse::Operation;
+
+use super::Authenticate;
+
+/// The remote's `wanted` refs, and the handshake they were listed with.
+///
+/// Not through gitoxide's `Connection`: dropping one tells the server the
+/// exchange is over, which over SSH ends it before anything is asked for. Nor
+/// its reading of `http.*`: the client has Reef's.
+pub(super) fn list<T: Transport>(
+    transport: &mut T,
+    mut authenticate: Option<Authenticate<'_>>,
+    wanted: &[String],
+) -> Result<(RefMap, Handshake), String> {
+    let mut handshake = gix::protocol::handshake(
+        &mut *transport,
+        Service::UploadPack,
+        |action| match authenticate.as_mut() {
+            Some(authenticate) => authenticate(action),
+            None => Ok(None),
+        },
+        Vec::new(),
+        &mut gix::progress::Discard,
+    )
+    .map_err(super::chain)?;
+    let fetch_refspecs = wanted
+        .iter()
+        .map(|name| {
+            gix::refspec::parse(name.as_str().into(), Operation::Fetch).map(|spec| spec.to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(super::chain)?;
+    let ref_map = handshake
+        .prepare_lsrefs_or_extract_refmap(
+            agent(),
+            true,
+            fetch::refmap::init::Context {
+                fetch_refspecs,
+                extra_refspecs: Vec::new(),
+            },
+        )
+        .map_err(super::chain)?
+        .fetch_blocking(gix::progress::Discard, transport, false)
+        .map_err(super::chain)?;
+    Ok((ref_map, handshake))
+}
+
+/// What the server is told Reef's client is.
+fn agent() -> (&'static str, Option<String>) {
+    ("agent", Some(gix::protocol::agent(gix::env::agent())))
+}
 
 /// What one fetch asks the server for and puts the answer in.
 pub(super) struct Wanted<'a> {
@@ -158,7 +210,7 @@ pub(super) fn receive<T: Transport>(
         fetch::Context {
             handshake,
             transport,
-            user_agent: ("agent", Some(gix::protocol::agent(gix::env::agent()))),
+            user_agent: agent(),
             trace_packetlines: false,
         },
         fetch::Options {

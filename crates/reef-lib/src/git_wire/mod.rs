@@ -331,7 +331,7 @@ fn over_http(
         }
     };
     let transport = HttpTransport::new_http(client, url, version, false);
-    let fetched = fetch(into, target, transport, Some(&mut authenticate));
+    let fetched = fetch(into, transport, Some(&mut authenticate));
     fetched.map_err(|why| {
         let (refused, passwords) = match helpers {
             Some(helpers) => (helpers.failure, helpers.secrets),
@@ -355,7 +355,7 @@ fn over_ssh(
     env: Env<'_>,
 ) -> Response {
     let (mut stream, session) = ssh::connect(config, target, version, env)?;
-    match fetch(into, target, &mut stream, None) {
+    match fetch(into, &mut stream, None) {
         Ok(()) => {
             drop(stream);
             session.end();
@@ -461,7 +461,6 @@ type Authenticate<'a> =
 /// `Err` is why, as gitoxide or the check words it.
 fn fetch<T: Transport>(
     into: &Destination<'_>,
-    target: &Target,
     transport: T,
     authenticate: Option<Authenticate<'_>>,
 ) -> Result<(), String> {
@@ -478,29 +477,8 @@ fn fetch<T: Transport>(
         .collect();
     let quarantine = Quarantine::new(repo).map_err(chain)?;
     let incoming = quarantine.repository(repo).map_err(chain)?;
-    let remote = incoming
-        .remote_at_without_url_rewrite(target.url.clone())
-        .map_err(chain)?
-        .with_fetch_tags(gix::remote::fetch::Tags::None)
-        .with_refspecs(
-            wanted.iter().map(String::as_str),
-            gix::remote::Direction::Fetch,
-        )
-        .map_err(chain)?;
     let mut transport = transport;
-    let mut connection = remote
-        .to_connection_with_transport(&mut transport)
-        // Not gitoxide's own reading of `http.*`: the client has Reef's.
-        .with_transport_options(Box::new(()));
-    if let Some(authenticate) = authenticate {
-        connection.set_credentials(authenticate);
-    }
-    let (ref_map, mut handshake) = connection
-        .ref_map(
-            gix::progress::Discard,
-            gix::remote::ref_map::Options::default(),
-        )
-        .map_err(chain)?;
+    let (ref_map, mut handshake) = receive::list(&mut transport, authenticate, &wanted)?;
     // Only the names asked for: a server's other names go nowhere.
     let advertised: Vec<Option<ObjectId>> = wanted
         .iter()
