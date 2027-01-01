@@ -486,7 +486,11 @@ impl Repo {
         let mut repo = Self { workspace, repo };
         let mut meta = OpMeta::new(OpKind::Other, IMPORT_GIT_HEAD);
         meta.agent = agent.map(str::to_owned);
-        if let Err(source) = repo.check_out_git_head(&meta).await {
+        if let Err(failed) = repo.check_out_git_head(&meta).await {
+            let source = match failed {
+                ImportRefsError::Head(source) => source,
+                other => Box::new(other),
+            };
             drop(repo);
             // jj-lib removes `.jj` when one of its own steps fails; so does this.
             std::fs::remove_dir_all(root.join(".jj")).ok();
@@ -534,19 +538,9 @@ impl Repo {
         }
         crate::jj::check_git_head_tree_names(&root)
             .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
-        // jj waits for the lock for as long as it takes, which would hold the
-        // repository's thread: look first.
-        let state = root.join(".jj").join("working_copy");
-        let free = lock_checkout(&state, Instant::now() + CHECKOUT_LOCK_WAIT)
-            .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
-        if free.is_none() {
-            return Err(ImportRefsError::WorkingCopyBusy { path: root });
-        }
-        drop(free);
         let moved = self
             .check_out_git_head(meta)
             .await
-            .map_err(ImportRefsError::Head)
             .inspect_err(|error| crate::log_failure!(error))?;
         Ok((moved, None))
     }
@@ -555,30 +549,52 @@ impl Repo {
     /// on git's HEAD and records HEAD's tree as the working-copy state, as
     /// `jj git init --colocate` does. Nothing is written for an unborn HEAD,
     /// or for one jj has on record.
-    async fn check_out_git_head(
-        &mut self,
-        meta: &OpMeta,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    async fn check_out_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
+        let failed = |error: Box<dyn std::error::Error + Send + Sync>| ImportRefsError::Head(error);
         let name = self.workspace.workspace_name().to_owned();
+        let root = self.workspace.workspace_root().to_owned();
         let mut tx = self.repo.start_transaction();
-        jj_lib::git::import_head(tx.repo_mut(), &name, self.workspace.workspace_root()).await?;
+        jj_lib::git::import_head(tx.repo_mut(), &name, &root)
+            .await
+            .map_err(|error| failed(error.into()))?;
         if !tx.repo().has_changes() {
             return Ok(false);
         }
         let Some(head_id) = tx.repo().view().git_head(&name).as_normal().cloned() else {
             // HEAD is unborn now: jj records that, and leaves the working copy.
-            self.repo = meta.commit(tx).await?;
+            self.repo = meta
+                .commit(tx)
+                .await
+                .map_err(|error| failed(error.into()))?;
             return Ok(true);
         };
-        let head = tx.repo().store().get_commit_async(&head_id).await?;
-        let wc_commit = tx.repo_mut().check_out(name, &head).await?;
-        tx.repo_mut().rebase_descendants().await?;
+        let head = tx.repo().store().get_commit_async(&head_id).await;
+        let head = head.map_err(|error| failed(error.into()))?;
+        let wc_commit = tx.repo_mut().check_out(name, &head).await;
+        let wc_commit = wc_commit.map_err(|error| failed(error.into()))?;
+        let rebased = tx.repo_mut().rebase_descendants().await;
+        rebased.map_err(|error| failed(error.into()))?;
+        // Only a check-out needs the working copy. jj waits for its lock for as long
+        // as it takes, which would hold the repository's thread: look first.
+        let state = root.join(".jj").join("working_copy");
+        let free = lock_checkout(&state, Instant::now() + CHECKOUT_LOCK_WAIT)
+            .map_err(|error| failed(error.into()))?;
+        if free.is_none() {
+            return Err(ImportRefsError::WorkingCopyBusy { path: root });
+        }
+        drop(free);
         // Working copy first, as jj does: the lock is held from the reset
         // until the state names the new operation.
-        let mut locked = self.workspace.start_working_copy_mutation().await?;
-        locked.locked_wc().reset(&wc_commit).await?;
-        self.repo = meta.commit(tx).await?;
-        locked.finish(self.repo.op_id().clone()).await?;
+        let locked = self.workspace.start_working_copy_mutation().await;
+        let mut locked = locked.map_err(|error| failed(error.into()))?;
+        let reset = locked.locked_wc().reset(&wc_commit).await;
+        reset.map_err(|error| failed(error.into()))?;
+        self.repo = meta
+            .commit(tx)
+            .await
+            .map_err(|error| failed(error.into()))?;
+        let finished = locked.finish(self.repo.op_id().clone()).await;
+        finished.map_err(|error| failed(error.into()))?;
         Ok(true)
     }
 

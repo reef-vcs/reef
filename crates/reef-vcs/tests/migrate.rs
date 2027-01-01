@@ -438,12 +438,21 @@ fn an_import_leaves_git_to_the_jj_command_that_holds_it() {
 
     drop(held);
     std::fs::remove_file(&lock).unwrap();
-    let output = env.register_output(&root);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(
-        env.check(&root)["unimported_git_refs"],
-        serde_json::json!([])
-    );
+    let imports_all = || {
+        let output = env.register_output(&root);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let unimported = &env.check(&root)["unimported_git_refs"];
+        assert_eq!(*unimported, serde_json::json!([]));
+    };
+    imports_all();
+
+    // The working copy is needed only where `HEAD` moved: a new branch is taken
+    // in while a `jj` command, or a check, holds it.
+    env.git(&root, &["branch", "later"]);
+    let lock = root.join(".jj/working_copy/working_copy.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+    imports_all();
 }
 
 // A branch git deletes takes no working copy with it, and what the import does
