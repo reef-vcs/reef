@@ -56,8 +56,9 @@ pub(crate) use reader::ObjectReader;
 /// widest, a tree of 16 MiB.
 const ASSEMBLIES: usize = 2;
 /// How many completeness walks a replica runs at once; the next one waits.
-/// With [`ASSEMBLIES`], the most measured was about 620 MiB, which a replica
-/// of 2 GiB holds beside a collector's mark of 1 GiB.
+/// With [`ASSEMBLIES`] and fetches beside them, about 570 MiB were in use at
+/// most. What the process keeps on top depends on the allocator, and is not
+/// measured on Linux (ADR 0129's amendment of PR 3b).
 const WALKS: usize = 2;
 
 /// What a refused caller waits before it tries again.
