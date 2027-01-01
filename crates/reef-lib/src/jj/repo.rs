@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use jj_lib::backend::{Backend as _, BackendError, SymlinkId};
 use jj_lib::commit::Commit;
@@ -26,9 +25,6 @@ use reef_pack::ObjectCache;
 
 use super::factories::{BackendKind, NoSources, store_factories};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
-use super::gc::{CHECKOUT_LOCK_WAIT, lock_checkout};
-use super::git::ImportRefsError;
-use super::git_tip::{Tip, tip};
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use super::reef_backend::ReefBackend;
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -486,11 +482,7 @@ impl Repo {
         let mut repo = Self { workspace, repo };
         let mut meta = OpMeta::new(OpKind::Other, IMPORT_GIT_HEAD);
         meta.agent = agent.map(str::to_owned);
-        if let Err(failed) = repo.check_out_git_head(&meta).await {
-            let source = match failed {
-                ImportRefsError::Head(source) => source,
-                other => Box::new(other),
-            };
+        if let Err(source) = repo.check_out_git_head(&meta).await {
             drop(repo);
             // jj-lib removes `.jj` when one of its own steps fails; so does this.
             std::fs::remove_dir_all(root.join(".jj")).ok();
@@ -506,96 +498,29 @@ impl Repo {
         Ok(repo)
     }
 
-    /// Takes in git's `HEAD` where git moved it, as `jj` does before a command in a
-    /// colocated workspace: a new empty change on it becomes the working-copy commit, and
-    /// its tree the working-copy state, with no file written. Returns whether jj's record
-    /// changed, and `HEAD`'s name if it is detached at a commit git cannot read. Nothing
-    /// is done where this workspace's directory is no git worktree of the repository, or
-    /// `HEAD`'s commit cannot be read, which jj would take for an unborn one.
-    ///
-    /// # Errors
-    ///
-    /// [`ImportRefsError::WorkingCopyBusy`] while something else holds the working copy, or
-    /// [`ImportRefsError::Head`].
-    #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display()))]
-    pub(super) async fn import_git_head(
-        &mut self,
-        meta: &OpMeta,
-    ) -> Result<(bool, Option<String>), ImportRefsError> {
-        let root = self.workspace.workspace_root().to_owned();
-        let Ok(backend) = jj_lib::git::get_git_backend(self.repo.store()) else {
-            return Ok((false, None));
-        };
-        let Ok(git) = backend.open_git_repo_at_workdir(&root) else {
-            return Ok((false, None));
-        };
-        if let Ok(Some(head)) = git.try_find_reference("HEAD")
-            && matches!(tip(&git, &head.inner.target), Tip::Unreadable { .. })
-        {
-            // A branch `HEAD` is on is reported as that branch.
-            let detached = head.target().try_id().is_some();
-            return Ok((false, detached.then(|| "HEAD".to_owned())));
-        }
-        crate::jj::check_git_head_tree_names(&root)
-            .map_err(|error| ImportRefsError::Head(Box::new(error)))?;
-        let moved = self
-            .check_out_git_head(meta)
-            .await
-            .inspect_err(|error| crate::log_failure!(error))?;
-        Ok((moved, None))
-    }
-
     /// Moves this workspace's working-copy commit onto a new empty change
     /// on git's HEAD and records HEAD's tree as the working-copy state, as
-    /// `jj git init --colocate` does. Nothing is written for an unborn HEAD,
-    /// or for one jj has on record.
-    async fn check_out_git_head(&mut self, meta: &OpMeta) -> Result<bool, ImportRefsError> {
-        let failed = |error: Box<dyn std::error::Error + Send + Sync>| ImportRefsError::Head(error);
+    /// `jj git init --colocate` does. Nothing is written for an unborn HEAD.
+    pub(super) async fn check_out_git_head(
+        &mut self,
+        meta: &OpMeta,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let name = self.workspace.workspace_name().to_owned();
-        let root = self.workspace.workspace_root().to_owned();
         let mut tx = self.repo.start_transaction();
-        jj_lib::git::import_head(tx.repo_mut(), &name, &root)
-            .await
-            .map_err(|error| failed(error.into()))?;
-        if !tx.repo().has_changes() {
-            return Ok(false);
-        }
+        jj_lib::git::import_head(tx.repo_mut(), &name, self.workspace.workspace_root()).await?;
         let Some(head_id) = tx.repo().view().git_head(&name).as_normal().cloned() else {
-            // HEAD is unborn now: jj records that, and leaves the working copy.
-            self.repo = meta
-                .commit(tx)
-                .await
-                .map_err(|error| failed(error.into()))?;
-            return Ok(true);
+            return Ok(());
         };
-        let head = tx.repo().store().get_commit_async(&head_id).await;
-        let head = head.map_err(|error| failed(error.into()))?;
-        let wc_commit = tx.repo_mut().check_out(name, &head).await;
-        let wc_commit = wc_commit.map_err(|error| failed(error.into()))?;
-        let rebased = tx.repo_mut().rebase_descendants().await;
-        rebased.map_err(|error| failed(error.into()))?;
-        // Only a check-out needs the working copy. jj waits for its lock for as long
-        // as it takes, which would hold the repository's thread: look first.
-        let state = root.join(".jj").join("working_copy");
-        let free = lock_checkout(&state, Instant::now() + CHECKOUT_LOCK_WAIT)
-            .map_err(|error| failed(error.into()))?;
-        if free.is_none() {
-            return Err(ImportRefsError::WorkingCopyBusy { path: root });
-        }
-        drop(free);
+        let head = tx.repo().store().get_commit_async(&head_id).await?;
+        let wc_commit = tx.repo_mut().check_out(name, &head).await?;
+        tx.repo_mut().rebase_descendants().await?;
         // Working copy first, as jj does: the lock is held from the reset
         // until the state names the new operation.
-        let locked = self.workspace.start_working_copy_mutation().await;
-        let mut locked = locked.map_err(|error| failed(error.into()))?;
-        let reset = locked.locked_wc().reset(&wc_commit).await;
-        reset.map_err(|error| failed(error.into()))?;
-        self.repo = meta
-            .commit(tx)
-            .await
-            .map_err(|error| failed(error.into()))?;
-        let finished = locked.finish(self.repo.op_id().clone()).await;
-        finished.map_err(|error| failed(error.into()))?;
-        Ok(true)
+        let mut locked = self.workspace.start_working_copy_mutation().await?;
+        locked.locked_wc().reset(&wc_commit).await?;
+        self.repo = meta.commit(tx).await?;
+        locked.finish(self.repo.op_id().clone()).await?;
+        Ok(())
     }
 
     /// Whether the repository's store is a git repository at

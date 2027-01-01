@@ -357,7 +357,10 @@ pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<Str
         .prefixed("refs/notes/")
         .map_err(MigrateError::git)?
     {
-        let reference = reference.map_err(MigrateError::git)?;
+        // One that does not read holds no note.
+        let Ok(reference) = reference else {
+            continue;
+        };
         notes.push(reference.name().as_bstr().to_string());
     }
     Ok((tags, notes))

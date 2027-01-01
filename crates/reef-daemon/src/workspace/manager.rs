@@ -518,13 +518,13 @@ impl Manager {
             .call_async(move |head| {
                 async move {
                     head.reload().await?;
-                    let (moved, imported) = head.repo.take_in_git(&head_moved, &refs).await?;
+                    let taken = head.repo.take_in_git(&head_moved, &refs).await?;
                     Ok::<_, ManagerError>(GitImport {
-                        branches: imported.branches,
-                        tags: imported.tags,
-                        head: moved,
-                        abandoned: imported.abandoned_commits,
-                        unreadable: imported.unreadable,
+                        branches: taken.branches,
+                        tags: taken.tags,
+                        head: taken.head,
+                        abandoned: taken.abandoned_commits,
+                        unreadable: taken.unreadable,
                     })
                 }
                 .boxed_local()

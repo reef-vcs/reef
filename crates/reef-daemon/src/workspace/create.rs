@@ -64,8 +64,8 @@ use futures::FutureExt as _;
 use reef_lib::error::ErrorChain;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{
-    ChangeSummary, CommitIdHex, CreateWorkspaceError, ImportRefsError, MaterializeError, OpKind,
-    OpMeta, Repo, StartPoint,
+    ChangeSummary, CommitIdHex, CreateWorkspaceError, MaterializeError, OpKind, OpMeta, Repo,
+    StartPoint,
 };
 use reef_lib::spec::SPEC_FILE;
 use reef_lib::telemetry::elapsed_ms;
@@ -818,8 +818,7 @@ pub(super) async fn resolve_start(
 /// imports git refs, so operations the `jj` CLI wrote on the registered
 /// root (bookmarks, new changes) count when a revision is resolved. The
 /// import, if it changes anything, is recorded with `import`
-/// ([`import_meta`]). While a `jj` command is syncing with git it is left to
-/// that command, which imports the refs itself.
+/// ([`import_meta`]).
 pub(crate) async fn refresh_for_resolve(
     head: &mut crate::repo::RepoHead,
     import: &OpMeta,
@@ -827,17 +826,12 @@ pub(crate) async fn refresh_for_resolve(
     head.reload().await?;
     if head.colocated {
         let begun = Instant::now();
-        match head.repo.import_git_refs(import).await {
-            Ok(imported) => tracing::info!(
-                op_id = ?imported.op_id.as_ref().map(ToString::to_string),
-                elapsed_ms = elapsed_ms(begun),
-                "git refs imported before resolving"
-            ),
-            Err(error @ ImportRefsError::GitSyncBusy { .. }) => {
-                tracing::warn!(error = %error, "git refs not imported before resolving");
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let imported = head.repo.import_git_refs(import).await?;
+        tracing::info!(
+            op_id = ?imported.op_id.as_ref().map(ToString::to_string),
+            elapsed_ms = elapsed_ms(begun),
+            "git refs imported before resolving"
+        );
     }
     Ok(())
 }

@@ -133,24 +133,25 @@ impl Survey {
         let mut found = BTreeSet::new();
         let mut seen = HashSet::new();
         let references = git.references().map_err(MigrateError::git)?;
-        for reference in references.all().map_err(MigrateError::git)? {
+        // What jj imports, walked as jj walks it.
+        let imported = references
+            .local_branches()
+            .map_err(MigrateError::git)?
+            .chain(references.remote_branches().map_err(MigrateError::git)?)
+            .chain(references.tags().map_err(MigrateError::git)?);
+        for reference in imported {
             let reference = reference.map_err(MigrateError::git)?;
             let bytes = reference.name().as_bstr().to_owned();
-            // jj's own, and notes, which are listed as what stays in git.
-            if bytes.starts_with(b"refs/jj/") || bytes.starts_with(b"refs/notes/") {
-                continue;
-            }
-            // jj's own rule for the names it imports.
-            let imported = std::str::from_utf8(&bytes)
+            // jj's own rule for the names among these that it imports.
+            let name = std::str::from_utf8(&bytes)
                 .ok()
                 .filter(|name| jj_lib::git::parse_git_ref(GitRefName::new(name)).is_some());
             // A symbolic ref jj does not import, as a remote's `HEAD`, holds nothing itself.
-            if imported.is_none() && reference.target().try_id().is_none() {
+            if name.is_none() && reference.target().try_id().is_none() {
                 continue;
             }
             // jj follows symbolic branches.
-            let held = tip(git, &reference.inner.target);
-            match (imported, held) {
+            match (name, tip(git, &reference.inner.target)) {
                 // A ref to a missing object, a tree or a blob is one jj takes as absent.
                 (Some(name), Tip::Commit(id)) => {
                     seen.insert(name.to_owned());
@@ -167,6 +168,34 @@ impl Survey {
                 _ => self.never_imported.push((bytes.to_string(), None)),
             }
         }
+        // Every other ref, which jj never imports. One that does not read, as an empty
+        // file a power cut left, names nothing that could be lost, and jj passes it by.
+        for reference in references.all().map_err(MigrateError::git)? {
+            let Ok(reference) = reference else {
+                continue;
+            };
+            let bytes = reference.name().as_bstr().to_owned();
+            // Walked above, jj's own, or notes, which are listed as what stays in git.
+            let elsewhere = [
+                "refs/heads/",
+                "refs/remotes/",
+                "refs/tags/",
+                "refs/jj/",
+                "refs/notes/",
+            ];
+            if elsewhere
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix.as_bytes()))
+                || reference.target().try_id().is_none()
+            {
+                continue;
+            }
+            let commit = match tip(git, &reference.inner.target) {
+                Tip::Commit(id) => Some(id),
+                _ => None,
+            };
+            self.never_imported.push((bytes.to_string(), commit));
+        }
         for view in views {
             for name in view.git_refs.keys() {
                 if !seen.contains(name.as_str()) {
@@ -174,6 +203,7 @@ impl Survey {
                 }
             }
         }
+        self.never_imported.sort();
         self.unimported_refs = found.into_iter().collect();
         Ok(tips)
     }

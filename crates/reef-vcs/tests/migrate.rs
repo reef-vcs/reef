@@ -414,9 +414,9 @@ fn registering_again_takes_in_what_git_has_and_writes_no_file() {
 }
 
 // `jj` moves git's `HEAD` before it records that it did, holding its lock on
-// syncing with git, which an import takes too.
+// syncing with git, which registering again takes too.
 #[test]
-fn an_import_leaves_git_to_the_jj_command_that_holds_it() {
+fn register_leaves_git_to_the_jj_command_that_holds_it() {
     let env = Env::start();
     let root = env.repository("repo", 1);
     env.git(&root, &["branch", "side"]);
@@ -431,11 +431,13 @@ fn an_import_leaves_git_to_the_jj_command_that_holds_it() {
     let busy = env.register_output(&root);
     assert_eq!(busy.status.code(), Some(6), "{}", stderr(&busy));
     assert!(stderr(&busy).contains("syncing"), "{}", stderr(&busy));
-    // Reef's own work goes on, and leaves git's refs to `jj`.
+    assert_eq!(env.check(&root)["unimported_git_refs"], unimported);
+    // Reef's other work takes no lock, and imports the refs as it always has.
     let path = root.to_str().unwrap();
     let created = env.reef(&["ws", "create", "--repo", path]);
     assert!(created.status.success(), "{}", stderr(&created));
-    assert_eq!(env.check(&root)["unimported_git_refs"], unimported);
+    let report = env.check(&root);
+    assert_eq!(report["unimported_git_refs"], serde_json::json!(["HEAD"]));
 
     drop(held);
     std::fs::remove_file(&lock).unwrap();
@@ -826,6 +828,48 @@ fn a_branch_git_cannot_read_blocks_the_check_and_is_left_by_an_import() {
     );
     assert_eq!(done["imported_head"], false, "{done}");
     assert_eq!(done["abandoned_commits"], 0, "{done}");
+}
+
+// An empty ref file is what a power cut leaves. jj reads branches, remote
+// branches and tags, so a broken ref anywhere else changes nothing.
+#[test]
+fn a_broken_ref_jj_does_not_read_stops_no_command() {
+    let keep = "refs/jj/keep/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for broken in ["refs/stash", "refs/notes/x", "refs/bisect/bad", keep] {
+        let env = Env::start();
+        let root = env.dir().join("repo");
+        env.init(&root);
+        let policy = "version = 1\n\n[owners]\nidentities = [\"alice\"]\n\n[landing]\n\
+                      checks = \"proposal\"\n";
+        std::fs::write(root.join("reef-policy.toml"), policy).unwrap();
+        env.git(&root, &["add", "-A"]);
+        env.git(&root, &["commit", "-qm", "first"]);
+        env.register(&root);
+        let path = root.join(".git").join(broken);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        let run = |args: &[&str]| {
+            let output = env.reef(args);
+            assert!(
+                output.status.success(),
+                "{broken}: {args:?}: {}",
+                stderr(&output)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let path = root.to_str().unwrap();
+        let created: Value =
+            serde_json::from_str(&run(&["ws", "create", "--repo", path, "-o", "json"])).unwrap();
+        let workspace = created["path"].as_str().unwrap().to_owned();
+        std::fs::write(Path::new(&workspace).join("added"), "a\n").unwrap();
+        run(&["describe", "--workspace", &workspace, "-m", "added"]);
+        run(&["propose", "--workspace", &workspace]);
+        run(&["land", "--workspace", &workspace]);
+        run(&["ws", "release", created["id"].as_str().unwrap()]);
+        run(&["repo", "register", path]);
+        let report = env.check(&root);
+        assert_eq!(report["fully_checked"], true, "{broken}: {report}");
+    }
 }
 
 // gix cannot read reftable.

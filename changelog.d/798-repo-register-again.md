@@ -1,4 +1,4 @@
 section: Changed
 
 - `reef repo register` on a registered repository now succeeds (exit 0, where it exited 4 with `already_exists`) and takes in what git has that jj has not: branches, tags, and a `HEAD` git moved. It says which it did, and the JSON gains `already_registered`, `imported_branches`, `imported_tags` and `imported_head`. A script that relied on exit 4 to mean "registered already" reads `already_registered` instead. The API call did not refuse before; it now imports too, and so does `reef init` on a registered repository, which fails where git's refs do not import (#798).
-- Reef takes `jj`'s `.jj/repo/git_import_export.lock` while it imports git's refs, so an import cannot run halfway through a `jj` command. `reef repo register` never hides a commit that any workspace's working copy is on or builds on (#798).
+- It takes `jj`'s `.jj/repo/git_import_export.lock` while it does, so it cannot run halfway through a `jj` command. `reef repo register` never hides a commit that any workspace's working copy is on or builds on (#798).

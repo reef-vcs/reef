@@ -52,6 +52,6 @@ The check needs room for the converted copy while it runs. It does not convert w
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
 - `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So does `reef repo register` when git's `HEAD` moved: it says so and exits 6.
-- `reef repo register` takes the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, register says so and exits 6, and Reef's other commands leave git's refs for that `jj` command to import.
+- `reef repo register` on a registered repository takes the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, register says so and exits 6.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
 - Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.
