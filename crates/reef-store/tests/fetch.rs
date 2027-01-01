@@ -679,6 +679,14 @@ fn refused(status: &Status, limit: &str) {
     assert_eq!(metadata(status, "limit"), limit);
 }
 
+/// A refusal that no wait clears, which a client does not retry.
+fn beyond(status: &Status, limit: &str) {
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(metadata(status, "limit"), limit);
+    let detail = reef_api::error::detail(status).unwrap();
+    assert!(!detail.metadata.contains_key("retry_after_ms"));
+}
+
 /// A stream holds its place while its body lives, not until its headers are
 /// answered: 16 a token and 64 a repository.
 #[tokio::test(flavor = "multi_thread")]
@@ -975,7 +983,7 @@ async fn streams_hold_only_so_much_between_them() {
     // Its plan is counted too: 20,000 ids are more than the half MiB left.
     let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &[]);
     let status = served.at.objects(request).await.unwrap_err();
-    refused(&status, "fetch_memory");
+    beyond(&status, "fetch_memory");
     // A refused stream gives back what it held.
     until("the budget is free again", async || {
         served.at.objects(few.clone()).await.is_ok()
@@ -1003,7 +1011,7 @@ async fn a_walk_looks_at_only_so_many_entries() {
         if passes {
             assert_eq!(of_objects(&got.unwrap()).objects.len(), 21);
         } else {
-            refused(&got.unwrap_err(), "fetch_walk");
+            beyond(&got.unwrap_err(), "fetch_walk");
         }
     }
 }
@@ -1197,7 +1205,7 @@ async fn a_request_s_prefixes_are_counted() {
     let mut request = objects_request(&served.at.repo, &[], FILES, &[], &[]);
     request.path_prefixes = (0..30_000).map(|at| format!("d{at:06}")).collect();
     let status = served.at.objects(request.clone()).await.unwrap_err();
-    refused(&status, "fetch_memory");
+    beyond(&status, "fetch_memory");
     request.path_prefixes.truncate(100);
     let got = of_objects(&served.at.objects(request).await.unwrap());
     assert_eq!(got.objects, Vec::new());
@@ -1308,7 +1316,7 @@ async fn a_commit_s_absent_parents_count_toward_its_walk() {
     served.at.put_large(&wide).await;
     let request = commits_request(&served.at.repo, &[wide.0], &[]);
     let status = served.at.commits(request).await.unwrap_err();
-    refused(&status, "fetch_walk");
+    beyond(&status, "fetch_walk");
 }
 
 /// However many streams one token has planning, some of the places for reading
@@ -1519,7 +1527,7 @@ async fn each_round_of_reads_costs_a_walk() {
     let top = chain.last().unwrap().0;
     let request = objects_request(&served.at.repo, &[top], TREES, &[], &[]);
     let status = served.at.objects(request).await.unwrap_err();
-    refused(&status, "fetch_walk");
+    beyond(&status, "fetch_walk");
 }
 
 /// The store's bucket, holding back the reads of keys that name one

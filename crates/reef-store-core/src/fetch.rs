@@ -8,6 +8,7 @@ use reef_api::store::v1;
 use reef_objects::ObjectId;
 use tonic::Status;
 
+use crate::interned::{Ids, grow};
 use crate::names::special;
 use crate::tokens::{Cursor, Fingerprint};
 
@@ -874,26 +875,35 @@ fn needs(visit: &Visit) -> impl Iterator<Item = ObjectId> + '_ {
     std::iter::once(visit.id).chain(haves.iter().copied())
 }
 
-struct CommitInfo {
-    parents: Vec<ObjectId>,
-    generation: Option<u64>,
-}
-
-enum KnownItem {
-    Commit(CommitInfo),
+/// What is known of one id the commit graph names.
+#[derive(Clone, Copy)]
+enum Node {
+    /// To be asked for.
+    Queued,
+    /// Asked for, and not yet fed.
+    Asked,
+    /// A commit, whose parents are `count` of the planner's from `first`.
+    Commit { first: u32, count: u32 },
+    /// Stored, and not a commit.
     Other,
+    /// Not stored.
     Missing,
 }
 
-/// The `FetchCommits` plan, as a sans-IO state machine.
+/// The `FetchCommits` plan, as a sans-IO state machine. It holds a history of
+/// millions of commits: each id once, and parents as numbers.
 pub struct CommitPlanner {
     wants_input: Vec<ObjectId>,
     haves_input: Vec<ObjectId>,
-    known: HashMap<ObjectId, KnownItem>,
-    to_fetch: Vec<ObjectId>,
-    queued: HashSet<ObjectId>,
-    awaiting: HashSet<ObjectId>,
-    parents: usize,
+    ids: Ids,
+    /// One per number of `ids`.
+    nodes: Vec<Node>,
+    /// The parents of every commit fed, but for the root commit.
+    parents: Vec<u32>,
+    /// The generations commits were fed with.
+    generations: HashMap<u32, u64>,
+    to_fetch: Vec<u32>,
+    awaited: usize,
 }
 
 /// A finished commit plan.
@@ -913,66 +923,92 @@ impl CommitPlanner {
         let mut planner = CommitPlanner {
             wants_input: request.wants.clone(),
             haves_input: request.haves.clone(),
-            known: HashMap::new(),
+            ids: Ids::default(),
+            nodes: Vec::new(),
+            parents: Vec::new(),
+            generations: HashMap::new(),
             to_fetch: Vec::new(),
-            queued: HashSet::new(),
-            awaiting: HashSet::new(),
-            parents: 0,
+            awaited: 0,
         };
         for id in request.wants.iter().chain(&request.haves) {
-            planner.enqueue(*id);
+            if *id != ObjectId::ROOT_COMMIT {
+                planner.enqueue(*id);
+            }
         }
         planner
     }
 
-    fn enqueue(&mut self, id: ObjectId) {
-        if id == ObjectId::ROOT_COMMIT || self.queued.contains(&id) || self.known.contains_key(&id)
-        {
-            return;
+    /// The number of `id`, which is to be asked for when it is new.
+    fn enqueue(&mut self, id: ObjectId) -> u32 {
+        let (number, new) = self.ids.number(id);
+        if new {
+            grow(&mut self.nodes);
+            self.nodes.push(Node::Queued);
+            self.to_fetch.push(number);
         }
-        self.queued.insert(id);
-        self.to_fetch.push(id);
+        number
     }
 
     /// About what the graph known so far holds in memory.
     pub fn held_bytes(&self) -> usize {
-        self.known.capacity() * (size_of::<(ObjectId, KnownItem)>() + 1)
-            + (self.queued.capacity() + self.awaiting.capacity()) * (size_of::<ObjectId>() + 1)
-            + (self.to_fetch.capacity() + self.parents) * size_of::<ObjectId>()
+        self.ids.held_bytes()
+            + self.nodes.capacity() * size_of::<Node>()
+            + (self.parents.capacity() + self.to_fetch.capacity()) * size_of::<u32>()
+            + self.generations.capacity() * 2 * size_of::<u64>()
+    }
+
+    /// About what [`CommitPlanner::finish`] takes beside that.
+    pub fn finish_bytes(&self) -> usize {
+        // For each id: three marks, a generation, a place in the order and
+        // the id in the plan. For each parent: a place on a walk's stack.
+        self.ids.len() * (3 + size_of::<u64>() + size_of::<u32>() + size_of::<ObjectId>())
+            + self.parents.len() * 2 * size_of::<u32>()
     }
 
     /// The next round's ids to fetch, or `None` when the graph is known.
     pub fn wants(&mut self) -> Option<Vec<ObjectId>> {
-        if !self.awaiting.is_empty() || self.to_fetch.is_empty() {
+        if self.awaited != 0 || self.to_fetch.is_empty() {
             return None;
         }
-        let ids = std::mem::take(&mut self.to_fetch);
-        self.awaiting = ids.iter().copied().collect();
-        Some(ids)
+        let numbers = std::mem::take(&mut self.to_fetch);
+        self.awaited = numbers.len();
+        for number in &numbers {
+            self.nodes[*number as usize] = Node::Asked;
+        }
+        Some(numbers.into_iter().map(|n| self.ids.id(n)).collect())
+    }
+
+    /// Records what `id` is.
+    fn know(&mut self, id: ObjectId, node: Node) -> u32 {
+        let number = self.enqueue(id);
+        if matches!(self.nodes[number as usize], Node::Asked) {
+            self.awaited -= 1;
+        }
+        self.nodes[number as usize] = node;
+        number
     }
 
     /// Supplies one commit's parents and stored generation; `None` when the
     /// id is not a stored commit.
     pub fn feed(&mut self, id: ObjectId, commit: Option<(Vec<ObjectId>, Option<u64>)>) {
-        self.awaiting.remove(&id);
-        self.queued.remove(&id);
-        match commit {
-            Some((parents, generation)) => {
-                self.parents += parents.len();
-                for parent in &parents {
-                    self.enqueue(*parent);
-                }
-                self.known.insert(
-                    id,
-                    KnownItem::Commit(CommitInfo {
-                        parents,
-                        generation,
-                    }),
-                );
+        let Some((parents, generation)) = commit else {
+            self.know(id, Node::Missing);
+            return;
+        };
+        let first = u32::try_from(self.parents.len()).unwrap_or(u32::MAX);
+        let mut count = 0;
+        for parent in parents {
+            if parent == ObjectId::ROOT_COMMIT {
+                continue;
             }
-            None => {
-                self.known.insert(id, KnownItem::Missing);
-            }
+            let parent = self.enqueue(parent);
+            grow(&mut self.parents);
+            self.parents.push(parent);
+            count += 1;
+        }
+        let number = self.know(id, Node::Commit { first, count });
+        if let Some(generation) = generation {
+            self.generations.insert(number, generation);
         }
     }
 
@@ -980,164 +1016,132 @@ impl CommitPlanner {
     /// id names a blob or tree, or a have of another kind, still plans as the
     /// old fetch did).
     pub fn feed_other(&mut self, id: ObjectId) {
-        self.awaiting.remove(&id);
-        self.queued.remove(&id);
-        self.known.insert(id, KnownItem::Other);
+        self.know(id, Node::Other);
+    }
+
+    /// The parents of the commit numbered `number`, none for another kind.
+    fn parents_of(&self, number: u32) -> &[u32] {
+        match self.nodes[number as usize] {
+            Node::Commit { first, count } => &self.parents[first as usize..][..count as usize],
+            _ => &[],
+        }
+    }
+
+    fn is_commit(&self, number: u32) -> bool {
+        matches!(self.nodes[number as usize], Node::Commit { .. })
+    }
+
+    /// The number of `id`, when it is a stored commit.
+    fn commit(&self, id: ObjectId) -> Option<u32> {
+        self.ids.find(id).filter(|number| self.is_commit(*number))
     }
 
     /// Finishes the plan.
     pub fn finish(self) -> CommitPlan {
         debug_assert!(
-            self.to_fetch.is_empty() && self.awaiting.is_empty(),
+            self.to_fetch.is_empty() && self.awaited == 0,
             "CommitPlanner finished with unanswered wants"
         );
-        let known = &self.known;
         let mut missing = Vec::new();
         let mut unknown_haves = Vec::new();
-        let mut excluded = HashSet::new();
-        for have in &self.haves_input {
-            if is_stored_commit(known, *have) {
-                commit_ancestors(known, *have, &mut excluded);
-            } else {
-                unknown_haves.push(*have);
-            }
-        }
-        let mut wanted = HashSet::new();
+        let mut excluded = vec![false; self.ids.len()];
         let mut stack = Vec::new();
-        for want in &self.wants_input {
-            if is_stored_commit(known, *want) {
-                stack.push(*want);
-            } else {
-                missing.push(*want);
+        for have in &self.haves_input {
+            match self.commit(*have) {
+                Some(number) => stack.push(number),
+                None => unknown_haves.push(*have),
             }
         }
-        while let Some(id) = stack.pop() {
-            if excluded.contains(&id) || !wanted.insert(id) {
+        while let Some(number) = stack.pop() {
+            if excluded[number as usize] || !self.is_commit(number) {
                 continue;
             }
-            if let Some(KnownItem::Commit(info)) = known.get(&id) {
-                for parent in &info.parents {
-                    if *parent != ObjectId::ROOT_COMMIT && !excluded.contains(parent) {
-                        stack.push(*parent);
-                    }
-                }
+            excluded[number as usize] = true;
+            stack.extend_from_slice(self.parents_of(number));
+        }
+        let mut wanted = vec![false; self.ids.len()];
+        for want in &self.wants_input {
+            match self.commit(*want) {
+                Some(number) => stack.push(number),
+                None => missing.push(*want),
             }
         }
-        let mut memo = HashMap::new();
-        for id in &wanted {
-            if is_stored_commit(known, *id) {
-                generation(known, *id, &mut memo);
+        while let Some(number) = stack.pop() {
+            let at = number as usize;
+            if excluded[at] || wanted[at] {
+                continue;
             }
+            wanted[at] = true;
+            stack.extend_from_slice(self.parents_of(number));
         }
-        let mut ordered: Vec<(u64, ObjectId)> = wanted
-            .into_iter()
-            .filter(|id| is_stored(known, *id))
-            .map(|id| {
-                let generation = if is_stored_commit(known, id) {
-                    *memo.get(&id).unwrap_or(&0)
-                } else {
-                    0
-                };
-                (generation, id)
+        let mut order: Vec<u32> = (0..u32::try_from(self.ids.len()).unwrap_or(u32::MAX))
+            .filter(|number| wanted[*number as usize])
+            .filter(|number| {
+                matches!(
+                    self.nodes[*number as usize],
+                    Node::Commit { .. } | Node::Other
+                )
             })
             .collect();
-        ordered.sort_unstable();
+        let generations = self.generations(&order);
+        order.sort_unstable_by_key(|number| {
+            let generation = self
+                .is_commit(*number)
+                .then(|| generations[*number as usize]);
+            (generation.unwrap_or(0), self.ids.id(*number))
+        });
         CommitPlan {
-            order: ordered.into_iter().map(|(_, id)| id).collect(),
+            order: order
+                .into_iter()
+                .map(|number| self.ids.id(number))
+                .collect(),
             missing,
             unknown_haves,
         }
     }
-}
 
-fn is_stored_commit(known: &HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
-    matches!(known.get(&id), Some(KnownItem::Commit(_)))
-}
-
-fn is_stored(known: &HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
-    matches!(
-        known.get(&id),
-        Some(KnownItem::Commit(_) | KnownItem::Other)
-    )
-}
-
-fn commit_ancestors(
-    known: &HashMap<ObjectId, KnownItem>,
-    root: ObjectId,
-    out: &mut HashSet<ObjectId>,
-) {
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if id == ObjectId::ROOT_COMMIT || out.contains(&id) {
-            continue;
-        }
-        let Some(KnownItem::Commit(info)) = known.get(&id) else {
-            continue;
-        };
-        out.insert(id);
-        for parent in &info.parents {
-            if *parent != ObjectId::ROOT_COMMIT {
-                pending.push(*parent);
-            }
-        }
-    }
-}
-
-fn generation(
-    known: &HashMap<ObjectId, KnownItem>,
-    id: ObjectId,
-    memo: &mut HashMap<ObjectId, u64>,
-) -> u64 {
-    if id == ObjectId::ROOT_COMMIT {
-        return 0;
-    }
-    if let Some(value) = memo.get(&id) {
-        return *value;
-    }
-    let mut stack: Vec<(ObjectId, bool)> = vec![(id, false)];
-    let mut visiting = HashSet::new();
-    while let Some((current, expanded)) = stack.pop() {
-        if current == ObjectId::ROOT_COMMIT || memo.contains_key(&current) {
-            continue;
-        }
-        let Some(KnownItem::Commit(info)) = known.get(&current) else {
-            memo.insert(current, 0);
-            continue;
-        };
-        if let Some(stored) = info.generation {
-            memo.insert(current, stored);
-            continue;
-        }
-        if expanded {
-            visiting.remove(&current);
-            let mut value = 0u64;
-            for parent in &info.parents {
-                if *parent == ObjectId::ROOT_COMMIT {
+    /// One more than the greatest generation of its parents that are
+    /// commits, for each commit of `order` and under it, by number.
+    fn generations(&self, order: &[u32]) -> Vec<u64> {
+        /// Not yet known.
+        const UNSET: u64 = u64::MAX;
+        let mut generations = vec![UNSET; self.ids.len()];
+        let mut visiting = vec![false; self.ids.len()];
+        let mut stack: Vec<(u32, bool)> = Vec::new();
+        for root in order {
+            stack.push((*root, false));
+            while let Some((number, expanded)) = stack.pop() {
+                let at = number as usize;
+                if generations[at] != UNSET || !self.is_commit(number) {
                     continue;
                 }
-                if is_stored_commit(known, *parent) {
-                    value = value.max(*memo.get(parent).unwrap_or(&0));
+                if let Some(stored) = self.generations.get(&number) {
+                    generations[at] = *stored;
+                    continue;
+                }
+                if expanded {
+                    let parents = self.parents_of(number).iter();
+                    let highest = parents
+                        .map(|parent| generations[*parent as usize])
+                        .filter(|generation| *generation != UNSET)
+                        .max();
+                    generations[at] = highest.unwrap_or(0) + 1;
+                    continue;
+                }
+                if visiting[at] {
+                    continue;
+                }
+                visiting[at] = true;
+                stack.push((number, true));
+                for parent in self.parents_of(number) {
+                    if !visiting[*parent as usize] {
+                        stack.push((*parent, false));
+                    }
                 }
             }
-            memo.insert(current, value + 1);
-            continue;
         }
-        if !visiting.insert(current) {
-            continue;
-        }
-        stack.push((current, true));
-        for parent in &info.parents {
-            if *parent == ObjectId::ROOT_COMMIT
-                || !is_stored_commit(known, *parent)
-                || memo.contains_key(parent)
-                || visiting.contains(parent)
-            {
-                continue;
-            }
-            stack.push((*parent, false));
-        }
+        generations
     }
-    *memo.get(&id).unwrap_or(&0)
 }
 
 /// One packed frame of a fetch stream.

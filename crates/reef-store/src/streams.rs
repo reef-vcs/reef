@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use reef_api::store::auth::{AuthError, Authorizer, Caller, Resource};
 use reef_api::v1::Access;
-use reef_store_core::errors::{exhausted, unavailable, unavailable_cause};
+use reef_store_core::errors::{beyond, exhausted, unavailable, unavailable_cause};
 use reef_store_core::names::RepoId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{interval, timeout};
@@ -87,6 +87,11 @@ struct Budget {
 }
 
 impl Budget {
+    /// Whether one stream holding `bytes` fits when nothing else is held.
+    fn fits_alone(&self, bytes: usize) -> bool {
+        bytes <= self.most / 2 && (bytes <= SMALL || bytes <= self.most - self.reserved)
+    }
+
     /// Counts `token` as holding `now` bytes where it held `before`; `false`,
     /// and nothing counted, when that is more than there is room for.
     fn change(&self, token: &str, before: usize, now: usize) -> bool {
@@ -125,9 +130,14 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// Counts the stream as holding `bytes` beside what every stream does, or
-    /// refuses it. Only the stream's task counts.
+    /// refuses it: for good where no wait would make room. Only the stream's
+    /// task counts.
     pub(crate) fn holds(&self, bytes: usize) -> Result<(), Status> {
         let now = STREAM_BYTES.saturating_add(bytes);
+        if !self.budget.fits_alone(now) {
+            self.metrics.refused("fetch_memory", self.repository);
+            return Err(beyond("fetch_memory"));
+        }
         let before = self.bytes.load(Ordering::Relaxed);
         if !self.budget.change(&self.caller.token_id, before, now) {
             self.metrics.refused("fetch_memory", self.repository);

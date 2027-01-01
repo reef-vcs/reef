@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_objects::{Kind, ObjectId};
-use reef_store_core::errors::{exhausted, unavailable};
+use reef_store_core::errors::{beyond, exhausted, unavailable};
 use reef_store_core::fetch::{
     CommitPlanner, Emit, Frame, ObjectFramer, Resume, ResumeTokens, TreeWalker, ValidFetchCommits,
     ValidFetchObjects,
@@ -161,7 +161,7 @@ impl Fetch {
         self.replica
             .metrics
             .refused("fetch_walk", self.repository());
-        Err(exhausted("fetch_walk", RETRY_AFTER_MS))
+        Err(beyond("fetch_walk"))
     }
 
     async fn rows(&self, ids: Vec<ObjectId>) -> Result<HashMap<ObjectId, Stored>, Status> {
@@ -317,7 +317,7 @@ impl Fetch {
                 // so no more of them than it may answer.
                 for some in unread.chunks(ANCESTORS / 2) {
                     looked += ROUND_COST;
-                    let held = 2 * planner.held_bytes() + graph_bytes(&graph);
+                    let held = planned(&planner) + graph_bytes(&graph);
                     graph.extend(self.ancestors(some.to_vec(), held).await?);
                 }
             }
@@ -340,9 +340,7 @@ impl Fetch {
             if wide.is_none() && planner.held_bytes() >= WIDE_HELD {
                 wide = Some(self.wide_place().await?);
             }
-            // As much again is taken to finish the plan.
-            self.entry
-                .holds(2 * planner.held_bytes() + graph_bytes(&graph))?;
+            self.entry.holds(planned(&planner) + graph_bytes(&graph))?;
             rounds = rounds.wrapping_add(1);
             if rounds.is_multiple_of(256) {
                 tokio::task::yield_now().await;
@@ -453,6 +451,12 @@ struct Place {
     /// The items sent or passed over, the one in hand among them.
     at: usize,
     total: usize,
+}
+
+/// What a commit plan is counted as holding: the graph, and what finishing it
+/// takes.
+fn planned(planner: &CommitPlanner) -> usize {
+    planner.held_bytes() + planner.finish_bytes()
 }
 
 /// About what the commits read ahead of the plan hold in memory.
