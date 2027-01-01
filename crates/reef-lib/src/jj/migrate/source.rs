@@ -17,6 +17,7 @@ use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
 use jj_lib::simple_op_store::SimpleOpStore;
 
 use super::{MigrateError, Result, git_command, io_at, jj_command, quoted};
+use crate::jj::git_tip::reftable;
 
 /// Where the source keeps its parts, after checking that it is one migration can read.
 pub(super) struct Layout {
@@ -71,8 +72,7 @@ impl Layout {
         let git_dir = git_dir.canonicalize().map_err(io_at(&git_dir))?;
         let options = gix::open::Options::default().open_path_as_is(true);
         let git = gix::open_opts(&git_dir, options).map_err(MigrateError::git)?;
-        let refs = git.config_snapshot().string("extensions.refStorage");
-        if refs.is_some_and(|refs| refs.eq_ignore_ascii_case(b"reftable")) {
+        if reftable(&git) {
             // No command is offered: what jj has written beside such refs stops
             // `git refs migrate`.
             return Err(unsupported(
@@ -340,7 +340,10 @@ pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<Str
         .prefixed("refs/tags/")
         .map_err(MigrateError::git)?
     {
-        let reference = reference.map_err(MigrateError::git)?;
+        // One that does not read is the survey's to report.
+        let Ok(reference) = reference else {
+            continue;
+        };
         let annotated = reference.target().try_id().is_some_and(|id| {
             let header = git.try_find_header(id.to_owned());
             header

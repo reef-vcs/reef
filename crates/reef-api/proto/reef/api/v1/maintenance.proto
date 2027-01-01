@@ -191,8 +191,8 @@ message MigrationLosses {
   uint64 lfs_pointers = 10;
   // Entries of `.jj/repo` the converted repository would not have.
   repeated string not_carried = 11;
-  // Git refs and `HEAD`s that jj never imports, such as `refs/stash` or a
-  // `refs/pull/` ref, whose commit the converted repository would not have.
+  // Git refs that jj never imports, such as `refs/stash` or a `refs/pull/`
+  // ref, whose commit the converted repository would not have.
   uint64 git_only_ref_count = 12;
   // Their names. They stay in the git repository.
   repeated string git_only_refs = 13;

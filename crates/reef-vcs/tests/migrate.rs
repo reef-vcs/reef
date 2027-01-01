@@ -872,9 +872,9 @@ fn a_broken_ref_jj_does_not_read_stops_no_command() {
     }
 }
 
-// gix cannot read reftable.
+// gix cannot read reftable: the check refuses it, and nothing else changes.
 #[test]
-fn a_reftable_repository_is_refused() {
+fn a_reftable_repository_is_refused_by_the_check_alone() {
     let env = Env::start();
     let root = env.dir().join("repo");
     std::fs::create_dir(&root).unwrap();
@@ -890,18 +890,113 @@ fn a_reftable_repository_is_refused() {
     std::fs::write(root.join("first"), "one\n").unwrap();
     env.git(&root, &["add", "-A"]);
     env.git(&root, &["commit", "-qm", "first"]);
-    let output = env.register_output(&root);
-    assert!(output.status.success(), "{}", stderr(&output));
+    let path = root.to_str().unwrap();
+    for args in [
+        &["repo", "register", path][..],
+        &["ws", "create", "--repo", path],
+        &["ws", "run", "--repo", path, "--", "true"],
+        // Registered already.
+        &["repo", "register", path],
+        &["init", path],
+    ] {
+        let output = env.reef(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    }
 
     let report = env.check(&root);
 
-    assert_eq!(
-        reasons(&report),
-        ["MIGRATION_SOURCE_UNSUPPORTED"],
+    assert!(
+        reasons(&report).contains(&"MIGRATION_SOURCE_UNSUPPORTED"),
         "{report}"
     );
+    assert_eq!(report["fully_checked"], false, "{report}");
+
+    // Converted to reftable after jj recorded its branches, which register must not
+    // then take for deleted.
+    let root = env.repository("converted", 1);
+    let migrated = env
+        .prepare(Command::new("git"))
+        .current_dir(&root)
+        .args(["refs", "migrate", "--ref-format=reftable"])
+        .output()
+        .unwrap();
+    if !migrated.status.success() {
+        return; // A git before 2.46.
+    }
+    let output = env.register_output(&root);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(done["imported_branches"], 0, "{done}");
+    assert_eq!(done["abandoned_commits"], 0, "{done}");
+}
+
+// Damage the check cannot see past is named, and each next step leads on.
+#[test]
+fn what_git_cannot_read_is_named_and_its_next_steps_end() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    let path = root.to_str().unwrap();
+    // The `next` of a register that fails.
+    let fsck = || {
+        let output = env.register_output(&root);
+        assert!(!output.status.success(), "{}", stderr(&output));
+        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let next = error["error"]["next"].as_array().unwrap();
+        assert_eq!(next.last().unwrap(), "fsck", "{error}");
+    };
+
+    // A ref file a power cut left empty.
+    for name in ["refs/heads/cut", "refs/tags/cut"] {
+        std::fs::write(root.join(".git").join(name), "").unwrap();
+        let report = env.check(&root);
+        assert_eq!(reasons(&report), ["MIGRATION_SOURCE_CORRUPT"], "{report}");
+        let message = report["blockers"][0]["message"].as_str().unwrap();
+        assert!(message.contains(name), "{message}");
+        let unimported = report["unimported_git_refs"].as_array().unwrap();
+        assert!(unimported.is_empty(), "{report}");
+        fsck();
+        std::fs::remove_file(root.join(".git").join(name)).unwrap();
+    }
+
+    // A damaged commit under a tip that reads: the import is what finds it.
+    let tree = "HEAD^{tree}";
+    let below = env.git(&root, &["commit-tree", "-p", "HEAD", "-m", "below", tree]);
+    let tip = env.git(&root, &["commit-tree", "-p", &below, "-m", "tip", tree]);
+    env.git(&root, &["update-ref", "refs/heads/work", &tip]);
+    damage(&root, &below, Some(b""));
+    let report = env.check(&root);
+    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    assert_eq!(
+        report["blockers"][0]["next"],
+        format!("reef repo register {path}")
+    );
+    fsck();
+    env.git(&root, &["update-ref", "-d", "refs/heads/work"]);
+
+    // A detached `HEAD` whose commit does not read.
+    env.git(&root, &["checkout", "-q", "--detach"]);
+    env.git(&root, &["commit", "-qm", "alone", "--allow-empty"]);
+    let head = env.git(&root, &["rev-parse", "HEAD"]);
+    damage(&root, &head, Some(b""));
+    let report = env.check(&root);
+    assert_eq!(reasons(&report), ["MIGRATION_SOURCE_CORRUPT"], "{report}");
     let message = report["blockers"][0]["message"].as_str().unwrap();
-    assert!(message.contains("reftable"), "{message}");
+    assert!(message.contains("HEAD"), "{message}");
+    let output = env.register_output(&root);
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        done["unreadable_refs"],
+        serde_json::json!(["HEAD"]),
+        "{done}"
+    );
+
+    // `reef init` on a registered repository says what it took in.
+    env.git(&root, &["checkout", "-q", "main"]);
+    env.git(&root, &["branch", "later"]);
+    let output = env.reef(&["init", path]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = "already registered; updated 1 branch from git";
+    assert!(stderr(&output).contains(said), "{}", stderr(&output));
 }
 
 // An object that does not read is the converter's to report, if the history needs it.

@@ -273,7 +273,7 @@ impl TextRender for MigrationCheck {
                     &[][..],
                 ),
                 (
-                    "git refs and HEADs jj never imports, left in git",
+                    "git refs jj never imports, left in git",
                     losses.git_only_ref_count,
                     &losses.git_only_refs,
                 ),

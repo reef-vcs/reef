@@ -873,6 +873,14 @@ impl Advise for ManagerError {
             Self::Register(error) => error.advice(),
             Self::Store(error) => error.advice(),
             Self::Disk(error) => Some(error.advice()),
+            // A damaged commit under a branch's tip is found only by the import: this
+            // is where its next step leads on from.
+            Self::TakeIn(error) => error.fsck().map(|next| {
+                Advice::run(
+                    "If git cannot read an object the import needs, `git fsck` names it.",
+                    next,
+                )
+            }),
             Self::NotRegistered(path) => Some(unregistered_advice(path)),
             Self::RepoGone { .. } => Some(Advice::run(
                 reef_api::error::REPOSITORY_DIRECTORY_GONE_HINT,

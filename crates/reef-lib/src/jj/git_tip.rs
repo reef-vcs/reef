@@ -5,6 +5,13 @@ use gix::objs::Kind;
 use gix::objs::{CommitRef, TagRef};
 use gix::refs::Target;
 
+/// Whether `git` keeps its refs as reftable, which gix does not read.
+pub(super) fn reftable(git: &gix::Repository) -> bool {
+    git.config_snapshot()
+        .string("extensions.refStorage")
+        .is_some_and(|refs| refs.eq_ignore_ascii_case(b"reftable"))
+}
+
 /// What a ref, or `HEAD`, holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tip {

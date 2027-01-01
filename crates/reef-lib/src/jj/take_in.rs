@@ -7,7 +7,7 @@
 //! command moves `HEAD` and refs before it records the operation that says so. The order
 //! is jj's: this lock, then the repository loaded at head, then a working copy's lock.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use jj_lib::git::{GitImportError, GitImportOptions, GitImportStats, GitRefKind, GitSettings};
@@ -18,8 +18,7 @@ use jj_lib::ref_name::{GitRefName, RefNameBuf, RemoteRefSymbolBuf};
 use jj_lib::repo::{MutableRepo, Repo as _};
 
 use super::gc::{CHECKOUT_LOCK_WAIT, lock_as_jj, lock_checkout};
-use super::git::ImportRefsError;
-use super::git_tip::{Tip, tip};
+use super::git_tip::{Tip, reftable, tip};
 use super::oplog::OpMeta;
 use super::repo::{OpenError, Repo};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -69,12 +68,40 @@ pub enum TakeInError {
     /// The repository could not be loaded at its newest operation.
     #[error("failed to reload the repository")]
     Reload(#[source] Box<OpenError>),
-    /// Git's `HEAD` or refs could not be read or checked out.
-    #[error("failed to read git")]
-    Git(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The import of the refs failed.
-    #[error(transparent)]
-    Import(#[from] ImportRefsError),
+    /// Git's `HEAD` or refs could not be read, imported, or checked out.
+    #[error("failed to take in what git holds")]
+    Git {
+        /// The git directory, for `git fsck`.
+        git_dir: Option<PathBuf>,
+        /// Why.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+impl TakeInError {
+    /// The command that names what git holds and cannot read, where reading it is what
+    /// failed.
+    pub fn fsck(&self) -> Option<[String; 3]> {
+        let Self::Git {
+            git_dir: Some(dir), ..
+        } = self
+        else {
+            return None;
+        };
+        let dir = format!("--git-dir={}", dir.display());
+        Some(["git".to_owned(), dir, "fsck".to_owned()])
+    }
+
+    fn in_git(self, dir: &Path) -> Self {
+        match self {
+            Self::Git { source, .. } => Self::Git {
+                git_dir: Some(dir.to_owned()),
+                source,
+            },
+            other => other,
+        }
+    }
 }
 
 impl Classify for TakeInError {
@@ -83,14 +110,16 @@ impl Classify for TakeInError {
             Self::GitSyncBusy { .. } | Self::WorkingCopyBusy { .. } => ErrorKind::Unavailable,
             Self::Lock(error) => classify_by_source(error),
             Self::Reload(error) => error.kind(),
-            Self::Git(error) => classify_by_source(error.as_ref()),
-            Self::Import(error) => error.kind(),
+            Self::Git { source, .. } => classify_by_source(source.as_ref()),
         }
     }
 }
 
-fn git_error(error: impl std::error::Error + Send + Sync + 'static) -> TakeInError {
-    TakeInError::Git(Box::new(error))
+fn git_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> TakeInError {
+    TakeInError::Git {
+        git_dir: None,
+        source: error.into(),
+    }
 }
 
 impl Repo {
@@ -103,12 +132,25 @@ impl Repo {
     ///
     /// [`TakeInError::GitSyncBusy`] or [`TakeInError::WorkingCopyBusy`] while another
     /// holds a lock for [`CHECKOUT_LOCK_WAIT`], or git or the repository cannot be read.
+    /// Nothing is taken in where git keeps its refs as reftable.
     #[tracing::instrument(skip_all, fields(repo = %self.workspace_root().display()))]
     pub async fn take_in_git(
         &mut self,
         head: &OpMeta,
         refs: &OpMeta,
     ) -> Result<TakenIn, TakeInError> {
+        // gix cannot read such refs, and a repository registered again must not fail
+        // for it.
+        let Ok(git) = jj_lib::git::get_git_repo(self.repo.store()) else {
+            return Ok(TakenIn::default());
+        };
+        let git_dir = git.path().to_owned();
+        // Opened afresh: the store's handle has the format it was opened with, and
+        // after `git refs migrate` would find no branch and take each for deleted.
+        let options = gix::open::Options::default().open_path_as_is(true);
+        if gix::open_opts(&git_dir, options).is_ok_and(|now| reftable(&now)) {
+            return Ok(TakenIn::default());
+        }
         let path = self.repo_path().to_owned();
         let _sync = lock_as_jj(
             &path.join("git_import_export.lock"),
@@ -120,8 +162,14 @@ impl Repo {
         self.reload_if_moved()
             .await
             .map_err(|error| TakeInError::Reload(Box::new(error)))?;
-        let (moved, unreadable_head) = self.take_in_head(head).await?;
-        let mut taken = self.take_in_refs(refs).await?;
+        let (moved, unreadable_head) = self
+            .take_in_head(head)
+            .await
+            .map_err(|error| error.in_git(&git_dir))?;
+        let mut taken = self
+            .take_in_refs(refs)
+            .await
+            .map_err(|error| error.in_git(&git_dir))?;
         taken.head = moved;
         taken.unreadable.extend(unreadable_head);
         tracing::info!(?taken, "git taken in");
@@ -166,15 +214,12 @@ impl Repo {
         if lock_checkout(&state, Instant::now() + CHECKOUT_LOCK_WAIT)?.is_none() {
             return Err(TakeInError::WorkingCopyBusy { path: root });
         }
-        self.check_out_git_head(meta)
-            .await
-            .map_err(TakeInError::Git)?;
+        self.check_out_git_head(meta).await.map_err(git_error)?;
         Ok((true, None))
     }
 
     async fn take_in_refs(&mut self, meta: &OpMeta) -> Result<TakenIn, TakeInError> {
-        let settings =
-            GitSettings::from_settings(self.workspace.settings()).map_err(ImportRefsError::from)?;
+        let settings = GitSettings::from_settings(self.workspace.settings()).map_err(git_error)?;
         let options = GitImportOptions {
             abandon_unreachable_commits: settings.abandon_unreachable_commits,
             record_synthetic_predecessors: settings.record_synthetic_predecessors,
@@ -184,7 +229,7 @@ impl Repo {
         let mut tx = self.repo.start_transaction();
         let stats = import_keeping_working_copies(tx.repo_mut(), &options, &unreadable)
             .await
-            .map_err(ImportRefsError::from)?;
+            .map_err(git_error)?;
         let mut taken = TakenIn {
             unreadable: unreadable.into_iter().map(|left| left.name).collect(),
             ..TakenIn::default()
@@ -198,8 +243,8 @@ impl Repo {
         tx.repo_mut()
             .rebase_descendants()
             .await
-            .map_err(ImportRefsError::from)?;
-        self.repo = meta.commit(tx).await.map_err(ImportRefsError::from)?;
+            .map_err(git_error)?;
+        self.repo = meta.commit(tx).await.map_err(git_error)?;
         Ok(taken)
     }
 
@@ -219,7 +264,7 @@ impl Repo {
             .chain(references.tags().map_err(git_error)?);
         let mut unreadable = Vec::new();
         for reference in imported {
-            let reference = reference.map_err(|error| TakeInError::Git(error.into()))?;
+            let reference = reference.map_err(git_error)?;
             let Ok(name) = std::str::from_utf8(reference.name().as_bstr()) else {
                 continue;
             };

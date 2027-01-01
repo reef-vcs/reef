@@ -2142,7 +2142,7 @@ pub struct MigrationLosses {
     pub lfs_pointers: u64,
     /// Entries of `.jj/repo` the converted repository would not have.
     pub not_carried: Vec<String>,
-    /// Git refs and `HEAD`s jj never imports, whose commit the converted
+    /// Git refs jj never imports, whose commit the converted
     /// repository would not have. They stay in git.
     pub git_only_ref_count: u64,
     /// Their names.

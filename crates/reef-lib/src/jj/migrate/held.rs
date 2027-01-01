@@ -44,8 +44,8 @@ pub struct Survey {
 pub struct Unreadable {
     /// The ref, or the `HEAD` and where it is.
     pub name: String,
-    /// The object that does not read.
-    pub id: String,
+    /// The object that does not read; `None` where the ref's own file does not.
+    pub id: Option<String>,
     /// It is not in the repository, rather than there and damaged.
     pub missing: bool,
 }
@@ -70,7 +70,7 @@ impl Survey {
     fn unreadable(&mut self, name: String, id: gix::ObjectId, missing: bool) {
         self.unreadable.push(Unreadable {
             name,
-            id: id.to_string(),
+            id: Some(id.to_string()),
             missing,
         });
     }
@@ -140,7 +140,25 @@ impl Survey {
             .chain(references.remote_branches().map_err(MigrateError::git)?)
             .chain(references.tags().map_err(MigrateError::git)?);
         for reference in imported {
-            let reference = reference.map_err(MigrateError::git)?;
+            let reference = match reference {
+                Ok(reference) => reference,
+                // jj reads these, so the file is damage to report, under the name gix
+                // gives in its error.
+                Err(error) => {
+                    let said = error.to_string();
+                    let name = said.split('"').nth(1);
+                    let Some(name) = name.filter(|name| name.starts_with("refs/")) else {
+                        return Err(MigrateError::git(error));
+                    };
+                    seen.insert(name.to_owned());
+                    self.unreadable.push(Unreadable {
+                        name: name.to_owned(),
+                        id: None,
+                        missing: false,
+                    });
+                    continue;
+                }
+            };
             let bytes = reference.name().as_bstr().to_owned();
             // jj's own rule for the names among these that it imports.
             let name = std::str::from_utf8(&bytes)

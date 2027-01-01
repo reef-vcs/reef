@@ -404,7 +404,10 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
             .unreadable
             .iter()
             .filter(|held| held.missing == missing)
-            .map(|held| format!("{} ({:.12})", held.name, held.id))
+            .map(|held| match &held.id {
+                Some(id) => format!("{} ({id:.12})", held.name),
+                None => held.name.clone(),
+            })
             .collect();
         if found.is_empty() {
             continue;
