@@ -12,15 +12,14 @@ mod connected;
 mod credentials;
 mod http;
 mod quarantine;
+mod receive;
 mod settings;
 mod ssh;
 
-use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use gix::ObjectId;
 use gix::protocol::transport::Protocol;
@@ -28,7 +27,6 @@ use gix::protocol::transport::client::blocking_io::Transport;
 use gix::protocol::transport::client::blocking_io::http::Transport as HttpTransport;
 use gix::refs::Target as RefTarget;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
-use gix::remote::fetch::Status;
 use gix::url::Scheme;
 use serde::{Deserialize, Serialize};
 
@@ -227,27 +225,13 @@ fn run(request: &Request, env: Env<'_>) -> Response {
         repo: &repo,
         request,
         unpack_below,
-        raced: Cell::new(None),
+        sync_loose: config.syncs_loose_objects(),
     };
-    let attempt = || {
-        if target.is_http() {
-            over_http(&into, &config, &target, version, env)
-        } else {
-            over_ssh(&into, &config, &target, version, env)
-        }
-    };
-    let mut outcome = attempt();
-    let mut last = None;
-    while let Some(why) = into.raced.take() {
-        // The same failure twice is not another fetch's doing: a ref here
-        // names an object there is none of.
-        if last.as_ref() == Some(&why) {
-            break;
-        }
-        last = Some(why);
-        outcome = attempt();
+    if target.is_http() {
+        over_http(&into, &config, &target, version, env)
+    } else {
+        over_ssh(&into, &config, &target, version, env)
     }
-    outcome
 }
 
 /// Where `remote` is fetched from, when Reef can go there.
@@ -281,11 +265,8 @@ struct Destination<'a> {
     request: &'a Request,
     /// A pack of fewer objects is written loose.
     unpack_below: u64,
-    /// Why an attempt failed that may succeed if made again. gitoxide's
-    /// negotiation reads every ref and never lists the packs again, so a ref
-    /// another fetch moves to a pack of its own stops it, on an object a new
-    /// attempt can read.
-    raced: Cell<Option<String>>,
+    /// Whether those are synced.
+    sync_loose: bool,
 }
 
 fn over_http(
@@ -488,7 +469,7 @@ fn fetch<T: Transport>(
         repo,
         request,
         unpack_below,
-        ref raced,
+        sync_loose,
     } = into;
     let wanted: Vec<String> = request
         .branches
@@ -506,15 +487,16 @@ fn fetch<T: Transport>(
             gix::remote::Direction::Fetch,
         )
         .map_err(chain)?;
+    let mut transport = transport;
     let mut connection = remote
-        .to_connection_with_transport(transport)
+        .to_connection_with_transport(&mut transport)
         // Not gitoxide's own reading of `http.*`: the client has Reef's.
         .with_transport_options(Box::new(()));
     if let Some(authenticate) = authenticate {
         connection.set_credentials(authenticate);
     }
-    let prepare = connection
-        .prepare_fetch(
+    let (ref_map, mut handshake) = connection
+        .ref_map(
             gix::progress::Discard,
             gix::remote::ref_map::Options::default(),
         )
@@ -523,7 +505,7 @@ fn fetch<T: Transport>(
     let advertised: Vec<Option<ObjectId>> = wanted
         .iter()
         .map(|name| {
-            prepare.ref_map().remote_refs.iter().find_map(|reference| {
+            ref_map.remote_refs.iter().find_map(|reference| {
                 let (found, target, peeled) = reference.unpack();
                 (found == name.as_str()).then(|| peeled.or(target).map(ToOwned::to_owned))?
             })
@@ -532,18 +514,41 @@ fn fetch<T: Transport>(
     let tips: Vec<ObjectId> = advertised.iter().flatten().copied().collect();
     let mut pack = None;
     if !tips.is_empty() {
-        let outcome = prepare
-            .receive(Said, &AtomicBool::new(false))
-            .map_err(chain)
-            .inspect_err(|why| {
-                raced.set(why.contains("fetch negotiation").then(|| why.clone()));
-            })?;
-        if let Status::Change {
-            write_pack_bundle, ..
-        } = outcome.status
-        {
-            pack = Some(write_pack_bundle);
+        if ref_map.object_hash != incoming.object_hash() {
+            return Err(format!(
+                "cannot fetch from a remote that uses {} into a repository that uses {}",
+                ref_map.object_hash,
+                incoming.object_hash()
+            ));
         }
+        // As git asks: whether each commit is here with all it reaches.
+        let complete: Vec<bool> = ref_map
+            .mappings
+            .iter()
+            .map(|mapping| {
+                mapping
+                    .remote
+                    .as_id()
+                    .is_some_and(|id| connected::check(&incoming, &[id.to_owned()]).is_ok())
+            })
+            .collect();
+        let wanted = receive::Wanted {
+            incoming: &incoming,
+            ref_map: &ref_map,
+            complete: &complete,
+        };
+        pack = receive::receive(
+            wanted,
+            &quarantine.packs_taken(),
+            &mut handshake,
+            &mut transport,
+            Said,
+        )?;
+    }
+    if handshake.server_protocol_version == Protocol::V2 {
+        // So that a server that waits for more ends; one already gone is no
+        // failure.
+        let _ = gix::protocol::indicate_end_of_interaction(&mut transport, false);
     }
     connected::check(&incoming, &tips)
         .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
@@ -551,7 +556,7 @@ fn fetch<T: Transport>(
         // A pack for each small fetch would fill the object store of whoever
         // keeps the repository open, with no git to merge them.
         Some(pack) if u64::from(pack.index.num_objects) < unpack_below => {
-            quarantine.unpack(repo, &pack)?;
+            quarantine.unpack(repo, &pack, sync_loose)?;
             None
         }
         Some(pack) => quarantine.admit(pack).map_err(chain)?,

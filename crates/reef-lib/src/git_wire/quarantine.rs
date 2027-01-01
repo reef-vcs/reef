@@ -2,11 +2,15 @@
 //! what is pushed to it: a repository of objects of its own, one for each
 //! fetch, that reads `objects` as an alternate.
 
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{File, Permissions};
-use std::io;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use gix::ObjectId;
 use gix::object::Kind;
 use gix::objs::Write as _;
 use gix::odb::pack::bundle::write::Outcome as Pack;
@@ -76,31 +80,54 @@ impl Quarantine {
         Ok(incoming)
     }
 
-    /// Writes each object of a checked pack that `repo` lacks as a loose one,
-    /// as `git unpack-objects` does: every kind after those it names, so that
-    /// a commit is never there without its files.
-    pub(super) fn unpack(&self, repo: &gix::Repository, pack: &Pack) -> Result<(), String> {
+    /// Where this fetch's pack is written.
+    pub(super) fn packs_taken(&self) -> PathBuf {
+        self.dir.join("pack")
+    }
+
+    /// Writes each object of a checked pack that `repo` cannot read as a
+    /// loose one, as `git unpack-objects` does, each after those it names:
+    /// blobs, trees, then commits parents first and tags after what they tag.
+    /// So a fetch that is ended leaves no commit without its files and its
+    /// history. With `sync`, as `core.fsync` asks of loose objects.
+    pub(super) fn unpack(
+        &self,
+        repo: &gix::Repository,
+        pack: &Pack,
+        sync: bool,
+    ) -> Result<(), String> {
         let Some(bundle) = pack.to_bundle() else {
             return Ok(());
         };
         let bundle = bundle.map_err(chain)?;
         let incoming = self.repository(repo).map_err(chain)?;
-        let mut objects = Vec::new();
+        let mut blobs = Vec::new();
+        let mut trees = Vec::new();
+        // Each commit and tag, and what it names.
+        let mut naming = BTreeMap::new();
         for entry in bundle.index.iter() {
             let header = incoming.find_header(entry.oid).map_err(chain)?;
-            let order = match header.kind() {
-                Kind::Blob => 0,
-                Kind::Tree => 1,
-                Kind::Tag => 2,
-                Kind::Commit => 3,
-            };
-            objects.push((order, entry.oid));
+            match header.kind() {
+                Kind::Blob => blobs.push(entry.oid),
+                Kind::Tree => trees.push(entry.oid),
+                Kind::Commit => {
+                    let commit = incoming.find_commit(entry.oid).map_err(chain)?;
+                    let parents = commit.parent_ids().map(gix::Id::detach).collect();
+                    naming.insert(entry.oid, parents);
+                }
+                Kind::Tag => {
+                    let tag = incoming.find_tag(entry.oid).map_err(chain)?;
+                    let target = tag.target_id().map_err(chain)?.detach();
+                    naming.insert(entry.oid, vec![target]);
+                }
+            }
         }
-        objects.sort_unstable();
         let mode = self.mode().map_err(chain)?;
         let loose = gix::odb::loose::Store::at(&self.dir, repo.object_hash());
-        for (_, id) in objects {
-            if repo.has_object(id) {
+        let named_first = named_first(&naming);
+        for id in blobs.into_iter().chain(trees).chain(named_first) {
+            // A file cut short is there and cannot be read: written again.
+            if matches!(repo.try_find_header(id), Ok(Some(_))) {
                 continue;
             }
             let object = incoming.find_object(id).map_err(chain)?;
@@ -109,50 +136,90 @@ impl Quarantine {
             let (fan, rest) = name.split_at(2);
             let from = self.dir.join(fan).join(rest);
             std::fs::set_permissions(&from, mode.clone()).map_err(chain)?;
+            if sync {
+                File::open(&from)
+                    .and_then(|file| file.sync_all())
+                    .map_err(chain)?;
+            }
             let to = self.objects.join(fan);
             std::fs::create_dir_all(&to).map_err(chain)?;
-            std::fs::rename(from, to.join(rest)).map_err(chain)?;
+            self.move_into(&from, &to.join(rest)).map_err(chain)?;
+            if sync {
+                sync_directory(&to).map_err(chain)?;
+            }
         }
         Ok(())
     }
 
     /// Moves a checked pack into the repository, the `.keep` that holds off a
     /// repack first. Returns that `.keep`, to remove once the refs name what
-    /// the pack holds.
+    /// the pack holds. The pack and its index are on the disk before they
+    /// have their names, as git writes them by default, so that a ref never
+    /// outlives the pack it names.
     pub(super) fn admit(&self, pack: Pack) -> io::Result<Option<PathBuf>> {
+        let (Some(data), Some(index)) = (pack.data_path, pack.index_path) else {
+            return Ok(None);
+        };
         let mode = self.mode()?;
         let packs = self.objects.join("pack");
-        let mut keep = None;
-        for from in [pack.keep_path, pack.data_path, pack.index_path]
-            .into_iter()
-            .flatten()
-        {
-            let Some(name) = from.file_name() else {
-                continue;
-            };
-            let to = packs.join(name);
-            std::fs::set_permissions(&from, mode.clone())?;
-            if to.extension().is_some_and(|extension| extension == "keep") {
-                // Linked, not moved: what stays here says which `.keep` in
-                // the repository is this fetch's, should it be ended before
-                // removing it.
-                match std::fs::hard_link(&from, &to) {
-                    Ok(()) => keep = Some(to),
-                    // Another's, which is theirs to remove.
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    // A file system without hard links.
-                    Err(_) => {
-                        std::fs::rename(&from, &to)?;
-                        keep = Some(to);
-                    }
-                }
-            } else if !to.exists() {
-                // A pack is named by what it holds: one already here is the
-                // same.
-                std::fs::rename(&from, &to)?;
-            }
+        let named = |from: &Path| {
+            from.file_name()
+                .map(|name| packs.join(name))
+                .ok_or_else(|| io::Error::other("the pack has no name"))
+        };
+        for from in [&data, &index] {
+            std::fs::set_permissions(from, mode.clone())?;
+            File::open(from)?.sync_all()?;
         }
-        Ok(keep)
+        // It says which fetch made it, so that what one that was ended left
+        // is told from another's.
+        let keep = named(&data)?.with_extension("keep");
+        let ours = match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&keep)
+        {
+            Ok(mut file) => {
+                file.write_all(self.mark().as_bytes())?;
+                true
+            }
+            // Another's, which is theirs to remove.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error),
+        };
+        // Written over one already here: a pack is named by what it holds,
+        // so that one is the same, or was cut short.
+        for from in [data, index] {
+            self.move_into(&from, &named(&from)?)?;
+        }
+        sync_directory(&packs)?;
+        Ok(ours.then_some(keep))
+    }
+
+    /// This fetch's name, which its `.keep` and temporary files carry.
+    fn mark(&self) -> &str {
+        self.dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+    }
+
+    /// Renames `from` to `to`. Where `to` is on another disk, as a linked
+    /// `objects/pack` may be, it is copied there first, under a name that
+    /// git's prune and [`sweep`] know for a temporary one.
+    fn move_into(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match std::fs::rename(from, to) {
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                let mut name = OsStr::new(&format!("tmp_{}_", self.mark())).to_owned();
+                name.push(to.file_name().unwrap_or_default());
+                let staged = to.with_file_name(name);
+                std::fs::copy(from, &staged)?;
+                File::open(&staged)?.sync_all()?;
+                std::fs::rename(staged, to)
+            }
+            moved => moved,
+        }
     }
 
     /// git's mode for an object or a pack, as the umask leaves it.
@@ -202,9 +269,9 @@ fn new_dir(beside: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Removes each directory no fetch holds, which one that was ended left, and
-/// the `.keep` it had moved in, which would hold its pack for good. The
-/// caller holds the [`gate`].
+/// Removes each directory no fetch holds, which one that was ended left,
+/// with the `.keep` it had made, which would hold its pack for good, and any
+/// copy it had not named yet. The caller holds the [`gate`].
 fn sweep_held(objects: &Path) {
     let Ok(beside) = beside(objects) else {
         return;
@@ -221,23 +288,53 @@ fn sweep_held(objects: &Path) {
         if lock.try_lock().is_err() {
             continue;
         }
-        let packs = std::fs::read_dir(dir.join("pack"));
+        let staged = [b"tmp_", name.as_bytes(), b"_"].concat();
+        let packs = std::fs::read_dir(objects.join("pack"));
         for left in packs.into_iter().flatten().flatten() {
-            let moved = objects.join("pack").join(left.file_name());
-            let keep = moved
+            let path = left.path();
+            let keep = path
                 .extension()
-                .is_some_and(|extension| extension == "keep");
-            if keep && same_file(&left.path(), &moved) {
-                let _ = std::fs::remove_file(moved);
+                .is_some_and(|extension| extension == "keep")
+                && std::fs::read(&path).is_ok_and(|mark| mark == name.as_bytes());
+            if keep || left.file_name().as_bytes().starts_with(&staged) {
+                let _ = std::fs::remove_file(path);
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-fn same_file(one: &Path, other: &Path) -> bool {
-    let identity = |path: &Path| path.metadata().map(|meta| (meta.dev(), meta.ino())).ok();
-    identity(one).is_some_and(|one| identity(other) == Some(one))
+/// Makes the names in `directory` last a power cut.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
+/// The keys of `naming`, each after those of them it names. A list, not
+/// recursion: a server chooses how long a history is.
+fn named_first(naming: &BTreeMap<ObjectId, Vec<ObjectId>>) -> Vec<ObjectId> {
+    let mut order = Vec::with_capacity(naming.len());
+    let mut placed = HashSet::new();
+    for &start in naming.keys() {
+        let mut left = vec![(start, false)];
+        while let Some((id, named_are_placed)) = left.pop() {
+            if placed.contains(&id) {
+                continue;
+            }
+            if named_are_placed {
+                placed.insert(id);
+                order.push(id);
+                continue;
+            }
+            left.push((id, true));
+            let named = naming.get(&id).into_iter().flatten();
+            left.extend(
+                named
+                    .filter(|named| naming.contains_key(*named))
+                    .map(|&named| (named, false)),
+            );
+        }
+    }
+    order
 }
 
 /// Removes what fetches that were ended left of the packs they were taking
@@ -258,37 +355,68 @@ mod tests {
     // A fetch ended between moving its pack in and moving the refs would
     // otherwise leave a `.keep` that holds that pack for good.
     #[test]
-    fn a_sweep_removes_what_an_ended_fetch_held_and_nothing_else() {
+    fn a_sweep_removes_what_an_ended_fetch_left_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
         let packs = tmp.path().join("objects/pack");
         std::fs::create_dir_all(&packs).unwrap();
-        let kept = |fetch: &str, pack: &str| {
-            let dir = tmp.path().join(format!("reef-incoming-{fetch}"));
-            std::fs::create_dir_all(dir.join("pack")).unwrap();
-            let keep = dir.join("pack").join(pack);
-            std::fs::write(&keep, "").unwrap();
-            std::fs::hard_link(&keep, packs.join(pack)).unwrap();
+        let fetch = |number: &str| {
+            let name = format!("reef-incoming-{number}");
+            let dir = tmp.path().join(&name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(packs.join(format!("pack-{number}.keep")), &name).unwrap();
+            let copy = packs.join(format!("tmp_{name}_pack-{number}.pack"));
+            std::fs::write(copy, "").unwrap();
             dir
         };
-        let ended = kept("1-0", "pack-ended.keep");
-        let running = kept("2-0", "pack-running.keep");
-        std::fs::write(packs.join("pack-another.keep"), "").unwrap();
+        let ended = fetch("1-0");
+        let running = fetch("2-0");
+        std::fs::write(packs.join("pack-another.keep"), "fetch-pack 7").unwrap();
         let held = std::fs::File::open(&running).unwrap();
         held.lock().unwrap();
+        let left = || {
+            let mut names: Vec<String> = std::fs::read_dir(&packs)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
 
         sweep(&tmp.path().join("objects"));
 
         assert!(!ended.exists());
         assert!(running.exists());
-        assert!(!packs.join("pack-ended.keep").exists());
-        assert!(packs.join("pack-running.keep").exists());
-        assert!(packs.join("pack-another.keep").exists());
+        assert_eq!(
+            left(),
+            [
+                "pack-2-0.keep",
+                "pack-another.keep",
+                "tmp_reef-incoming-2-0_pack-2-0.pack",
+            ]
+        );
 
         drop(held);
         sweep(&tmp.path().join("objects"));
 
         assert!(!running.exists());
-        assert!(!packs.join("pack-running.keep").exists());
-        assert!(packs.join("pack-another.keep").exists());
+        assert_eq!(left(), ["pack-another.keep"]);
+    }
+
+    #[test]
+    fn a_commit_comes_after_its_parents() {
+        let id = |n: u8| gix::ObjectId::from([n; 20]);
+        // 1 merges 2 and 3, which both rest on 4; 5 is not among them.
+        let naming = [
+            (id(1), vec![id(2), id(3)]),
+            (id(2), vec![id(4)]),
+            (id(3), vec![id(4), id(5)]),
+            (id(4), vec![]),
+        ]
+        .into_iter()
+        .collect();
+        let order = super::named_first(&naming);
+        let at = |n| order.iter().position(|&o| o == id(n)).unwrap();
+        assert_eq!(order.len(), 4);
+        assert!(at(4) < at(2) && at(4) < at(3) && at(2) < at(1) && at(3) < at(1));
     }
 }

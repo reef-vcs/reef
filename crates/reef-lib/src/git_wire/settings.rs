@@ -87,6 +87,13 @@ const TABLE: &[(&str, &str, Rule)] = &[
     ("url", "pushinsteadof", Rule::Harmless),
     ("ssh", "variant", Rule::OneOf(&["auto", "ssh", "simple"])),
     ("core", "sshcommand", Rule::Followed),
+    // A pack and its index are always synced, as git does by default, and
+    // loose objects where these ask. Left out: gitoxide writes the refs, so
+    // `reference` does not sync them, and no value turns a pack's sync off.
+    ("core", "fsync", Rule::Followed),
+    ("core", "fsyncobjectfiles", Rule::Followed),
+    // Every sync is a full one, which the other methods are weaker than.
+    ("core", "fsyncmethod", Rule::Harmless),
     // A fetch leaves the modes of what it writes to the umask.
     (
         "core",
@@ -581,6 +588,23 @@ impl Config {
         })
     }
 
+    /// Whether `core.fsync`, or the older `core.fsyncObjectFiles`, asks for
+    /// loose objects to be synced, which by default git does not.
+    pub(super) fn syncs_loose_objects(&self) -> bool {
+        let mut listed = false;
+        for component in self.last("core", "fsync").unwrap_or_default().split(',') {
+            match component.trim().to_ascii_lowercase().as_str() {
+                "none" => listed = false,
+                "loose-object" | "objects" | "committed" | "added" | "all" => listed = true,
+                _ => {}
+            }
+        }
+        listed
+            || self
+                .last("core", "fsyncobjectfiles")
+                .is_some_and(|value| boolean(Some(value)))
+    }
+
     /// Whether git would fetch over `scheme` at all.
     pub(super) fn allows_protocol(&self, scheme: &str, asked: Asked, env: Env<'_>) -> bool {
         if let Some(list) = env("GIT_ALLOW_PROTOCOL") {
@@ -772,5 +796,31 @@ mod tests {
         );
         assert!(matches("git.example.com", &at, true).is_some());
         assert!(matches("example.com", &at, true).is_none());
+    }
+
+    // git syncs packs by default and loose objects where `core.fsync` or the
+    // older setting asks.
+    #[test]
+    fn loose_objects_are_synced_where_git_would() {
+        for (text, synced) in [
+            ("", false),
+            ("fsync = pack,pack-metadata", false),
+            ("fsync = loose-object", true),
+            ("fsync = all", true),
+            ("fsync = pack, Committed", true),
+            ("fsync = objects,none", false),
+            ("fsync = none,added", true),
+            ("fsync = -loose-object", false),
+            ("fsyncObjectFiles", true),
+            ("fsyncObjectFiles = false", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            gix::init(dir.path()).unwrap();
+            let path = dir.path().join(".git/config");
+            let held = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{held}[core]\n\t{text}\n")).unwrap();
+            let repo = gix::open_opts(dir.path(), gix::open::Options::isolated()).unwrap();
+            assert_eq!(Config::of(&repo).syncs_loose_objects(), synced, "{text:?}");
+        }
     }
 }
