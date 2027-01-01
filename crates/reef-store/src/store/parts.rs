@@ -28,13 +28,12 @@ struct Assembled<'a> {
     /// What the object names, sorted.
     below: Arc<[ObjectId]>,
     segment: SegmentId,
-    /// What the upload held when it was read.
-    held: u64,
 }
 
 impl Assembled<'_> {
     /// The object's `complete` flag and what it added to the counters; `None`
-    /// when the upload is not as it was read, and the segment is left dead.
+    /// when the upload is gone, and the segment is left dead. What the upload
+    /// holds by now does not matter: the bytes were verified against the id.
     async fn commit(
         self,
         tx: &Transaction<'_>,
@@ -45,11 +44,10 @@ impl Assembled<'_> {
             verified,
             below,
             segment,
-            held,
         } = self;
         let (repo, id) = (upload.repo, upload.id);
         let existing = upload.lock(tx).await?;
-        if existing.is_none_or(|partial| partial.received != held) {
+        if existing.is_none() {
             objects::settle_segment(tx, repo, segment, 0, 0, times.now()).await?;
             return Ok(None);
         }
@@ -200,8 +198,8 @@ impl Replica {
     }
 
     /// Completes the caller's upload with `part`: assembled and verified, then
-    /// written as a segment of its own, then committed if the upload is as it
-    /// was. `None` when it is not.
+    /// written as a segment of its own, then committed if the upload is still
+    /// there. `None` when it is not.
     async fn assemble(
         &self,
         repo: RepoId,
@@ -222,7 +220,6 @@ impl Replica {
             .read(async |client| upload.bytes(client).await)
             .await
             .map_err(|error| self.failed(error))?;
-        let held = bytes.len() as u64;
         bytes.extend_from_slice(&part.data);
         if bytes.len() as u64 != part.size {
             return Ok(None);
@@ -271,7 +268,6 @@ impl Replica {
                         verified,
                         below,
                         segment,
-                        held,
                     };
                     assembled.commit(tx, times).await
                 })

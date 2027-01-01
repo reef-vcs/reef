@@ -842,6 +842,9 @@ async fn a_stalled_large_object_put_blocks_no_writer() {
     completing.await.unwrap().unwrap();
 }
 
+/// No two calls wait for each other. A disk that stops for seconds makes one
+/// run into its lock timeout all the same, so a call is sent again as a client
+/// sends it, and the deadlocks Postgres counted are what must be none.
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_uploads_do_not_deadlock() {
     let Some(services) = TestServices::from_env() else {
@@ -854,6 +857,7 @@ async fn overlapping_uploads_do_not_deadlock() {
     let served = Served::with(store).await;
     let pool: Vec<Encoded> = (0..1200u32).map(|at| blob(&at.to_le_bytes())).collect();
     let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut sent_again = 0;
     for round in 0..200 {
         // A fresh window each round, overlapping the last.
         let window = &pool[round * 5..round * 5 + 40];
@@ -861,16 +865,10 @@ async fn overlapping_uploads_do_not_deadlock() {
             let mut ids: Vec<Vec<u8>> = window.iter().map(|(_, bytes)| bytes.clone()).collect();
             ids.shuffle(&mut rng);
             ids.truncate(30);
-            client::put(
-                &served.channel,
-                &served.token,
-                &served.repo,
-                ids,
-                Vec::new(),
-            )
+            put_until_answered(&served, ids)
         });
         for answer in futures::future::join_all(calls).await {
-            answer.unwrap_or_else(|status| {
+            sent_again += answer.unwrap_or_else(|status| {
                 panic!(
                     "round {round}: {status:?}\n{}",
                     served.store.postgres_errors()
@@ -879,12 +877,47 @@ async fn overlapping_uploads_do_not_deadlock() {
         }
     }
     assert_eq!(served.usage().await, served.recount().await);
-    assert_eq!(
-        served
-            .count("SELECT count(*) FROM segments WHERE state = 0")
-            .await,
-        0
-    );
+    // A call that was sent again may have left its segment behind.
+    let pending = served
+        .count("SELECT count(*) FROM segments WHERE state = 0")
+        .await;
+    assert!(pending <= sent_again, "{pending} of {sent_again}");
+    // A backend reports what it counted when it ends.
+    served.server.shutdown().await;
+    let sql = served.store.sql().await;
+    until("the server's connections end", async || {
+        let others = "SELECT count(*) FROM pg_stat_activity
+                      WHERE datname = current_database() AND pid <> pg_backend_pid()";
+        sql.query_one(others, &[]).await.unwrap().get::<_, i64>(0) == 0
+    })
+    .await;
+    let deadlocks = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()";
+    let deadlocks: i64 = sql.query_one(deadlocks, &[]).await.unwrap().get(0);
+    assert_eq!(deadlocks, 0, "{}", served.store.postgres_errors());
+}
+
+/// A `PutObjects` of `objects`, sent again on `UNAVAILABLE` after the wait the
+/// answer names, five times at most. Answers how often it was sent again.
+async fn put_until_answered(served: &Served, objects: Vec<Vec<u8>>) -> Result<i64, tonic::Status> {
+    let mut again = 0;
+    loop {
+        let sent = client::put(
+            &served.channel,
+            &served.token,
+            &served.repo,
+            objects.clone(),
+            Vec::new(),
+        );
+        let Err(status) = sent.await else {
+            return Ok(again);
+        };
+        if status.code() != tonic::Code::Unavailable || again == 5 {
+            return Err(status);
+        }
+        again += 1;
+        let wait = detail(&status).metadata["retry_after_ms"].parse().unwrap();
+        sleep(Duration::from_millis(wait)).await;
+    }
 }
 
 /// The kind of a walk from scratch over what is stored.
@@ -2379,6 +2412,96 @@ async fn a_repository_takes_only_so_many_writes_at_once() {
 
 /// The collector takes a repository's fence alone, so every write takes it
 /// shared.
+/// A tree too wide for a walk is flagged only by what the completing call
+/// knows of its children. That call sets the flag on the row of another
+/// caller's, who got there before the children did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_tree_that_another_upload_stored_first_is_still_flagged() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let other = client::token(&served.store.config, Scope::Write).await;
+    until("the second token", async || {
+        client::check(&served.channel, &other, &served.repo, &[])
+            .await
+            .is_ok()
+    })
+    .await;
+    // More children than a walk reads, in a tree large enough to go in parts.
+    let blobs: Vec<Encoded> = (0..25_000_u32).map(|at| blob(&at.to_le_bytes())).collect();
+    let files: Vec<(ObjectId, u64)> = blobs.iter().map(|(id, _)| (*id, 4)).collect();
+    let wide = tree(&files);
+    assert!(wide.1.len() > PART && wide.1.len() <= 2 * PART);
+    let first = || part(&wide, 0);
+    let last = || part(&wide, PART);
+    served.put_part(&served.token, first()).await;
+    served.put_part(&other, first()).await;
+    served
+        .faults
+        .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(8)));
+    let stalled = spawn_put(&served, &[], vec![last()]);
+    until("the pending row", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == 1
+    })
+    .await;
+    assert_eq!(served.put_part(&other, last()).await.state, PRESENT);
+    for some in blobs.chunks(4096) {
+        served.put(&some.iter().collect::<Vec<_>>()).await;
+    }
+    assert_eq!(stalled.await.unwrap().unwrap().parts[0].state, COMPLETE);
+    assert_eq!(served.check(&[wide.0]).await, [COMPLETE]);
+}
+
+/// A write that waits for the fence judges what has expired by the clock it
+/// reads once it holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_waited_for_the_fence_records_what_expired_meanwhile() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let a = blob(b"a");
+    served.put(&[&a]).await;
+    let window = served
+        .count("SELECT retention_window_secs FROM store_meta")
+        .await;
+    // Ten minutes before it expires: not yet about to.
+    let nearly = Duration::from_secs(window.unsigned_abs()).saturating_sub(Duration::from_mins(10));
+    served.advance(nearly).await;
+    let held = served
+        .store
+        .hold("SELECT pg_advisory_xact_lock(repo_id) FROM repositories")
+        .await;
+    let (channel, token, repo) = (
+        served.channel.clone(),
+        served.token.clone(),
+        served.repo.clone(),
+    );
+    let check = tokio::spawn(async move { client::check(&channel, &token, &repo, &[a.0]).await });
+    until("the write waits", async || {
+        served
+            .count(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event = 'advisory'",
+            )
+            .await
+            == 1
+    })
+    .await;
+    served.clock.advance(Duration::from_mins(20));
+    served.server.store().hooks().poll().await;
+    held.rollback().await;
+    check.await.unwrap().unwrap();
+    assert_eq!(
+        resurrected(&served).await,
+        HashSet::from([a.0.as_bytes().to_vec()])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_waits_for_the_holder_of_the_fence() {
     let Some(services) = TestServices::from_env() else {
