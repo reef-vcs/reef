@@ -343,7 +343,7 @@ async fn refused_as_revoked(channel: &Channel, token: &str) -> bool {
 
 async fn revoke(config: &Config, token: &str) {
     let id = token.split('_').nth(1).expect("reef_<id>_<secret>");
-    reef_store::revoke_token(config, &SystemClock, id)
+    reef_store::revoke_token(config, None, &SystemClock, id)
         .await
         .unwrap();
 }

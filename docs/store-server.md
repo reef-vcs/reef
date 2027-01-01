@@ -45,6 +45,70 @@ A client sends the token as `authorization: Bearer` and trusts the server by the
 
 Each connection needs an open file. The server raises its own limit up to the hard limit. If that is still under `listen.max_connections` plus `database.max_connections` plus 256, it serves fewer connections, lets no address hold more than a quarter of them, and says so in a warning. It refuses to start where the limit leaves room for fewer than 16.
 
+## What a restore cannot take back
+
+A database put back to an earlier moment has forgotten what was done after it. So the store also keeps two things in the bucket, under `meta/kept/`: a note of every revoked token, and a note of every signing key and when it was retired. `serve` refuses a token that has a note, whatever its database says, and says so in its log. Nothing deletes a note, and a bucket lifecycle rule must not either.
+
+`token revoke`, `key rotate` and `key rewrap` write the database first and the note after. **They exit 0 only once the note is written**, so they need the bucket and its credential, not just the database. When one exits 1 saying there is no note:
+
+| What it says | What is so | What to do |
+| --- | --- | --- |
+| `the bucket could not be used` | The change is in the database: a revoked token is already refused. A restore to before now would undo it. | Run `token revoke` or `key rewrap` again once the bucket answers. A replica also writes the missing notes when it starts. After `key rotate`, do not run it again, which would rotate once more: restart a replica. |
+| `this database does not own the bucket` | The database the command reached has the change, and no note was written. If it is a copy of the store's database, a restored one or an old primary, the store does not have the change. If it is the store's own and only an address differs, the store has it. | For a copy, run the command on the store's own database. Where an address differs, set what the message names (`ownership.instance` or `bucket.instance`), then run `token revoke` or `key rewrap` again. After `key rotate`, restart a replica instead. |
+
+`token list` reads the database, so it shows a token that is refused only for its note as `live`. The log names it: `refusing tokens that were revoked and that the database holds as live`.
+
+**Notes that are missing.** A replica writes the notes its database calls for and the bucket lacks, while it serves. An older store has none, so the first start with this build writes one for every revoked token that has not expired. Until they are written, **restoring the database to before one of those revocations brings its token back**. That is the one gap, and the log says when it is closed. A replica that owns the bucket says so once after each start, also when nothing was missing:
+
+| Log line | |
+| --- | --- |
+| `revocations in the database have no note in the bucket yet` | the gap is open, with how many in `token_count` |
+| `revocations still have no note` | a try failed, with how many are left; the replica tries again, also after it has lost the bucket and got it back |
+| `every revocation made before` a time `has its note` | closed, for the revocations the database held at that time |
+
+A revocation made while the notes are written is written by its own `token revoke`. Where `token revoke` exits 1, run it again. A replica also writes the note at its next start.
+
+After `key rewrap`, keep the old KEK listed until the command has succeeded.
+
+**If a KEK leaked**, the order matters:
+
+1. List the new KEK first in `signing.kek_files` on every replica, keep the old one after it, and restart them.
+2. Run `key rewrap`.
+3. Run `key rotate`.
+
+`rotate` seals the new signing key under the KEK of the one it retires, so run before `rewrap` it puts the new key under the leaked KEK. Old backups and old object versions stay readable with the leaked KEK until they expire, the store's TLS private key among them.
+
+**Stop every replica before you restore the database**, and start them again afterwards. A replica left running goes on refusing the tokens it knows were revoked, but it can also go on writing, where the restored database still holds the ownership record's last commit.
+
+A replica lists the notes again after it has lost its connection to Postgres. Where the bucket does not answer then, it refuses every call as `tokens_unread` until the bucket does.
+
+Whoever holds the bucket's credential can write a note and so revoke a token. Delete the note and restart the replicas. No note makes a token work again.
+
+## One bucket, one name
+
+The ownership record names where it lies, as `{address}/{name}/{prefix}`, so that a copy of the store's files cannot be served as the store: a replica whose configuration names another place writes nothing, and `serve` exits 2. `name` and `prefix` are `bucket.name` and `bucket.prefix`. The address is `bucket.instance`, by default the endpoint's `host:port`: the host in lowercase, an IPv6 address in brackets in its shortest form, and 443 or 80 where the endpoint names no port.
+
+Where replicas, or the hosts you run commands on, reach one bucket by different addresses, give them all one address:
+
+```toml
+[bucket]
+instance = "s3.internal:443"   # any name with no `/`
+```
+
+A record that already holds an address takes no other, so set `instance` to the one the error message shows. `instance` stands for the address alone: another bucket name or prefix is refused all the same.
+
+**To move a store to a bucket with another name or prefix:**
+
+1. Stop every replica, and run no `reef-store` command until step 5.
+2. Copy every object under the prefix to the new place.
+3. In the copy, take the `"home"` field out of `{prefix}meta/owner`, and change nothing else. The record then names no place, and the next owner's first beat writes the new one.
+4. Delete `{prefix}meta/owner` from the old place. A replica left pointed there then writes nothing and is not ready, and `init` refuses it. Without this it would take the old files for the store's.
+5. Point every replica and command host at the new place, and start them.
+
+To record a new address for the same bucket there is nothing to copy or delete: with every replica stopped, take `home` out of the record itself (step 3), then start them.
+
+Never take `home` out while a replica runs: two places would be written as one.
+
 ## Behind a load balancer
 
 The limits below count by the client's address. A balancer that forwards TCP hides that address, so every client counts as the balancer. Have it send a PROXY protocol **version 2** header, and name it:
@@ -183,6 +247,7 @@ No label names a repository, a token or an address.
 | --- | --- |
 | `/readyz` fails, or the scrape does | the replica cannot serve; the body names the check |
 | `sum(reef_store_owner_valid) == 0` | no replica may write: check the database, the bucket and the log |
+| a log line `refusing tokens that were revoked`, or `was retired` | the database is older than the bucket: it was restored or rewound |
 | `reef_store_blocked_repositories > 0` | the bucket holds another history of a repository, as after a restore nobody announced |
 | `reef_store_bucket_corrupt_total` rises | the bucket lost or altered stored bytes; the log names the repository and the object |
 | a rate of `reef_store_rpc_requests_total{code="Unavailable"}` or `{code="DeadlineExceeded"}` | the database or the bucket is failing or slow |

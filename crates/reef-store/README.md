@@ -43,7 +43,10 @@ server by the pin.
 - `token create --scope read|write|admin --label <text> [--expires <duration>]`
   prints a token once; only a digest of its secret is kept. `token list` shows
   every token without it, and `token revoke <id>` ends one. A serving replica
-  hears of both at once, and reads the tokens every 5 s besides. A revoked
+  hears of both at once, and reads the tokens every 5 s besides. `token revoke`,
+  `key rotate` and `key rewrap` also note what they did in the bucket, so that a
+  restored database cannot take it back, and exit 1 where they could not
+  ([docs/store-server.md](../../docs/store-server.md#what-a-restore-cannot-take-back)). A revoked
   token stops working within 30 s: a replica whose last good read of the tokens
   is over 18 s old refuses every call as `UNAVAILABLE`, `cause`
   `tokens_unread`, until it can read them. The one exception is a failover that
@@ -71,7 +74,9 @@ server by the pin.
   again;
 - `key rewrap` reseals every signing key and the TLS identity under the first
   KEK, which every replica must already list. It names each retired key it
-  cannot open, moves the rest, and exits 2.
+  cannot open, moves the rest, and exits 2. For a KEK that leaked, list the new
+  one first on every replica, run `key rewrap`, then `key rotate`: the other
+  order puts the new signing key under the leaked KEK.
 
 Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 `auto`, `pretty` or `json`.
@@ -129,6 +134,7 @@ plaintext_ok = false         # true: tls = "disable" to another machine
 [bucket]
 region = "us-east-1"
 prefix = ""                  # one bucket can hold several stores
+# instance = "s3:443"        # default: the endpoint's host:port
 path_style = true            # false: name.endpoint/key
 plaintext_ok = false         # true: http:// to another machine
 # ca_file = "s3-ca.pem"
@@ -227,7 +233,11 @@ the store checks itself.
 ## Ownership
 
 A replica may write only while the bucket's ownership record, `meta/owner`,
-names its database. It reads the record every 5 s, and each answer is good for
+names its database and where it lies, `{address}/{name}/{prefix}`, the address
+being `bucket.instance` or the endpoint's `host:port`, so that a copy of the
+store's files is not written as the store
+([docs/store-server.md](../../docs/store-server.md#one-bucket-one-name)). It reads the record
+every 5 s, and each answer is good for
 30 s from when it was asked for. The bucket, and anything in front of it, must
 answer a GET with the latest object: `init` and each start refuse one that
 answers with a replaced object.

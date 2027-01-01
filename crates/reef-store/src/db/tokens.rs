@@ -71,13 +71,13 @@ pub(crate) async fn insert(client: &impl GenericClient, token: &TokenRow) -> Res
     Ok(())
 }
 
-/// Revokes `token_id`: `Some(true)` now, `Some(false)` where it already was,
-/// `None` where there is no such token.
+/// Revokes `token_id`: whether it did so now rather than before, and when it
+/// was revoked; `None` where there is no such token.
 pub(crate) async fn revoke(
     client: &impl GenericClient,
     token_id: &str,
     now: SystemTime,
-) -> Result<Option<bool>, DbError> {
+) -> Result<Option<(bool, SystemTime)>, DbError> {
     let revoked = client
         .execute(
             "UPDATE tokens SET revoked_at = $2 WHERE token_id = $1 AND revoked_at IS NULL",
@@ -85,12 +85,15 @@ pub(crate) async fn revoke(
         )
         .await?;
     if revoked == 1 {
-        return Ok(Some(true));
+        return Ok(Some((true, now)));
     }
     let found = client
-        .query_opt("SELECT 1 FROM tokens WHERE token_id = $1", &[&token_id])
+        .query_opt(
+            "SELECT revoked_at FROM tokens WHERE token_id = $1",
+            &[&token_id],
+        )
         .await?;
-    Ok(found.map(|_| false))
+    Ok(found.map(|row| (false, row.get(0))))
 }
 
 /// Tells the replicas that the tokens changed.

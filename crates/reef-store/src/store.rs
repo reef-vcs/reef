@@ -9,6 +9,7 @@ mod parts;
 mod reader;
 mod write;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,10 +37,11 @@ use crate::config::{Config, QuotaConfig};
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
 use crate::db::{self, Database, DbError, Pool, commit, meta, migrate};
+use crate::kept::{CatchUp, Kept};
 use crate::keys::Keks;
 use crate::ledger::{Ledger, LedgerError};
 use crate::metrics::StoreMetrics;
-use crate::owner::record::{DbIdentity, OwnerRecord, Row};
+use crate::owner::record::{DbIdentity, Here, OwnerRecord, Row};
 use crate::owner::{
     self, BEAT, Home, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
 };
@@ -126,6 +128,18 @@ pub(crate) async fn read_record(
         .ok_or_else(|| StartError::Record("meta/owner is not an ownership record".to_owned()))
 }
 
+/// Refuses where `record` calls its bucket by another name than `home`: the
+/// files are reached by another address, or are a copy.
+pub(crate) fn check_home(record: &OwnerRecord, home: &str) -> Result<(), StartError> {
+    match &record.home {
+        Some(recorded) if !record.home_is(home) => Err(StartError::OtherHome {
+            recorded: recorded.clone(),
+            configured: home.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses where `record` names this database but for `ownership.instance`.
 pub(crate) fn check_instance(
     record: &OwnerRecord,
@@ -141,6 +155,31 @@ pub(crate) fn check_instance(
         system_identifier: identity.system_identifier,
         database_oid: identity.database_oid,
     })
+}
+
+/// The ownership record in the bucket, and what it has to name for this
+/// replica to act under it. A record of another store is refused, and one
+/// that calls the bucket by another name.
+async fn whose_bucket(
+    bucket: &Client,
+    config: &Config,
+    database: &Database,
+    row: Row,
+) -> Result<(Option<OwnerRecord>, Here), StartError> {
+    let record = read_record(bucket, &config.bucket.prefix).await?;
+    if let Some(record) = &record
+        && record.store_id != row.store_id
+    {
+        return Err(StartError::OtherStore(format!("store {}", record.store_id)));
+    }
+    let here = Here {
+        identity: owner::identity(row, database, &config.ownership),
+        home: config.bucket.home(),
+    };
+    if let Some(record) = &record {
+        check_home(record, &here.home)?;
+    }
+    Ok((record, here))
 }
 
 /// A replica's loop ended, which none does by itself.
@@ -186,6 +225,10 @@ pub(crate) struct Replica {
     assemblies: Arc<Semaphore>,
     walks: Arc<Semaphore>,
     pub(crate) metrics: StoreMetrics,
+    /// The bucket's notes, and the ids of the tokens it held them of at
+    /// start.
+    pub(crate) kept: Kept,
+    pub(crate) noted: Arc<HashSet<String>>,
 }
 
 /// One replica of the store. Dropping it stops its loops.
@@ -218,7 +261,7 @@ impl Store {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "one replica's parts, wired in the order they have to exist"
+        reason = "one replica's checks and parts, in the order they have to pass and exist"
     )]
     pub(crate) async fn start(
         config: &Config,
@@ -264,15 +307,9 @@ impl Store {
         let bucket = bucket_client(bucket, registry);
         let metrics = StoreMetrics::register(registry);
         bucket.probe_conditional_writes(&prefix).await?;
-        let record = read_record(&bucket, &prefix).await?;
-        if let Some(record) = &record
-            && record.store_id != found.row.store_id
-        {
-            return Err(StartError::OtherStore(format!("store {}", record.store_id)));
-        }
-        let identity = owner::identity(found.row, &database, &config.ownership);
+        let (record, here) = whose_bucket(&bucket, config, &database, found.row).await?;
         let renamed = record.as_ref().map_or(Ok(()), |record| {
-            check_instance(record, found.row, &identity)
+            check_instance(record, found.row, &here.identity)
         });
         if signing.is_none() {
             // `init` did not finish. It refuses another instance, so sending
@@ -290,7 +327,7 @@ impl Store {
             bucket.clone(),
             record_key(&prefix)?,
             Home {
-                identity,
+                here: here.clone(),
                 system_identifier: config.ownership.system_identifier,
             },
             clock.clone(),
@@ -305,6 +342,10 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
+        // Before anything is served: a list that cannot be read starts nothing.
+        let kept = Kept::new(bucket.clone(), prefix.clone());
+        let noted = Arc::new(kept.revoked_tokens().await?);
+        let keks = Arc::new(keks);
         let record_key = record_key(&prefix)?;
         let reader = ObjectReader::new(
             pool.clone(),
@@ -323,6 +364,18 @@ impl Store {
         if knobs.background {
             loops.spawn(heartbeat_loop(owner.clone(), knobs));
             loops.spawn(poll_loop(owner.clone(), knobs.poll));
+            // Beside what is served: an older store has a note to write for
+            // each token it ever revoked.
+            let catch_up = CatchUp {
+                kept: kept.clone(),
+                pool: pool.clone(),
+                record_key: record_key.clone(),
+                here: here.clone(),
+                keks: keks.clone(),
+                clock: clock.clone(),
+                system_identifier: config.ownership.system_identifier,
+            };
+            loops.spawn(catch_up.run());
         }
         Ok(Self {
             replica: Arc::new(Replica {
@@ -334,7 +387,7 @@ impl Store {
                 authorizer,
                 bucket,
                 record_key,
-                keks: Arc::new(keks),
+                keks,
                 database,
                 reader,
                 prefix,
@@ -342,6 +395,8 @@ impl Store {
                 assemblies: Arc::new(Semaphore::new(ASSEMBLIES)),
                 walks: Arc::new(Semaphore::new(WALKS)),
                 metrics,
+                kept,
+                noted,
             }),
             loops: Mutex::new(loops),
         })

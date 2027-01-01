@@ -13,12 +13,13 @@ use tokio_postgres::GenericClient;
 use super::RECORD_LIMIT;
 use super::beat::{Answer, Ask, Beat, Found, Outcome};
 use super::lease::{Held, LEASE, Lease};
-use super::record::{DbIdentity, Id, OwnerRecord, Row};
+use super::record::{DbIdentity, Here, Id, OwnerRecord, Row};
 use crate::bucket::{Attempts, BucketError, Client, Condition, Key, Owned, Slot};
 use crate::clock::Clock;
 use crate::config::OwnershipConfig;
 use crate::db::meta::{self, Meta};
 use crate::db::{Database, DbError, Pool, Session, commit};
+use crate::kept::home_advice;
 use crate::locks::{LOCK_SPACE, OWNERSHIP_LOCK};
 
 /// What the lock's session sets. The timeouts give up a stalled holder's lock.
@@ -63,12 +64,14 @@ impl From<tokio_postgres::Error> for FenceError {
 }
 
 /// Why the record the bucket answers with gives this replica no lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Refusal {
     Missing,
     Unreadable,
     /// It names another database.
     Another,
+    /// It calls its bucket by another name than this one has.
+    Elsewhere(String),
 }
 
 /// What one turn at the lock did.
@@ -117,7 +120,7 @@ pub(crate) struct Owner {
     pool: Pool,
     bucket: Arc<Client>,
     record_key: Key,
-    identity: DbIdentity,
+    here: Here,
     /// `ownership.system_identifier`, for reading a row.
     system_identifier: Option<u64>,
     /// Whether the last row read came from another database, so that it is
@@ -134,9 +137,10 @@ pub(crate) struct Owner {
     holder: tokio::sync::Mutex<Holder>,
 }
 
-/// The database a replica was started on, and how it is asked who it is.
+/// The database and bucket a replica was started on, and how the database is
+/// asked who it is.
 pub(crate) struct Home {
-    pub(crate) identity: DbIdentity,
+    pub(crate) here: Here,
     /// `ownership.system_identifier`, for a role that may not ask the server.
     pub(crate) system_identifier: Option<u64>,
 }
@@ -179,7 +183,7 @@ impl Owner {
             pool,
             bucket,
             record_key,
-            identity: home.identity,
+            here: home.here,
             system_identifier: home.system_identifier,
             elsewhere: AtomicBool::new(false),
             clock,
@@ -198,7 +202,7 @@ impl Owner {
     /// The record this replica may act under now. A request takes it before
     /// the statement whose row it judges.
     pub(crate) fn held(&self) -> Option<Held> {
-        self.lease().held(&self.identity, self.clock.boot_now())
+        self.lease().held(&self.here, self.clock.boot_now())
     }
 
     /// How long the record has stood as it is, to this replica.
@@ -209,8 +213,7 @@ impl Owner {
     /// Whether what `held` allowed is still allowed. Asked before every attempt
     /// to write the bucket.
     pub(crate) fn still(&self, held: &Held) -> bool {
-        self.lease()
-            .still(held, &self.identity, self.clock.boot_now())
+        self.lease().still(held, &self.here, self.clock.boot_now())
     }
 
     /// Reads the row, and which database answers.
@@ -228,7 +231,7 @@ impl Owner {
     /// Logs a change between reaching the database this replica was started
     /// on and reaching another.
     fn saw(&self, row: &Row) {
-        let elsewhere = !row.is_of(&self.identity);
+        let elsewhere = !row.is_of(&self.here.identity);
         if self.elsewhere.swap(elsewhere, Ordering::Relaxed) == elsewhere {
             return;
         }
@@ -248,7 +251,7 @@ impl Owner {
     /// was started on, on a server that holds `held`'s commit. If not, no idle
     /// connection is trusted either; the caller closes its own.
     pub(crate) fn covers(&self, held: &Held, row: &Row) -> bool {
-        if !row.is_of(&self.identity) {
+        if !row.is_of(&self.here.identity) {
             self.pool.drop_idle();
             return false;
         }
@@ -275,10 +278,10 @@ impl Owner {
     /// within them.
     pub(crate) fn moved_on(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
         let owner = self.clone();
-        let sent = self.lease().generation(&self.identity);
+        let sent = self.lease().generation(&self.here);
         async move {
             while sent
-                .zip(owner.lease().generation(&owner.identity))
+                .zip(owner.lease().generation(&owner.here))
                 .is_none_or(|(sent, now)| now < sent + 2)
             {
                 sleep(MOVED_ON_CHECK).await;
@@ -430,7 +433,7 @@ impl Owner {
     /// Runs one beat, answering each thing it asks for.
     async fn drive(&self, session: &mut Session) -> Result<Outcome, FenceError> {
         let fresh = Id::random().map_err(|_| FenceError::Random)?;
-        let (mut beat, mut ask) = Beat::start(self.identity.clone(), fresh, self.clock.now_ms());
+        let (mut beat, mut ask) = Beat::start(self.here.clone(), fresh, self.clock.now_ms());
         loop {
             let answer = match ask {
                 Ask::ReadRecord => Answer::Record(self.read_record().await?),
@@ -475,7 +478,12 @@ impl Owner {
             self.say(match &found {
                 None if held_key => Some(Refusal::Unreadable),
                 None => Some(Refusal::Missing),
-                Some(found) if found.record.identity != self.identity => Some(Refusal::Another),
+                Some(found) if found.record.identity != self.here.identity => {
+                    Some(Refusal::Another)
+                }
+                Some(found) if !found.record.names(&self.here) => Some(Refusal::Elsewhere(
+                    found.record.home.clone().unwrap_or_default(),
+                )),
                 Some(_) => None,
             });
         }
@@ -489,7 +497,7 @@ impl Owner {
         if *said == refusal {
             return;
         }
-        *said = refusal;
+        said.clone_from(&refusal);
         match refusal {
             Some(Refusal::Missing) => tracing::warn!(
                 "the ownership record is missing from the bucket; this replica writes nothing \
@@ -502,6 +510,12 @@ impl Owner {
             Some(Refusal::Another) => tracing::warn!(
                 "the ownership record names another database; this replica writes nothing until \
                  it names this one"
+            ),
+            Some(Refusal::Elsewhere(recorded)) => tracing::warn!(
+                "the ownership record says the store's files are at {recorded:?}, and this \
+                 configuration names {:?}; this replica writes nothing. {}",
+                self.here.home,
+                home_advice(&recorded, &self.here.home)
             ),
             None => tracing::info!("the ownership record names this database again"),
         }

@@ -1,5 +1,6 @@
 //! The operator's commands: `migrate`, `init`, `key`, `token` and `pin`.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -13,18 +14,19 @@ use tokio_postgres::{GenericClient, Transaction};
 use zeroize::Zeroizing;
 
 use crate::auth::{self, is_token_id};
-use crate::bucket::{Bucket, Client, Condition, Key, Owned};
+use crate::bucket::{Bucket, Client, Condition, Key, Owned, S3Bucket};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::db::keys::SigningKeyRow;
 use crate::db::tokens::TokenRow;
 use crate::db::{self, Database, DbError, POOL_SETTINGS, commit, meta, migrate as migrations};
+use crate::kept::{self, Kept, Unnoted};
 use crate::keys::{self, Keks, KeyError};
 use crate::locks::{FIRST_START_LOCK, LOCK_SPACE, OWNERSHIP_LOCK};
-use crate::owner::record::{DbIdentity, Id, OwnerRecord, Row};
+use crate::owner::record::{Here, Id, OwnerRecord, Row};
 use crate::owner::{self, record_body};
 use crate::store::{
-    StartError, bucket_client, check_instance, read_record, record_key, system_time,
+    StartError, bucket_client, check_home, check_instance, read_record, record_key, system_time,
 };
 use crate::tls::{TlsError, pin_of, pin_of_file};
 
@@ -157,6 +159,10 @@ pub async fn init(
     {
         return Err(StartError::OtherStore(format!("store {}", record.store_id)));
     }
+    let home = config.bucket.home();
+    if let Some(record) = &record {
+        check_home(record, &home)?;
+    }
 
     let marker = Key::new(format!("{prefix}meta/epoch"))
         .ok_or_else(|| StartError::Record(format!("no key can start with {prefix:?}")))?;
@@ -197,7 +203,8 @@ pub async fn init(
     commit(tx).await?;
 
     // The signing key is `init`'s last step.
-    if let Some(first) = unwritten_record(record.as_ref(), row, identity, clock.now_ms(), !has_key)?
+    let here = Here { identity, home };
+    if let Some(first) = unwritten_record(record.as_ref(), row, here, clock.now_ms(), !has_key)?
         && !create(&bucket, &record_key(prefix)?, record_body(&first)).await?
     {
         return Err(StartError::OtherStore("written meanwhile".to_owned()));
@@ -226,7 +233,7 @@ pub async fn init(
 fn unwritten_record(
     record: Option<&OwnerRecord>,
     row: Row,
-    identity: DbIdentity,
+    here: Here,
     now_ms: i64,
     unfinished: bool,
 ) -> Result<Option<OwnerRecord>, StartError> {
@@ -245,7 +252,8 @@ fn unwritten_record(
             owner_id: row.owner_id,
             generation: row.generation,
             write_id: row.write_id,
-            identity,
+            identity: here.identity,
+            home: Some(here.home),
             heartbeat_ms: now_ms,
         })),
         None => Err(StartError::Record(
@@ -290,6 +298,55 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
     Ok((keks, existing_store(config, SESSION).await?))
 }
 
+/// The notes of the bucket a command's configuration names, where the database
+/// of `session` owns that bucket: a command run on a copy of the database
+/// writes none. `bucket` is `None` for the S3 bucket the configuration names,
+/// which is opened only here, after the command's work in the database.
+async fn owned_notes(
+    config: &Config,
+    bucket: Option<Arc<dyn Bucket>>,
+    session: &tokio_postgres::Client,
+) -> Result<Kept, Unnoted> {
+    let bucket: Arc<dyn Bucket> = match bucket {
+        Some(bucket) => bucket,
+        None => Arc::new(S3Bucket::new(&config.bucket)?),
+    };
+    let bucket = bucket_client(bucket, &mut Registry::default());
+    let prefix = &config.bucket.prefix;
+    let record = bucket
+        .get(&record_key(prefix)?, None)
+        .await?
+        .and_then(|(body, _)| owner::parse_record(&body));
+    // After the record, so that a beat between the two is no lag.
+    let found = meta::read(session, config.ownership.system_identifier)
+        .await?
+        .ok_or_else(|| DbError::Corrupt("store_meta has no row".to_owned()))?;
+    let database = Database::new(&config.database)?;
+    let here = Here {
+        identity: owner::identity(found.row, &database, &config.ownership),
+        home: config.bucket.home(),
+    };
+    kept::owns(record.as_ref(), &found.row, &here)?;
+    Ok(Kept::new(bucket, prefix.clone()))
+}
+
+/// Writes the notes of every signing key, as `session`'s database has them.
+async fn note_keys(
+    config: &Config,
+    bucket: Option<Arc<dyn Bucket>>,
+    session: &tokio_postgres::Client,
+    keks: &Keks,
+    reseal: bool,
+) -> Result<(), Unnoted> {
+    let notes = owned_notes(config, bucket, session).await?;
+    for key in db::keys::history(session).await? {
+        notes
+            .note_key(&key.row.key_id, session, keks, reseal)
+            .await?;
+    }
+    Ok(())
+}
+
 /// `reef-store key rotate`: retires the current signing key and writes a new
 /// one, whose id it returns.
 ///
@@ -300,8 +357,14 @@ async fn initialized(config: &Config) -> Result<(Keks, db::Session), StartError>
 /// gone: it retires that key unopened, and seals under the first. It also
 /// deletes a generated TLS identity whose KEK is not listed, without which no
 /// replica would start.
+///
+/// It succeeds only once the bucket holds a note of the retirement and of the
+/// new key, so that a restore cannot bring the old one back. Otherwise it
+/// answers [`StartError::Unnoted`], with the key rotated in the database.
+/// `bucket` is `None` for the S3 bucket the configuration names.
 pub async fn rotate_key(
     config: &Config,
+    bucket: Option<Arc<dyn Bucket>>,
     clock: &dyn Clock,
     lost_kek: bool,
 ) -> Result<Rotated, StartError> {
@@ -351,6 +414,23 @@ pub async fn rotate_key(
         key_id = %key.key_id,
         "rotated the signing key"
     );
+    if let Err(why) = note_keys(config, bucket, &session, &keks, false).await {
+        let mut done = format!("the signing key is now {}", key.key_id);
+        if let Some(pin) = dropped_pin {
+            let _ = write!(
+                done,
+                " and the TLS identity pinned as {pin} is deleted (restart every replica, and \
+                 have clients pin the key `reef-store pin` then prints)"
+            );
+        }
+        return Err(StartError::Unnoted {
+            done,
+            why,
+            then: "Do not run `key rotate` again, which would rotate once more: a replica of the \
+                   store's database writes the notes when it next starts"
+                .to_owned(),
+        });
+    }
     Ok(Rotated {
         key_id: key.key_id,
         dropped_pin,
@@ -361,7 +441,14 @@ pub async fn rotate_key(
 /// under the first KEK, and returns how many signing keys it moved there. A
 /// retired key that no KEK here opens stays as it is and the rest still move;
 /// the error then names each.
-pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
+///
+/// It rewrites the keys' notes in the bucket too, and succeeds only once they
+/// are written, so the old KEK stays listed until it does. `bucket` is `None`
+/// for the S3 bucket the configuration names.
+pub async fn rewrap_keys(
+    config: &Config,
+    bucket: Option<Arc<dyn Bucket>>,
+) -> Result<usize, StartError> {
     let (keks, mut session) = initialized(config).await?;
     let tx = session.transaction().await.map_err(DbError::from)?;
     lock_keys(&tx).await?;
@@ -403,6 +490,15 @@ pub async fn rewrap_keys(config: &Config) -> Result<usize, StartError> {
         unopened_count = left.len(),
         "resealed the signing keys"
     );
+    if let Err(why) = note_keys(config, bucket, &session, &keks, true).await {
+        return Err(StartError::Unnoted {
+            done: format!("resealed {moved} signing keys under the first KEK"),
+            why,
+            then: "Run `key rewrap` again once that is put right, and keep the old KEK listed \
+                   until it succeeds"
+                .to_owned(),
+        });
+    }
     if left.is_empty() {
         Ok(moved)
     } else {
@@ -512,8 +608,15 @@ const MAX_LIFE: Duration = Duration::from_hours(100 * 365 * 24);
 
 /// `reef-store token revoke`: ends a token; `false` when it was already
 /// revoked.
+///
+/// The database is written first, so that the token stops working whatever
+/// the bucket does. It succeeds only once the bucket also holds a note of the
+/// revocation, which keeps a restored database from bringing the token back.
+/// Otherwise it answers [`StartError::Unnoted`], and running it again writes
+/// the note. `bucket` is `None` for the S3 bucket the configuration names.
 pub async fn revoke_token(
     config: &Config,
+    bucket: Option<Arc<dyn Bucket>>,
     clock: &dyn Clock,
     token_id: &str,
 ) -> Result<bool, StartError> {
@@ -526,8 +629,40 @@ pub async fn revoke_token(
         ));
     }
     let mut session = existing_store(config, POOL_SETTINGS).await?;
+    let (revoked, revoked_at) = revoke_in(&mut session, clock, token_id).await?;
+    tracing::info!(
+        target: "reef_store::audit",
+        method = "token revoke",
+        token_id = %token_id,
+        "revoked a token"
+    );
+    let noted = async {
+        let notes = owned_notes(config, bucket, &session).await?;
+        notes.note_token(token_id, revoked_at).await?;
+        Ok::<_, Unnoted>(())
+    };
+    noted.await.map_err(|why| StartError::Unnoted {
+        done: format!(
+            "token {token_id} is revoked in the database, and its replicas refuse it within 30 s"
+        ),
+        why,
+        then: format!(
+            "Once that is put right, run `token revoke {token_id}` on the store's own database \
+             again; a replica of it also writes the notes it lacks when it next starts"
+        ),
+    })?;
+    Ok(revoked)
+}
+
+/// Revokes `token_id` in the database: whether it did so now, and when the
+/// token was revoked.
+async fn revoke_in(
+    session: &mut tokio_postgres::Client,
+    clock: &dyn Clock,
+    token_id: &str,
+) -> Result<(bool, SystemTime), StartError> {
     let tx = session.transaction().await.map_err(DbError::from)?;
-    let revoked = db::tokens::revoke(&tx, token_id, system_time(clock.now_ms()))
+    let (revoked, revoked_at) = db::tokens::revoke(&tx, token_id, system_time(clock.now_ms()))
         .await?
         .ok_or_else(|| StartError::NoSuchToken(token_id.to_owned()))?;
     db::tokens::notify(&tx).await?;
@@ -542,13 +677,7 @@ pub async fn revoke_token(
         );
         committed.await?;
     }
-    tracing::info!(
-        target: "reef_store::audit",
-        method = "token revoke",
-        token_id = %token_id,
-        "revoked a token"
-    );
-    Ok(revoked)
+    Ok((revoked, revoked_at))
 }
 
 /// `reef-store token list`: every token, oldest first.

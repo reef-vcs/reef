@@ -16,6 +16,7 @@ pub mod bucket;
 pub mod clock;
 pub mod config;
 mod db;
+mod kept;
 mod keys;
 mod ledger;
 mod limits;
@@ -43,6 +44,7 @@ pub use admin::{
 };
 pub use db::DbError;
 pub use db::migrate::MigrateError;
+pub use kept::{NotOwner, Unnoted};
 pub use keys::KeyError;
 pub use ops::health;
 pub use server::{Seams, Server, ServerHandle};

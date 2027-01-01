@@ -1,7 +1,7 @@
 //! `config.toml` (ADR 0129 decision 15). Every section refuses keys it does
 //! not know, and secrets are only ever paths to files.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::time::Duration;
@@ -47,6 +47,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
             "region",
             "name",
             "prefix",
+            "instance",
             "path_style",
             "access_key_id_file",
             "secret_access_key_file",
@@ -261,6 +262,11 @@ pub struct BucketConfig {
     pub name: String,
     /// Prepended to every key, so one bucket can hold several stores.
     pub prefix: String,
+    /// What the ownership record calls the bucket's address, in place of the
+    /// endpoint's `host:port`. Set it where replicas reach one bucket by
+    /// different addresses. `name` and `prefix` are recorded beside it either
+    /// way.
+    pub instance: Option<String>,
     /// `endpoint/name/key` when true, `name.endpoint/key` when false.
     pub path_style: bool,
     /// A file holding the access key id.
@@ -280,6 +286,7 @@ impl Default for BucketConfig {
             region: "us-east-1".to_owned(),
             name: String::new(),
             prefix: String::new(),
+            instance: None,
             path_style: true,
             access_key_id_file: PathBuf::new(),
             secret_access_key_file: PathBuf::new(),
@@ -537,6 +544,34 @@ impl Endpoint {
 }
 
 impl BucketConfig {
+    /// What the ownership record calls the bucket and prefix this
+    /// configuration names, by which a copy of the store's files is told from
+    /// them: `{address}/{name}/{prefix}`, the address being
+    /// `bucket.instance` or else the endpoint's. Every store keeps it in its
+    /// bucket, so its form does not change.
+    pub(crate) fn home(&self) -> String {
+        let address = self.instance.clone().unwrap_or_else(|| self.address());
+        format!("{address}/{}/{}", self.name, self.prefix)
+    }
+
+    /// The endpoint's `host:port`: a name in lowercase, an IPv6 address in its
+    /// shortest form, and the scheme's port where the endpoint names none.
+    fn address(&self) -> String {
+        let uri = Uri::from_str(&self.endpoint).ok();
+        let Some((uri, host)) = uri.as_ref().and_then(|uri| Some((uri, uri.host()?))) else {
+            return self.endpoint.clone();
+        };
+        let port = uri.port_u16().unwrap_or(match uri.scheme() {
+            Some(scheme) if *scheme == Scheme::HTTP => 80,
+            _ => 443,
+        });
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        match bare.parse::<Ipv6Addr>() {
+            Ok(address) => format!("[{address}]:{port}"),
+            Err(_) => format!("{}:{port}", host.to_ascii_lowercase()),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<Endpoint, ConfigError> {
         let uri = Uri::from_str(&self.endpoint)
             .map_err(|error| invalid("bucket.endpoint", error.to_string()))?;
@@ -579,6 +614,14 @@ impl BucketConfig {
                 "bucket.endpoint",
                 "http:// to another host needs bucket.plaintext_ok = true; with path_style = \
                  false the host is the bucket's name followed by the endpoint's",
+            ));
+        }
+        if let Some(instance) = &self.instance
+            && (instance.is_empty() || instance.contains('/'))
+        {
+            return Err(invalid(
+                "bucket.instance",
+                "names the bucket's address, with no `/`, or is left out",
             ));
         }
         if is_rewritable(&self.prefix) {
@@ -639,10 +682,54 @@ mod tests {
         }
     }
 
+    /// The name is kept in every store's bucket, so these strings are fixed.
+    #[test]
+    fn the_name_a_record_holds_for_its_bucket() {
+        let home = |endpoint: &str, prefix: &str| {
+            let mut bucket = valid().bucket;
+            endpoint.clone_into(&mut bucket.endpoint);
+            prefix.clone_into(&mut bucket.prefix);
+            bucket.home()
+        };
+        for (endpoint, prefix, name) in [
+            ("https://s3.internal", "", "s3.internal:443/reef/"),
+            ("https://s3.internal:443/", "", "s3.internal:443/reef/"),
+            ("https://S3.Internal", "", "s3.internal:443/reef/"),
+            ("http://s3.internal", "", "s3.internal:80/reef/"),
+            ("http://127.0.0.1:7070", "", "127.0.0.1:7070/reef/"),
+            ("http://[::1]:7070", "", "[::1]:7070/reef/"),
+            ("https://[FD00:0:0:0:0:0:0:1]", "", "[fd00::1]:443/reef/"),
+            // Two prefixes, as their keys are.
+            ("https://s3.internal", "a", "s3.internal:443/reef/a"),
+            ("https://s3.internal", "a/", "s3.internal:443/reef/a/"),
+        ] {
+            assert_eq!(home(endpoint, prefix), name, "{endpoint} {prefix:?}");
+        }
+        let mut bucket = valid().bucket;
+        bucket.instance = Some("Store-Files".to_owned());
+        bucket.prefix = "a/".to_owned();
+        assert_eq!(bucket.home(), "Store-Files/reef/a/");
+        bucket.path_style = false;
+        bucket.instance = None;
+        assert_eq!(bucket.home(), "s3.example.com:443/reef/a/");
+    }
+
+    #[test]
+    fn a_bucket_instance_is_a_name_for_an_address() {
+        let mut config = valid();
+        for instance in ["", "files/reef", "http://s3.internal"] {
+            config.bucket.instance = Some(instance.to_owned());
+            assert_eq!(refused(&config), "bucket.instance", "{instance:?}");
+        }
+        config.bucket.instance = Some("s3.internal:443".to_owned());
+        config.validate().unwrap();
+    }
+
     #[test]
     fn keys_match_the_struct() {
         let mut full = valid();
         full.bucket.ca_file = Some("/ca.pem".into());
+        full.bucket.instance = Some("production".to_owned());
         full.database.ca_file = Some("/ca.pem".into());
         full.database.password_file = Some("/run/secrets/pg".into());
         full.tls.cert_file = Some("/cert.pem".into());

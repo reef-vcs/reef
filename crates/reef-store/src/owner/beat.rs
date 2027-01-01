@@ -9,7 +9,7 @@
 //! committed again, on this server, and sent again. A row further ahead has
 //! the generation after its own committed and sent.
 
-use super::record::{DbIdentity, Id, OwnerRecord, Row};
+use super::record::{DbIdentity, Here, Id, OwnerRecord, Row};
 
 /// The record as read, with the `ETag` an `If-Match` PUT needs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -92,7 +92,7 @@ pub(crate) fn renamed(record: &OwnerRecord, row: &Row, identity: &DbIdentity) ->
 /// One beat in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Beat {
-    identity: DbIdentity,
+    here: Here,
     /// The `write_id` of a new generation.
     fresh: Id,
     now_ms: i64,
@@ -101,9 +101,9 @@ pub(crate) struct Beat {
 
 impl Beat {
     /// A beat, and its first ask.
-    pub(crate) fn start(identity: DbIdentity, fresh: Id, now_ms: i64) -> (Self, Ask) {
+    pub(crate) fn start(here: Here, fresh: Id, now_ms: i64) -> (Self, Ask) {
         let beat = Self {
-            identity,
+            here,
             fresh,
             now_ms,
             state: State::Record,
@@ -127,14 +127,15 @@ impl Beat {
         ask
     }
 
-    /// The record must name this database, and the row holds what the record
-    /// does or a later generation.
+    /// The record must name this database and this bucket, and the row holds
+    /// what the record does or a later generation. A record that names no
+    /// bucket is given this one.
     fn judge(&self, found: Option<Found>, row: Row) -> (State, Ask) {
         let done = |outcome| (State::Done, Ask::Done(outcome));
         let Some(Found { record, etag }) = found else {
             return done(Outcome::NotOwner);
         };
-        if !names(&record, &row, &self.identity) {
+        if !names(&record, &row, &self.here.identity) || !record.home_is(&self.here.home) {
             return done(Outcome::NotOwner);
         }
         let after_record = record.generation + 1;
@@ -156,6 +157,7 @@ impl Beat {
             generation,
             write_id,
             heartbeat_ms: self.now_ms,
+            home: Some(self.here.home.clone()),
             ..record
         };
         let ask = Ask::Commit {
@@ -182,6 +184,13 @@ mod tests {
         }
     }
 
+    fn here() -> Here {
+        Here {
+            identity: identity(),
+            home: "files.internal/reef/".to_owned(),
+        }
+    }
+
     fn row(generation: u64, write_id: Id) -> Row {
         Row {
             store_id: id(10),
@@ -201,6 +210,7 @@ mod tests {
                 generation,
                 write_id,
                 identity: identity(),
+                home: Some(here().home),
                 heartbeat_ms: 0,
             },
             etag: "1".to_owned(),
@@ -209,7 +219,7 @@ mod tests {
 
     /// The first ask after the record and the row.
     fn judged(fresh: Id, record: Found, row: Row) -> (Beat, Ask) {
-        let (mut beat, _) = Beat::start(identity(), fresh, 0);
+        let (mut beat, _) = Beat::start(here(), fresh, 0);
         assert_eq!(beat.step(Answer::Record(Some(record))), Ask::ReadRow);
         let ask = beat.step(Answer::Row(row));
         (beat, ask)
@@ -290,6 +300,25 @@ mod tests {
             let ask = judged(id(3), record.clone(), row(5, id(1))).1;
             assert_eq!(ask, Ask::Done(Outcome::NotOwner), "{record:?}");
         }
+    }
+
+    #[test]
+    fn a_record_of_another_bucket_sends_nothing() {
+        let mut copied = found(5, id(1));
+        copied.record.home = Some("files.internal/copy/".to_owned());
+        let ask = judged(id(3), copied, row(5, id(1))).1;
+        assert_eq!(ask, Ask::Done(Outcome::NotOwner));
+    }
+
+    /// A record an older build wrote says nothing of where it lies.
+    #[test]
+    fn a_record_that_names_no_bucket_is_given_one() {
+        let mut older = found(5, id(1));
+        older.record.home = None;
+        let Ask::Commit { record, .. } = judged(id(3), older, row(5, id(1))).1 else {
+            panic!("no commit");
+        };
+        assert_eq!(record.home, Some(here().home));
     }
 
     #[test]

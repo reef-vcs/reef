@@ -546,7 +546,7 @@ async fn run_6_a_token_revoked_on_the_new_primary_stops_within_30_s() {
     sleep(Duration::from_secs(7)).await;
     let revoke = async |token: &str| {
         let id = token.split('_').nth(1).unwrap();
-        reef_store::revoke_token(config, &SystemClock, id)
+        reef_store::revoke_token(config, None, &SystemClock, id)
             .await
             .unwrap();
         Instant::now()
@@ -640,7 +640,7 @@ async fn run_7_with_no_new_connection_a_revoked_token_stops_within_53_s() {
         &format!("port={}", there.port),
     );
     let id = token.split('_').nth(1).unwrap();
-    reef_store::revoke_token(&operator, &SystemClock, id)
+    reef_store::revoke_token(&operator, None, &SystemClock, id)
         .await
         .unwrap();
     revoked.set(Instant::now()).unwrap();

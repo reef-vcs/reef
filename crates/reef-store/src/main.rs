@@ -69,7 +69,9 @@ enum TokenCommand {
         expires: Option<Duration>,
     },
     /// End a token. Once the database has it, a serving replica refuses it at
-    /// once, or within 30 s if it misses the notice.
+    /// once, or within 30 s if it misses the notice. Exits 1 if no note of it
+    /// could be written to the bucket, without which restoring the database
+    /// would bring the token back: run it again then.
     Revoke {
         /// The 16 hex digits after `reef_`.
         id: String,
@@ -97,7 +99,8 @@ impl From<ScopeArg> for Scope {
 
 #[derive(Subcommand)]
 enum KeyCommand {
-    /// Retire the current signing key and write a new one.
+    /// Retire the current signing key and write a new one, and note both in
+    /// the bucket. Exits 1 if the notes could not be written.
     Rotate {
         /// The KEK that sealed the current key is lost for good: retire that
         /// key without opening it, and delete a generated TLS identity that no
@@ -106,7 +109,9 @@ enum KeyCommand {
         #[arg(long)]
         lost_kek: bool,
     },
-    /// Reseal every signing key and the TLS identity under the first KEK.
+    /// Reseal every signing key and the TLS identity under the first KEK, and
+    /// rewrite the keys' notes in the bucket. Exits 1 if they could not be
+    /// written: run it again, and keep the old KEK listed until then.
     Rewrap,
 }
 
@@ -185,7 +190,7 @@ async fn run(command: Command, config: &Config) -> Result<ExitCode, StartError> 
             made.token.to_string()
         }
         Command::Token(TokenCommand::Revoke { id }) => {
-            if revoke_token(config, &SystemClock, &id).await? {
+            if revoke_token(config, None, &SystemClock, &id).await? {
                 format!("revoked token {id}")
             } else {
                 format!("token {id} was already revoked")
@@ -220,7 +225,7 @@ async fn run(command: Command, config: &Config) -> Result<ExitCode, StartError> 
             )
         }
         Command::Key(KeyCommand::Rotate { lost_kek }) => {
-            let rotated = rotate_key(config, &SystemClock, lost_kek).await?;
+            let rotated = rotate_key(config, None, &SystemClock, lost_kek).await?;
             let mut answer = format!("the signing key is now {}", rotated.key_id);
             if let Some(pin) = rotated.dropped_pin {
                 let _ = write!(
@@ -232,7 +237,7 @@ async fn run(command: Command, config: &Config) -> Result<ExitCode, StartError> 
             answer
         }
         Command::Key(KeyCommand::Rewrap) => {
-            let moved = rewrap_keys(config).await?;
+            let moved = rewrap_keys(config, None).await?;
             format!("resealed {moved} signing keys under the first KEK")
         }
     };
