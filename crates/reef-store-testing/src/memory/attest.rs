@@ -4,7 +4,8 @@
 
 use reef_api::store::v1;
 use reef_store_core::attest::{
-    Existing, att_chain, merge, page_weight, response_witnesses, validate_list, validate_put,
+    Existing, att_chain, change_ids_of, merge, page_weight, response_witnesses, validate_list,
+    validate_put,
 };
 use reef_store_core::errors::{invalid_page_token, repository_not_found};
 use reef_store_core::limits::MAX_BATCH_BYTES;
@@ -81,7 +82,8 @@ pub(crate) fn put_attestations(
                 issuer_public_key: held.issuer_public_key.clone(),
             }
         });
-        let merged = merge(index, existing.as_ref(), &checked, &request.change_ids)?;
+        let linked = change_ids_of(&request, index);
+        let merged = merge(index, existing.as_ref(), &checked, &linked)?;
         let position = found.unwrap_or_else(|| {
             repo.attestations.push(StoredAtt {
                 id: checked.id,

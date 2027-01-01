@@ -276,6 +276,18 @@ fn check_attestation(
     })
 }
 
+/// The change ids the attestation at `index` of `request` is linked to: the
+/// call's or its own, of which a valid request sets one field.
+pub fn change_ids_of(request: &v1::PutAttestationsRequest, index: usize) -> Vec<String> {
+    let own = request.attestation_change_ids.get(index);
+    request
+        .change_ids
+        .iter()
+        .chain(own.into_iter().flat_map(|list| &list.change_ids))
+        .cloned()
+        .collect()
+}
+
 /// Validates a `PutAttestations` request: bounds, the change ids, then every
 /// attestation.
 pub fn validate_put(
@@ -299,6 +311,26 @@ pub fn validate_put(
             BTreeMap::new(),
         ));
     }
+    let lists = request.attestation_change_ids.len();
+    // A client that fills both would link every attestation to every id, and no
+    // call removes a link.
+    if lists != 0 && !request.change_ids.is_empty() {
+        return Err(crate::errors::invalid_argument(
+            "",
+            "PutAttestations takes change_ids or attestation_change_ids, not both",
+            BTreeMap::new(),
+        ));
+    }
+    if lists != 0 && lists != request.attestations.len() {
+        return Err(crate::errors::invalid_argument(
+            "",
+            format!(
+                "attestation_change_ids has {lists} entries for {} attestations",
+                request.attestations.len()
+            ),
+            BTreeMap::new(),
+        ));
+    }
     // A stored id stays in every listing of its attestation, and a client
     // refuses a listing that holds one that is no change id.
     if let Some(index) = request
@@ -311,6 +343,21 @@ pub fn validate_put(
             format!("change id {index} is not 32 lowercase hex digits"),
             BTreeMap::new(),
         ));
+    }
+    for (attestation, list) in request.attestation_change_ids.iter().enumerate() {
+        if let Some(index) = list
+            .change_ids
+            .iter()
+            .position(|id| parse_change_id(id).is_none())
+        {
+            return Err(crate::errors::invalid_argument(
+                "",
+                format!(
+                    "change id {index} of attestation {attestation} is not 32 lowercase hex digits"
+                ),
+                BTreeMap::from([("index".to_owned(), attestation.to_string())]),
+            ));
+        }
     }
     let bytes: usize = request
         .attestations
