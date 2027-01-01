@@ -29,7 +29,7 @@ use crate::limits::address_of;
 /// Between two warnings that one bound is refusing.
 const WARN_EVERY: Duration = Duration::from_secs(10);
 /// Every `limit` and `state` a refusal is counted under.
-const LIMITS: [&str; 11] = [
+const LIMITS: [&str; 15] = [
     "connections",
     "connections_per_address",
     "handshakes_per_address",
@@ -41,6 +41,10 @@ const LIMITS: [&str; 11] = [
     "unanchored_bytes",
     "unanchored_edge_bytes",
     "partial_bytes",
+    "fetch_streams_per_token",
+    "fetch_streams_per_repository",
+    "fetch_memory",
+    "fetch_walk",
 ];
 const STATES: [TokenState; 3] = [
     TokenState::Unknown,
@@ -95,6 +99,8 @@ pub(crate) struct StoreMetrics {
     pub(crate) objects_stored: Counter,
     pub(crate) object_bytes_stored: Counter,
     pub(crate) bucket_corrupt: Counter,
+    pub(crate) stream_frames: Counter,
+    pub(crate) stream_bytes: Counter,
     pub(crate) transaction_seconds: Histogram,
     pub(crate) db_errors: Counter,
     resource_refusals: Family<LimitLabels, Counter>,
@@ -108,7 +114,9 @@ impl StoreMetrics {
             object_bytes_stored,
             bucket_corrupt,
             db_errors,
-        ]: [Counter; 4] = Default::default();
+            stream_frames,
+            stream_bytes,
+        ]: [Counter; 6] = Default::default();
         let transaction_seconds = Histogram::new([
             0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
         ]);
@@ -129,6 +137,16 @@ impl StoreMetrics {
             bucket_corrupt.clone(),
         );
         r.register(
+            "reef_store_stream_frames",
+            "Frames fetch streams sent",
+            stream_frames.clone(),
+        );
+        r.register(
+            "reef_store_stream_bytes",
+            "Object bytes fetch streams sent",
+            stream_bytes.clone(),
+        );
+        r.register(
             "reef_store_db_transaction_seconds",
             "How long a write transaction took",
             transaction_seconds.clone(),
@@ -147,6 +165,8 @@ impl StoreMetrics {
             objects_stored,
             object_bytes_stored,
             bucket_corrupt,
+            stream_frames,
+            stream_bytes,
             transaction_seconds,
             db_errors,
             resource_refusals,

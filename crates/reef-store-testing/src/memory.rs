@@ -42,6 +42,7 @@ use tonic::transport::server::Connected;
 
 use crate::conformance::{Control, Endpoint, Snapshot};
 use crate::memory::faults::{Fault, FaultLayer, Faults};
+use crate::memory::fetch::Fetches;
 use crate::memory::handlers::Store;
 pub(crate) use crate::memory::objects::{now_ms, ts};
 
@@ -216,6 +217,10 @@ pub(crate) struct Shared {
     pub(crate) unreferenced_object_quota: Option<usize>,
     /// `MemoryStoreBuilder::max_batch_entries`.
     pub(crate) max_batch_entries: usize,
+    /// `MemoryStoreBuilder::fetch_streams_per_token`, off by default.
+    pub(crate) fetch_streams_per_token: Option<usize>,
+    /// The fetch streams each token has open.
+    pub(crate) fetches: Fetches,
     /// The faults armed on unary calls.
     pub(crate) faults: Arc<Mutex<Faults>>,
 }
@@ -396,6 +401,7 @@ pub struct MemoryStoreBuilder {
     trusted_root: Option<String>,
     unreferenced_object_quota: Option<usize>,
     max_batch_entries: Option<usize>,
+    fetch_streams_per_token: Option<usize>,
     authorizer: Option<Arc<dyn Authorizer>>,
 }
 
@@ -436,6 +442,15 @@ impl MemoryStoreBuilder {
     #[must_use]
     pub fn max_batch_entries(mut self, n: usize) -> Self {
         self.max_batch_entries = Some(n);
+        self
+    }
+
+    /// Refuses a token's fetch stream beyond its `n`th open one with
+    /// `RESOURCE_EXHAUSTED`, `limit` `fetch_streams_per_token`, as a served
+    /// store does at 16 (off by default).
+    #[must_use]
+    pub fn fetch_streams_per_token(mut self, n: usize) -> Self {
+        self.fetch_streams_per_token = Some(n);
         self
     }
 
@@ -494,6 +509,8 @@ impl MemoryStoreBuilder {
             cut_after: AtomicUsize::new(usize::MAX),
             unreferenced_object_quota: self.unreferenced_object_quota,
             max_batch_entries: self.max_batch_entries.unwrap_or(MAX_BATCH_ENTRIES),
+            fetch_streams_per_token: self.fetch_streams_per_token,
+            fetches: Arc::default(),
             faults: Arc::default(),
         });
         let (cert_der, key_der, pin) = certificate()?;

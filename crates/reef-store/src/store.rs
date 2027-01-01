@@ -4,6 +4,7 @@
 
 mod access;
 mod error;
+mod fetch;
 mod objects;
 mod parts;
 mod reader;
@@ -11,6 +12,7 @@ mod write;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prometheus_client::registry::Registry;
@@ -224,6 +226,10 @@ pub(crate) struct Replica {
     quota: QuotaConfig,
     assemblies: Arc<Semaphore>,
     walks: Arc<Semaphore>,
+    /// A test's frame bound for fetch streams, 0 for none, and the frames
+    /// after which it cuts them, `usize::MAX` for never.
+    pub(crate) frame_bytes: AtomicUsize,
+    pub(crate) cut_after: AtomicUsize,
     pub(crate) metrics: StoreMetrics,
     /// The bucket's notes, and the ids of the tokens it held them of at
     /// start.
@@ -394,6 +400,8 @@ impl Store {
                 quota: config.quota,
                 assemblies: Arc::new(Semaphore::new(ASSEMBLIES)),
                 walks: Arc::new(Semaphore::new(WALKS)),
+                frame_bytes: AtomicUsize::new(0),
+                cut_after: AtomicUsize::new(usize::MAX),
                 metrics,
                 kept,
                 noted,

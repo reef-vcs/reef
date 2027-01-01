@@ -1,0 +1,565 @@
+//! `FetchObjects` and `FetchCommits` (ADR 0127 decision 8; ADR 0129 decisions
+//! 5, 9 and 13).
+//!
+//! A stream is planned, then sent. The plan is the ids it will carry, made
+//! from rows, with the bytes of trees and chunk lists alone, so that the first
+//! frame lists what is missing and the last says so, as `MemoryStore`'s do.
+//! Then the bytes of a frame at a time are read, each object hashed again. No
+//! step holds a database connection while it waits for the bucket or for the
+//! reader.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use reef_api::store::v1;
+use reef_objects::{Kind, ObjectId};
+use reef_store_core::errors::{exhausted, invalid_resume_token, unavailable};
+use reef_store_core::fetch::{
+    CommitPlanner, Emit, Frame, ObjectFramer, TreeWalker, ValidFetchCommits, ValidFetchObjects,
+};
+use reef_store_core::limits::MAX_PART;
+use reef_store_core::names::RepoId;
+use reef_store_core::tokens::{Cursor, Fingerprint, make};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tonic::Status;
+use tonic::codegen::BoxStream;
+
+use super::{RETRY_AFTER_MS, Replica};
+use crate::db::objects::{self, Stored};
+use crate::segment::SegmentId;
+use crate::streams::{Decoding, Entry, Opened, Outlet};
+
+/// The object bytes of one frame, short of an object that is larger. A stream
+/// has several messages' worth of buffers under way, each as large as its
+/// largest, so this is a sixth of what a client takes.
+const FRAME_BYTES: usize = 512 << 10;
+/// The most objects whose bytes are read together, and the most of any
+/// segment that read may span, gaps between them included. Each read is a
+/// round trip to the bucket, so a million small files must not take a million
+/// of them.
+const GROUP: usize = 1_024;
+const GROUP_SPAN: usize = 2 << 20;
+/// The rows one query of the sending reads.
+const ROWS: usize = 1_000;
+/// The most bytes of trees and chunk lists one round of the planning reads,
+/// at least one object's.
+const ROUND_BYTES: u64 = 8 << 20;
+/// The most commits one query of the planning follows.
+const ANCESTORS: usize = 10_000;
+/// A plan is wide once a round reads this much of trees and chunk lists, or
+/// once it holds [`WIDE_HELD`].
+const WIDE_ROUND: u64 = 1 << 20;
+const WIDE_HELD: usize = 4 << 20;
+
+/// What a stream will carry.
+#[derive(Default)]
+struct Plan {
+    items: Vec<ObjectId>,
+    missing: Vec<ObjectId>,
+    unknown_haves: Vec<ObjectId>,
+}
+
+impl Plan {
+    fn bytes(&self) -> usize {
+        (self.items.capacity() + self.missing.capacity() + self.unknown_haves.capacity())
+            * size_of::<ObjectId>()
+    }
+}
+
+/// What a stream's task works with.
+struct Fetch {
+    replica: Arc<Replica>,
+    entry: Arc<Entry>,
+    reads: Arc<Semaphore>,
+    decoding: Decoding,
+    wide: Arc<Semaphore>,
+    walk_work: u64,
+}
+
+/// Runs `work`, which takes the processor, off the threads that serve. It
+/// holds `entry` until it ends, whatever becomes of its stream.
+async fn off_thread<T: Send + 'static>(
+    entry: &Arc<Entry>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    let entry = entry.clone();
+    tokio::task::spawn_blocking(move || {
+        let done = work();
+        drop(entry);
+        done
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(error = %error, "a fetch's plan did not finish");
+        unavailable(RETRY_AFTER_MS)
+    })
+}
+
+impl Fetch {
+    fn repository(&self) -> RepoId {
+        self.entry.repository()
+    }
+
+    /// Reads rows in a task of its own, so that a stream that ends meanwhile
+    /// does not cost its connection.
+    async fn read_rows<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(Arc<Replica>) -> futures::future::BoxFuture<'static, Result<T, Status>>
+        + Send
+        + 'static,
+    ) -> Result<T, Status> {
+        let place = self
+            .reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable(RETRY_AFTER_MS))?;
+        let (replica, entry) = (self.replica.clone(), self.entry.clone());
+        tokio::spawn(async move {
+            let _held = (place, entry);
+            read(replica).await
+        })
+        .await
+        .map_err(|_| unavailable(RETRY_AFTER_MS))?
+    }
+
+    /// One of the places of wide plans, held until its plan is made. No
+    /// holder waits for a reader.
+    async fn wide_place(&self) -> Result<OwnedSemaphorePermit, Status> {
+        let place = self.wide.clone().acquire_owned().await;
+        place.map_err(|_| unavailable(RETRY_AFTER_MS))
+    }
+
+    async fn rows(&self, ids: Vec<ObjectId>) -> Result<HashMap<ObjectId, Stored>, Status> {
+        let repo = self.repository();
+        self.read_rows(move |replica| {
+            Box::pin(async move {
+                let rows = replica.reader.rows(repo, &ids).await;
+                rows.map_err(|error| replica.unread(error))
+            })
+        })
+        .await
+    }
+
+    async fn encodings(
+        &self,
+        rows: &HashMap<ObjectId, Stored>,
+    ) -> Result<HashMap<ObjectId, Arc<[u8]>>, Status> {
+        let read = self.replica.reader.bytes(self.repository(), rows).await;
+        read.map_err(|error| self.replica.unread(error))
+    }
+
+    async fn plan_objects(&self, valid: ValidFetchObjects) -> Result<Plan, Status> {
+        // A request may carry megabytes of prefixes.
+        let prefixes = &valid.prefixes;
+        let asked = valid.ids.len() * size_of::<ObjectId>()
+            + prefixes
+                .iter()
+                .map(|prefix| prefix.len() + size_of::<String>())
+                .sum::<usize>();
+        self.entry.holds(asked)?;
+        // Without a closure the walk asks only whether each id is stored.
+        let walks = valid.closure != v1::Closure::Unspecified;
+        let mut walker = off_thread(&self.entry, move || TreeWalker::new(&valid)).await?;
+        let mut plan = Plan::default();
+        let mut fed: Vec<(ObjectId, Option<Arc<[u8]>>)> = Vec::new();
+        let mut leaves = Vec::new();
+        // Held from before a round's bytes are read until they are decoded.
+        let mut part = None;
+        let mut wide = None;
+        loop {
+            (walker, plan) = off_thread(&self.entry, move || {
+                for (id, encoding) in fed {
+                    walker.feed(id, encoding.as_deref());
+                }
+                for id in leaves {
+                    walker.feed_leaf(id);
+                }
+                while let Some(emit) = walker.next() {
+                    match emit {
+                        Emit::Object(id) => plan.items.push(id),
+                        Emit::Missing(id) => plan.missing.push(id),
+                    }
+                }
+                (walker, plan)
+            })
+            .await?;
+            drop(part.take());
+            self.entry.holds(plan.bytes() + walker.held_bytes())?;
+            if walker.work() > self.walk_work {
+                self.replica
+                    .metrics
+                    .refused("fetch_walk", self.repository());
+                return Err(exhausted("fetch_walk", RETRY_AFTER_MS));
+            }
+            let wanted = walker.wants();
+            if wanted.is_empty() {
+                return Ok(plan);
+            }
+            let rows = self.rows(wanted.clone()).await?;
+            (fed, leaves) = (Vec::new(), Vec::new());
+            let mut chosen = HashMap::new();
+            let mut bytes = 0;
+            for id in wanted {
+                match rows.get(&id) {
+                    None => fed.push((id, None)),
+                    Some(row)
+                        if walks && matches!(row.facts.kind, Kind::Tree | Kind::ChunkList) =>
+                    {
+                        // One past the bound is asked for again.
+                        if bytes == 0 || bytes + u64::from(row.size) <= ROUND_BYTES {
+                            bytes += u64::from(row.size);
+                            chosen.insert(id, *row);
+                        }
+                    }
+                    Some(_) => leaves.push(id),
+                }
+            }
+            // Before the part of `decoding`, whose holders wait for nothing.
+            if wide.is_none() && (bytes >= WIDE_ROUND || walker.held_bytes() >= WIDE_HELD) {
+                wide = Some(self.wide_place().await?);
+            }
+            if bytes > 0 {
+                part = Some(self.decoding.part(bytes).await?);
+            }
+            let mut read = self.encodings(&chosen).await?;
+            // One the bucket lost or altered is fed as one not stored.
+            fed.extend(chosen.into_keys().map(|id| (id, read.remove(&id))));
+        }
+    }
+
+    async fn plan_commits(&self, valid: &ValidFetchCommits) -> Result<Plan, Status> {
+        let mut planner = CommitPlanner::new(valid);
+        // Commits read and not yet asked for, with their parents; `None` for
+        // an object that is not a commit.
+        let mut graph: HashMap<ObjectId, Option<Vec<ObjectId>>> = HashMap::new();
+        let mut rounds = 0_u32;
+        let mut wide = None;
+        while let Some(ids) = planner.wants() {
+            let unread: Vec<ObjectId> = ids
+                .iter()
+                .filter(|id| !graph.contains_key(id))
+                .copied()
+                .collect();
+            if !unread.is_empty() {
+                if graph.len() > 4 * ANCESTORS {
+                    graph.retain(|id, _| ids.contains(id));
+                }
+                // A query answers the ids asked about before their ancestors,
+                // so no more of them than it may answer.
+                for some in unread.chunks(ANCESTORS / 2) {
+                    let (repo, some) = (self.repository(), some.to_vec());
+                    let found = self
+                        .read_rows(move |replica| {
+                            Box::pin(async move {
+                                replica
+                                    .pool
+                                    .read(async |client| {
+                                        objects::ancestors(client, repo, &some, ANCESTORS).await
+                                    })
+                                    .await
+                                    .map_err(|error| replica.failed(error))
+                            })
+                        })
+                        .await?;
+                    graph.extend(found);
+                }
+            }
+            for id in ids {
+                match graph.remove(&id) {
+                    Some(Some(parents)) => planner.feed(id, Some((parents, None))),
+                    Some(None) => planner.feed_other(id),
+                    None => planner.feed(id, None),
+                }
+            }
+            if wide.is_none() && planner.held_bytes() >= WIDE_HELD {
+                wide = Some(self.wide_place().await?);
+            }
+            // As much again is taken to finish the plan.
+            self.entry
+                .holds(2 * planner.held_bytes() + graph.capacity() * 2 * size_of::<ObjectId>())?;
+            rounds = rounds.wrapping_add(1);
+            if rounds.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
+        }
+        off_thread(&self.entry, move || {
+            let plan = planner.finish();
+            Plan {
+                items: plan.order,
+                missing: plan.missing,
+                unknown_haves: plan.unknown_haves,
+            }
+        })
+        .await
+    }
+
+    /// Sends what `plan` holds from where `resume` says, as `message` shapes
+    /// each frame.
+    async fn send<T>(
+        &self,
+        outlet: &Outlet<T>,
+        mut plan: Plan,
+        resume: Option<u64>,
+        fingerprint: Fingerprint,
+        message: impl Fn(Frame, String, bool) -> T,
+    ) -> Result<(), Status> {
+        let total = plan.items.len();
+        let start = usize::try_from(resume.unwrap_or(0))
+            .ok()
+            .filter(|start| *start <= total)
+            .ok_or_else(invalid_resume_token)?;
+        let held = plan.bytes();
+        self.entry.holds(held)?;
+        let mut framer =
+            ObjectFramer::new(match self.replica.frame_bytes.load(Ordering::Relaxed) {
+                0 => FRAME_BYTES,
+                set => set,
+            });
+        // The framer holds them now, and the charge above stands for them.
+        framer.missing_all(std::mem::take(&mut plan.missing));
+        framer.start_at(start);
+        let mut sender = Sender {
+            outlet,
+            metrics: &self.replica.metrics,
+            cut: self.replica.cut_after.load(Ordering::Relaxed),
+            sent: 0,
+            unknown_haves: plan
+                .unknown_haves
+                .iter()
+                .map(|id| id.as_bytes().to_vec())
+                .collect(),
+            fingerprint,
+            message,
+        };
+        let mut next = Place { at: start, total };
+        for chunk in plan.items[start..].chunks(ROWS) {
+            let rows = self.rows(chunk.to_vec()).await?;
+            let mut rest = chunk;
+            while !rest.is_empty() {
+                let (group, after) = rest.split_at(group_len(rest, &rows));
+                rest = after;
+                outlet.room().await?;
+                let chosen: HashMap<ObjectId, Stored> = group
+                    .iter()
+                    .filter_map(|id| Some((*id, *rows.get(id)?)))
+                    .collect();
+                let large: usize = chosen
+                    .values()
+                    .map(|row| row.size as usize)
+                    .filter(|size| *size > MAX_PART)
+                    .sum();
+                // The reader copies what it read of it, to hash it apart.
+                if large > 0 {
+                    self.entry.holds(held + 2 * large)?;
+                }
+                let mut read = self.encodings(&chosen).await?;
+                if large > 0 {
+                    self.entry.holds(held + large)?;
+                }
+                for id in group {
+                    next.at += 1;
+                    if let (Some(row), Some(encoding)) = (chosen.get(id), read.remove(id)) {
+                        let object = (*id, encoding, row.complete);
+                        sender.object(&mut framer, object, &next).await?;
+                    } else {
+                        framer.missing(*id);
+                        framer.skip();
+                    }
+                }
+                if large > 0 {
+                    self.entry.holds(held)?;
+                }
+                if sender.is_cut() {
+                    return Ok(());
+                }
+            }
+        }
+        let mut owed = framer.finish();
+        let last = owed.pop();
+        for frame in owed {
+            sender.frame(frame, false).await?;
+        }
+        if let Some(frame) = last {
+            sender.frame(frame, true).await?;
+        }
+        Ok(())
+    }
+}
+
+/// How far a stream is in its plan.
+struct Place {
+    /// The items sent or passed over, the one in hand among them.
+    at: usize,
+    total: usize,
+}
+
+/// How many of `ids`, from the first, have their bytes read together: a
+/// frame's worth of objects, and no more than [`GROUP_SPAN`] of their
+/// segments.
+fn group_len(ids: &[ObjectId], rows: &HashMap<ObjectId, Stored>) -> usize {
+    let (mut bytes, mut span, mut length) = (0, 0, 0);
+    // The first and last byte wanted of each segment.
+    let mut wanted: HashMap<SegmentId, (usize, usize)> = HashMap::new();
+    for id in ids.iter().take(GROUP) {
+        if let Some(row) = rows.get(id) {
+            let (start, size) = (row.offset as usize, row.size as usize);
+            let held = wanted.get(&row.segment).copied();
+            let (low, high) = held.map_or((start, start + size), |(low, high)| {
+                (low.min(start), high.max(start + size))
+            });
+            let grown = high - low - held.map_or(0, |(low, high)| high - low);
+            if length > 0 && (bytes + size > FRAME_BYTES || span + grown > GROUP_SPAN) {
+                break;
+            }
+            bytes += size;
+            span += grown;
+            wanted.insert(row.segment, (low, high));
+        }
+        length += 1;
+    }
+    length
+}
+
+/// Puts one stream's frames into its outlet.
+struct Sender<'a, T, M> {
+    outlet: &'a Outlet<T>,
+    metrics: &'a crate::metrics::StoreMetrics,
+    /// A test's cut: the frames sent before the stream ends unfinished.
+    cut: usize,
+    sent: usize,
+    unknown_haves: Vec<Vec<u8>>,
+    fingerprint: Fingerprint,
+    message: M,
+}
+
+impl<T, M: Fn(Frame, String, bool) -> T> Sender<'_, T, M> {
+    fn is_cut(&self) -> bool {
+        self.sent >= self.cut
+    }
+
+    /// Packs one object, whole or in parts, and sends the frames that fills.
+    async fn object(
+        &mut self,
+        framer: &mut ObjectFramer,
+        (id, encoding, complete): (ObjectId, Arc<[u8]>, bool),
+        place: &Place,
+    ) -> Result<(), Status> {
+        if encoding.len() <= MAX_PART {
+            for frame in framer.push(id, encoding, complete) {
+                self.frame(frame, false).await?;
+            }
+            return Ok(());
+        }
+        if let Some(frame) = framer.flush() {
+            self.frame(frame, false).await?;
+        }
+        for (nth, data) in encoding.chunks(MAX_PART).enumerate() {
+            let last = nth * MAX_PART + data.len() == encoding.len();
+            let part = v1::ObjectPart {
+                id: id.as_bytes().to_vec(),
+                size: encoding.len() as u64,
+                offset: (nth * MAX_PART) as u64,
+                data: data.to_vec(),
+                complete,
+            };
+            let frame = framer.part(part, last);
+            let done = last && place.at == place.total && !framer.owes_missing();
+            self.frame(frame, done).await?;
+        }
+        Ok(())
+    }
+
+    async fn frame(&mut self, mut frame: Frame, done: bool) -> Result<(), Status> {
+        if self.is_cut() {
+            return Ok(());
+        }
+        frame.unknown_have_ids = std::mem::take(&mut self.unknown_haves);
+        let bytes: usize = frame.objects.iter().map(Vec::len).sum::<usize>()
+            + frame
+                .parts
+                .iter()
+                .map(|part| part.data.len())
+                .sum::<usize>();
+        self.metrics.stream_frames.inc();
+        self.metrics.stream_bytes.inc_by(bytes as u64);
+        let token = make(self.fingerprint, &Cursor::Sent(frame.resume_next as u64));
+        self.sent += 1;
+        self.outlet.send((self.message)(frame, token, done)).await
+    }
+}
+
+impl Replica {
+    /// `FetchObjects`, for a request validated and a stream let open.
+    pub(crate) fn fetch_objects(
+        self: &Arc<Self>,
+        opened: Opened,
+        valid: ValidFetchObjects,
+    ) -> BoxStream<v1::FetchObjectsResponse> {
+        let fetch = Fetch {
+            replica: self.clone(),
+            entry: opened.entry.clone(),
+            reads: opened.reads.clone(),
+            decoding: opened.decoding.clone(),
+            wide: opened.wide.clone(),
+            walk_work: opened.walk_work,
+        };
+        opened.serve(move |outlet| async move {
+            let (resume, fingerprint) = (valid.resume, valid.fingerprint);
+            let plan = fetch.plan_objects(valid).await?;
+            fetch
+                .send(
+                    &outlet,
+                    plan,
+                    resume,
+                    fingerprint,
+                    |frame, resume_token, done| v1::FetchObjectsResponse {
+                        objects: frame.objects,
+                        missing_ids: frame.missing_ids,
+                        resume_token,
+                        done,
+                        complete: frame.complete,
+                        parts: frame.parts,
+                    },
+                )
+                .await
+        })
+    }
+
+    /// `FetchCommits`, as [`Replica::fetch_objects`].
+    pub(crate) fn fetch_commits(
+        self: &Arc<Self>,
+        opened: Opened,
+        valid: ValidFetchCommits,
+    ) -> BoxStream<v1::FetchCommitsResponse> {
+        let fetch = Fetch {
+            replica: self.clone(),
+            entry: opened.entry.clone(),
+            reads: opened.reads.clone(),
+            decoding: opened.decoding.clone(),
+            wide: opened.wide.clone(),
+            walk_work: opened.walk_work,
+        };
+        opened.serve(move |outlet| async move {
+            let plan = fetch.plan_commits(&valid).await?;
+            fetch
+                .send(
+                    &outlet,
+                    plan,
+                    valid.resume,
+                    valid.fingerprint,
+                    |frame, resume_token, done| v1::FetchCommitsResponse {
+                        commits: frame.objects,
+                        missing_ids: frame.missing_ids,
+                        unknown_have_ids: frame.unknown_have_ids,
+                        resume_token,
+                        done,
+                        complete: frame.complete,
+                        parts: frame.parts,
+                    },
+                )
+                .await
+        })
+    }
+}

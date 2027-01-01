@@ -1347,3 +1347,39 @@ What building `CheckObjects` and `PutObjects` settled or changed.
 **The schema.** Migration `0002_objects.sql` widens `objects.parent_count` to `integer`, since a commit of 16 MiB can name about 524,000 parents. It also leaves `objects_by_segment` with the segment id alone, which finds what the foreign key and the collector ask. With the repository in it, the planner used it for lookups by many object ids, taking one scan of a repository for cheaper than a descent for each id, and for one row of a repository it had no statistics for. Without statistics for a repository, the collector's own lookups by segment now read the repository instead; PR 6 keeps them on the index.
 
 **Not set yet.** `objects.generation` stays `NULL`: the fetch planner computes generations from parents.
+
+## Amendment, 2026-12-31 (R4.02 PR 3b): the download streams
+
+What building `FetchObjects` and `FetchCommits` settled or changed.
+
+**Planned, then sent.** A stream first makes the whole list of ids it will carry, from rows, with the bytes of trees and chunk lists alone and no bytes for a fetch with no closure. Then it reads, hashes and sends a frame's objects at a time. So the first frames list what is missing and the last one says `done`, as `MemoryStore`'s do, and a resume token past the plan is refused, as the stream's first answer. The price is that the first frame waits for the whole walk: about 3 s for a million files on a Mac. An object whose bytes are gone or not its own is listed in `missing_ids` of a later frame, and counted. A frame lists at most 16,384 missing ids, so that it stays under the 4 MiB a client decodes.
+
+**Frames of 512 KiB.** A served store bounds a frame's whole objects at 512 KiB, or one object that is larger, where `MemoryStore` takes 3 MiB. A stream has several messages' worth of buffers under way, each as large as its largest. An object over 1 MiB still goes in parts of 1 MiB.
+
+**The walk is bounded.** A tree met again with the same prefixes and the same have trees below it is not walked again: before, 40 trees that each named the next twice made 2^40 visits, in `MemoryStore` too. A walk asks for at most about 1,000 objects at a time, and looks at no more than 67,108,864 tree entries (`limit` `fetch_walk`), since haves made against stored trees can still multiply the visits.
+
+**Bounds (decision 13).** 16 streams per token and 64 per repository, held until both the response body is gone and the task that made its frames has stopped. The replica's streams hold at most 320 MiB between them, half of it for one token: each counts as 4 MiB, and its plan and a large object it is sending are added (`limit` `fetch_memory`, refused at the start or while it runs). 2 wide plans run at once, the next one waits; 128 MiB of trees may be read and decoded at once; half the pool's connections serve the streams' reads. None of these waits is for a reader, and no database connection is held across a bucket read or a wait for a reader.
+
+**What ends a stream.** Once a second each stream asks what a call asks as it arrives: whether the tokens are too old to judge by (`cause` `tokens_unread`), whether its token still works (`STORE_TOKEN_INVALID`), and whether the authorizer still allows the repository. A stopping server ends them after `shutdown.grace`. A reader that takes no frame for 60 s ends its stream `UNAVAILABLE`, `cause` `reader_stalled`. The 30 s of a call cover the handler alone, not the stream.
+
+**A stalled reader costs its connection.** `hyper` does not poll the body of a reader that has closed its window, so no ending reaches it and its body, its places and up to 2 frames stay. Where an ending is not taken within 5 s the connection is closed, which ends its other calls too.
+
+**Reads.** Any replica serves them, owner or not, since an id names one object; a blocked repository refuses them. An object is read by its repository's rows and segments, so one that only another repository has is missing, as one nobody has.
+
+**`complete` is the stored flag.** A frame reports the row's `complete`, and runs no walk: an object stored before what it names, and not asked about since, is reported without it, where `MemoryStore` reports it complete.
+
+**Memory measured.** On a Mac, release build, the peak footprint of a freshly started server:
+
+| 64 streams (4 tokens) | Peak |
+| --- | --- |
+| of 40 objects of 200 KiB, read or not | about 210 MiB (one stream: 11 MiB) |
+| of one object of 16 MiB | about 410 MiB (one stream: 65 MiB) |
+| walking a tree of 16 MiB | about 500 MiB |
+| listing a tree's 390,000 missing files | about 1.1 GiB (one stream: 124 MiB) |
+
+The last is mostly buffers the allocator keeps after they are freed. Beside 12 large objects of 16 MiB completing and 14 callers walking such trees, the peak was 1.85 to 1.97 GiB, of which those calls alone took 1.7 GiB. PR 3a's amendment says about 620 MiB for its caps, under a load that it does not describe enough to repeat. A replica of 2 GiB therefore has no room for a collector's mark of 1 GiB beside the worst of both, which PR 6 has to settle before it serves one. Linux is not measured.
+
+**A repository of a million objects**, 1,000 directories of 1,000 files, and 200,000 commits: a full `FetchObjects` took 6.6 s and added about 140 MiB, and `FetchCommits` of all the commits took 1.8 s.
+
+**Not changed (issue #794).** The receive buffer of accepted sockets stays the system's. Uploads over one connection moved 227 MiB/s at no delay, 20 MiB/s at 40 ms of round trip and 8 MiB/s at 100 ms, which is the HTTP/2 connection window of 1 MiB. A buffer under that would lower it further, and on Linux setting one also ends the kernel's autotuning. What a smaller buffer does to throughput at a real round trip was not measured: that needs a delay in the kernel. The header list limit stays 16 KiB: the cost the issue gives was not reproduced.
+

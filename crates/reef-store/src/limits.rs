@@ -391,6 +391,15 @@ impl Peer {
         address.refusals = 0;
     }
 
+    /// Closes the connection: its reader takes nothing, and nothing else frees
+    /// what waits for it.
+    pub(crate) fn close(&self) {
+        let state = self.admission.state();
+        if let Some(connection) = state.connections.get(&self.id) {
+            connection.end.cancel();
+        }
+    }
+
     /// A request's token was refused. In backoff the connection is closed for
     /// it. Answers the address, as it is counted, when this refusal began one.
     pub(crate) fn refused(&self) -> Option<IpAddr> {

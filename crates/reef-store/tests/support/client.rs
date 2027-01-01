@@ -155,3 +155,31 @@ pub(crate) async fn put(
         .await
         .map(tonic::Response::into_inner)
 }
+
+/// A `FetchObjects` of nothing, as far as its first answer.
+pub(crate) async fn fetch(channel: &Channel, token: &str, repository: &str) -> Result<(), Status> {
+    let message = v1::FetchObjectsRequest {
+        repository: repository.to_owned(),
+        ..v1::FetchObjectsRequest::default()
+    };
+    ObjectServiceClient::new(channel.clone())
+        .fetch_objects(request(message, token))
+        .await
+        .map(drop)
+}
+
+/// A `FetchCommits` of nothing, as far as its first answer.
+pub(crate) async fn fetch_commits(
+    channel: &Channel,
+    token: &str,
+    repository: &str,
+) -> Result<(), Status> {
+    let message = v1::FetchCommitsRequest {
+        repository: repository.to_owned(),
+        ..v1::FetchCommitsRequest::default()
+    };
+    ObjectServiceClient::new(channel.clone())
+        .fetch_commits(request(message, token))
+        .await
+        .map(drop)
+}

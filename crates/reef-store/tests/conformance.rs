@@ -22,7 +22,12 @@ use support::client;
 use support::control::ServerControl;
 use support::store::TestStore;
 
-const OBJECT_CASES: [&str; 1] = ["partial_uploads_are_per_caller"];
+const OBJECT_CASES: [&str; 4] = [
+    "streams_resume",
+    "large_objects_in_parts",
+    "partial_uploads_are_per_caller",
+    "a_have_skips_an_equal_file",
+];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn object_cases_pass() {
@@ -42,7 +47,11 @@ async fn object_cases_pass() {
     let server = Server::start(&store.config, seams).await.unwrap();
     server.store().hooks().poll().await;
     let url = format!("https://{}", server.api_addr());
-    let endpoint = Endpoint::new(url, server.pin()).with_control(Arc::new(ServerControl { clock }));
+    let framing = server.store().hooks().framing();
+    let endpoint = Endpoint::new(url, server.pin()).with_control(Arc::new(ServerControl {
+        clock,
+        framing: Some(framing),
+    }));
 
     let report = run_only(&endpoint, &tokens, &Options::default(), &OBJECT_CASES).await;
     for case in &report.cases {

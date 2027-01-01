@@ -151,6 +151,13 @@ impl Tokens {
             .is_some_and(|row| self.ended(row, now).is_none())
     }
 
+    /// Why the token `id` does not work at `now`, if it does not.
+    pub(crate) fn state_now(&self, id: &str, now: SystemTime) -> Option<TokenState> {
+        self.rows()
+            .get(id)
+            .map_or(Some(TokenState::Unknown), |row| self.ended(row, now))
+    }
+
     /// When the read that gave these began.
     pub(crate) fn began(&self) -> Duration {
         self.read.read().unwrap_or_else(PoisonError::into_inner).1

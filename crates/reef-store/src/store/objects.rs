@@ -556,7 +556,7 @@ impl Replica {
         Ok(whole.iter().copied().collect())
     }
 
-    fn unread(&self, error: ReadError) -> Status {
+    pub(super) fn unread(&self, error: ReadError) -> Status {
         match error {
             ReadError::Db(error) => self.failed(error),
             ReadError::Bucket(error) => bucket_failed(&error),

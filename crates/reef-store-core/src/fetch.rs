@@ -1,6 +1,7 @@
 //! Fetch planners and frame packing (ADR 0127 decision 8; ADR 0129
 //! decision 1).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use reef_api::store::v1;
@@ -190,114 +191,277 @@ pub enum Emit {
     Missing(ObjectId),
 }
 
-enum WalkTask {
-    Tree(ObjectId, String),
-    File(ObjectId),
-    Exact(ObjectId),
+/// The most ids one round of [`TreeWalker::wants`] names.
+const WANTED: usize = 1_000;
+/// The most decoded bytes a walk keeps of objects it has not come to yet.
+const KEPT_BYTES: usize = 32 << 20;
+
+impl At {
+    fn bytes(&self) -> usize {
+        size_of::<At>() + self.haves.as_deref().map_or(0, size_of_val)
+    }
 }
 
-#[derive(Clone)]
+/// An object the walk has still to come to.
+struct Visit {
+    id: ObjectId,
+    task: Task,
+}
+
+enum Task {
+    /// An id the request named, with no closure.
+    Exact,
+    /// A file, a symlink or a chunk.
+    File,
+    /// A tree at a path. Boxed, so that a file's place on the stack is small:
+    /// one tree can put 390,000 there.
+    Tree(Box<At>),
+}
+
+/// Where a tree lies among the request's prefixes, and the haves' trees there.
+struct At {
+    within: Within,
+    haves: Option<Arc<[ObjectId]>>,
+}
+
+#[derive(Clone, Copy)]
 enum EntryInfo {
     File(ObjectId),
-    Symlink(ObjectId),
     Tree(ObjectId),
 }
 
-#[derive(Clone)]
-struct TreeInfo {
-    entries: Vec<(String, EntryInfo)>,
+/// A decoded tree's entries. Their names share one buffer: the widest tree has
+/// 390,000 of them.
+struct Entries {
+    names: String,
+    /// Each entry's end in `names`, and what it names.
+    entries: Vec<(u32, EntryInfo)>,
 }
 
-#[derive(Clone)]
+impl Entries {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (&str, EntryInfo)> {
+        self.entries.iter().enumerate().map(|(nth, (end, info))| {
+            let from = nth
+                .checked_sub(1)
+                .map_or(0, |before| self.entries[before].0);
+            (&self.names[from as usize..*end as usize], *info)
+        })
+    }
+}
+
 enum Loaded {
     Absent,
     Invalid,
-    Tree(TreeInfo),
+    Tree(Entries),
     ChunkList(Vec<ObjectId>),
     Leaf,
 }
 
+impl Loaded {
+    /// About what it takes in memory.
+    fn bytes(&self) -> usize {
+        match self {
+            Loaded::Tree(tree) => {
+                tree.names.capacity() + tree.entries.capacity() * size_of::<(u32, EntryInfo)>()
+            }
+            Loaded::ChunkList(children) => children.len() * size_of::<ObjectId>(),
+            Loaded::Absent | Loaded::Invalid | Loaded::Leaf => 0,
+        }
+    }
+}
+
+/// Where a path lies among a request's `path_prefixes`.
+#[derive(Clone, Copy)]
+enum Within {
+    /// At or under one, or there are none: everything below is wanted.
+    All,
+    /// Above the prefixes `sorted[from..to]`, which share their first `at`
+    /// bytes: the path and its `/`.
+    Above { from: usize, to: usize, at: usize },
+}
+
+/// A request's prefixes, without their trailing `/`, in byte order, so that
+/// those under one path lie together and an entry costs two searches of them.
+struct Prefixes(Vec<Box<str>>);
+
+impl Prefixes {
+    fn new(prefixes: &[String]) -> Prefixes {
+        let mut sorted: Vec<Box<str>> = prefixes
+            .iter()
+            .map(|prefix| prefix.trim_end_matches('/').into())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Prefixes(sorted)
+    }
+
+    fn root(&self) -> Within {
+        if self.0.is_empty() {
+            Within::All
+        } else {
+            Within::Above {
+                from: 0,
+                to: self.0.len(),
+                at: 0,
+            }
+        }
+    }
+
+    /// Where the entry `name` of a directory at `within` lies; `None` when no
+    /// prefix reaches it.
+    fn entry(&self, within: Within, name: &str) -> Option<Within> {
+        let Within::Above { from, to, at } = within else {
+            return Some(Within::All);
+        };
+        let prefixes = &self.0[from..to];
+        if prefixes
+            .binary_search_by(|prefix| prefix.as_bytes()[at..].cmp(name.as_bytes()))
+            .is_ok()
+        {
+            return Some(Within::All);
+        }
+        let before = |end: u8| {
+            prefixes.partition_point(|prefix| {
+                prefix.as_bytes()[at..]
+                    .iter()
+                    .copied()
+                    .lt(name.bytes().chain([end]))
+            })
+        };
+        // `0` follows `/`: between the two lies what starts `name/`.
+        let (first, after) = (before(b'/'), before(b'/' + 1));
+        (first < after).then_some(Within::Above {
+            from: from + first,
+            to: from + after,
+            at: at + name.len() + 1,
+        })
+    }
+}
+
+/// The first half of an id, which is what a walk remembers of it.
+fn short(id: &ObjectId) -> u128 {
+    let mut half = [0; 16];
+    half.copy_from_slice(&id.as_bytes()[..16]);
+    u128::from_le_bytes(half)
+}
+
 /// The `FetchObjects` closure walk, as a sans-IO state machine: DFS pre-order,
-/// a tree before its children, entries in tree order. It asks for every id it
-/// can name in one round, and keeps only the decoded child lists it needs.
+/// a tree before its children, entries in tree order. Each object is given
+/// once. A tree met again with the same prefixes and haves below it is not
+/// walked again, so that a walk takes time in proportion to what is stored,
+/// not to the paths through it.
 pub struct TreeWalker {
     closure: v1::Closure,
-    prefixes: Vec<String>,
-    have_roots: Vec<ObjectId>,
-    stack: Vec<WalkTask>,
-    loaded: std::collections::HashMap<ObjectId, Loaded>,
-    want_vec: Vec<ObjectId>,
-    want_set: std::collections::HashSet<ObjectId>,
-    emitted: std::collections::HashSet<ObjectId>,
-    missing_emitted: std::collections::HashSet<ObjectId>,
+    prefixes: Prefixes,
+    stack: Vec<Visit>,
+    /// Objects fed and not yet come to.
+    loaded: HashMap<ObjectId, Loaded>,
+    loaded_bytes: usize,
+    emitted: HashSet<u128>,
+    missing: HashSet<u128>,
+    /// The trees walked, each with what bounded its walk.
+    walked: HashSet<u128>,
+    /// The bytes of the request's prefixes, which the walk keeps.
+    prefix_bytes: usize,
+    /// The bytes of what the stack's trees hold beside their places.
+    have_bytes: usize,
+    work: u64,
 }
 
 impl TreeWalker {
     /// Starts a walk for `request`.
     pub fn new(request: &ValidFetchObjects) -> TreeWalker {
-        let mut stack = Vec::new();
+        let prefixes = Prefixes::new(&request.prefixes);
+        let mut haves = request.haves.clone();
+        haves.sort_unstable();
+        haves.dedup();
+        let haves: Option<Arc<[ObjectId]>> = (!haves.is_empty()).then(|| haves.into());
         let mut walker = TreeWalker {
             closure: request.closure,
-            prefixes: request.prefixes.clone(),
-            have_roots: request.haves.clone(),
             stack: Vec::new(),
-            loaded: std::collections::HashMap::new(),
-            want_vec: Vec::new(),
-            want_set: std::collections::HashSet::new(),
-            emitted: std::collections::HashSet::new(),
-            missing_emitted: std::collections::HashSet::new(),
+            loaded: HashMap::new(),
+            loaded_bytes: 0,
+            emitted: HashSet::new(),
+            missing: HashSet::new(),
+            walked: HashSet::new(),
+            prefix_bytes: prefixes
+                .0
+                .iter()
+                .map(|prefix| prefix.len() + size_of::<Box<str>>())
+                .sum(),
+            have_bytes: 0,
+            work: 0,
+            prefixes,
         };
-        match request.closure {
-            v1::Closure::Unspecified => {
-                for id in request.ids.iter().rev() {
-                    stack.push(WalkTask::Exact(*id));
-                }
-                for id in &request.ids {
-                    walker.request(*id);
-                }
-            }
-            v1::Closure::Trees | v1::Closure::Files => {
-                for id in request.ids.iter().rev() {
-                    if !special(*id) {
-                        stack.push(WalkTask::Tree(*id, String::new()));
-                    }
-                }
-                for id in &request.ids {
-                    if !special(*id) {
-                        walker.request(*id);
-                    }
+        for id in request.ids.iter().rev() {
+            match request.closure {
+                v1::Closure::Unspecified => walker.push(*id, Task::Exact),
+                v1::Closure::Trees | v1::Closure::Files => {
+                    let within = walker.prefixes.root();
+                    let haves = haves.clone();
+                    walker.push(*id, Task::Tree(Box::new(At { within, haves })));
                 }
             }
         }
-        walker.stack = stack;
         walker
     }
 
-    /// Ids the walk must decode next: every id it could name in this round.
+    /// Ids the walk must be fed next, the one it waits for first. One that is
+    /// not fed is asked for again.
     pub fn wants(&mut self) -> Vec<ObjectId> {
-        std::mem::take(&mut self.want_vec)
+        if self.loaded.len() > 2 * WANTED || self.loaded_bytes > KEPT_BYTES {
+            let next: Vec<ObjectId> = self
+                .stack
+                .last()
+                .map_or_else(Vec::new, |visit| needs(visit).collect());
+            self.loaded.retain(|id, _| next.contains(id));
+            self.loaded_bytes = self.loaded.values().map(Loaded::bytes).sum();
+        }
+        let mut wanted = Vec::new();
+        let mut named = HashSet::new();
+        for visit in self.stack.iter().rev().take(4 * WANTED) {
+            if wanted.len() >= WANTED {
+                break;
+            }
+            if self.passed(visit) {
+                continue;
+            }
+            for id in needs(visit) {
+                if !self.loaded.contains_key(&id) && named.insert(id) {
+                    wanted.push(id);
+                }
+            }
+        }
+        wanted
     }
 
     /// Supplies the encoding for a wanted id; `None` when not stored. Only
     /// the decoded form the walk uses is kept.
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>) {
-        self.want_set.remove(&id);
         let loaded = match encoding {
             None => Loaded::Absent,
             Some(bytes) => match reef_objects::decode(bytes) {
                 Err(_) => Loaded::Invalid,
                 Ok(reef_objects::Object::Tree(tree)) => {
-                    let mut entries = Vec::with_capacity(tree.entries.len());
+                    let mut kept = Entries {
+                        names: String::with_capacity(
+                            tree.entries.iter().map(|entry| entry.name.len()).sum(),
+                        ),
+                        entries: Vec::with_capacity(tree.entries.len()),
+                    };
                     for entry in &tree.entries {
-                        let value = match &entry.value {
-                            reef_objects::EntryValue::File { id, .. } => EntryInfo::File(*id),
-                            reef_objects::EntryValue::Symlink(id) => EntryInfo::Symlink(*id),
+                        let info = match &entry.value {
+                            reef_objects::EntryValue::File { id, .. }
+                            | reef_objects::EntryValue::Symlink(id) => EntryInfo::File(*id),
                             reef_objects::EntryValue::Tree(id) => EntryInfo::Tree(*id),
                             reef_objects::EntryValue::GitSubmodule(_) => continue,
                         };
-                        entries.push((entry.name.to_owned(), value));
+                        kept.names.push_str(entry.name);
+                        // A tree is at most 16 MiB.
+                        let end = u32::try_from(kept.names.len()).unwrap_or(u32::MAX);
+                        kept.entries.push((end, info));
                     }
-                    Loaded::Tree(TreeInfo { entries })
+                    Loaded::Tree(kept)
                 }
                 Ok(reef_objects::Object::ChunkList(list)) => {
                     Loaded::ChunkList(list.children.iter().map(|(child, _)| *child).collect())
@@ -305,155 +469,150 @@ impl TreeWalker {
                 Ok(_) => Loaded::Leaf,
             },
         };
-        self.loaded.insert(id, loaded);
+        self.keep(id, loaded);
     }
 
-    fn request(&mut self, id: ObjectId) {
-        if self.loaded.contains_key(&id) {
-            return;
-        }
-        if self.want_set.insert(id) {
-            self.want_vec.push(id);
+    /// Supplies that a wanted id is stored and names nothing the walk follows:
+    /// a blob, a symlink or a commit, whose bytes it has no use for.
+    pub fn feed_leaf(&mut self, id: ObjectId) {
+        self.keep(id, Loaded::Leaf);
+    }
+
+    /// About what the walk holds in memory.
+    pub fn held_bytes(&self) -> usize {
+        (self.emitted.capacity() + self.walked.capacity()) * (size_of::<u128>() + 1)
+            + self.missing.capacity() * (size_of::<u128>() + 1)
+            + self.stack.capacity() * size_of::<Visit>()
+            + self.loaded.capacity() * size_of::<(ObjectId, Loaded)>()
+            + self.loaded_bytes
+            + self.prefix_bytes
+            + self.have_bytes
+    }
+
+    /// How many tree entries the walk has looked at.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
+    fn keep(&mut self, id: ObjectId, loaded: Loaded) {
+        self.loaded_bytes += loaded.bytes();
+        if let Some(old) = self.loaded.insert(id, loaded) {
+            self.loaded_bytes -= old.bytes();
         }
     }
 
-    fn prefetch_tasks(&mut self, tasks: &[WalkTask]) {
-        for task in tasks {
-            match task {
-                WalkTask::Tree(id, path) => {
-                    if !special(*id) && tree_included(path, &self.prefixes) {
-                        self.request(*id);
-                    }
-                }
-                WalkTask::File(id) | WalkTask::Exact(id) => {
-                    if !special(*id) {
-                        self.request(*id);
-                    }
-                }
+    fn take(&mut self, id: ObjectId) -> Option<Loaded> {
+        let loaded = self.loaded.remove(&id)?;
+        self.loaded_bytes -= loaded.bytes();
+        Some(loaded)
+    }
+
+    fn push(&mut self, id: ObjectId, task: Task) {
+        if let Task::Tree(at) = &task {
+            self.have_bytes += at.bytes();
+        }
+        self.stack.push(Visit { id, task });
+    }
+
+    fn pop(&mut self) -> Option<Visit> {
+        let visit = self.stack.pop()?;
+        if let Task::Tree(at) = &visit.task {
+            self.have_bytes -= at.bytes();
+        }
+        Some(visit)
+    }
+
+    /// What tells one walk of a tree from another that could find more.
+    fn walk_of(id: ObjectId, within: Within, haves: Option<&[ObjectId]>) -> u128 {
+        let (from, to, at) = match within {
+            Within::All if haves.is_none() => return short(&id),
+            Within::All => (0, 0, usize::MAX),
+            Within::Above { from, to, at } => (from, to, at),
+        };
+        let mut told = id.as_bytes().to_vec();
+        for number in [from, to, at] {
+            told.extend_from_slice(&(number as u64).to_le_bytes());
+        }
+        for have in haves.unwrap_or_default() {
+            told.extend_from_slice(have.as_bytes());
+        }
+        short(&ObjectId::of(&told))
+    }
+
+    /// Whether there is nothing to do at `visit`.
+    fn passed(&self, visit: &Visit) -> bool {
+        let id = visit.id;
+        match &visit.task {
+            Task::Exact => self.emitted.contains(&short(&id)) || self.missing.contains(&short(&id)),
+            Task::File => special(id) || self.emitted.contains(&short(&id)),
+            Task::Tree(at) => {
+                let haves = at.haves.as_deref();
+                special(id)
+                    || haves.is_some_and(|haves| haves.contains(&id))
+                    || self.walked.contains(&Self::walk_of(id, at.within, haves))
             }
         }
     }
 
     fn emit_missing(&mut self, id: ObjectId) -> Option<Emit> {
-        self.missing_emitted.insert(id).then_some(Emit::Missing(id))
+        self.missing.insert(short(&id)).then_some(Emit::Missing(id))
     }
 
     fn emit_object(&mut self, id: ObjectId) -> Option<Emit> {
-        self.emitted.insert(id).then_some(Emit::Object(id))
+        self.emitted.insert(short(&id)).then_some(Emit::Object(id))
     }
 
-    /// Requests the have tree prefixes a path will check, all roots at once.
-    fn prefetch_have_path(&mut self, path: &str) {
-        if path.is_empty() {
-            return;
-        }
-        let roots = self.have_roots.clone();
-        for root in roots {
-            let mut current = root;
-            for component in path.split('/') {
-                if !self.loaded.contains_key(&current) {
-                    self.request(current);
-                    break;
-                }
-                let next = match self.loaded.get(&current) {
-                    Some(Loaded::Tree(info)) => info.entries.iter().find_map(|(name, kind)| {
-                        if name == component
-                            && let EntryInfo::Tree(id) = kind
-                        {
-                            Some(*id)
-                        } else {
-                            None
-                        }
-                    }),
-                    _ => None,
-                };
-                match next {
-                    Some(id) => current = id,
-                    None => break,
-                }
-            }
-        }
-    }
-
-    fn have_tree_at(&mut self, root: ObjectId, path: &str) -> Result<Option<ObjectId>, ()> {
-        let mut current = root;
-        if path.is_empty() {
-            return Ok(Some(current));
-        }
-        for component in path.split('/') {
-            if !self.loaded.contains_key(&current) {
-                self.request(current);
-                return Err(());
-            }
-            let next = match self.loaded.get(&current) {
-                Some(Loaded::Tree(info)) => info.entries.iter().find_map(|(name, kind)| {
-                    if name == component
-                        && let EntryInfo::Tree(id) = kind
-                    {
-                        Some(*id)
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            };
-            match next {
-                Some(id) => current = id,
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(current))
-    }
-
-    /// The tree each have holds at `path`.
-    fn have_trees_at(&mut self, path: &str) -> Result<Vec<ObjectId>, ()> {
-        let roots = self.have_roots.clone();
-        let mut trees = Vec::with_capacity(roots.len());
-        for root in roots {
-            trees.extend(self.have_tree_at(root, path)?);
-        }
-        Ok(trees)
-    }
-
-    /// The files and symlinks in `trees`, the haves' trees at `path`, by name.
-    /// It asks in the same round for the subtrees the walk will compare with
-    /// those of `walked`, so that a have costs no round per directory.
-    fn files_in(
-        &mut self,
-        trees: &[ObjectId],
-        path: &str,
-        walked: &TreeInfo,
-    ) -> Result<std::collections::HashSet<(String, ObjectId)>, ()> {
-        let directories: std::collections::HashMap<&str, ObjectId> = walked
-            .entries
+    /// Puts what a walked tree names on the stack, its first entry on top.
+    fn descend(&mut self, tree: &Entries, within: Within, haves: Option<&[ObjectId]>) {
+        let theirs: Vec<Entries> = haves
+            .unwrap_or_default()
             .iter()
-            .filter_map(|(name, value)| match value {
-                EntryInfo::Tree(id) => Some((name.as_str(), *id)),
+            .filter_map(|have| match self.take(*have) {
+                Some(Loaded::Tree(entries)) => Some(entries),
                 _ => None,
             })
             .collect();
-        let mut files = std::collections::HashSet::new();
-        for tree in trees {
-            let Some(loaded) = self.loaded.get(tree).cloned() else {
-                self.request(*tree);
-                return Err(());
-            };
-            let Loaded::Tree(info) = loaded else { continue };
-            for (name, value) in info.entries {
-                match value {
-                    EntryInfo::File(id) | EntryInfo::Symlink(id) => {
-                        files.insert((name, id));
+        // The files the haves' trees here hold, by name, and their directories.
+        let mut held = HashSet::new();
+        let mut below: HashMap<&str, Vec<ObjectId>> = HashMap::new();
+        for entries in &theirs {
+            self.work += entries.entries.len() as u64;
+            for (name, info) in entries.iter() {
+                match info {
+                    EntryInfo::File(id) => {
+                        held.insert((name, id));
                     }
-                    EntryInfo::Tree(id) => {
-                        let changed = directories.get(name.as_str()).is_some_and(|new| *new != id);
-                        if changed && tree_included(&join_path(path, &name), &self.prefixes) {
-                            self.request(id);
-                        }
+                    EntryInfo::Tree(id) => below.entry(name).or_default().push(id),
+                }
+            }
+        }
+        self.work += tree.entries.len() as u64;
+        self.stack.reserve(tree.entries.len());
+        for (name, info) in tree.iter().rev() {
+            let Some(entry) = self.prefixes.entry(within, name) else {
+                continue;
+            };
+            match info {
+                EntryInfo::Tree(child) => {
+                    let haves = below.get(name).map(|ids| {
+                        let mut ids = ids.clone();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids.into()
+                    });
+                    let within = entry;
+                    self.push(child, Task::Tree(Box::new(At { within, haves })));
+                }
+                EntryInfo::File(child) => {
+                    if self.closure == v1::Closure::Files
+                        && matches!(entry, Within::All)
+                        && !held.contains(&(name, child))
+                    {
+                        self.push(child, Task::File);
                     }
                 }
             }
         }
-        Ok(files)
     }
 
     /// The next emit, or `None` when blocked on [`TreeWalker::wants`] or done.
@@ -461,157 +620,55 @@ impl TreeWalker {
         clippy::should_implement_trait,
         reason = "the sketch's sans-IO state-machine name; it is not an Iterator"
     )]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the DFS state machine's three task kinds read as one loop"
-    )]
     pub fn next(&mut self) -> Option<Emit> {
         loop {
-            let task = self.stack.pop()?;
-            match task {
-                WalkTask::Exact(id) => {
-                    let Some(loaded) = self.loaded.get(&id) else {
-                        self.request(id);
-                        self.stack.push(WalkTask::Exact(id));
-                        return None;
-                    };
-                    let absent = matches!(loaded, Loaded::Absent);
-                    if absent {
-                        if let Some(emit) = self.emit_missing(id) {
-                            return Some(emit);
-                        }
-                    } else if let Some(emit) = self.emit_object(id) {
-                        return Some(emit);
-                    }
+            let visit = self.stack.last()?;
+            let id = visit.id;
+            if self.passed(visit) {
+                self.pop();
+                continue;
+            }
+            if needs(visit).any(|id| !self.loaded.contains_key(&id)) {
+                return None;
+            }
+            let visit = self.pop()?;
+            let loaded = self.take(id)?;
+            let emit = match (visit.task, loaded) {
+                (Task::Exact, Loaded::Absent) | (Task::File, Loaded::Absent | Loaded::Invalid) => {
+                    self.emit_missing(id)
                 }
-                WalkTask::Tree(id, path) => {
-                    if special(id) || !tree_included(&path, &self.prefixes) {
-                        continue;
-                    }
-                    self.prefetch_have_path(&path);
-                    let Ok(haves) = self.have_trees_at(&path) else {
-                        self.stack.push(WalkTask::Tree(id, path));
-                        return None;
-                    };
-                    if haves.contains(&id) {
-                        continue;
-                    }
-                    let Some(loaded) = self.loaded.get(&id).cloned() else {
-                        self.request(id);
-                        self.stack.push(WalkTask::Tree(id, path));
-                        return None;
-                    };
-                    let Loaded::Tree(info) = loaded else {
-                        if let Some(emit) = self.emit_missing(id) {
-                            return Some(emit);
-                        }
-                        continue;
-                    };
-                    let held = if self.closure == v1::Closure::Files {
-                        let Ok(held) = self.files_in(&haves, &path, &info) else {
-                            self.stack.push(WalkTask::Tree(id, path));
-                            return None;
-                        };
-                        held
-                    } else {
-                        std::collections::HashSet::new()
-                    };
-                    let mut children = Vec::new();
-                    for (name, value) in info.entries {
-                        let child_path = join_path(&path, &name);
-                        match value {
-                            EntryInfo::Tree(child) => {
-                                children.push(WalkTask::Tree(child, child_path));
-                            }
-                            EntryInfo::File(child) | EntryInfo::Symlink(child)
-                                if self.closure == v1::Closure::Files
-                                    && file_included(&child_path, &self.prefixes)
-                                    && !held.contains(&(name.clone(), child)) =>
-                            {
-                                children.push(WalkTask::File(child));
-                            }
-                            EntryInfo::File(_) | EntryInfo::Symlink(_) => {}
-                        }
-                    }
-                    self.prefetch_tasks(&children);
+                (Task::File, Loaded::ChunkList(children)) => {
                     for child in children.into_iter().rev() {
-                        self.stack.push(child);
+                        self.push(child, Task::File);
                     }
-                    if let Some(emit) = self.emit_object(id) {
-                        return Some(emit);
+                    self.emit_object(id)
+                }
+                (Task::Exact | Task::File, _) => self.emit_object(id),
+                (Task::Tree(at), loaded) => {
+                    let (within, haves) = (at.within, at.haves.as_deref());
+                    self.walked.insert(Self::walk_of(id, within, haves));
+                    if let Loaded::Tree(tree) = loaded {
+                        self.descend(&tree, within, haves);
+                        self.emit_object(id)
+                    } else {
+                        self.emit_missing(id)
                     }
                 }
-                WalkTask::File(id) => {
-                    if special(id) {
-                        continue;
-                    }
-                    let Some(loaded) = self.loaded.get(&id).cloned() else {
-                        self.request(id);
-                        self.stack.push(WalkTask::File(id));
-                        return None;
-                    };
-                    match loaded {
-                        Loaded::Absent | Loaded::Invalid => {
-                            if let Some(emit) = self.emit_missing(id) {
-                                return Some(emit);
-                            }
-                        }
-                        Loaded::ChunkList(children) => {
-                            let tasks: Vec<WalkTask> = children
-                                .iter()
-                                .map(|child| WalkTask::File(*child))
-                                .collect();
-                            self.prefetch_tasks(&tasks);
-                            for task in tasks.into_iter().rev() {
-                                self.stack.push(task);
-                            }
-                            if let Some(emit) = self.emit_object(id) {
-                                return Some(emit);
-                            }
-                        }
-                        Loaded::Leaf | Loaded::Tree(_) => {
-                            if let Some(emit) = self.emit_object(id) {
-                                return Some(emit);
-                            }
-                        }
-                    }
-                }
+            };
+            if emit.is_some() {
+                return emit;
             }
         }
     }
 }
 
-fn join_path(parent: &str, name: &str) -> String {
-    if parent.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{parent}/{name}")
-    }
-}
-
-/// Whether a tree at `path` is a wanted path, an ancestor of one, or under
-/// one.
-fn tree_included(path: &str, prefixes: &[String]) -> bool {
-    if prefixes.is_empty() || path.is_empty() {
-        return true;
-    }
-    let under =
-        |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'));
-    prefixes.iter().any(|prefix| {
-        under(path, prefix.trim_end_matches('/')) || under(prefix.trim_end_matches('/'), path)
-    })
-}
-
-/// Whether a file at `path` is a wanted path or under one.
-fn file_included(path: &str, prefixes: &[String]) -> bool {
-    prefixes.is_empty()
-        || prefixes.iter().any(|prefix| {
-            let prefix = prefix.trim_end_matches('/');
-            path == prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+/// The ids `visit` cannot be done without.
+fn needs(visit: &Visit) -> impl Iterator<Item = ObjectId> + '_ {
+    let haves = match &visit.task {
+        Task::Tree(at) => at.haves.as_deref().unwrap_or_default(),
+        Task::Exact | Task::File => &[],
+    };
+    std::iter::once(visit.id).chain(haves.iter().copied())
 }
 
 struct CommitInfo {
@@ -629,10 +686,11 @@ enum KnownItem {
 pub struct CommitPlanner {
     wants_input: Vec<ObjectId>,
     haves_input: Vec<ObjectId>,
-    known: std::collections::HashMap<ObjectId, KnownItem>,
+    known: HashMap<ObjectId, KnownItem>,
     to_fetch: Vec<ObjectId>,
-    queued: std::collections::HashSet<ObjectId>,
-    awaiting: std::collections::HashSet<ObjectId>,
+    queued: HashSet<ObjectId>,
+    awaiting: HashSet<ObjectId>,
+    parents: usize,
 }
 
 /// A finished commit plan.
@@ -652,10 +710,11 @@ impl CommitPlanner {
         let mut planner = CommitPlanner {
             wants_input: request.wants.clone(),
             haves_input: request.haves.clone(),
-            known: std::collections::HashMap::new(),
+            known: HashMap::new(),
             to_fetch: Vec::new(),
-            queued: std::collections::HashSet::new(),
-            awaiting: std::collections::HashSet::new(),
+            queued: HashSet::new(),
+            awaiting: HashSet::new(),
+            parents: 0,
         };
         for id in request.wants.iter().chain(&request.haves) {
             planner.enqueue(*id);
@@ -670,6 +729,13 @@ impl CommitPlanner {
         }
         self.queued.insert(id);
         self.to_fetch.push(id);
+    }
+
+    /// About what the graph known so far holds in memory.
+    pub fn held_bytes(&self) -> usize {
+        self.known.capacity() * (size_of::<(ObjectId, KnownItem)>() + 1)
+            + (self.queued.capacity() + self.awaiting.capacity()) * (size_of::<ObjectId>() + 1)
+            + (self.to_fetch.capacity() + self.parents) * size_of::<ObjectId>()
     }
 
     /// The next round's ids to fetch, or `None` when the graph is known.
@@ -689,6 +755,7 @@ impl CommitPlanner {
         self.queued.remove(&id);
         match commit {
             Some((parents, generation)) => {
+                self.parents += parents.len();
                 for parent in &parents {
                     self.enqueue(*parent);
                 }
@@ -724,7 +791,7 @@ impl CommitPlanner {
         let known = &self.known;
         let mut missing = Vec::new();
         let mut unknown_haves = Vec::new();
-        let mut excluded = std::collections::HashSet::new();
+        let mut excluded = HashSet::new();
         for have in &self.haves_input {
             if is_stored_commit(known, *have) {
                 commit_ancestors(known, *have, &mut excluded);
@@ -732,7 +799,7 @@ impl CommitPlanner {
                 unknown_haves.push(*have);
             }
         }
-        let mut wanted = std::collections::HashSet::new();
+        let mut wanted = HashSet::new();
         let mut stack = Vec::new();
         for want in &self.wants_input {
             if is_stored_commit(known, *want) {
@@ -753,7 +820,7 @@ impl CommitPlanner {
                 }
             }
         }
-        let mut memo = std::collections::HashMap::new();
+        let mut memo = HashMap::new();
         for id in &wanted {
             if is_stored_commit(known, *id) {
                 generation(known, *id, &mut memo);
@@ -780,11 +847,11 @@ impl CommitPlanner {
     }
 }
 
-fn is_stored_commit(known: &std::collections::HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
+fn is_stored_commit(known: &HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
     matches!(known.get(&id), Some(KnownItem::Commit(_)))
 }
 
-fn is_stored(known: &std::collections::HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
+fn is_stored(known: &HashMap<ObjectId, KnownItem>, id: ObjectId) -> bool {
     matches!(
         known.get(&id),
         Some(KnownItem::Commit(_) | KnownItem::Other)
@@ -792,9 +859,9 @@ fn is_stored(known: &std::collections::HashMap<ObjectId, KnownItem>, id: ObjectI
 }
 
 fn commit_ancestors(
-    known: &std::collections::HashMap<ObjectId, KnownItem>,
+    known: &HashMap<ObjectId, KnownItem>,
     root: ObjectId,
-    out: &mut std::collections::HashSet<ObjectId>,
+    out: &mut HashSet<ObjectId>,
 ) {
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
@@ -814,9 +881,9 @@ fn commit_ancestors(
 }
 
 fn generation(
-    known: &std::collections::HashMap<ObjectId, KnownItem>,
+    known: &HashMap<ObjectId, KnownItem>,
     id: ObjectId,
-    memo: &mut std::collections::HashMap<ObjectId, u64>,
+    memo: &mut HashMap<ObjectId, u64>,
 ) -> u64 {
     if id == ObjectId::ROOT_COMMIT {
         return 0;
@@ -825,7 +892,7 @@ fn generation(
         return *value;
     }
     let mut stack: Vec<(ObjectId, bool)> = vec![(id, false)];
-    let mut visiting = std::collections::HashSet::new();
+    let mut visiting = HashSet::new();
     while let Some((current, expanded)) = stack.pop() {
         if current == ObjectId::ROOT_COMMIT || memo.contains_key(&current) {
             continue;
@@ -881,7 +948,7 @@ pub struct Frame {
     pub parts: Vec<v1::ObjectPart>,
     /// The plan index to resume at after this frame.
     pub resume_next: usize,
-    /// Missing ids, on the first frame only.
+    /// Missing ids found since the frame before.
     pub missing_ids: Vec<Vec<u8>>,
     /// Unknown have ids, on the first frame only (commits).
     pub unknown_have_ids: Vec<Vec<u8>>,
@@ -894,6 +961,10 @@ impl Frame {
     }
 }
 
+/// The most missing ids one frame lists, so that it stays a message a client
+/// decodes whatever the plan lacks.
+const FRAME_MISSING: usize = 16_384;
+
 /// Packs plan items into fetch frames (ADR 0127 decision 8).
 pub struct ObjectFramer {
     budget: usize,
@@ -901,9 +972,9 @@ pub struct ObjectFramer {
     objects: Vec<Vec<u8>>,
     complete: Vec<bool>,
     bytes: usize,
-    missing: Vec<Vec<u8>>,
-    missing_taken: bool,
-    emitted_any: bool,
+    missing: Vec<ObjectId>,
+    /// The `resume_next` of the last frame given, once there is one.
+    sent: Option<usize>,
 }
 
 impl ObjectFramer {
@@ -916,8 +987,7 @@ impl ObjectFramer {
             complete: Vec::new(),
             bytes: 0,
             missing: Vec::new(),
-            missing_taken: false,
-            emitted_any: false,
+            sent: None,
         }
     }
 
@@ -926,31 +996,64 @@ impl ObjectFramer {
         self.next_index = start;
     }
 
-    /// Records a missing id for the first frame.
+    /// Records a missing id for the next frame.
     pub fn missing(&mut self, id: ObjectId) {
-        self.missing.push(id.as_bytes().to_vec());
+        self.missing.push(id);
     }
 
-    fn take_missing_if_first(&mut self) -> Vec<Vec<u8>> {
-        if self.missing_taken {
-            Vec::new()
+    /// Records missing ids, keeping `ids` itself where nothing is held.
+    pub fn missing_all(&mut self, mut ids: Vec<ObjectId>) {
+        if self.missing.is_empty() {
+            self.missing = ids;
         } else {
-            self.missing_taken = true;
-            std::mem::take(&mut self.missing)
+            self.missing.append(&mut ids);
         }
+    }
+
+    /// Whether ids are still to be listed.
+    pub fn owes_missing(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    /// Passes over the next plan item, which is not sent.
+    pub fn skip(&mut self) {
+        self.next_index += 1;
+    }
+
+    fn take_missing(&mut self) -> Vec<Vec<u8>> {
+        let first = self.missing.len().min(FRAME_MISSING);
+        self.missing
+            .drain(..first)
+            .map(|id| id.as_bytes().to_vec())
+            .collect()
     }
 
     fn take_frame(&mut self, resume_next: usize) -> Frame {
         self.bytes = 0;
-        self.emitted_any = true;
+        self.sent = Some(resume_next);
         Frame {
             objects: std::mem::take(&mut self.objects),
             complete: std::mem::take(&mut self.complete),
             parts: Vec::new(),
             resume_next,
-            missing_ids: self.take_missing_if_first(),
+            missing_ids: self.take_missing(),
             unknown_have_ids: Vec::new(),
         }
+    }
+
+    /// The whole objects held, as a frame, so that parts can follow.
+    pub fn flush(&mut self) -> Option<Frame> {
+        (!self.objects.is_empty()).then(|| self.take_frame(self.next_index))
+    }
+
+    /// The frame of one part of a large object, which is the next plan item;
+    /// `last` when it ends the object. [`ObjectFramer::flush`] first.
+    pub fn part(&mut self, part: v1::ObjectPart, last: bool) -> Frame {
+        debug_assert!(self.objects.is_empty(), "parts go alone in a frame");
+        self.next_index += usize::from(last);
+        let mut frame = self.take_frame(self.next_index);
+        frame.parts = vec![part];
+        frame
     }
 
     /// Pushes one plan item's encoding and complete flag; returns any frames
@@ -960,17 +1063,13 @@ impl ObjectFramer {
         reason = "the sketch shares object encodings as an Arc; frames own their bytes"
     )]
     pub fn push(&mut self, id: ObjectId, encoding: Arc<[u8]>, complete: bool) -> Vec<Frame> {
-        let index = self.next_index;
         let mut out = Vec::new();
         let len = encoding.len();
         if len > crate::limits::MAX_PART {
-            if !self.objects.is_empty() {
-                out.push(self.take_frame(index));
-            }
+            out.extend(self.flush());
             let mut offset = 0usize;
             while offset < len {
                 let end = (offset + crate::limits::MAX_PART).min(len);
-                let last = end == len;
                 let part = v1::ObjectPart {
                     id: id.as_bytes().to_vec(),
                     size: len as u64,
@@ -978,48 +1077,32 @@ impl ObjectFramer {
                     data: encoding[offset..end].to_vec(),
                     complete,
                 };
-                self.emitted_any = true;
-                out.push(Frame {
-                    objects: Vec::new(),
-                    complete: Vec::new(),
-                    parts: vec![part],
-                    resume_next: if last { index + 1 } else { index },
-                    missing_ids: self.take_missing_if_first(),
-                    unknown_have_ids: Vec::new(),
-                });
+                out.push(self.part(part, end == len));
                 offset = end;
             }
-            self.next_index = index + 1;
             return out;
         }
         if !self.objects.is_empty() && self.bytes + len > self.budget {
-            out.push(self.take_frame(index));
+            out.extend(self.flush());
         }
         self.objects.push(encoding.to_vec());
         self.complete.push(complete);
         self.bytes += len;
-        self.next_index = index + 1;
+        self.next_index += 1;
         out
     }
 
-    /// Finishes the stream, returning any remaining frames.
+    /// The frames still owed once the last item is pushed: what is held, ids
+    /// missing, and, when nothing else was sent, an empty frame.
     pub fn finish(mut self) -> Vec<Frame> {
-        if !self.objects.is_empty() {
-            let resume_next = self.next_index;
-            return vec![self.take_frame(resume_next)];
+        let mut out = Vec::new();
+        while !self.objects.is_empty()
+            || !self.missing.is_empty()
+            || self.sent != Some(self.next_index)
+        {
+            out.push(self.take_frame(self.next_index));
         }
-        if !self.emitted_any {
-            self.emitted_any = true;
-            return vec![Frame {
-                objects: Vec::new(),
-                complete: Vec::new(),
-                parts: Vec::new(),
-                resume_next: self.next_index,
-                missing_ids: self.take_missing_if_first(),
-                unknown_have_ids: Vec::new(),
-            }];
-        }
-        Vec::new()
+        out
     }
 }
 
@@ -1035,13 +1118,9 @@ mod tests {
         bytes
     }
 
-    type Rows = std::collections::HashMap<ObjectId, Option<(Vec<ObjectId>, Option<u64>)>>;
+    type Rows = HashMap<ObjectId, Option<(Vec<ObjectId>, Option<u64>)>>;
 
-    fn drive(
-        planner: &mut CommitPlanner,
-        rows: &Rows,
-        stored: &std::collections::HashSet<ObjectId>,
-    ) {
+    fn drive(planner: &mut CommitPlanner, rows: &Rows, stored: &HashSet<ObjectId>) {
         while let Some(ids) = planner.wants() {
             for id in ids {
                 if let Some(Some((parents, generation))) = rows.get(&id) {
@@ -1053,6 +1132,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    type Store = HashMap<ObjectId, Vec<u8>>;
+
+    fn keep(store: &mut Store, object: &Object<'_>) -> ObjectId {
+        let bytes = encode(object);
+        let id = ObjectId::of(&bytes);
+        store.insert(id, bytes);
+        id
+    }
+
+    fn tree_of(store: &mut Store, entries: &[(&str, EntryValue<'_>)]) -> ObjectId {
+        let entries = entries
+            .iter()
+            .map(|(name, value)| reef_objects::Entry {
+                name,
+                value: value.clone(),
+                git_mode: None,
+            })
+            .collect();
+        keep(store, &Object::Tree(Tree { entries }))
+    }
+
+    fn walk(store: &Store, ids: &[ObjectId], haves: &[ObjectId], prefixes: &[&str]) -> Vec<Emit> {
+        let bytes = |ids: &[ObjectId]| ids.iter().map(|id| id.as_bytes().to_vec()).collect();
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: bytes(ids),
+            closure: v1::Closure::Files.into(),
+            path_prefixes: prefixes.iter().map(|&prefix| prefix.to_owned()).collect(),
+            have_ids: bytes(haves),
+            resume_token: String::new(),
+        })
+        .expect("a valid fetch");
+        let mut walker = TreeWalker::new(&valid);
+        let mut emitted = Vec::new();
+        loop {
+            while let Some(emit) = walker.next() {
+                emitted.push(emit);
+            }
+            let wants = walker.wants();
+            if wants.is_empty() {
+                return emitted;
+            }
+            for id in wants {
+                walker.feed(id, store.get(&id).map(Vec::as_slice));
+            }
+        }
+    }
+
+    /// Forty trees, each naming the one below twice: 2^40 paths over 41
+    /// objects. Each is walked once.
+    #[test]
+    fn a_subtree_named_twice_is_walked_once() {
+        let mut store = Store::new();
+        let blob = keep(&mut store, &Object::Blob(b"x"));
+        let file = EntryValue::File {
+            id: blob,
+            executable: false,
+            size: 1,
+        };
+        let mut root = tree_of(&mut store, &[("f", file)]);
+        for _ in 0..40 {
+            let below = EntryValue::Tree(root);
+            root = tree_of(&mut store, &[("a", below.clone()), ("b", below)]);
+        }
+        assert_eq!(walk(&store, &[root], &[], &[]).len(), 42);
     }
 
     #[test]
@@ -1098,8 +1244,8 @@ mod tests {
         })
         .expect("valid fetch");
         let mut planner = CommitPlanner::new(&valid);
-        let rows = std::collections::HashMap::from([(commit_id, Some((vec![blob_id], None)))]);
-        let stored = std::collections::HashSet::from([commit_id, blob_id]);
+        let rows = HashMap::from([(commit_id, Some((vec![blob_id], None)))]);
+        let stored = HashSet::from([commit_id, blob_id]);
         drive(&mut planner, &rows, &stored);
         let plan = planner.finish();
         assert_eq!(plan.missing.len(), 0);
@@ -1127,8 +1273,7 @@ mod tests {
 
     #[test]
     fn a_have_costs_no_round_per_directory_and_loads_only_what_it_compares() {
-        let mut store: std::collections::HashMap<ObjectId, Vec<u8>> =
-            std::collections::HashMap::new();
+        let mut store: HashMap<ObjectId, Vec<u8>> = HashMap::new();
         let mut put = |object: &Object<'_>| {
             let encoding = encode(object);
             let id = ObjectId::of(&encoding);
@@ -1217,8 +1362,7 @@ mod tests {
 
     #[test]
     fn tree_walker_takes_at_most_its_depth_in_rounds() {
-        let mut store: std::collections::HashMap<ObjectId, Vec<u8>> =
-            std::collections::HashMap::new();
+        let mut store: HashMap<ObjectId, Vec<u8>> = HashMap::new();
         let names: Vec<String> = (0..64).map(|index| format!("f{index:02}")).collect();
         let mut entries = Vec::new();
         for name in &names {

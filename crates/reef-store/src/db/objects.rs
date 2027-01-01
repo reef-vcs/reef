@@ -198,6 +198,61 @@ pub(crate) async fn stored(
         .collect()
 }
 
+/// The commits of those of `ids` the repository holds, each with its parents,
+/// and their ancestors, as many as `limit` rows; `None` for parents where the
+/// object is not a commit. The ids asked about are answered first, so `limit`
+/// is to be at least their number.
+pub(crate) async fn ancestors(
+    client: &impl GenericClient,
+    repo: RepoId,
+    ids: &[ObjectId],
+    limit: usize,
+) -> Result<HashMap<ObjectId, Option<Vec<ObjectId>>>, DbError> {
+    // The parents of a commit lead its edges. The step looks one id up for
+    // each: a join would leave the planner, which expects one row of a
+    // repository it has no statistics for, to compare every row with every id.
+    let found = client
+        .query(
+            "WITH RECURSIVE walk (object_id, parents) AS (
+                 SELECT object_id, CASE WHEN kind = $4 THEN
+                            COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
+                        END
+                 FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
+               UNION
+                 SELECT parent.object_id, parent.parents
+                 FROM walk
+                 CROSS JOIN LATERAL generate_series(0, length(walk.parents) / 32 - 1) AS nth
+                 CROSS JOIN LATERAL (
+                     SELECT object_id, CASE WHEN kind = $4 THEN
+                                COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
+                            END AS parents
+                     FROM objects
+                     WHERE repo_id = $1
+                       AND object_id = substring(walk.parents FROM nth * 32 + 1 FOR 32)
+                     OFFSET 0
+                 ) AS parent
+             )
+             SELECT object_id, parents FROM walk LIMIT $3",
+            &[
+                &repo.as_i64(),
+                &bytes_of(ids),
+                &i64::try_from(limit).unwrap_or(i64::MAX),
+                &i16::from(Kind::Commit.byte()),
+            ],
+        )
+        .await?;
+    found
+        .iter()
+        .map(|row| {
+            let parents = row
+                .get::<_, Option<&[u8]>>(1)
+                .map(|parents| parents.chunks(32).map(object_id).collect())
+                .transpose()?;
+            Ok((object_id(row.get(0))?, parents))
+        })
+        .collect()
+}
+
 /// The sizes of the caller's partial uploads of those of `ids` it has one of.
 pub(crate) async fn upload_sizes(
     client: &impl GenericClient,

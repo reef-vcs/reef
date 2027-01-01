@@ -2,22 +2,85 @@
 //! driving `reef-store-core`'s `TreeWalker`, `CommitPlanner` and
 //! `ObjectFramer`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
+use reef_api::store::auth::Caller;
 use reef_api::store::v1;
 use reef_objects::{Object, ObjectId, decode};
-use reef_store_core::errors::{invalid_resume_token, repository_not_found};
+use reef_store_core::errors::{exhausted, invalid_resume_token, repository_not_found};
 use reef_store_core::fetch::{
     CommitPlanner, Emit, ObjectFramer, TreeWalker, validate_fetch_commits, validate_fetch_objects,
 };
 use reef_store_core::tokens::{Cursor, make};
 use tonic::Status;
 use tonic::codegen::BoxStream;
-use tonic::codegen::tokio_stream;
+use tonic::codegen::tokio_stream::{self, Stream};
 
 use crate::memory::Shared;
 use crate::memory::access::Granted;
 use crate::memory::objects::object_state;
+
+/// The fetch streams each token has open.
+pub(crate) type Fetches = Arc<Mutex<HashMap<String, usize>>>;
+
+/// One of a token's places for a fetch stream, given back when dropped.
+pub(crate) struct Place(Option<(Fetches, String)>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let Some((fetches, token)) = &self.0 else {
+            return;
+        };
+        let mut open = fetches.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(token) {
+            *count -= 1;
+        }
+    }
+}
+
+/// A place for one more stream of `caller`, where the store bounds them.
+pub(crate) fn open(shared: &Shared, caller: &Caller) -> Result<Place, Status> {
+    let Some(most) = shared.fetch_streams_per_token else {
+        return Ok(Place(None));
+    };
+    let mut open = shared
+        .fetches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let count = open.entry(caller.token_id.clone()).or_insert(0);
+    if *count >= most {
+        return Err(exhausted("fetch_streams_per_token", 1000));
+    }
+    *count += 1;
+    Ok(Place(Some((
+        shared.fetches.clone(),
+        caller.token_id.clone(),
+    ))))
+}
+
+/// `stream`, holding `place` for as long as its body lives.
+pub(crate) fn held<T: 'static>(stream: BoxStream<T>, place: Place) -> BoxStream<T> {
+    struct Held<T> {
+        stream: BoxStream<T>,
+        _place: Place,
+    }
+
+    impl<T> Stream for Held<T> {
+        type Item = Result<T, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.stream.as_mut().poll_next(cx)
+        }
+    }
+
+    Box::pin(Held {
+        stream,
+        _place: place,
+    })
+}
 
 struct PlanItem {
     id: ObjectId,
@@ -89,18 +152,20 @@ pub(crate) fn fetch_objects(
         built.extend(packer.push(item.id, Arc::clone(&item.encoding), item.complete));
     }
     built.extend(packer.finish());
-    let total = items.len();
     let mut responses: Vec<v1::FetchObjectsResponse> = built
         .into_iter()
         .map(|frame| v1::FetchObjectsResponse {
             objects: frame.objects,
             missing_ids: frame.missing_ids,
             resume_token: make(valid.fingerprint, &Cursor::Sent(frame.resume_next as u64)),
-            done: frame.resume_next == total,
+            done: false,
             complete: frame.complete,
             parts: frame.parts,
         })
         .collect();
+    if let Some(last) = responses.last_mut() {
+        last.done = true;
+    }
     if let Some(cut) = shared.cut_after()
         && cut < responses.len()
     {
@@ -158,7 +223,6 @@ pub(crate) fn fetch_commits(
         built.extend(packer.push(item.id, Arc::clone(&item.encoding), item.complete));
     }
     built.extend(packer.finish());
-    let total = items.len();
     let unknown: Vec<Vec<u8>> = plan
         .unknown_haves
         .iter()
@@ -176,11 +240,14 @@ pub(crate) fn fetch_commits(
                 Vec::new()
             },
             resume_token: make(valid.fingerprint, &Cursor::Sent(frame.resume_next as u64)),
-            done: frame.resume_next == total,
+            done: false,
             complete: frame.complete,
             parts: frame.parts,
         })
         .collect();
+    if let Some(last) = responses.last_mut() {
+        last.done = true;
+    }
     if let Some(cut) = shared.cut_after()
         && cut < responses.len()
     {

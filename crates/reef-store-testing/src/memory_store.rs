@@ -139,3 +139,72 @@ async fn the_unreferenced_object_quota_refuses_then_clears_on_a_ref() {
     let _ = second;
     store.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fetch_stream_limit_holds_a_place_while_the_stream_lives() {
+    let store = MemoryStore::builder()
+        .token(READ, Scope::Read)
+        .token(WRITE, Scope::Write)
+        .token(WRITE_TWO, Scope::Write)
+        .token(ADMIN, Scope::Admin)
+        .fetch_streams_per_token(1)
+        .start()
+        .await
+        .expect("store starts");
+    let endpoint = store.endpoint();
+    let suite = Suite::connect(&endpoint, &tokens(), Duration::from_secs(10))
+        .await
+        .expect("suite connects");
+    let repo = suite
+        .fresh_repo("streams", "main")
+        .await
+        .expect("repository");
+    // More than a stream's window, so that an unread stream stays open.
+    let blobs: Vec<_> = (0..40_u8)
+        .map(|nth| fixtures::blob(&vec![nth; 200 << 10]))
+        .collect();
+    for some in blobs.chunks(10) {
+        let bytes = some.iter().map(|(_, bytes)| bytes.clone()).collect();
+        suite
+            .put_objects(WRITE, &repo.id, bytes, Vec::new())
+            .await
+            .expect("an upload");
+    }
+    let request = v1::FetchObjectsRequest {
+        repository: repo.id.clone(),
+        ids: blobs.iter().map(|(id, _)| id.as_bytes().to_vec()).collect(),
+        closure: 0,
+        path_prefixes: Vec::new(),
+        have_ids: Vec::new(),
+        resume_token: String::new(),
+    };
+    let first = suite
+        .fetch_objects(READ, request.clone())
+        .await
+        .expect("a stream");
+    let detail = expect_error(
+        "a second stream of one token",
+        suite.fetch_objects(READ, request.clone()).await.map(drop),
+        tonic::Code::ResourceExhausted,
+        reef_api::v1::ErrorKind::Unavailable,
+        "",
+    )
+    .expect("the limit refuses");
+    assert_eq!(
+        detail.metadata.get("limit").map(String::as_str),
+        Some("fetch_streams_per_token")
+    );
+    suite
+        .fetch_objects(WRITE, request.clone())
+        .await
+        .expect("another token has its own");
+    drop(first);
+    let reopened = tokio::time::timeout(Duration::from_secs(5), async {
+        while suite.fetch_objects(READ, request.clone()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(reopened.is_ok(), "a dropped stream kept its place");
+    store.shutdown().await;
+}

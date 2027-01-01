@@ -18,7 +18,7 @@ use crate::owner::Tick;
 use crate::server::Seams;
 pub use crate::server::Timings;
 pub use crate::store::Knobs;
-use crate::store::{ObjectReader, StartError, Store, bucket_client};
+use crate::store::{ObjectReader, Replica, StartError, Store, bucket_client};
 
 /// The machine's clocks, moved forward by a test.
 #[derive(Debug, Default)]
@@ -117,6 +117,24 @@ impl TakenPool {
     }
 }
 
+/// How one replica's fetch streams are framed, for the suite to change.
+pub struct Framing(Arc<Replica>);
+
+impl Framing {
+    /// Limits the whole objects of a frame to `bytes`, or removes the limit.
+    pub fn set_frame_bytes(&self, bytes: Option<usize>) {
+        let bytes = bytes.unwrap_or(0);
+        self.0.frame_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends the fetch streams that follow after `frames` frames, without
+    /// `done`, or lets them run.
+    pub fn cut_after(&self, frames: Option<u32>) {
+        let frames = frames.map_or(usize::MAX, |frames| frames as usize);
+        self.0.cut_after.store(frames, Ordering::Relaxed);
+    }
+}
+
 /// One replica's insides.
 #[derive(Clone, Copy)]
 pub struct Hooks<'a>(&'a Store);
@@ -148,6 +166,11 @@ impl Hooks<'_> {
             taken.push(connection);
         }
         TakenPool(taken)
+    }
+
+    /// The framing of this replica's fetch streams.
+    pub fn framing(&self) -> Framing {
+        Framing(self.0.replica.clone())
     }
 
     /// Whether this replica may write now.
