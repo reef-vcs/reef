@@ -152,7 +152,7 @@ impl MaintenanceService for MaintenanceHandler {
                 migrate::check(&state, &repo, &settings, &cancel, &mut progress)
             }
         });
-        tokio::spawn(async move {
+        crate::old_ids::spawn(async move {
             let mut job = job;
             let finished = tokio::select! {
                 finished = &mut job => finished,

@@ -172,7 +172,12 @@ impl Repo {
             .map_err(|error| error.in_git(&git_dir))?;
         taken.head = moved;
         taken.unreadable.extend(unreadable_head);
-        tracing::info!(?taken, "git taken in");
+        tracing::info!(
+            branch_count = taken.branches,
+            tag_count = taken.tags,
+            abandoned_count = taken.abandoned_commits,
+            "git taken in"
+        );
         Ok(taken)
     }
 
