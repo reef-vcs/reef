@@ -125,6 +125,15 @@ impl FakeStore {
             .unwrap()
     }
 
+    /// Puts one attestation as another writer would, ahead of a push.
+    async fn took(&self, attestation: store_v1::Attestation, change_ids: Vec<String>) {
+        let row = NewAttestation {
+            attestation,
+            change_ids,
+        };
+        self.writer().await.put_attestations(&[row]).await.unwrap();
+    }
+
     /// The store's bookmarks and where they are.
     async fn bookmarks(&self) -> Vec<(String, ObjectId)> {
         let listed = self.writer().await.list_refs(&[], &[]).await.unwrap();
@@ -1697,26 +1706,28 @@ async fn a_restore_clears_the_marks_of_the_repositories_it_leaves() {
 
 /// A passing claim about `tree`, signed by the key of `seed`: its envelope and that key.
 fn signed_claim(tree: &str, seed: u8) -> (Vec<u8>, Vec<u8>) {
-    claim_of(tree, seed, serde_json::Map::new())
+    let key = SigningKey::from_seed(&[seed; 32]).unwrap();
+    claim_of(tree, &format!("unit-{seed}"), &key, serde_json::Map::new())
 }
 
+/// A passing claim about `tree`: its envelope, the same for the same arguments, and its key.
 fn claim_of(
     tree: &str,
-    seed: u8,
+    target: &str,
+    key: &SigningKey,
     annotations: serde_json::Map<String, serde_json::Value>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let key = SigningKey::from_seed(&[seed; 32]).unwrap();
     let at = std::time::UNIX_EPOCH + Duration::from_hours(498_298);
     let claim = Claim {
         kind: "test".to_owned(),
         result: Outcome::Pass,
-        target: Some(format!("unit-{seed}")),
+        target: Some(target.to_owned()),
         started_on: at,
         finished_on: at,
         artifacts: Vec::new(),
         annotations,
     };
-    let envelope = claim.sign(&TreeDigest::reef(tree).unwrap(), &key).unwrap();
+    let envelope = claim.sign(&TreeDigest::reef(tree).unwrap(), key).unwrap();
     (envelope.to_bytes(), key.public_key().spki().to_vec())
 }
 
@@ -1967,48 +1978,22 @@ struct Certified {
 impl Certified {
     /// A passing claim about `tree` signed by `key`, not yet added: no id.
     fn claim(tree: &str, target: &str, key: &SigningKey) -> Certified {
-        let at = std::time::UNIX_EPOCH + Duration::from_millis(Timestamp::now().0.unsigned_abs());
-        let claim = Claim {
-            kind: "test".to_owned(),
-            result: Outcome::Pass,
-            target: Some(target.to_owned()),
-            started_on: at,
-            finished_on: at,
-            artifacts: Vec::new(),
-            annotations: serde_json::Map::new(),
-        };
-        let envelope = claim.sign(&TreeDigest::reef(tree).unwrap(), key).unwrap();
+        let (envelope, public_key) = claim_of(tree, target, key, serde_json::Map::new());
         Certified {
             id: String::new(),
             key_id: key.public_key().id().to_string(),
-            envelope: envelope.to_bytes(),
-            public_key: key.public_key().spki().to_vec(),
+            envelope,
+            public_key,
         }
     }
 }
 
-/// The certificate of `added`'s key as `authority` would issue it, for another agent, and the
-/// authority's public key.
-fn certificate_by(
-    certificate: &[u8],
-    ours: &Authority,
-    authority: &SigningKey,
-) -> (Vec<u8>, Vec<u8>) {
-    let lookup = |id: &KeyId| (id == ours.key.id()).then(|| ours.clone());
-    let mut binding = check_certificate(certificate, &lookup).unwrap().binding;
-    binding.issuer.key_id = authority.public_key().id().clone();
-    binding.agent = Some("another".to_owned());
-    (
-        certify(authority, &binding).unwrap().to_bytes(),
-        authority.public_key().spki().to_vec(),
-    )
-}
-
 /// `signed_claim` with about `padding` more bytes.
 fn padded_claim(tree: &str, seed: u8, padding: usize) -> (Vec<u8>, Vec<u8>) {
+    let key = SigningKey::from_seed(&[seed; 32]).unwrap();
     let mut annotations = serde_json::Map::new();
     annotations.insert("note".to_owned(), "x".repeat(padding).into());
-    claim_of(tree, seed, annotations)
+    claim_of(tree, &format!("unit-{seed}"), &key, annotations)
 }
 
 impl Fixture {
@@ -2102,6 +2087,42 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Records a second store remote, `other`.
+    fn add_other_remote(&self, store: &FakeStore) {
+        let cache = ObjectCache::open(&self.reef_dir()).unwrap();
+        let position = Position {
+            epoch: 1,
+            sequence: 0,
+        };
+        self.db()
+            .insert_store_remote(
+                &cache,
+                self.repo,
+                "other",
+                &store.remote(),
+                &store.id,
+                position,
+            )
+            .unwrap();
+    }
+
+    async fn push_other(&self, store: &FakeStore, name: &str) -> SentAttestations {
+        let mut request = self.request(store, bookmark_target(name));
+        "other".clone_into(&mut request.remote);
+        push(self.daemon.handle.state(), request)
+            .await
+            .unwrap()
+            .attestations
+    }
+
+    /// Adds `count` pieces of evidence about `commit`'s tree, each added for it.
+    async fn add_many(&self, commit: ObjectId, count: u8) {
+        let (_, tree) = self.change_and_tree(commit).await;
+        for seed in 1..=count {
+            self.add_evidence(&tree, seed, &commit.hex()).await;
+        }
+    }
+
     fn heads(&self) -> Option<BTreeMap<String, String>> {
         self.db().attestation_heads(self.repo, "origin").unwrap()
     }
@@ -2123,7 +2144,8 @@ impl Fixture {
             .attestations
     }
 
-    /// `added`'s certificate issued again by `authority`.
+    /// `added`'s certificate as `authority` would issue it, for another agent, and the
+    /// authority's public key.
     fn reissued(&self, added: &Certified, authority: &SigningKey) -> (Vec<u8>, Vec<u8>) {
         let row = self.db().session_keys_by_id(&[&added.key_id]).unwrap();
         let current = self.authority();
@@ -2134,7 +2156,16 @@ impl Fixture {
             kind: IssuerKind::ReefDaemon,
             revocation: None,
         };
-        certificate_by(&row[0].certificate, &ours, authority)
+        let lookup = |id: &KeyId| (id == ours.key.id()).then(|| ours.clone());
+        let mut binding = check_certificate(&row[0].certificate, &lookup)
+            .unwrap()
+            .binding;
+        binding.issuer.key_id = authority.public_key().id().clone();
+        binding.agent = Some("another".to_owned());
+        (
+            certify(authority, &binding).unwrap().to_bytes(),
+            authority.public_key().spki().to_vec(),
+        )
     }
 
     /// Evidence about `tree` whose envelope is a little over `padding` bytes.
@@ -2439,40 +2470,20 @@ async fn a_second_remote_is_sent_nothing_about_what_it_does_not_hold() {
     let first = FakeStore::start(MemoryStore::builder()).await;
     let second = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&first).await;
-    let cache = ObjectCache::open(&fixture.reef_dir()).unwrap();
-    let position = Position {
-        epoch: 1,
-        sequence: 0,
-    };
-    fixture
-        .db()
-        .insert_store_remote(
-            &cache,
-            fixture.repo,
-            "other",
-            &second.remote(),
-            &second.id,
-            position,
-        )
-        .unwrap();
-    drop(cache);
+    fixture.add_other_remote(&second);
     let private = fixture.commit("main", None, &[("a", "one")]).await;
     let public = fixture.commit("public", None, &[("b", "two")]).await;
     let secret = fixture.evidence_for(private, 1).await;
     let shared = fixture.evidence_for(public, 2).await;
     fixture.push(&first, "main").await.unwrap();
 
-    let mut request = fixture.request(&second, bookmark_target("public"));
-    request.remote = "other".to_owned();
-    push(fixture.daemon.handle.state(), request).await.unwrap();
+    fixture.push_other(&second, "public").await;
 
     assert_eq!(ids_of(&first.attestations().await), [secret.as_str()]);
     assert_eq!(ids_of(&second.attestations().await), [shared.as_str()]);
 
     // Given the commit the first already had marked, it gets all that goes with it.
-    let mut request = fixture.request(&second, bookmark_target("main"));
-    request.remote = "other".to_owned();
-    push(fixture.daemon.handle.state(), request).await.unwrap();
+    fixture.push_other(&second, "main").await;
     assert_eq!(
         ids_of(&second.attestations().await),
         sorted(vec![&secret, &shared])
@@ -2508,17 +2519,14 @@ async fn a_held_certificate_is_kept_and_ours_left_off() {
     for (added, authority) in [(&foreign, &stranger), (&trusted, &ours)] {
         let (certificate, issuer_public_key) = fixture.reissued(added, authority);
         held.push((added.id.clone(), certificate.clone()));
-        let row = NewAttestation {
-            attestation: store_v1::Attestation {
-                envelope: added.envelope.clone(),
-                public_key: added.public_key.clone(),
-                certificate,
-                issuer_public_key,
-                witnesses: Vec::new(),
-            },
-            change_ids: Vec::new(),
+        let attestation = store_v1::Attestation {
+            envelope: added.envelope.clone(),
+            public_key: added.public_key.clone(),
+            certificate,
+            issuer_public_key,
+            witnesses: Vec::new(),
         };
-        store.writer().await.put_attestations(&[row]).await.unwrap();
+        store.took(attestation, Vec::new()).await;
     }
     let before = store.memory.calls().len();
 
@@ -2569,10 +2577,7 @@ async fn rows_go_in_calls_by_change_and_within_the_stores_limits() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
-    let (_, tree) = fixture.change_and_tree(tip).await;
-    for seed in 1..=51 {
-        fixture.add_evidence(&tree, seed, &tip.hex()).await;
-    }
+    fixture.add_many(tip, 51).await;
 
     let pushed = fixture.push(&store, "main").await.unwrap();
 
@@ -2653,16 +2658,13 @@ async fn a_full_witness_list_takes_the_rest_of_the_row() {
     let witnesses = (0..16)
         .map(|n| witness(&id, &signing_key(), 1_000 + n))
         .collect();
-    let row = NewAttestation {
-        attestation: store_v1::Attestation {
-            envelope,
-            public_key,
-            witnesses,
-            ..store_v1::Attestation::default()
-        },
-        change_ids: Vec::new(),
+    let attestation = store_v1::Attestation {
+        envelope,
+        public_key,
+        witnesses,
+        ..store_v1::Attestation::default()
     };
-    store.writer().await.put_attestations(&[row]).await.unwrap();
+    store.took(attestation, Vec::new()).await;
 
     let pushed = fixture.push(&store, "main").await.unwrap();
 
@@ -3004,16 +3006,13 @@ async fn this_daemons_witness_stays_when_the_store_has_room_for_one() {
     let witnesses = (0..15)
         .map(|n| witness(&id, &signing_key(), 2_000 + n))
         .collect();
-    let row = NewAttestation {
-        attestation: store_v1::Attestation {
-            envelope,
-            public_key,
-            witnesses,
-            ..store_v1::Attestation::default()
-        },
-        change_ids: Vec::new(),
+    let attestation = store_v1::Attestation {
+        envelope,
+        public_key,
+        witnesses,
+        ..store_v1::Attestation::default()
     };
-    store.writer().await.put_attestations(&[row]).await.unwrap();
+    store.took(attestation, Vec::new()).await;
 
     let sent = fixture.push(&store, "main").await.unwrap().attestations;
 
@@ -3043,20 +3042,13 @@ async fn an_attestation_with_no_room_for_a_change_id_goes_without_it() {
         .certified_evidence(&tree, tip, "full", Actor::Agent)
         .await;
     // Another writer has filled its change ids, with neither certificate nor witness.
-    let full = NewAttestation {
-        attestation: store_v1::Attestation {
-            envelope: added.envelope.clone(),
-            public_key: added.public_key.clone(),
-            ..store_v1::Attestation::default()
-        },
-        change_ids: (0..64).map(|n| format!("{n:032x}")).collect(),
+    let attestation = store_v1::Attestation {
+        envelope: added.envelope.clone(),
+        public_key: added.public_key.clone(),
+        ..store_v1::Attestation::default()
     };
-    store
-        .writer()
-        .await
-        .put_attestations(&[full])
-        .await
-        .unwrap();
+    let full = (0..64).map(|n| format!("{n:032x}")).collect();
+    store.took(attestation, full).await;
 
     let sent = fixture.push(&store, "main").await.unwrap().attestations;
 
@@ -3209,10 +3201,7 @@ async fn a_backlog_is_sent_after_the_push_has_answered() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
-    let (_, tree) = fixture.change_and_tree(tip).await;
-    for seed in 1..=150 {
-        fixture.add_evidence(&tree, seed, &tip.hex()).await;
-    }
+    fixture.add_many(tip, 150).await;
     switches.delay.store(1_500, Ordering::SeqCst);
     let started = Instant::now();
 
@@ -3280,10 +3269,7 @@ async fn a_call_refused_for_itself_is_held_back_and_the_rest_go() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
-    let (_, tree) = fixture.change_and_tree(tip).await;
-    for seed in 1..=120 {
-        fixture.add_evidence(&tree, seed, &tip.hex()).await;
-    }
+    fixture.add_many(tip, 120).await;
     // The second call of three, refused with no row named.
     store.memory.reject_call("PutAttestations", 2);
 
@@ -3306,10 +3292,7 @@ async fn a_removed_repository_stops_its_sender() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
-    let (_, tree) = fixture.change_and_tree(tip).await;
-    for seed in 1..=250 {
-        fixture.add_evidence(&tree, seed, &tip.hex()).await;
-    }
+    fixture.add_many(tip, 250).await;
     switches.delay.store(1_000, Ordering::SeqCst);
     let sent = fixture.push(&store, "main").await.unwrap().attestations;
     assert!(sent.sending, "{sent:?}");
@@ -3357,23 +3340,7 @@ async fn two_remotes_in_turn_are_each_sent_only_what_is_new_to_them() {
     let first = FakeStore::start(MemoryStore::builder()).await;
     let second = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&first).await;
-    let cache = ObjectCache::open(&fixture.reef_dir()).unwrap();
-    let position = Position {
-        epoch: 1,
-        sequence: 0,
-    };
-    fixture
-        .db()
-        .insert_store_remote(
-            &cache,
-            fixture.repo,
-            "other",
-            &second.remote(),
-            &second.id,
-            position,
-        )
-        .unwrap();
-    drop(cache);
+    fixture.add_other_remote(&second);
     let mut commits = fixture.chain("main", None, 199).await;
     for (n, &commit) in commits.iter().enumerate() {
         fixture
@@ -3386,15 +3353,12 @@ async fn two_remotes_in_turn_are_each_sent_only_what_is_new_to_them() {
         let tip = fixture.chain("main", commits.last().copied(), 1).await[0];
         fixture.evidence_for(tip, 250).await;
         commits.push(tip);
-        let (store, remote) = if turn % 2 == 0 {
-            (&first, "origin")
+        let attestations = if turn % 2 == 0 {
+            fixture.push(&first, "main").await.unwrap().attestations
         } else {
-            (&second, "other")
+            fixture.push_other(&second, "main").await
         };
-        let mut request = fixture.request(store, bookmark_target("main"));
-        request.remote = remote.to_owned();
-        let pushed = push(fixture.daemon.handle.state(), request).await.unwrap();
-        sent.push(pushed.attestations.sent);
+        sent.push(attestations.sent);
     }
 
     // The first push to each sends all it has; then each gets the two it has not seen.

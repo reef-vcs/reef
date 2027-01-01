@@ -415,15 +415,6 @@ impl Db {
         })
     }
 
-    /// The change the provenance record `id` is filed under.
-    pub fn provenance_change(&self, repo: RepoId, id: &str) -> Result<Option<String>, DbError> {
-        self.with(|conn| {
-            conn.prepare_cached("SELECT change_id FROM provenance WHERE repo_id = ?1 AND id = ?2")?
-                .query_row(params![repo, id], |row| row.get(0))
-                .optional()
-        })
-    }
-
     /// The ids of the evidence about `tree` and of the provenance record of `commit`.
     pub fn attestation_ids_of(
         &self,
