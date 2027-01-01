@@ -10,6 +10,7 @@ use reef_store_core::names::RepoId;
 use reef_store_core::objects::{
     PartStep, ValidPart, Verified, batch_complete, part_step, verify_assembled,
 };
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_postgres::{GenericClient, Transaction};
 use tonic::Status;
 
@@ -94,8 +95,9 @@ pub(super) struct Put {
     pub(super) received: u64,
     /// The object's `complete` flag, once the store holds it.
     pub(super) complete: Option<bool>,
-    /// The object, where this call assembled and decoded it.
-    pub(super) assembled: Option<Arc<Verified>>,
+    /// The object, where this call assembled and decoded it, with its place
+    /// among the assemblies, which lasts as long as what is kept of it.
+    pub(super) assembled: Option<(Arc<Verified>, Arc<OwnedSemaphorePermit>)>,
 }
 
 /// What a part's first transaction found.
@@ -206,10 +208,13 @@ impl Replica {
         token_id: &Arc<str>,
         part: &Arc<ValidPart>,
     ) -> Result<Option<Put>, Status> {
-        let Ok(_permit) = self.assemblies.try_acquire() else {
+        let Ok(place) = self.assemblies.clone().try_acquire_owned() else {
             self.metrics.refused("assemblies", repo);
             return Err(exhausted("assemblies", RETRY_AFTER_MS));
         };
+        // Hashing and the commit go on when the caller hangs up, so each holds
+        // the place too.
+        let place = Arc::new(place);
         let id = part.id;
         let upload = Upload { repo, token_id, id };
         let mut bytes = self
@@ -222,7 +227,12 @@ impl Replica {
         if bytes.len() as u64 != part.size {
             return Ok(None);
         }
-        let verified = match blocking(move || verify_assembled(id, &bytes)).await? {
+        let hashing = place.clone();
+        let verify = move || {
+            let _place = hashing;
+            verify_assembled(id, &bytes)
+        };
+        let verified = match blocking(verify).await? {
             Ok(verified) => Arc::new(verified),
             Err(refused) => {
                 // Nothing of the object is kept.
@@ -243,12 +253,14 @@ impl Replica {
             .await?;
         let token_id = token_id.clone();
         let size = part.size;
-        let assembled = verified.clone();
+        let assembled = (verified.clone(), place.clone());
         let committed = self
             .write(repo, move |tx, times| {
                 let (token_id, verified, below) =
                     (token_id.clone(), verified.clone(), below.clone());
+                let place = place.clone();
                 Box::pin(async move {
+                    let _place = place;
                     let upload = Upload {
                         repo,
                         token_id: &token_id,

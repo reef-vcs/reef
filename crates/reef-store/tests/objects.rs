@@ -494,7 +494,7 @@ async fn a_walk_reads_only_so_many_bytes() {
     let served = Served::start(&services).await;
     let child = blob(b"a");
     // Trees of nearly 1 MiB, each under one root, with the blob to come.
-    let trees: Vec<Encoded> = (0..36)
+    let trees: Vec<Encoded> = (0..20)
         .map(|at| {
             let names: Vec<String> = (0..7400).map(|n| format!("{at:02}-{n:0>96}")).collect();
             let entries = names
@@ -1501,21 +1501,35 @@ async fn two_wide_trees_do_not_hold_the_server() {
             .collect();
         encode(&Object::Tree(Tree { entries }))
     };
-    // Two parents, so that a walk usually loads the child before one of them,
-    // which is when copying its edges for each entry cost their product.
     let parent = dir_of(&names, child.0);
-    let mut other_names = names.clone();
-    other_names[0] = "0".to_owned();
-    let second = dir_of(&other_names, child.0);
+    // A walk reads in the order it came to ask, so the child is loaded when the
+    // parent's entries name it, which is when copying its edges for each entry
+    // cost their product.
+    let root = {
+        let entries = [("a", child.0), ("b", parent.0)]
+            .map(|(name, id)| Entry {
+                name,
+                value: EntryValue::Tree(id),
+                git_mode: None,
+            })
+            .to_vec();
+        encode(&Object::Tree(Tree { entries }))
+    };
+    // One walk reads all three.
+    assert!(child.1.len() + parent.1.len() + root.1.len() <= 16 * PART);
     let small = blob(b"small");
     served.put(&[&small]).await;
     let bound = Duration::from_secs(25);
-    for object in [&child, &parent, &second] {
+    for object in [&child, &parent] {
         let put = timeout(bound, put_in_parts(&served, object))
             .await
             .expect("an upload");
         assert_eq!(put.state, PRESENT);
     }
+    let put = timeout(bound, served.put(&[&root]))
+        .await
+        .expect("a put and its walk");
+    assert_eq!(put.states, [PRESENT]);
 
     let walks: Vec<_> = (0..6)
         .map(|_| {
@@ -1524,7 +1538,7 @@ async fn two_wide_trees_do_not_hold_the_server() {
                 served.token.clone(),
                 served.repo.clone(),
             );
-            let ids = [child.0, parent.0, second.0];
+            let ids = [root.0];
             tokio::spawn(async move { client::check(&channel, &token, &repo, &ids).await })
         })
         .collect();
@@ -1540,11 +1554,11 @@ async fn two_wide_trees_do_not_hold_the_server() {
     }
     for walk in walks {
         let answer = timeout(bound, walk).await.expect("a walk ends");
-        assert_eq!(answer.unwrap().unwrap().states, [PRESENT; 3]);
+        assert_eq!(answer.unwrap().unwrap().states, [PRESENT]);
     }
 }
 
-/// Four walks wait on the bucket and hold every place; calls that need no walk
+/// Two walks wait on the bucket and hold every place; calls that need no walk
 /// are answered all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_that_walk_nothing_are_answered_while_walks_run() {
@@ -1561,7 +1575,7 @@ async fn calls_that_walk_nothing_are_answered_while_walks_run() {
     .await;
     let small = blob(b"small");
     served.put(&[&small]).await;
-    let holed: Vec<Encoded> = (0..4_u8).map(|at| tree(&[(blob(&[at]).0, 1)])).collect();
+    let holed: Vec<Encoded> = (0..2_u8).map(|at| tree(&[(blob(&[at]).0, 1)])).collect();
     served.put(&holed.iter().collect::<Vec<_>>()).await;
     for _ in &holed {
         served
@@ -2204,7 +2218,7 @@ async fn a_walk_reads_only_so_many_objects_below_what_is_asked() {
 }
 
 /// How many large objects one replica assembles at once.
-const ASSEMBLIES: usize = 4;
+const ASSEMBLIES: usize = 2;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_so_many_objects_are_assembled_at_once() {
@@ -2263,6 +2277,74 @@ async fn only_so_many_objects_are_assembled_at_once() {
         )),
         "{text}"
     );
+}
+
+/// A commit goes on when its caller hangs up, and holds the object it
+/// assembled, so the place for an assembly is not free before it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_hangs_up_keeps_its_assembly_s_place() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let large: Vec<Encoded> = ('a'..).take(ASSEMBLIES + 1).map(large_commit).collect();
+    for object in &large {
+        served.put_part(&served.token, part(object, 0)).await;
+    }
+    for _ in 0..ASSEMBLIES {
+        served.faults.fail(
+            KeyMatch::LargerThan(PART as u64),
+            FailPoint::Stall(Duration::from_secs(1)),
+        );
+    }
+    let calls: Vec<_> = large[..ASSEMBLIES]
+        .iter()
+        .map(|object| spawn_put(&served, &[], vec![part(object, PART)]))
+        .collect();
+    until("every place is taken", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    // While their segments are written: each commit then waits for its
+    // upload's row, which the last upload's is not one of.
+    let holder = served.store.sql().await;
+    let last = &large[ASSEMBLIES].0;
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .execute(
+            "SELECT FROM partial_uploads WHERE object_id <> $1 FOR UPDATE",
+            &[&last.as_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
+    until("every commit waits", async || {
+        served
+            .count(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    for call in calls {
+        call.abort();
+    }
+    // The server hears of it. The commits wait for 2 s.
+    sleep(Duration::from_millis(200)).await;
+    let refused = client::put(
+        &served.channel,
+        &served.token,
+        &served.repo,
+        Vec::new(),
+        vec![part(&large[ASSEMBLIES], PART)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(detail(&refused).metadata["limit"], "assemblies");
 }
 
 /// `CheckObjects` and `PutObjects` take one of a repository's places for

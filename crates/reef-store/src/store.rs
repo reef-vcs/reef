@@ -47,12 +47,14 @@ pub(crate) use access::Granted;
 pub use error::StartError;
 pub(crate) use reader::ObjectReader;
 
-/// How many objects over 1 MiB a replica assembles at once. The widest one,
-/// a tree of 16 MiB, takes about 150 MiB while it is verified and committed,
-/// and a replica of 2 GiB has a collector's mark to hold beside these.
-const ASSEMBLIES: usize = 4;
+/// How many objects over 1 MiB a replica assembles at once. One keeps its
+/// place while it is verified, committed and walked, about 150 MiB for the
+/// widest, a tree of 16 MiB.
+const ASSEMBLIES: usize = 2;
 /// How many completeness walks a replica runs at once; the next one waits.
-const WALKS: usize = 4;
+/// With [`ASSEMBLIES`], the most measured was about 620 MiB, which a replica
+/// of 2 GiB holds beside a collector's mark of 1 GiB.
+const WALKS: usize = 2;
 
 /// What a refused caller waits before it tries again.
 pub(crate) const RETRY_AFTER_MS: u64 = 1000;
@@ -181,7 +183,7 @@ pub(crate) struct Replica {
     /// `bucket.prefix`.
     prefix: String,
     quota: QuotaConfig,
-    assemblies: Semaphore,
+    assemblies: Arc<Semaphore>,
     walks: Arc<Semaphore>,
     pub(crate) metrics: StoreMetrics,
 }
@@ -337,7 +339,7 @@ impl Store {
                 reader,
                 prefix,
                 quota: config.quota,
-                assemblies: Semaphore::new(ASSEMBLIES),
+                assemblies: Arc::new(Semaphore::new(ASSEMBLIES)),
                 walks: Arc::new(Semaphore::new(WALKS)),
                 metrics,
             }),

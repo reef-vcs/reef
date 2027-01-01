@@ -453,7 +453,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
        4. If a racing completion of the same upload won, the second transaction finds no partial and marks the segment `dead`.
 
        A completing part that does not verify fails the call with `OBJECT_INVALID` and deletes the caller's partial in a following transaction ("nothing of the object is kept").
-     - At most 16 assemblies of up to 16 MiB run at once per replica. *(4: see the amendment of 2026-12-31.)*
+     - At most 16 assemblies of up to 16 MiB run at once per replica. *(2: see the amendment of 2026-12-31.)*
    - **Reads.** `FetchObjects` and `FetchCommits` read the rows for a frame's ids and group them by segment. Ranges less than 64 KiB apart merge into one ranged GET, and at most 64 bucket requests run at once per replica. R4.02 keeps no object cache; R4.19 measures whether one is needed.
    - **Five S3 operations**: PutObject (with `If-None-Match: *` and `If-Match` for the ledger and the fence), GetObject with `Range`, HeadObject, DeleteObject, and ListObjectsV2 with `prefix`, `delimiter`, `start-after` and `max-keys`.
      - The store needs conditional PUTs, `If-None-Match: *` and `If-Match`, and every 412 is followed by a GET that recognizes the store's own write (decision 8). `serve` probes both at start, and refuses a bucket without them.
@@ -766,7 +766,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 
       Its memory is bounded by the quota: at most the unanchored edge bytes (256 MiB) plus about 100 bytes per unanchored object (4,000,000), about 650 MiB at the defaults, and never more than `gc.mark_memory_limit` (1 GiB).
       - A mark whose repository's counters would exceed that limit does not start. That can only happen if the limit was lowered after an override. The run is counted in `reef_store_gc_mark_refused_total` and logged at `error`.
-      - **Replica sizing.** A replica needs serving memory (the broker's 64 MiB, the pool, and up to 16 assemblies of 16 MiB) plus one mark. `docs/store-server.md` sizes a replica at 2 GiB. The reference compose sets `mem_limit: 2g`, and a Kubernetes limit must leave room for `gc.mark_memory_limit` above serving. Past `gc.mark_timeout` (5 min), the run ends and is retried at the next interval. With exact counters, an aborted run leaves the quota correct. *(4 assemblies, about 600 MiB at the widest: see the amendment of 2026-12-31.)*
+      - **Replica sizing.** A replica needs serving memory (the broker's 64 MiB, the pool, and up to 16 assemblies of 16 MiB) plus one mark. `docs/store-server.md` sizes a replica at 2 GiB. The reference compose sets `mem_limit: 2g`, and a Kubernetes limit must leave room for `gc.mark_memory_limit` above serving. Past `gc.mark_timeout` (5 min), the run ends and is retried at the next interval. With exact counters, an aborted run leaves the quota correct. *(2 assemblies and 2 walks, about 620 MiB at the widest: see the amendment of 2026-12-31.)*
     - **The deletion**, in batches of at most 1,000 objects, in that order. Each batch is one transaction:
       1. `SET LOCAL lock_timeout = '100ms'`, then `pg_advisory_xact_lock(repo_id)`. On a timeout, the batch is retried after 1 s, at most 30 times, and then the run yields.
       2. Read the repository's `gc_resurrected` rows: in the first batch, every row; in each later batch, the rows whose id is above the highest id that existed when the previous batch held the fence. Each named object in `D` is removed from `D`, with every member of `D` it reaches (the edges are in memory). The run goes on with the rest, so a writer that keeps touching objects never stops collection.
@@ -864,7 +864,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
     - **Per-call bounds.** Every protocol bound is the core's validation, before any SQL or bucket request.
       - Per token: 32 unary calls and 16 fetch streams (`FetchObjects`, `FetchCommits`) in flight. Subscriptions are bounded by decision 9's three shares instead.
       - Per repository and replica: 32 concurrent write calls and 64 fetch streams.
-      - Per replica: a pool of 32 Postgres connections with a 2 s acquire timeout, 64 bucket requests, and 16 large-object assemblies. *(4 assemblies: see the amendment of 2026-12-31.)*
+      - Per replica: a pool of 32 Postgres connections with a 2 s acquire timeout, 64 bucket requests, and 16 large-object assemblies. *(2 assemblies: see the amendment of 2026-12-31.)*
       - Every refusal is `RESOURCE_EXHAUSTED`, with an empty reason, `limit` naming the bound, and `retry_after_ms`, which clients honour (0127 decision 12).
       - Unary calls have a 30 s deadline. A fetch stream whose reader takes no frame for 60 s ends `UNAVAILABLE`.
     - **Isolation**:
@@ -1297,9 +1297,11 @@ What building `CheckObjects` and `PutObjects` settled or changed.
 
 **A walk answers for each root (decision 6).** The core's `ClosureWalk::whole` lists every object whose closure the walk found whole, whatever holes other roots have, and the flags of all of them are set. A call that loses the insert of an object to another writer sets the flag it computed on that writer's row, in the same transaction, so that no commit leaves a `complete` row naming one that is not.
 
-**What bounds a walk.** A walk reads at most 10,000 objects below those it was asked about, which do not count, and at most 32 MiB of encodings, because it holds their edges while it walks. A replica runs 4 walks at once. A call waits 1 s for a place and then answers `PRESENT`, as it does for what a walk does not reach. A walk copies no edge list, takes time in proportion to what it reads, and runs on the blocking pool.
+**What bounds a walk.** A walk reads at most 10,000 objects below those it was asked about, which do not count, and at most 16 MiB of encodings, the widest object, because it holds their edges while it walks. A replica runs 2 walks at once. A call waits 1 s for a place and then answers `PRESENT`, as it does for what a walk does not reach. A walk copies no edge list, takes time in proportion to what it reads, and runs on the blocking pool.
 
-**The completing part (decision 5).** The parts are read and the object verified before the pending segment row is inserted, so an object that does not verify leaves no row. The row is still committed before the PUT. A replica assembles 4 objects at once, not 16: the widest, a tree of 16 MiB, takes about 150 MiB while it is verified and committed (measured on macOS), and decision 10 sizes a replica at 2 GiB with up to 1 GiB of it for a collector's mark.
+**The completing part (decision 5).** The parts are read and the object verified before the pending segment row is inserted, so an object that does not verify leaves no row. The row is still committed before the PUT. A replica assembles 2 objects at once, not 16, and each keeps its place until its call has walked it, through a commit that goes on after the caller hung up.
+
+**What these take (decision 10).** Decision 10 sizes a replica at 2 GiB, up to 1 GiB of it for a collector's mark. With trees of 16 MiB and 390,000 entries, on a release build, 4 assemblies and 4 walks of 32 MiB peaked at 1,255 MiB, which does not fit beside the mark. A walk's memory follows its byte bound. With 16 MiB, 2 walks and 2 assemblies the most seen was 622 MiB; 4 of each took 904 MiB. What calls in flight decode of whole objects is not in these figures.
 
 **Quotas (decision 10).** The bytes of pending segments count against `unanchored_bytes`, since the bucket may hold them; the orphan sweep (PR 6) frees them. `partial_bytes` does not refuse a call that carries no whole object and whose every part asks what is held (empty, at offset 0) or ends its object: finishing an upload is what frees its bytes, and a client asks before it sends the last part. The other quotas do.
 

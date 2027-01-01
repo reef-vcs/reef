@@ -39,7 +39,7 @@ const WALK_BUDGET: usize = 10_000;
 /// The most bytes of encodings one walk reads, at least one object's. It holds
 /// their decoded edges while it walks, so the object budget alone would let one
 /// call hold 10,000 objects of 16 MiB. What is past it answers `PRESENT` too.
-const WALK_BYTES: u32 = 32 << 20;
+const WALK_BYTES: u32 = 16 << 20;
 /// How long a call waits for one of the replica's places for a walk.
 const WALK_WAIT: Duration = Duration::from_secs(1);
 /// What a call that lost to another writer waits.
@@ -214,6 +214,8 @@ impl Replica {
             .map(|object| (object.id, object.edges.clone()))
             .collect();
         let mut decoded_bytes = 0_usize;
+        // Of the assembled ones kept above, until they are walked.
+        let mut places = Vec::new();
         let mut complete = self.put_wholes(repo, stripe, wholes).await?;
         let mut parts = Vec::with_capacity(valid.parts.len());
         for part in valid.parts {
@@ -227,11 +229,13 @@ impl Replica {
             }
             // An assembled object is walked as it was decoded, not read back.
             let mut put = put;
-            if let Some(object) = put.assembled.take()
+            if let Some((object, place)) = put.assembled.take()
+                && put.complete == Some(false)
                 && decoded_bytes.saturating_add(size) <= WALK_BYTES as usize
             {
                 decoded_bytes += size;
                 decoded.insert(id, Arc::unwrap_or_clone(object).edges);
+                places.push(place);
             }
             parts.push((id, put));
         }
@@ -242,6 +246,7 @@ impl Replica {
             .map(|(id, _)| *id)
             .collect();
         let whole = self.complete_closures(repo, &incomplete, decoded).await?;
+        drop(places);
         let state = |id: &ObjectId| {
             complete
                 .get(id)

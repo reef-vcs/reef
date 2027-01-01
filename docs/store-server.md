@@ -76,9 +76,11 @@ Each replica applies these on its own.
 | **16 writes committing at once**, half of `database.max_connections`, 2 s to get a place | Calls that write, from any tokens | Reads go on. A write that waits 2 s is answered `UNAVAILABLE` with `cause` `writes_waiting`, as when a synchronous standby has stopped answering. | A commit is answered |
 | **32 database connections** (`database.max_connections`), 2 s to get one | Calls from any tokens. One token can have as many calls in flight as there are connections. | Calls wait their turn, first come first served. One that waits 2 s is answered `UNAVAILABLE`. | A call ends |
 | **64 bucket requests** | Calls from any tokens | Calls wait their turn | A request ends, within 25 s |
-| **4 large objects assembled at once**, up to about 150 MiB of memory each | Calls that send the last part of an object over 1 MiB | The next one is refused, `limit` `assemblies` | An assembly ends |
-| **4 completeness walks at once**, each reading at most 10,000 objects below those asked about, and 32 MiB | Calls that ask about objects stored before what they reference | Such a call waits 1 s, then answers `PRESENT` without a walk. What a walk does not reach is answered `PRESENT` too. | A walk ends |
+| **2 large objects assembled at once**, up to about 150 MiB of memory each | Calls that send the last part of an object over 1 MiB | The next one is refused, `limit` `assemblies` | An assembly ends, once its object is committed and walked |
+| **2 completeness walks at once**, each reading at most 10,000 objects below those asked about, and 16 MiB | Calls that ask about objects stored before what they reference | Such a call waits 1 s, then answers `PRESENT` without a walk. What a walk does not reach is answered `PRESENT` too. | A walk ends |
 | **30 s per call**, 1,100 streams per connection | | | |
+
+**Memory.** Size a replica at 2 GiB. The large objects and walks above took about 620 MiB at most, with trees of 16 MiB, which leaves room for the 1 GiB that a collector's mark may take once collection is served. What the calls in flight decode of smaller objects comes on top.
 
 A call refused at a limit is `RESOURCE_EXHAUSTED` with metadata `limit` and `retry_after_ms`.
 
