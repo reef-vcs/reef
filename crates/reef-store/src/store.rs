@@ -153,9 +153,12 @@ pub(crate) struct Replica {
     pub(crate) pool: Pool,
     pub(crate) owner: Arc<Owner>,
     ledger: Ledger,
-    writes: Arc<Writes>,
-    clock: Arc<dyn Clock>,
+    pub(crate) writes: Arc<Writes>,
+    pub(crate) clock: Arc<dyn Clock>,
     authorizer: Arc<dyn Authorizer>,
+    pub(crate) bucket: Arc<Client>,
+    /// Where the ownership record is in the bucket.
+    pub(crate) record_key: Key,
     /// The keys that open what the database holds sealed.
     pub(crate) keks: Arc<Keks>,
     /// What a listener needs of the database outside the pool.
@@ -178,7 +181,16 @@ impl Store {
         clock: Arc<dyn Clock>,
         authorizer: Arc<dyn Authorizer>,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, authorizer, Knobs::default()).await
+        let knobs = Knobs::default();
+        Self::start(
+            config,
+            bucket,
+            clock,
+            authorizer,
+            knobs,
+            &mut Registry::default(),
+        )
+        .await
     }
 
     pub(crate) async fn start(
@@ -187,6 +199,7 @@ impl Store {
         clock: Arc<dyn Clock>,
         authorizer: Arc<dyn Authorizer>,
         knobs: Knobs,
+        registry: &mut Registry,
     ) -> Result<Self, StartError> {
         config.validate()?;
         let keks = Keks::load(&config.signing.kek_files)?;
@@ -221,7 +234,7 @@ impl Store {
         }
 
         let prefix = config.bucket.prefix.clone();
-        let bucket = bucket_client(bucket, &mut Registry::default());
+        let bucket = bucket_client(bucket, registry);
         bucket.probe_conditional_writes(&prefix).await?;
         let record = read_record(&bucket, &prefix).await?;
         if let Some(record) = &record
@@ -264,7 +277,14 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
-        let ledger = Ledger::new(pool.clone(), writes.clone(), bucket, prefix, owner.clone());
+        let record_key = record_key(&prefix)?;
+        let ledger = Ledger::new(
+            pool.clone(),
+            writes.clone(),
+            bucket.clone(),
+            prefix,
+            owner.clone(),
+        );
         let mut loops = JoinSet::new();
         if knobs.background {
             loops.spawn(heartbeat_loop(owner.clone(), knobs));
@@ -278,6 +298,8 @@ impl Store {
                 writes,
                 clock,
                 authorizer,
+                bucket,
+                record_key,
                 keks: Arc::new(keks),
                 database,
             }),

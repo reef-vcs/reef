@@ -3,7 +3,9 @@
 //! [`crate::offline`]'s. Callable in-process for tests (ADR 0012).
 
 use std::ffi::OsString;
+use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use tokio::signal::unix::{SignalKind, signal};
@@ -12,7 +14,7 @@ use reef_lib::error::{Classify, ErrorKind};
 
 use crate::config::{Config, ConfigError, PathOverrides};
 use crate::daemon::{Daemon, StartError, log_tightened, private_state_dir};
-use crate::lock::LockError;
+use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LogOptions, LoggingError};
 use crate::offline::Offline;
 
@@ -110,20 +112,36 @@ pub fn run_main(args: DaemonArgs) -> anyhow::Result<()> {
         Ok((before, limit)) => tracing::info!(before, limit, "open file limit"),
         Err(error) => tracing::warn!(error = %error, "cannot raise the open file limit"),
     }
+    run_then_free_lock(async |lock| serve(config, lock).await).context("start the async runtime")?
+}
+
+/// Runs `body` on the daemon's runtime, drops the runtime, and only then
+/// frees the instance lock `body` kept ([`Daemon::start_keeping`]). Work on
+/// the blocking pool, such as a file's unlink or a tree's removal, cannot be
+/// cancelled, and dropping the runtime waits for it (#786).
+pub fn run_then_free_lock<T>(
+    body: impl AsyncFnOnce(&mut Option<Arc<InstanceLock>>) -> T,
+) -> io::Result<T> {
+    // Declared before the runtime, so a panic drops it after the runtime too.
+    let mut lock = None;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("reef-daemon-worker")
-        .build()
-        .context("start the async runtime")?;
-    runtime.block_on(serve(config))
+        .build()?;
+    let output = runtime.block_on(body(&mut lock));
+    tracing::info!("the instance lock is freed once background file work has ended");
+    drop(runtime);
+    drop(lock);
+    tracing::info!("instance lock freed");
+    Ok(output)
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
+async fn serve(config: Config, lock: &mut Option<Arc<InstanceLock>>) -> anyhow::Result<()> {
     // Installed before the socket exists, so a client that sees the socket
     // can always stop the daemon cleanly.
     let mut terminate = signal(SignalKind::terminate()).context("install the SIGTERM handler")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("install the SIGINT handler")?;
-    let daemon = match Daemon::start(config).await {
+    let daemon = match Daemon::start_keeping(config, lock).await {
         Ok(daemon) => daemon,
         // One line naming the holder, not a chain.
         Err(StartError::Lock(LockError::Held { path, pid })) => {
@@ -193,6 +211,34 @@ pub fn exit_code(error: &anyhow::Error) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #786: a task nothing can cancel finds the lock still taken, however
+    // the daemon's body ends.
+    #[test]
+    fn the_lock_is_freed_after_the_blocking_pool_even_in_a_panic() {
+        for panics in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("daemon.lock");
+            let (held_tx, held) = std::sync::mpsc::channel();
+            let body = async |lock: &mut Option<Arc<InstanceLock>>| {
+                *lock = Some(Arc::new(InstanceLock::acquire(&path).unwrap()));
+                let path = path.clone();
+                let (running_tx, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    running_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    held_tx.send(InstanceLock::acquire(&path).is_err()).unwrap();
+                });
+                running.await.unwrap();
+                assert!(!panics, "the daemon's body panics");
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_then_free_lock(body).unwrap();
+            }));
+            assert_eq!(ran.is_err(), panics);
+            assert!(held.recv().unwrap(), "panics: {panics}");
+        }
+    }
 
     #[test]
     fn config_errors_exit_by_kind() {

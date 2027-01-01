@@ -848,7 +848,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - At most 4,096 connections per replica, and 256 per address (an IPv4 address or an IPv6 /64), counted before TLS.
       - At most 256 handshakes at once, each with a 10 s timeout.
       - A connection that makes no authenticated request within 30 s of its handshake is closed (0049 decision 11).
-      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused.
+      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused. *(Replaced: see the amendment of 2026-12-30, PR 2c-2.)*
       - Because an address that showed a live token never enters backoff, an unauthenticated client behind a shared NAT or load balancer cannot lock out the clients beside it. Deployments behind an L4 load balancer configure PROXY protocol, or the per-address caps apply to the balancer.
       - HTTP/2: `max_concurrent_streams(1100)` (decision 9), with keepalive interval 30 s and timeout 20 s, as the daemon's remote router (`server.rs:239-241`).
       - `accept_http1` and `GrpcWebLayer` are R4.13's.
@@ -1255,4 +1255,33 @@ The tokens and the signing key are read on a notice and every 5 s, and a read th
 **Decision 18, R4.08.** Once anchors are removed, `ANCHORED` may be answered only for what a current ref reaches, or for what is certain to stay a full retention window from the answer. The column alone will not do: an object that left its last ref 23 hours ago is still anchored under decision 18's rule, and could be collected an hour after a client was told to rely on it.
 
 **Decision 17 gains three cases**: `a_have_skips_an_equal_file` (served from PR 3), and `anchored_outlives_its_ref_by_the_window` and `a_reader_may_confirm`, which need the collector's hook (PR 6). The second tests the promise and not how a store keeps it, so it is the one that holds R4.08 to the paragraph above.
+
+## Amendment, 2026-12-30 (R4.02 PR 2c-2): the listener's bounds and the ops port
+
+**Backoff slows an address down and does not shut it out (decision 13).** Decision 13 closes every new connection of an address in backoff, for 60 s doubling to an hour. A client behind the address that had shown no token in the last 10 minutes could then not connect to show one. It took no attacker: one machine behind an office address that kept retrying with an expired token shut out everybody who opened a laptop after ten quiet minutes, for up to an hour. Decision 13 promises that this cannot happen, and "per-address backoff alone" was rejected for this reason.
+
+A token's secret is 32 random bytes (43 characters, 256 bits), so backoff protects nothing from guessing. It saves handshakes and log lines. So:
+
+- in backoff an address gets **one new connection a second**, and its others are closed before TLS;
+- a connection refused a token while its address is in backoff is closed about a second later, after the refusal has reached its client;
+- a live token on any connection of the address ends the backoff at once;
+- a backoff lasts 60 s and **does not double**. With new connections held to one a second however long it lasts, doubling saved at most the ten refusals that start the next one.
+
+One a second, and not one every two: a client retrying twenty times a minute then takes one place in three, and two such clients still leave a neighbor one in three. One handshake a second from an address costs the server nothing that matters.
+
+What remains is a neighbor that floods on purpose. It takes every place a second, as it can take the address's 256 connections and 64 handshakes. That lasts while the flood does. [store-server.md](../store-server.md#backoff) says how the operator ends it.
+
+**What else decision 13 needed.**
+
+- **Handshakes per address.** 256 under way at once, shared by all, let one address that opened 256 connections and sent nothing hold every slot, with everybody else waiting in the kernel's backlog. One address now has at most 64 under way or waiting, and accepting never waits: a connection over a bound is closed at once.
+- **Open files.** A replica with fewer descriptors than connections could be filled until it could open no connection to read its tokens over. It raises its own limit, and where that is not enough it takes fewer connections and lets no address hold more than a quarter of them.
+- **A revoked token's connections.** A connection that showed a token that has since been revoked or expired is back to having shown none, and closes 30 s later. Without this, a token could keep the connection table full after it was revoked.
+- **An open connection vouches.** An address with an open connection that showed a live token is not backed off, however long ago the token was last used.
+- **Per repository.** The only write served today is `CreateRepository`, counted by the name it asks for. The fetch streams' caps come with the fetch streams.
+
+**A connection with no live token is read only so far (decision 13).** With up to 1,100 streams and 16 KiB of headers on each, a connection that showed no token could make a replica hold about 11 MiB for its 30 s, and 4,096 of them tens of GiB. HTTP/2 lets a server lower its stream limit for one connection, but neither `tonic` nor `hyper` does. So until a connection shows a live token its first 8 requests and 32 KiB are read, and nothing after. What is left unread waits, so a client that sends a burst as it connects loses none of it. A connection still full a second later with no live token is closed, because what it goes on to send fills the kernel's buffers instead, about 2 MiB a connection on macOS. The store does not set the size of those buffers. 4,096 connections with no token then held under 1 GiB of the server's own memory, measured on macOS. A client with a dead token gets 8 answers on a connection rather than as many as it asks for.
+
+**The layers, the ops port and readiness (decisions 13 and 14).** The metrics layer is outermost, so that a call refused for its token or its token's age is counted. The refusal counter and the per-token cap are one layer outside authentication. The ops port holds 64 connections, 8 per address, each for 10 s. Readiness also fails while the tokens are too old to judge one, since every call is refused then. It reads the database over a session of its own, so that a full pool does not take a replica out of service. `reef_store_feed_connections_total`, which counts the connections made to listen, replaces decision 14's `reef_store_feed_reconnects_total`. The metrics of parts that do not exist yet come with those parts, and the rest of decision 14's list with the pull requests the brief names for each.
+
+**The notice connection is tried again within a second (decisions 9 and 14).** Readiness waits for it, and its wait doubled to 30 s, so a replica stayed unready for up to that long after its database was back. It now doubles to 1 s, and each wait is cut by up to half at random.
 

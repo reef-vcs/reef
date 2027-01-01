@@ -1,5 +1,6 @@
 //! The statements that commit, and how long each keeps its connection.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Semaphore, oneshot};
@@ -21,7 +22,24 @@ pub(crate) struct Writes {
     pool: Pool,
     owner: Arc<Owner>,
     slots: Arc<Semaphore>,
+    waiting: AtomicUsize,
     tasks: Mutex<JoinSet<()>>,
+}
+
+/// One write counted as waiting until dropped, also when its caller gives up.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn count(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Writes {
@@ -31,8 +49,14 @@ impl Writes {
             pool,
             owner,
             slots: Arc::new(Semaphore::new((connections / 2).max(1))),
+            waiting: AtomicUsize::new(0),
             tasks: Mutex::default(),
         }
+    }
+
+    /// How many writes wait for their half of the pool.
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
     }
 
     /// Runs what `write` makes of a connection, and waits for its answer. A
@@ -44,7 +68,10 @@ impl Writes {
         T: Send + 'static,
     {
         let slot = Arc::clone(&self.slots).acquire_owned();
-        let Ok(Ok(slot)) = timeout(ACQUIRE_TIMEOUT, slot).await else {
+        let waiting = Waiting::count(&self.waiting);
+        let slot = timeout(ACQUIRE_TIMEOUT, slot).await;
+        drop(waiting);
+        let Ok(Ok(slot)) = slot else {
             return Err(DbError::Busy);
         };
         let client = self.pool.get().await?;
