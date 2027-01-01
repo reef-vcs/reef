@@ -387,7 +387,7 @@ fn registering_again_takes_in_what_git_has_and_writes_no_file() {
     assert_eq!(done["imported_branches"], 2, "{done}");
     assert_eq!(done["imported_tags"], 1, "{done}");
     assert_eq!(done["imported_head"], true, "{done}");
-    let said = "already registered; took in 2 branches, 1 tag and a new HEAD from git";
+    let said = "already registered; updated 2 branches, 1 tag and HEAD from git";
     assert!(stderr(&output).contains(said), "{}", stderr(&output));
     assert_eq!(files(&root), before);
     assert_ready(&env.check(&root));

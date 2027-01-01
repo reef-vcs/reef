@@ -43,8 +43,8 @@ enum RepoCommand {
     /// Register the repository containing PATH (default: the current directory).
     ///
     /// A git checkout without jj gets jj alongside git first: a `.jj`
-    /// directory and a `/.jj/` line in `.git/info/exclude`. A registered one
-    /// takes in git's new branches, tags and `HEAD`.
+    /// directory and a `/.jj/` line in `.git/info/exclude`. A second run
+    /// takes in git's new branches, tags and `HEAD`, and exits 0.
     Register {
         /// A path inside the repository.
         #[arg(default_value = ".")]
@@ -95,26 +95,13 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             let response = ctx
                 .call_within(deadline, ctx.client.register_repository(&path, if_not_jj))
                 .await?;
-            let repo = response
-                .repository
-                .as_ref()
-                .map(Repository::from)
-                .ok_or_else(|| missing("repository"))?;
+            let done = Registration::of(&response).ok_or_else(|| missing("repository"))?;
             if response.initialized_jj {
                 ctx.out.note(&format!(
                     "reef: initialized jj alongside git in {}",
-                    repo.root
+                    done.repository.root
                 ));
             }
-            let done = Registration {
-                repository: repo,
-                already_registered: response.already_registered,
-                imported_branches: response.imported_branches,
-                imported_tags: response.imported_tags,
-                imported_head: response.imported_head,
-                abandoned_commits: response.abandoned_commits,
-                unreadable_refs: response.unreadable_refs,
-            };
             if let Some(taken_in) = done.taken_in() {
                 ctx.out.note(&format!("reef: {taken_in}"));
             }

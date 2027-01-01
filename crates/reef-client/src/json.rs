@@ -396,6 +396,26 @@ pub struct Registration {
 }
 
 impl Registration {
+    /// What a register answered, if it names the repository.
+    pub fn of(response: &v1::RegisterRepositoryResponse) -> Option<Self> {
+        Some(Self {
+            repository: Repository::from(response.repository.as_ref()?),
+            already_registered: response.already_registered,
+            imported_branches: response.imported_branches,
+            imported_tags: response.imported_tags,
+            imported_head: response.imported_head,
+            abandoned_commits: response.abandoned_commits,
+            unreadable_refs: response.unreadable_refs.clone(),
+        })
+    }
+
+    /// Whether the call took in anything, or had anything to say of git.
+    pub fn changed(&self) -> bool {
+        self.imported_head
+            || self.imported_branches + self.imported_tags + self.abandoned_commits > 0
+            || !self.unreadable_refs.is_empty()
+    }
+
     /// For a repository registered already, which of the two the call did.
     pub fn taken_in(&self) -> Option<String> {
         if !self.already_registered {
@@ -407,15 +427,15 @@ impl Registration {
         let mut parts: Vec<String> = [
             count(self.imported_branches, "branch", "branches"),
             count(self.imported_tags, "tag", "tags"),
-            self.imported_head.then(|| "a new HEAD".to_owned()),
+            self.imported_head.then(|| "HEAD".to_owned()),
         ]
         .into_iter()
         .flatten()
         .collect();
         let took = match parts.pop() {
             None => "nothing new in git".to_owned(),
-            Some(last) if parts.is_empty() => format!("took in {last} from git"),
-            Some(last) => format!("took in {} and {last} from git", parts.join(", ")),
+            Some(last) if parts.is_empty() => format!("updated {last} from git"),
+            Some(last) => format!("updated {} and {last} from git", parts.join(", ")),
         };
         let hid = count(self.abandoned_commits, "commit", "commits")
             .map(|hidden| format!("; hid {hidden} that git no longer reaches"))

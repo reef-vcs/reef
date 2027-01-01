@@ -161,8 +161,8 @@ pub(crate) enum CliError {
     /// `ws run` could not install its signal handlers.
     #[error("install signal handlers")]
     Signals(#[source] io::Error),
-    /// A command refused with a kind of its own, such as `repo register` on
-    /// a registered repository (`AlreadyExists`).
+    /// A command refused with a kind of its own, such as `repo migrate`
+    /// without `--check` (`Unsupported`).
     #[error("{message}")]
     Refused {
         /// The kind, and so the exit code.

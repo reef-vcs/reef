@@ -758,7 +758,12 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         ..row(&["init"], init)
     },
     none(&["mcp"], "the MCP protocol (JSON-RPC over stdio)"),
-    row(&["repo", "register"], object::<Registration>),
+    OutputRow {
+        note: Some(
+            "a repository registered already answers too, with `already_registered` and exit 0",
+        ),
+        ..row(&["repo", "register"], object::<Registration>)
+    },
     row(&["repo", "list"], list::<Repository>),
     row(&["repo", "forget"], object::<Repository>),
     OutputRow {
