@@ -5,14 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reef_store_core::errors::{exhausted, unavailable_cause};
-use reef_store_testing::MemoryStore;
 use reef_sync::{Store, SyncError};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 
 use crate::fake::{Script, fail, ok};
 use crate::positions::open;
-use crate::support::{commit, credential, fixture_with, remote, ticker};
+use crate::support::{commit, credential, remote, ticker};
 
 /// Every `CheckObjects` answers `status()` for the first `failures` calls.
 fn failing(failures: u64, status: fn() -> tonic::Status) -> (Script, Arc<AtomicU64>) {
@@ -95,29 +94,32 @@ async fn a_quota_that_clears_is_waited_for() {
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
 
-#[tokio::test(start_paused = true)]
+// In real time, because a paused clock also runs while bytes cross loopback.
+#[tokio::test]
 async fn a_quota_over_unreferenced_objects_is_not_waited_for() {
-    let fixture = fixture_with(MemoryStore::builder().unreferenced_object_quota(1)).await;
-    fixture
-        .repository
-        .put_objects(&[commit(1).1])
-        .await
-        .expect("uploaded");
-    let before = fixture.memory.calls().len();
-    let error = fixture
-        .repository
-        .put_objects(&[commit(2).1])
-        .await
-        .expect_err("full");
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&asked);
+    let (_fake, repository) = open(Script {
+        put_objects: Box::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            fail(exhausted("unanchored_objects", 30_000))
+        }),
+        ..Script::default()
+    })
+    .await;
+    // A client that waits as the store asks takes 30 s on any machine.
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        repository.put_objects(&[commit(1).1]),
+    )
+    .await
+    .expect("answered without the store's wait")
+    .expect_err("full");
     assert!(
         matches!(&error, SyncError::UnanchoredQuota { limit } if limit == "unanchored_objects"),
         "{error:?}"
     );
-    assert_eq!(
-        fixture.memory.calls().len(),
-        before + 1,
-        "it was sent again"
-    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "it was sent again");
 }
 
 #[tokio::test(start_paused = true)]

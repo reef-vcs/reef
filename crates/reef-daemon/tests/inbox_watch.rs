@@ -19,6 +19,7 @@ use reef_api::v1::{
     WatchInboxResponse, edit_files_request, file_edit,
 };
 use reef_client::inbox::News;
+use reef_daemon::AppState;
 use reef_daemon::client::Client;
 use reef_daemon::testing::{SyntheticRepo, TestDaemon, no_automatic_snapshots};
 use reef_testing::synth::Preset;
@@ -217,6 +218,21 @@ async fn propose(client: &Client, repo: &str, change: &v1::Change) {
         })
         .await
         .unwrap();
+}
+
+/// Waits for `seconds` with no inbox read: the count then, and a time that
+/// no counted read is later than.
+async fn quiet_reads(state: &AppState, seconds: u64) -> (u64, Instant) {
+    let mut reads = state.inbox.reads();
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_secs(seconds) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = state.inbox.reads();
+        if now != reads {
+            (reads, since) = (now, Instant::now());
+        }
+    }
+    (reads, since)
 }
 
 /// One repository as a client holds it.
@@ -657,18 +673,20 @@ async fn snapshots_read_once_per_settle_and_streams_share_a_read() {
         .unwrap();
     // The create's own read, paced, settles first, and anything its
     // operation or presence sets off: three quiet seconds.
-    let mut created = state.inbox.reads();
-    let mut quiet = 0;
-    while quiet < 3 {
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        let now = state.inbox.reads();
-        quiet = if now == created { quiet + 1 } else { 0 };
-        created = now;
-    }
+    let (created, _) = quiet_reads(state, 3).await;
+
+    // Snapshots go on until the inbox reads. The settle counts from the
+    // first, so the later ones join its read instead of putting it off.
+    let settle = Duration::from_secs(5);
     let began = Instant::now();
-    for n in 0..20 {
+    let mut snapshots = 0;
+    while state.inbox.reads() == created {
+        assert!(
+            began.elapsed() < Duration::from_mins(1),
+            "no read after {snapshots} snapshots"
+        );
         std::fs::write(
-            std::path::Path::new(&workspace.path).join(format!("f{n}.txt")),
+            std::path::Path::new(&workspace.path).join(format!("f{snapshots}.txt")),
             "x\n",
         )
         .unwrap();
@@ -676,24 +694,22 @@ async fn snapshots_read_once_per_settle_and_streams_share_a_read() {
             .snapshot_workspace(&repo.id, &workspace.id, "")
             .await
             .unwrap();
+        snapshots += 1;
     }
-    // The settle is 5 s from the first snapshot; a slower loop would test
-    // something else.
-    let took = began.elapsed();
-    assert!(took < Duration::from_secs(5), "the loop took {took:?}");
-    // Not yet, 2 s after the first snapshot.
-    tokio::time::sleep(Duration::from_secs(2).saturating_sub(took)).await;
-    assert_eq!(
-        state.inbox.reads(),
-        created,
-        "snapshots read nothing yet (a create read once: {passes} -> {created})"
+    let first_read = began.elapsed();
+    assert!(
+        first_read >= settle,
+        "read {first_read:?} after the first of {snapshots} snapshots (a create read once: \
+         {passes} -> {created})"
     );
-    // By 7 s, one read for the batch, not one for each of the 20.
-    tokio::time::sleep(Duration::from_secs(7).saturating_sub(began.elapsed())).await;
-    assert_eq!(
-        state.inbox.reads(),
-        created + 1,
-        "the 20 snapshots read once per settle"
+    // The snapshots during that read settle into one more. Each read starts
+    // a settle or more after the one before, however slow the machine.
+    let (after, quiet_since) = quiet_reads(state, 7).await;
+    let last_read = quiet_since - began;
+    assert!(
+        after - created <= last_read.as_secs() / settle.as_secs(),
+        "{} reads in {last_read:?} of {snapshots} snapshots",
+        after - created
     );
 
     // One help request: both streams see it after one read.
