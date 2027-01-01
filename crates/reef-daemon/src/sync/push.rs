@@ -1,5 +1,6 @@
-//! A push of one ref of a Reef-backend repository to a store, with its objects, and then the
-//! attestations about them (`attest`).
+//! A push of one ref of a Reef-backend repository to a store, with its objects. The
+//! attestations about what it adds are saved as owed with it, and sent by the remote's task
+//! (`sender`).
 //!
 //! An object marked `on_store` may later be removed here, so a mark must never say more than
 //! the store holds. Only the objects a successful push reached are marked, only while the
@@ -29,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::attest::{self, SentAttestations};
+use super::sender::{Context, Senders, Ticket};
 use crate::daemon::AppState;
 use crate::db::{Db, DbError, StoreStop};
 use crate::model::{RepoId, Timestamp};
@@ -259,8 +261,11 @@ type Turns = Mutex<BTreeMap<(RepoId, String, RefKey), Arc<tokio::sync::Mutex<()>
 /// What the pushes of one daemon share.
 #[derive(Default)]
 pub struct StorePushes {
-    /// Held for the whole of a push: two pushes of one ref take turns (B13).
+    /// Held while a push moves its ref and saves what it owes: two pushes of one ref take
+    /// turns (B13).
     turns: Turns,
+    /// Send what each remote is owed.
+    senders: Arc<Senders>,
     #[cfg(feature = "testing")]
     hook: Mutex<Option<Hook>>,
 }
@@ -277,6 +282,12 @@ impl StorePushes {
     pub fn set_hook(&self, hook: impl Fn(PushPoint) -> bool + Send + Sync + 'static) {
         *lock(&self.hook) = Some(Arc::new(hook));
     }
+
+    /// Whether the task that sends what `remote` of `repo` is owed runs.
+    #[cfg(feature = "testing")]
+    pub fn sending(&self, repo: RepoId, remote: &str) -> bool {
+        self.senders.running(repo, remote)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -284,9 +295,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Pushes one ref of a Reef-backend repository to a store remote, with every object it
-/// reaches that the store may lack, and then the evidence and provenance the remote is owed.
-/// A failure to send those does not fail the push: [`StorePushed::attestations`] says what
-/// became of them.
+/// reaches that the store may lack. The evidence and provenance the remote is owed are sent by
+/// a task of the remote's own, which the push waits for a moment: sending them never fails the
+/// push, and [`StorePushed::attestations`] says what became of them.
 ///
 /// It runs on a thread of its own: the walk of a large history takes seconds. When the daemon
 /// shuts down this returns at once and the thread is left to end with the process: a push whose
@@ -337,6 +348,8 @@ pub async fn push(
         handle,
         create_lock: state.manager.repo_lock(request.repo),
         sigstore: state.identity.keyless_root(),
+        senders: Arc::clone(&pushes.senders),
+        shutdown: shutdown.clone(),
         progress: Arc::default(),
         #[cfg(feature = "testing")]
         hook: lock(&pushes.hook).clone(),
@@ -351,23 +364,34 @@ pub async fn push(
         .name(format!("reef-push-{}", job.request.repo))
         .spawn(move || {
             let outcome = run_on_runtime(&job, &stop, span);
+            drop(turn);
             // The caller may have stopped waiting.
             let _ = done.send(outcome);
-            drop(turn);
         })
         .map_err(StorePushError::Thread)?;
-    tokio::select! {
+    let landed = tokio::select! {
         biased;
         outcome = outcome => outcome.unwrap_or(Err(StorePushError::Panicked)),
-        () = shutdown.cancelled() => progress.stopping(),
+        () = shutdown.cancelled() => progress.stopping().map(|pushed| (pushed, None)),
+    };
+    let (mut answer, ticket) = landed?;
+    if let Some(ticket) = ticket {
+        // Why the push could not save what it owes says more than what the sender met.
+        let unsaved = answer.attestations.problem.take();
+        answer.attestations = ticket.wait().await;
+        answer.attestations.problem = unsaved.or(answer.attestations.problem);
     }
+    Ok(answer)
 }
+
+/// The answer of a push's thread, and its wait for the sender.
+type Landed = (StorePushed, Option<Ticket>);
 
 fn run_on_runtime(
     job: &Job,
     shutdown: &CancellationToken,
     span: tracing::Span,
-) -> Result<StorePushed, StorePushError> {
+) -> Result<Landed, StorePushError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -376,7 +400,7 @@ fn run_on_runtime(
         async {
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => job.progress.stopping(),
+                () = shutdown.cancelled() => job.progress.stopping().map(|pushed| (pushed, None)),
                 outcome = job.run() => outcome,
             }
         }
@@ -390,6 +414,8 @@ struct Job {
     handle: RepoHandle,
     create_lock: Arc<tokio::sync::RwLock<()>>,
     sigstore: Option<Arc<TrustedRoot>>,
+    senders: Arc<Senders>,
+    shutdown: CancellationToken,
     progress: Arc<Progress>,
     #[cfg(feature = "testing")]
     hook: Option<Hook>,
@@ -398,7 +424,7 @@ struct Job {
 }
 
 impl Job {
-    async fn run(&self) -> Result<StorePushed, StorePushError> {
+    async fn run(&self) -> Result<Landed, StorePushError> {
         let StorePush {
             repo,
             ref remote,
@@ -441,15 +467,14 @@ impl Job {
             cache: Arc::clone(&cache),
             since: Mutex::new(since),
         };
-        let (pushed, repository) = self
+        let pushed = self
             .send(&row.store_repository_id, &cache, &host, &plan)
             .await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
         // Owed before the view records the push: a push cut between them finds the same
         // commits again. Failing, it saves no head, and a later push finds them too.
-        let owed = self.step().owe(&self.key, plan.new).await;
-        self.count_owed();
+        self.owe(plan.new).await;
         let recorded = self
             .record(&plan)
             .await
@@ -468,54 +493,44 @@ impl Job {
             agent = %agent,
             "pushed to a store"
         );
-        self.send_attestations(&repository, owed).await;
-        self.progress.pushed().ok_or(StorePushError::Stopping)
+        // Asked for here, so that a push its caller gave up on still sends.
+        let ticket = self.senders.request(Context {
+            db: Arc::clone(&self.db),
+            repo,
+            remote: remote.clone(),
+            handle: self.handle.clone(),
+            sigstore: self.sigstore.clone(),
+            credential: credential.clone(),
+            shutdown: self.shutdown.clone(),
+        });
+        let pushed = self.progress.pushed().ok_or(StorePushError::Stopping)?;
+        Ok((pushed, Some(ticket)))
     }
 
-    /// Puts what the remote is owed now in the answer, which a shutdown may cut short.
-    fn count_owed(&self) {
-        let owed = self
-            .db
-            .owed_attestations(self.request.repo, &self.request.remote);
-        if let Ok(owed) = owed {
-            lock(&self.progress.attestations).owed = owed.len();
-        }
-    }
-
-    /// The attestation step of this push.
-    fn step(&self) -> attest::Step<'_> {
-        attest::Step {
+    /// Saves what the push owes the remote. The push has succeeded, so a failure is only
+    /// reported, as is how much is owed for a shutdown to answer with.
+    async fn owe(&self, new: ObjectId) {
+        let (repo, remote) = (self.request.repo, &self.request.remote);
+        let step = attest::Step {
             db: &self.db,
-            repo: self.request.repo,
-            remote: &self.request.remote,
+            repo,
+            remote,
             handle: &self.handle,
             sigstore: self.sigstore.clone(),
-            report: &self.progress.attestations,
-        }
-    }
-
-    /// Sends what the remote is owed. The push has succeeded, so a failure is only reported.
-    async fn send_attestations(
-        &self,
-        repository: &Repository,
-        owed: Result<(), attest::AttestError>,
-    ) {
-        let remote = &self.request.remote;
-        let outcome = match owed {
-            Ok(()) => self.step().run(repository).await,
-            Err(error) => Err(error),
+            report: &|_| {},
         };
-        self.count_owed();
-        if let Err(error) = outcome {
-            let mut report = lock(&self.progress.attestations);
+        let problem = step.owe(&self.key, new).await.err().map(|error| {
             tracing::warn!(
                 store_remote = %remote,
                 error = %ErrorChain(&error),
-                owed = report.owed,
-                "the push succeeded, but not every attestation was sent"
+                "cannot save what the push owes; a later push finds it again"
             );
-            report.problem = Some(ErrorChain(&error).to_string());
-        }
+            ErrorChain(&error).to_string()
+        });
+        let owed = self.db.count_owed_attestations(repo, remote);
+        let mut report = lock(&self.progress.attestations);
+        report.owed = owed.unwrap_or_default();
+        report.problem = problem;
     }
 
     /// What to push, read from the repository as it is now, and the cache to read it from.
@@ -568,7 +583,7 @@ impl Job {
         cache: &ObjectCache,
         host: &Host,
         plan: &BookmarkPush,
-    ) -> Result<(Pushed, Repository), StorePushError> {
+    ) -> Result<Pushed, StorePushError> {
         let repo = self.request.repo;
         let remote = &self.request.remote;
         let repository = self
@@ -609,8 +624,7 @@ impl Job {
                 }
             }
         }
-        let pushed = outcome.map_err(|error| self.failed(cache, error))?;
-        Ok((pushed, repository))
+        outcome.map_err(|error| self.failed(cache, error))
     }
 
     async fn connect(&self, store_repository_id: &str) -> Result<Repository, SyncError> {
@@ -777,10 +791,10 @@ fn doubt(error: &SyncError) -> Option<Doubt> {
 }
 
 /// The saved position of one remote, in `store_remotes`.
-struct Positions {
-    db: Arc<Db>,
-    repo: RepoId,
-    remote: String,
+pub(super) struct Positions {
+    pub(super) db: Arc<Db>,
+    pub(super) repo: RepoId,
+    pub(super) remote: String,
 }
 
 impl PositionBook for Positions {

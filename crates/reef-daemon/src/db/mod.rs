@@ -67,8 +67,8 @@ pub(crate) mod workspace_disk;
 mod workspaces;
 
 pub use store_attestations::{
-    AttestationKind, EvidenceChange, HeadsUpdate, NamedCommit, OwedAttestation, SeenRows,
-    SignedRow, StoredWitness,
+    AttestationKind, CommitSource, EvidenceChange, HeadsUpdate, NamedCommit, OwedAttestation,
+    SeenRows, SignedRow, StoredWitness,
 };
 pub use store_remotes::{StoreRemoteRow, StoreStop};
 

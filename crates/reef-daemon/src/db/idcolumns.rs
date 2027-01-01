@@ -214,7 +214,7 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("db/jobs.rs", "list_jobs"),
     ]),
     column("jobs", "commit_id", One(Commit), Keep)
-        .read_by(&[("db/store_attestations.rs", "job_evidence_since")]),
+        .read_by(&[("db/store_attestations.rs", "named_commits")]),
     column("jobs", "base_tree_id", One(Tree), Keep)
         .read_by(&[("landing/automatic/judge.rs", "lacks")]),
     column("jobs", "base_commit_id", One(Commit), Keep),
@@ -298,7 +298,7 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("db/provenance.rs", "provenance_by_commit"),
         ("db/provenance.rs", "provenance_to_compact"),
         ("db/store_attestations.rs", "attestation_ids_of"),
-        ("db/store_attestations.rs", "provenance_recorded_since"),
+        ("db/store_attestations.rs", "named_commits"),
         READ_PROVENANCE,
     ]),
     column("provenance", "tree_id", One(Tree), Keep).read_by(&[READ_PROVENANCE]),

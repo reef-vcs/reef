@@ -14,9 +14,9 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{TestBackend, TestDaemon, test_settings};
 use jj_lib::backend::{CommitId, CopyId, TreeValue};
@@ -62,7 +62,7 @@ const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
 /// A `MemoryStore` with one repository.
 struct FakeStore {
-    memory: MemoryStore,
+    memory: Arc<MemoryStore>,
     id: String,
     /// The store before it had the repository.
     empty: Snapshot,
@@ -70,7 +70,7 @@ struct FakeStore {
 
 impl FakeStore {
     async fn start(builder: MemoryStoreBuilder) -> FakeStore {
-        let memory = builder.token(TOKEN, Scope::Admin).start().await.unwrap();
+        let memory = Arc::new(builder.token(TOKEN, Scope::Admin).start().await.unwrap());
         let mut store = FakeStore {
             empty: memory.snapshot(),
             memory,
@@ -439,6 +439,44 @@ fn write_commit(root: &Path, name: &str, change: &Change, files: &[(String, Stri
         .set_local_bookmark_target(RefName::new(name), RefTarget::normal(commit.id().clone()));
     pollster::block_on(tx.commit("outside")).unwrap();
     ObjectId::from_bytes(commit.id().as_bytes()).unwrap()
+}
+
+fn write_chain(root: &Path, name: &str, parent: Option<ObjectId>, count: usize) -> Vec<ObjectId> {
+    let repo = load(root);
+    let mut tx = repo.start_transaction();
+    let store = Arc::clone(tx.repo().store());
+    let mut last = parent.map_or_else(
+        || store.root_commit_id().clone(),
+        |id| CommitId::new(id.as_bytes().to_vec()),
+    );
+    let mut tree = pollster::block_on(store.get_commit_async(&last))
+        .unwrap()
+        .tree();
+    let mut written = Vec::new();
+    for _ in 0..count {
+        // Holding its parent's id, so that no two commits have one tree, and no tree grows.
+        let path = RepoPathBuf::from_internal_string(name.to_owned()).unwrap();
+        let text = last.hex();
+        let file = pollster::block_on(store.write_file(&path, &mut text.as_bytes())).unwrap();
+        let mut builder = MergedTreeBuilder::new(tree);
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id: file,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        tree = pollster::block_on(builder.write_tree()).unwrap();
+        let commit = tx.repo_mut().new_commit(vec![last], tree.clone());
+        let commit = pollster::block_on(commit.write()).unwrap();
+        last = commit.id().clone();
+        written.push(ObjectId::from_bytes(last.as_bytes()).unwrap());
+    }
+    tx.repo_mut()
+        .set_local_bookmark_target(RefName::new(name), RefTarget::normal(last));
+    pollster::block_on(tx.commit("chain")).unwrap();
+    written
 }
 
 /// Records `origin`'s bookmark `name` at `commit`, as an import of the store's refs would.
@@ -1059,7 +1097,7 @@ async fn a_restored_state_directory_shares_no_staging_id() {
     assert_eq!(db.sent_commits(repo, "origin", &key, None).unwrap(), []);
     // Older than the store's, so the worst it does is send again. Without heads, the next
     // push owes everything the remote is known to have.
-    assert_eq!(db.owed_attestations(repo, "origin").unwrap().len(), 1);
+    assert_eq!(db.count_owed_attestations(repo, "origin").unwrap(), 1);
     assert_eq!(db.attestation_heads(repo, "origin").unwrap(), None);
     let row = db.store_remote(repo, "origin").unwrap().unwrap();
     assert!(row.endpoint.is_some(), "the remote itself stays");
@@ -2012,6 +2050,58 @@ impl Fixture {
         response.evidence.unwrap().evidence_id
     }
 
+    /// Waits until no task sends what `origin` is owed.
+    async fn idle(&self) {
+        let pushes = &self.daemon.handle.state().store_pushes;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while pushes.sending(self.repo, "origin") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the sender ends");
+    }
+
+    /// Holds the first call the sender of the next push makes. The first receiver gives the
+    /// one that says the call got there.
+    fn hold_sender(
+        &self,
+        store: &FakeStore,
+    ) -> (
+        oneshot::Receiver<oneshot::Receiver<()>>,
+        oneshot::Sender<()>,
+    ) {
+        let (armed, reached) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let armed = std::sync::Mutex::new(Some((armed, released)));
+        let memory = Arc::clone(&store.memory);
+        self.at(PushPoint::Marked, move || {
+            if let Some((armed, released)) = armed.lock().unwrap().take() {
+                let (held, go) = memory.hold_call(1);
+                let _ = armed.send(held);
+                std::thread::spawn(move || {
+                    if released.blocking_recv().is_ok() {
+                        let _ = go.send(());
+                    } else {
+                        // Never released: the call stays held.
+                        std::mem::forget(go);
+                    }
+                });
+            }
+            false
+        });
+        (reached, release)
+    }
+
+    /// `count` commits on `parent`, each adding a file, written in one transaction, with
+    /// `name` at the last.
+    async fn chain(&self, name: &str, parent: Option<ObjectId>, count: usize) -> Vec<ObjectId> {
+        let (root, name) = (self.root.clone(), name.to_owned());
+        tokio::task::spawn_blocking(move || write_chain(&root, &name, parent, count))
+            .await
+            .unwrap()
+    }
+
     fn heads(&self) -> Option<BTreeMap<String, String>> {
         self.db().attestation_heads(self.repo, "origin").unwrap()
     }
@@ -2088,8 +2178,8 @@ impl Fixture {
     }
 
     fn owed(&self) -> usize {
-        let owed = self.db().owed_attestations(self.repo, "origin");
-        owed.unwrap().len()
+        let db = self.db();
+        db.count_owed_attestations(self.repo, "origin").unwrap()
     }
 
     /// Saves an owed row, a head and a saved time, as a push would.
@@ -2135,11 +2225,18 @@ fn calls_of(store: &FakeStore, method: &str) -> usize {
     calls.iter().filter(|call| *call == method).count()
 }
 
-/// Refuses `PutAttestations` while set, with an answer no client retries.
+/// What a test sets to change how the store answers `PutAttestations`.
 #[derive(Default)]
-struct Closed(Arc<AtomicBool>);
+struct Switches {
+    /// Refuse it, with an answer no client retries.
+    closed: AtomicBool,
+    /// How long the store takes over each call, in milliseconds.
+    delay: AtomicU64,
+}
 
-impl Authorizer for Closed {
+struct Gate(Arc<Switches>);
+
+impl Authorizer for Gate {
     fn allow(
         &self,
         caller: &Caller,
@@ -2147,32 +2244,38 @@ impl Authorizer for Closed {
         access: Access,
         method: &str,
     ) -> Result<(), AuthError> {
-        if self.0.load(Ordering::SeqCst) && method.ends_with("/PutAttestations") {
-            return Err(AuthError::Denied {
-                method: method.to_owned(),
-                access,
-                scope: Scope::Read,
-            });
+        if method.ends_with("/PutAttestations") {
+            // Asked twice a call: the first, before the request is read.
+            if matches!(resource, Resource::Unread) {
+                std::thread::sleep(Duration::from_millis(self.0.delay.load(Ordering::SeqCst)));
+            }
+            if self.0.closed.load(Ordering::SeqCst) {
+                return Err(AuthError::Denied {
+                    method: method.to_owned(),
+                    access,
+                    scope: Scope::Read,
+                });
+            }
         }
         ScopeAuthorizer.allow(caller, resource, access, method)
     }
 }
 
-/// A store and the switch that closes it to attestations.
-async fn closable_store() -> (FakeStore, Arc<AtomicBool>) {
-    let closed = Closed::default();
-    let switch = Arc::clone(&closed.0);
-    let store = FakeStore::start(MemoryStore::builder().authorizer(Arc::new(closed))).await;
-    (store, switch)
+/// A store and the switches of its `PutAttestations`.
+async fn switched_store() -> (FakeStore, Arc<Switches>) {
+    let switches = Arc::<Switches>::default();
+    let gate = Gate(Arc::clone(&switches));
+    let store = FakeStore::start(MemoryStore::builder().authorizer(Arc::new(gate))).await;
+    (store, switches)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_to_send_leaves_the_push_successful() {
-    let (store, closed) = closable_store().await;
+    let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
-    closed.store(true, Ordering::SeqCst);
+    switches.closed.store(true, Ordering::SeqCst);
 
     let pushed = fixture.push(&store, "main").await.unwrap();
 
@@ -2185,7 +2288,7 @@ async fn a_failure_to_send_leaves_the_push_successful() {
     let problem = pushed.attestations.problem.expect("why it stopped");
     assert!(!problem.contains(TOKEN), "{problem}");
 
-    closed.store(false, Ordering::SeqCst);
+    switches.closed.store(false, Ordering::SeqCst);
     let pushed = fixture.push(&store, "main").await.unwrap();
 
     assert_eq!(pushed.attestations.sent, 1);
@@ -2603,51 +2706,33 @@ async fn evidence_for_a_commit_whose_files_are_not_here_is_sent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_during_the_attestations_leaves_the_push_successful() {
-    let store = Arc::new(FakeStore::start(MemoryStore::builder()).await);
+    let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
-    // Held at the first call after the marks: the PutAttestations.
-    let held = Arc::new(std::sync::Mutex::new(None));
-    let (arm, memory) = (Arc::clone(&held), Arc::clone(&store));
-    fixture.at(PushPoint::Marked, move || {
-        *arm.lock().unwrap() = Some(memory.memory.hold_call(1));
-        false
-    });
+    let (reached, _release) = fixture.hold_sender(&store);
     let push = fixture.start_push(&store, "main");
-    let (reached, release) = loop {
-        if let Some(held) = held.lock().unwrap().take() {
-            break held;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    reached.await.unwrap();
+    reached.await.unwrap().await.unwrap();
 
-    // No lock of the repository or the database is held across the call: a collection takes
-    // the repository's lock alone, and writes to the database.
-    let id = fixture.repo.to_string();
-    let collect = fixture.daemon.client.collect_garbage(&id, false);
-    tokio::time::timeout(Duration::from_secs(30), collect)
-        .await
-        .expect("a collection beside a held call")
-        .unwrap();
-    fixture.db().set_meta("a-test", "written").unwrap();
     let state = Arc::clone(fixture.daemon.handle.state());
-
+    let cancelled = Instant::now();
     state.shutdown.cancel();
-    let pushed = tokio::time::timeout(Duration::from_secs(10), push)
+    let pushed = tokio::time::timeout(Duration::from_secs(5), push)
         .await
         .expect("shutdown does not wait for the call")
         .unwrap()
         .unwrap();
+    // Well inside the two seconds a push waits for its sender.
+    assert!(cancelled.elapsed() < Duration::from_millis(1_500));
 
     assert_eq!(pushed.commit, tip);
-    assert_eq!((pushed.attestations.sent, pushed.attestations.owed), (0, 1));
+    let sent = pushed.attestations;
     assert_eq!(
-        pushed.attestations.problem.as_deref(),
-        Some("the daemon is shutting down")
+        (sent.sent, sent.owed, sent.sending),
+        (0, 1, false),
+        "{sent:?}"
     );
-    drop(release);
+    assert_eq!(sent.problem.as_deref(), Some("the daemon is shutting down"));
     drop(state);
     let fixture = fixture.restart().await;
     let pushed = fixture.push(&store, "main").await.unwrap();
@@ -2656,12 +2741,45 @@ async fn a_shutdown_during_the_attestations_leaves_the_push_successful() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_push_does_not_wait_for_a_call_that_hangs_and_holds_no_lock() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    let (reached, release) = fixture.hold_sender(&store);
+    let push = fixture.start_push(&store, "main");
+    reached.await.unwrap().await.unwrap();
+
+    let sent = push.await.unwrap().unwrap().attestations;
+    assert_eq!(
+        (sent.sent, sent.owed, sent.sending),
+        (0, 1, true),
+        "{sent:?}"
+    );
+    assert_eq!(sent.problem, None);
+    // No lock of the repository or the database is held across the call: a collection takes
+    // the repository's lock alone, and writes to the database.
+    let id = fixture.repo.to_string();
+    let collect = fixture.daemon.client.collect_garbage(&id, false);
+    tokio::time::timeout(Duration::from_secs(5), collect)
+        .await
+        .expect("a collection beside a held call")
+        .unwrap();
+    fixture.db().set_meta("a-test", "written").unwrap();
+
+    release.send(()).unwrap();
+    fixture.idle().await;
+    assert_eq!(fixture.owed(), 0);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cleared_marks_and_a_removed_repository_drop_what_was_owed() {
-    let (store, closed) = closable_store().await;
+    let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.evidence_for(tip, 1).await;
-    closed.store(true, Ordering::SeqCst);
+    switches.closed.store(true, Ordering::SeqCst);
     fixture.push(&store, "main").await.unwrap();
     assert_eq!(fixture.owed(), 1);
     assert_ne!(fixture.attestation_meta(), 0);
@@ -2732,6 +2850,18 @@ async fn a_row_committed_late_or_under_a_clock_set_back_is_still_sent() {
     let older = fixture.evidence_for(tip, 5).await;
     fixture.set_added_at(&older, fixture.seen().since - 30 * 60 * 1000);
     assert_eq!(sent().await, 1);
+
+    // A step of a moment is within the window: nothing is read again.
+    let mut seen = fixture.seen();
+    seen.clock += 2_000;
+    seen.since += 2_000;
+    fixture
+        .db()
+        .owe_attestations(fixture.repo, "origin", &[], None, Some(&seen))
+        .unwrap();
+    let before = calls_of(&store, "PutAttestations");
+    assert_eq!(sent().await, 0);
+    assert_eq!(calls_of(&store, "PutAttestations"), before);
 
     // A row ahead of the clock makes one full read, and is sent once. That read finds the old
     // row again too, which the window had dropped: sending it twice is harmless.
@@ -2954,15 +3084,20 @@ async fn what_another_daemon_pushed_is_owed_by_the_one_that_holds_the_evidence()
     let evidence = second.evidence_for(tip, 1).await;
     // Far older than any window of new rows.
     second.set_added_at(&evidence, Timestamp::now().0 - DAY_MILLIS / 24);
-    second.commit("other", None, &[("b", "two")]).await;
+    // A newer row of the second's own, so that its read of new rows has moved past the first.
+    let other = second.commit("other", None, &[("b", "two")]).await;
+    let own = second.evidence_for(other, 2).await;
     second.push(&store, "other").await.unwrap();
     first.push(&store, "main").await.unwrap();
-    assert_eq!(store.attestations().await, []);
+    assert_eq!(ids_of(&store.attestations().await), [own.as_str()]);
 
     let sent = second.push(&store, "other").await.unwrap().attestations;
 
     assert_eq!(sent.sent, 1, "{sent:?}");
-    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+    assert_eq!(
+        ids_of(&store.attestations().await),
+        sorted(vec![&own, &evidence])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3067,4 +3202,201 @@ async fn a_head_that_is_not_held_here_only_owes_more() {
     assert_eq!((sent.sent, sent.problem), (1, None));
     assert_eq!(fixture.heads().unwrap()["bookmark:main"], tip.hex());
     assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_is_sent_after_the_push_has_answered() {
+    let (store, switches) = switched_store().await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    for seed in 1..=150 {
+        fixture.add_evidence(&tree, seed, &tip.hex()).await;
+    }
+    switches.delay.store(1_500, Ordering::SeqCst);
+    let started = Instant::now();
+
+    let first = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert!(first.sending, "{first:?}");
+    assert!(first.sent < 150 && first.owed > 0, "{first:?}");
+    // Meanwhile a push of another ref starts no second sender, and waits no longer. What it
+    // owes is sent by the one running.
+    let other = fixture.commit("other", Some(tip), &[("b", "two")]).await;
+    fixture.evidence_for(other, 200).await;
+    let second = fixture.push(&store, "other").await.unwrap().attestations;
+    assert!(
+        second.refused.is_empty() && second.problem.is_none(),
+        "{second:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    fixture.idle().await;
+    assert_eq!(fixture.owed(), 0);
+    assert_eq!(store.attestations().await.len(), 151);
+    // Three calls of fifty and one more for the row that came meanwhile, at most: nothing was
+    // sent twice.
+    assert!(calls_of(&store, "PutAttestations") <= 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_stops_answering_ends_the_sender_and_keeps_the_rows() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    store.memory.set_down("PutAttestations", true);
+    let started = Instant::now();
+
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        (sent.sent, sent.owed, sent.sending),
+        (0, 1, true),
+        "{sent:?}"
+    );
+    // Its own budget is 10 seconds, not the push's 120.
+    fixture.idle().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fixture.owed(), 1);
+
+    store.memory.set_down("PutAttestations", false);
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!((sent.sent, sent.owed), (1, 0), "{sent:?}");
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_refused_for_itself_is_held_back_and_the_rest_go() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    for seed in 1..=120 {
+        fixture.add_evidence(&tree, seed, &tip.hex()).await;
+    }
+    // The second call of three, refused with no row named.
+    store.memory.reject_call("PutAttestations", 2);
+
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert_eq!((sent.sent, sent.owed), (70, 50), "{sent:?}");
+    assert_eq!(sent.held_back.len(), 50);
+    assert!(
+        sent.held_back[0].why.contains("rejected by the test"),
+        "{sent:?}"
+    );
+    assert_eq!((sent.refused, sent.problem), (Vec::new(), None));
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!((sent.sent, sent.owed), (50, 0), "{sent:?}");
+    assert_eq!(store.attestations().await.len(), 120);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_repository_stops_its_sender() {
+    let (store, switches) = switched_store().await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    for seed in 1..=250 {
+        fixture.add_evidence(&tree, seed, &tip.hex()).await;
+    }
+    switches.delay.store(1_000, Ordering::SeqCst);
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert!(sent.sending, "{sent:?}");
+
+    fixture
+        .daemon
+        .client
+        .forget_repository(&fixture.repo.to_string())
+        .await
+        .unwrap();
+
+    fixture.idle().await;
+    // Five calls in all, and it stops at the next one it would have made.
+    assert!(calls_of(&store, "PutAttestations") < 5);
+    assert_eq!(fixture.attestation_meta(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_time_that_cannot_be_saved_leaves_the_rows_to_be_read_again() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.push(&store, "main").await.unwrap();
+    // Added after the push, so only the read of new rows finds it.
+    let evidence = fixture.evidence_for(tip, 1).await;
+    let seen = fixture.seen();
+    fixture.sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON meta WHEN NEW.key LIKE 'attest_seen:%'
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    );
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert!(pushed.attestations.problem.is_some(), "{pushed:?}");
+    assert_eq!(fixture.seen(), seen);
+    fixture.sql("DROP TRIGGER refuse");
+    let pushed = fixture.push(&store, "main").await.unwrap();
+    assert_eq!(pushed.attestations.problem, None);
+    assert_ne!(fixture.seen(), seen);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_remotes_in_turn_are_each_sent_only_what_is_new_to_them() {
+    let first = FakeStore::start(MemoryStore::builder()).await;
+    let second = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&first).await;
+    let cache = ObjectCache::open(&fixture.reef_dir()).unwrap();
+    let position = Position {
+        epoch: 1,
+        sequence: 0,
+    };
+    fixture
+        .db()
+        .insert_store_remote(
+            &cache,
+            fixture.repo,
+            "other",
+            &second.remote(),
+            &second.id,
+            position,
+        )
+        .unwrap();
+    drop(cache);
+    let mut commits = fixture.chain("main", None, 199).await;
+    for (n, &commit) in commits.iter().enumerate() {
+        fixture
+            .evidence_for(commit, u8::try_from(n % 250).unwrap())
+            .await;
+    }
+
+    let mut sent = Vec::new();
+    for turn in 0..6 {
+        let tip = fixture.chain("main", commits.last().copied(), 1).await[0];
+        fixture.evidence_for(tip, 250).await;
+        commits.push(tip);
+        let (store, remote) = if turn % 2 == 0 {
+            (&first, "origin")
+        } else {
+            (&second, "other")
+        };
+        let mut request = fixture.request(store, bookmark_target("main"));
+        request.remote = remote.to_owned();
+        let pushed = push(fixture.daemon.handle.state(), request).await.unwrap();
+        sent.push(pushed.attestations.sent);
+    }
+
+    // The first push to each sends all it has; then each gets the two it has not seen.
+    assert_eq!(sent, [200, 201, 2, 2, 2, 2]);
 }

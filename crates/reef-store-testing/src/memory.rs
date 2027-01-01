@@ -335,6 +335,33 @@ impl MemoryStore {
         (held, go)
     }
 
+    /// Whether every call of `method`, as [`MemoryStore::calls`] names it, is refused as
+    /// `UNAVAILABLE` from now on.
+    pub fn set_down(&self, method: &str, down: bool) {
+        let mut faults = self
+            .inner
+            .shared
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if down {
+            faults.down.insert(method.to_owned());
+        } else {
+            faults.down.remove(method);
+        }
+    }
+
+    /// Rejects the `nth` call of `method` from now with `INVALID_ARGUMENT`; 1 is the next.
+    pub fn reject_call(&self, method: &str, nth: usize) {
+        self.inner
+            .shared
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reject
+            .insert(method.to_owned(), nth);
+    }
+
     /// The method of every unary call so far, in the order they arrived.
     pub fn calls(&self) -> Vec<String> {
         self.inner

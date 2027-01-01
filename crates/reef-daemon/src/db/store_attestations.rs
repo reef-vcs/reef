@@ -74,6 +74,17 @@ pub struct SeenRows {
     pub window: BTreeMap<String, i64>,
 }
 
+/// Where a push reads rows that name a commit an attestation was made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitSource {
+    /// `evidence_links`.
+    Links,
+    /// `job_evidence`, with the commit of its job.
+    Jobs,
+    /// `provenance`.
+    Records,
+}
+
 /// A row naming a commit an attestation was made for, as a push looks for new ones.
 pub struct NamedCommit {
     /// The attestation.
@@ -185,7 +196,8 @@ impl Db {
     /// Adds `owed` to what `remote` is owed, changes its heads by `heads` and saves `seen`, in
     /// one transaction: no head or saved time is ever ahead of what is owed.
     ///
-    /// Heads that were dropped after `heads` was worked out from them stay dropped.
+    /// Heads that were dropped after `heads` was worked out from them stay dropped. Nothing is
+    /// saved for a remote that has no row any more, as after its repository was removed.
     pub fn owe_attestations(
         &self,
         repo: RepoId,
@@ -195,6 +207,16 @@ impl Db {
         seen: Option<&SeenRows>,
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
+            let there = tx
+                .query_row(
+                    "SELECT 1 FROM store_remotes WHERE repo_id = ?1 AND name = ?2",
+                    params![repo, remote],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if there.is_none() {
+                return Ok(());
+            }
             for (kind, id) in owed {
                 tx.execute(
                     "INSERT INTO meta(key, value) VALUES (?1, '1')
@@ -236,19 +258,26 @@ impl Db {
         self.with(|conn| heads_in(conn, &key))
     }
 
-    /// Everything `remote` is owed.
+    /// At most `limit` of what `remote` is owed, in one order, after `after`.
     pub fn owed_attestations(
         &self,
         repo: RepoId,
         remote: &str,
+        after: Option<&OwedAttestation>,
+        limit: usize,
     ) -> Result<Vec<OwedAttestation>, DbError> {
         let (from, to) = owed_range(repo, remote);
+        let last = after.map_or_else(
+            || from.clone(),
+            |after| owed_key(repo, remote, after.kind, &after.id),
+        );
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with(|conn| {
             let mut statement = conn.prepare(
                 "SELECT substr(key, length(?1) + 1), CAST(value AS INTEGER) FROM meta
-                 WHERE key >= ?1 AND key < ?2 ORDER BY key",
+                 WHERE key > ?2 AND key < ?3 ORDER BY key LIMIT ?4",
             )?;
-            let rows = statement.query_map(params![from, to], |row| {
+            let rows = statement.query_map(params![from, last, to, limit], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             let mut owed = Vec::new();
@@ -266,6 +295,19 @@ impl Db {
                 });
             }
             Ok(owed)
+        })
+    }
+
+    /// How many attestations `remote` is owed.
+    pub fn count_owed_attestations(&self, repo: RepoId, remote: &str) -> Result<usize, DbError> {
+        let (from, to) = owed_range(repo, remote);
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM meta WHERE key >= ?1 AND key < ?2",
+                params![from, to],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| usize::try_from(count).unwrap_or_default())
         })
     }
 
@@ -301,55 +343,47 @@ impl Db {
         self.in_transaction(|tx| Ok(forget_in(tx, repo, remote)?))
     }
 
-    /// The links of `repo` made at or after `from`. It reads every link of the repository: no
-    /// index is on their times.
-    pub fn evidence_links_since(
+    /// At most `limit` rows of `source` written at or after `from`, in one order, after
+    /// `after`. The links are read by a scan: no index is on their times.
+    pub fn named_commits(
         &self,
+        source: CommitSource,
         repo: RepoId,
         from: i64,
+        after: Option<&NamedCommit>,
+        limit: usize,
     ) -> Result<Vec<NamedCommit>, DbError> {
-        self.named_commits(
-            "SELECT evidence_id, change_id, commit_id, CAST(linked_at AS INTEGER)
-             FROM evidence_links WHERE repo_id = ?1 AND linked_at >= ?2",
-            repo,
-            from,
-        )
-    }
-
-    /// The evidence jobs of a commit accepted at or after `from`.
-    pub fn job_evidence_since(&self, repo: RepoId, from: i64) -> Result<Vec<NamedCommit>, DbError> {
-        self.named_commits(
-            "SELECT e.evidence_id, e.job_id, j.commit_id, CAST(e.accepted_at AS INTEGER)
-             FROM job_evidence e JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
-             WHERE e.repo_id = ?1 AND e.accepted_at >= ?2 AND j.commit_id IS NOT NULL",
-            repo,
-            from,
-        )
-    }
-
-    /// The provenance records of `repo` recorded at or after `from`.
-    pub fn provenance_recorded_since(
-        &self,
-        repo: RepoId,
-        from: i64,
-    ) -> Result<Vec<NamedCommit>, DbError> {
-        self.named_commits(
-            "SELECT id, '', commit_id, CAST(recorded_at AS INTEGER) FROM provenance
-             WHERE repo_id = ?1 AND recorded_at >= ?2",
-            repo,
-            from,
-        )
-    }
-
-    fn named_commits(
-        &self,
-        sql: &str,
-        repo: RepoId,
-        from: i64,
-    ) -> Result<Vec<NamedCommit>, DbError> {
+        let sql = match source {
+            CommitSource::Links => {
+                "SELECT evidence_id, change_id, commit_id, CAST(linked_at AS INTEGER)
+                 FROM evidence_links
+                 WHERE repo_id = ?1 AND linked_at >= ?2 AND (change_id, evidence_id) > (?4, ?3)
+                   AND ?6 IS NOT NULL
+                 ORDER BY change_id, evidence_id LIMIT ?5"
+            }
+            CommitSource::Jobs => {
+                "SELECT e.evidence_id, e.job_id, j.commit_id, CAST(e.accepted_at AS INTEGER)
+                 FROM job_evidence e
+                 JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
+                 WHERE e.repo_id = ?1 AND e.accepted_at >= ?2 AND j.commit_id IS NOT NULL
+                   AND (e.job_id, e.evidence_id) > (?4, ?3) AND ?6 IS NOT NULL
+                 ORDER BY e.job_id, e.evidence_id LIMIT ?5"
+            }
+            // By the index on the times, newest first.
+            CommitSource::Records => {
+                "SELECT id, '', commit_id, CAST(recorded_at AS INTEGER) FROM provenance
+                 WHERE repo_id = ?1 AND recorded_at >= ?2
+                   AND (recorded_at < ?6 OR (recorded_at = ?6 AND id > ?3)) AND ?4 IS NOT NULL
+                 ORDER BY recorded_at DESC, id LIMIT ?5"
+            }
+        };
+        let id = after.map_or("", |after| after.id.as_str());
+        let row = after.map_or("", |after| after.row.as_str());
+        let at = after.map_or(i64::MAX, |after| after.at);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with(|conn| {
-            conn.prepare(sql)?
-                .query_map(params![repo, from], |row| {
+            conn.prepare_cached(sql)?
+                .query_map(params![repo, from, id, row, limit, at], |row| {
                     Ok(NamedCommit {
                         id: row.get(0)?,
                         row: row.get(1)?,

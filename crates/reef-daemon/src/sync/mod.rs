@@ -3,6 +3,7 @@
 
 mod attest;
 mod push;
+mod sender;
 
 pub use attest::{OmittedPart, Part, RefusedAttestation, SentAttestations};
 #[cfg(feature = "testing")]

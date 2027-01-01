@@ -2,7 +2,8 @@
 //! of the commits the push adds to its remote, each with its certificate and witnesses.
 //!
 //! The ref has moved when this runs, so nothing here fails the push: what cannot be sent is
-//! reported, and what is not yet sent stays owed to the remote for its next push.
+//! reported, and what is not yet sent stays owed to the remote. A push saves what it owes
+//! ([`Step::owe`]) and the remote's task sends it (`sender`).
 //!
 //! A push adds what the new commit and the remote's bookmarks reach that no head does
 //! ([`Step::owe`]). A head is, for each ref of the remote, the commit this daemon has owed
@@ -12,13 +13,15 @@
 //!
 //! A row added after its commit was owed is found by its time ([`SeenRows`]): a link's, a job's
 //! acceptance, a record's. Evidence that names only a tree goes with a commit that has the tree.
-//! A clock set back is noticed by a push made while it is behind the last one's reading; set back
-//! and passed again between two pushes, it can hide a row.
+//! A clock set back by more than the window is noticed by a pass made while it is that far behind
+//! the highest reading of an earlier one; set back and passed again between two passes, it can
+//! hide a row.
 //!
 //! No mark is read or written, and no store is asked what it holds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
@@ -35,10 +38,11 @@ use reef_objects::ObjectId;
 use reef_sync::{
     AttestationQuery, MAX_CHANGE_IDS, MAX_WITNESSES, NewAttestation, RefKey, Repository, SyncError,
 };
+use tonic::Code;
 
 use crate::db::{
-    AttestationKind, AuthorityRow, Db, DbError, EvidenceChange, HeadsUpdate, OwedAttestation,
-    SeenRows,
+    AttestationKind, AuthorityRow, CommitSource, Db, DbError, EvidenceChange, HeadsUpdate,
+    NamedCommit, OwedAttestation, SeenRows, StoreRemoteRow,
 };
 use crate::identity::read::{authority_of, read_keys};
 use crate::model::{RepoId, Timestamp};
@@ -49,6 +53,10 @@ use crate::repo::{RepoHandle, RepoThreadError};
 const SEEN_WINDOW_MILLIS: i64 = 10 * 60 * 1000;
 /// How many owed attestations are read and sent at a time.
 const CHUNK: usize = 500;
+/// How many rows are read at a time when looking for new ones.
+const PAGE: usize = 10_000;
+/// How long the sender gives one call to the store, its retries included.
+pub(super) const CALL_BUDGET: Duration = Duration::from_secs(10);
 
 /// What a push did with attestations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,11 +65,16 @@ pub struct SentAttestations {
     pub sent: usize,
     /// Those left out for good, and why: sending them again would be refused again.
     pub refused: Vec<RefusedAttestation>,
+    /// Those the store refused with their whole call, for a reason that is about the request.
+    /// They stay owed, and the next push sends them again.
+    pub held_back: Vec<RefusedAttestation>,
     /// Those sent without part of what is held here.
     pub omitted: Vec<OmittedPart>,
-    /// How many are still to send. The next push of this remote goes on with them.
+    /// How many are still to send to this remote.
     pub owed: usize,
-    /// Why this push stopped before it had sent everything.
+    /// They are still being sent: the push stopped waiting for them.
+    pub sending: bool,
+    /// Why not everything was sent.
     pub problem: Option<String>,
 }
 
@@ -120,9 +133,44 @@ pub(super) enum AttestError {
     Index(#[source] IndexError),
     #[error(transparent)]
     Store(#[from] SyncError),
-    /// Another push of the remote found the store gone back, or the remote was removed.
-    #[error("the store remote was stopped or removed during the push")]
+    /// A push of the remote found the store gone back, or the remote was removed.
+    #[error("the store remote was stopped or removed")]
     Stopped,
+    /// A call got no answer within [`CALL_BUDGET`].
+    #[error("the store did not answer within {} seconds", CALL_BUDGET.as_secs())]
+    Silent,
+}
+
+/// `call`, given up after `budget`, with whatever it was retrying.
+pub(super) async fn within<T>(
+    budget: Duration,
+    call: impl Future<Output = T>,
+) -> Result<T, AttestError> {
+    tokio::time::timeout(budget, call)
+        .await
+        .map_err(|_| AttestError::Silent)
+}
+
+/// Whether `error` is about the one request: the store refused or garbled this call, and
+/// another can still go through. Anything about the connection, the credential or the
+/// repository is not.
+fn about_request(error: &SyncError) -> bool {
+    match error {
+        SyncError::Invalid(_) | SyncError::Protocol(_) => true,
+        SyncError::Refused(refusal) => {
+            refusal.reason != reef_api::error::REPOSITORY_NOT_FOUND
+                && matches!(
+                    refusal.code,
+                    Code::InvalidArgument
+                        | Code::FailedPrecondition
+                        | Code::OutOfRange
+                        | Code::Aborted
+                        | Code::Internal
+                        | Code::Unknown
+                )
+        }
+        _ => false,
+    }
 }
 
 /// The object a 64-digit column names; `None` for a git id or a damaged column.
@@ -136,6 +184,11 @@ fn object_id(text: &str) -> Option<ObjectId> {
 
 fn is_change_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What names `row` of `table` in [`SeenRows::window`].
+fn window_key(table: &str, row: &NamedCommit) -> String {
+    format!("{table}:{}:{}", row.id, row.row)
 }
 
 /// The commits saved heads name.
@@ -207,24 +260,20 @@ async fn heads_after(
     })
 }
 
-/// A row read by its time, and the commit it names.
-struct Candidate {
-    /// Names the table and row in [`SeenRows::window`].
-    key: String,
-    time: i64,
-    row: (AttestationKind, String),
-    commit: Option<ObjectId>,
-}
-
-/// The rows read from one time on.
+/// What reading the rows from one time on found.
 struct Found {
-    /// Those not handled yet whose commit the remote was given.
-    due: Vec<Candidate>,
     /// The newest time read that is not ahead of the clock.
     newest: Option<i64>,
+    /// A row due is ahead of the clock by more than the window.
+    ahead: bool,
+    /// The keys of the rows queued, with their times.
+    queued: BTreeMap<String, i64>,
 }
 
-/// The attestation step of one push.
+/// What a step does to the report of each push waiting for it.
+pub(super) type Report<'a> = dyn Fn(&dyn Fn(&mut SentAttestations)) + Sync + 'a;
+
+/// The attestations of one store remote.
 pub(super) struct Step<'a> {
     pub(super) db: &'a Arc<Db>,
     pub(super) repo: RepoId,
@@ -232,16 +281,39 @@ pub(super) struct Step<'a> {
     pub(super) handle: &'a RepoHandle,
     /// The root Sigstore bundles are checked against; `None` when keyless keys are off.
     pub(super) sigstore: Option<Arc<TrustedRoot>>,
-    pub(super) report: &'a Mutex<SentAttestations>,
+    pub(super) report: &'a Report<'a>,
 }
 
-/// One owed attestation and what it is linked to, before it is read.
-struct Planned {
-    owed: OwedAttestation,
-    /// Its links whose commits the remote was given.
-    links: Vec<EvidenceChange>,
-    /// What rows of one list of change ids sort together by.
-    order: Vec<String>,
+/// The change ids to send `owed` with, of `links` to commits the remote was given: `None` when
+/// its stored envelope does not verify, or is not the one its id names. `human` says a person's
+/// key signed it.
+fn change_ids_of(
+    owed: &OwedAttestation,
+    envelope: &[u8],
+    public_key: &[u8],
+    links: &[EvidenceChange],
+    human: bool,
+) -> Option<BTreeSet<String>> {
+    let (canonical, change_ids) = match owed.kind {
+        AttestationKind::Evidence => {
+            let verified = Verified::check(envelope, public_key).ok()?;
+            // A person's pass is about the diff they read, so only the change the add that
+            // stored it named goes with it (ADR 0112).
+            let persons_pass = verified.index.result == Outcome::Pass && human;
+            let change_ids = links
+                .iter()
+                .filter(|link| link.first_add || !persons_pass)
+                .map(|link| link.change_id.clone())
+                .collect();
+            (verified.canonical, change_ids)
+        }
+        AttestationKind::Provenance => {
+            let checked = provenance::check(envelope, public_key).ok()?;
+            let change_id = checked.record.change_id;
+            (checked.canonical, BTreeSet::from([change_id]))
+        }
+    };
+    (canonical == envelope && sha256_hex(&canonical) == owed.id).then_some(change_ids)
 }
 
 /// What the daemon knows of a signing key that has a session.
@@ -264,8 +336,16 @@ struct Entry {
 }
 
 impl Step<'_> {
-    fn report(&self, change: impl FnOnce(&mut SentAttestations)) {
-        change(&mut self.report.lock().unwrap_or_else(PoisonError::into_inner));
+    fn report(&self, change: impl Fn(&mut SentAttestations)) {
+        (self.report)(&change);
+    }
+
+    /// The remote's row, while it is there and not stopped.
+    pub(super) fn present(&self) -> Result<StoreRemoteRow, AttestError> {
+        self.db
+            .store_remote(self.repo, self.remote)?
+            .filter(|row| row.stopped.is_none())
+            .ok_or(AttestError::Stopped)
     }
 
     async fn on_repository<T: Send + 'static>(
@@ -324,16 +404,6 @@ impl Step<'_> {
         Ok(())
     }
 
-    /// Finds the rows added since the last push, then sends everything owed.
-    pub(super) async fn run(&self, repository: &Repository) -> Result<(), AttestError> {
-        let remote = self.db.store_remote(self.repo, self.remote)?;
-        if remote.is_none_or(|row| row.stopped.is_some()) {
-            return Err(AttestError::Stopped);
-        }
-        self.find_new().await?;
-        self.send(repository).await
-    }
-
     /// Those of `commits` the remote was given: the ones a head reaches.
     async fn given(&self, commits: Vec<ObjectId>) -> Result<HashSet<ObjectId>, AttestError> {
         if commits.is_empty() {
@@ -346,131 +416,112 @@ impl Step<'_> {
         .await
     }
 
-    /// Reads the rows from `from` on that are not in `window`.
+    /// Reads the rows written from `from` on, a page at a time, and queues those not in
+    /// `window` whose commit the remote was given. Only what is due is kept.
     async fn read_rows(
         &self,
         from: i64,
         window: &BTreeMap<String, i64>,
     ) -> Result<Found, AttestError> {
-        let evidence = AttestationKind::Evidence;
-        let links = self.db.evidence_links_since(self.repo, from)?;
-        let jobs = self.db.job_evidence_since(self.repo, from)?;
-        let records = self.db.provenance_recorded_since(self.repo, from)?;
-        // Read after the rows, so that one stamped meanwhile is not ahead of it.
-        let now = Timestamp::now().0;
-        let rows: Vec<Candidate> = links
-            .into_iter()
-            .map(|row| ("l", evidence, row))
-            .chain(jobs.into_iter().map(|row| ("j", evidence, row)))
-            .chain(
-                records
-                    .into_iter()
-                    .map(|row| ("p", AttestationKind::Provenance, row)),
-            )
-            .map(|(table, kind, row)| Candidate {
-                key: format!("{table}:{}:{}", row.id, row.row),
-                time: row.at,
-                commit: object_id(&row.commit_id),
-                row: (kind, row.id),
-            })
-            .collect();
-        let newest = rows.iter().map(|row| row.time).filter(|&t| t <= now).max();
-        let unhandled: Vec<Candidate> = rows
-            .into_iter()
-            .filter(|row| !window.contains_key(&row.key))
-            .collect();
-        let given = self
-            .given(unhandled.iter().filter_map(|row| row.commit).collect())
-            .await?;
-        let due = unhandled
-            .into_iter()
-            .filter(|row| row.commit.is_some_and(|commit| given.contains(&commit)))
-            .collect();
-        Ok(Found { due, newest })
+        let mut found = Found {
+            newest: None,
+            ahead: false,
+            queued: BTreeMap::new(),
+        };
+        let sources = [
+            (CommitSource::Links, "l", AttestationKind::Evidence),
+            (CommitSource::Jobs, "j", AttestationKind::Evidence),
+            (CommitSource::Records, "p", AttestationKind::Provenance),
+        ];
+        for (source, table, kind) in sources {
+            let mut last: Option<NamedCommit> = None;
+            loop {
+                let mut page =
+                    self.db
+                        .named_commits(source, self.repo, from, last.as_ref(), PAGE)?;
+                if page.is_empty() {
+                    break;
+                }
+                // Read after the rows, so that one stamped meanwhile is not ahead of it.
+                let now = Timestamp::now().0;
+                let newest = page.iter().map(|row| row.at).filter(|&at| at <= now).max();
+                found.newest = found.newest.max(newest);
+                last = page.last().map(|row| NamedCommit {
+                    id: row.id.clone(),
+                    row: row.row.clone(),
+                    commit_id: String::new(),
+                    at: row.at,
+                });
+                let full = page.len() == PAGE;
+                page.retain(|row| !window.contains_key(&window_key(table, row)));
+                let commits = page.iter().filter_map(|row| object_id(&row.commit_id));
+                let given = self.given(commits.collect()).await?;
+                page.retain(|row| {
+                    object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
+                });
+                found.ahead |= page
+                    .iter()
+                    .any(|row| row.at > now.saturating_add(SEEN_WINDOW_MILLIS));
+                let mut rows = Vec::with_capacity(page.len());
+                for row in page {
+                    found.queued.insert(window_key(table, &row), row.at);
+                    rows.push((kind, row.id));
+                }
+                self.db
+                    .owe_attestations(self.repo, self.remote, &rows, None, None)?;
+                // What is too old to stay in the window need not be held meanwhile.
+                if found.queued.len() > 2 * PAGE {
+                    let from = found.newest.unwrap_or(0) - SEEN_WINDOW_MILLIS;
+                    found.queued.retain(|_, at| *at >= from);
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Queues the evidence and provenance added since the last read about commits the remote
-    /// was given, and saves how far that read got, in one transaction.
-    async fn find_new(&self) -> Result<(), AttestError> {
+    /// was given, and then saves how far that read got.
+    pub(super) async fn find_new(&self) -> Result<(), AttestError> {
         let seen = self.db.attestations_seen(self.repo, self.remote)?;
-        // A clock that says less than at the last read, or a row ahead of it, was set back,
-        // and newer rows may bear older times. Everything is read once.
-        let set_back = Timestamp::now().0 < seen.clock;
+        // A clock far behind its highest reading, or a row far ahead of it, was set back, and
+        // newer rows may bear older times. Everything is read once.
+        let set_back = Timestamp::now().0 < seen.clock.saturating_sub(SEEN_WINDOW_MILLIS);
         let from = if set_back {
             i64::MIN
         } else {
             seen.since.saturating_sub(SEEN_WINDOW_MILLIS)
         };
         let mut found = self.read_rows(from, &seen.window).await?;
-        let now = Timestamp::now().0;
-        if !set_back && found.due.iter().any(|row| row.time > now) {
+        if !set_back && found.ahead {
             found = self.read_rows(i64::MIN, &seen.window).await?;
         }
         let now = Timestamp::now().0;
-        let mut rows = BTreeSet::new();
-        let mut window = seen.window;
-        for row in found.due {
-            window.insert(row.key, row.time);
-            rows.insert(row.row);
-        }
-        let kept = Some(seen.since).filter(|&since| since <= now);
+        let kept =
+            Some(seen.since).filter(|&since| since <= now.saturating_add(SEEN_WINDOW_MILLIS));
         let since = kept.max(found.newest).unwrap_or(0);
-        window.retain(|_, time| *time >= since.saturating_sub(SEEN_WINDOW_MILLIS));
-        let rows: Vec<(AttestationKind, String)> = rows.into_iter().collect();
+        let mut window = seen.window;
+        window.extend(found.queued);
+        window.retain(|_, at| *at >= since.saturating_sub(SEEN_WINDOW_MILLIS));
+        let clock = if set_back { now } else { seen.clock.max(now) };
         let seen = SeenRows {
             since,
-            clock: now,
+            clock,
             window,
         };
         self.db
-            .owe_attestations(self.repo, self.remote, &rows, None, Some(&seen))?;
+            .owe_attestations(self.repo, self.remote, &[], None, Some(&seen))?;
         Ok(())
-    }
-
-    /// Each of `owed` with the links the remote may be told of, those of one list of change ids
-    /// together.
-    async fn plan(&self, owed: Vec<OwedAttestation>) -> Result<Vec<Planned>, AttestError> {
-        let mut links = Vec::new();
-        let mut commits = BTreeSet::new();
-        for one in &owed {
-            let found = match one.kind {
-                AttestationKind::Evidence => self.db.evidence_changes(self.repo, &one.id)?,
-                AttestationKind::Provenance => Vec::new(),
-            };
-            commits.extend(found.iter().filter_map(|link| object_id(&link.commit_id)));
-            links.push(found);
-        }
-        let given = self.given(commits.into_iter().collect()).await?;
-        let mut planned = Vec::new();
-        for (owed, mut links) in owed.into_iter().zip(links) {
-            links.retain(|link| {
-                object_id(&link.commit_id).is_some_and(|commit| given.contains(&commit))
-            });
-            let order = match owed.kind {
-                AttestationKind::Evidence => {
-                    let ids: BTreeSet<&String> = links.iter().map(|link| &link.change_id).collect();
-                    ids.into_iter().cloned().collect()
-                }
-                AttestationKind::Provenance => self
-                    .db
-                    .provenance_change(self.repo, &owed.id)?
-                    .into_iter()
-                    .collect(),
-            };
-            planned.push(Planned { owed, links, order });
-        }
-        planned.sort_by(|a, b| a.order.cmp(&b.order));
-        Ok(planned)
     }
 
     /// Takes `owed` off the list.
     fn settle(&self, owed: &[OwedAttestation]) -> Result<(), DbError> {
-        self.db.settle_attestations(self.repo, self.remote, owed)?;
-        self.report(|report| report.owed = report.owed.saturating_sub(owed.len()));
-        Ok(())
+        self.db.settle_attestations(self.repo, self.remote, owed)
     }
 
-    fn refuse(&self, owed: &OwedAttestation, why: String) -> Result<(), DbError> {
+    fn refuse(&self, owed: &OwedAttestation, why: &str) -> Result<(), DbError> {
         tracing::warn!(
             store_remote = %self.remote,
             attestation = %owed.id,
@@ -480,35 +531,56 @@ impl Step<'_> {
         self.report(|report| {
             report.refused.push(RefusedAttestation {
                 id: owed.id.clone(),
-                why,
+                why: why.to_owned(),
             });
         });
         self.settle(std::slice::from_ref(owed))
     }
 
-    async fn send(&self, repository: &Repository) -> Result<(), AttestError> {
-        let owed = self.db.owed_attestations(self.repo, self.remote)?;
-        self.report(|report| report.owed = owed.len());
-        if owed.is_empty() {
-            return Ok(());
-        }
-        // The store takes one list of change ids a call.
-        let planned = self.plan(owed).await?;
-        for chunk in planned.chunks(CHUNK) {
-            let entries = self.load(chunk)?;
+    /// Leaves `batch` owed: the store refused its call.
+    fn hold_back(&self, batch: &[Entry], error: &SyncError) {
+        let why = ErrorChain(error).to_string();
+        tracing::warn!(
+            store_remote = %self.remote,
+            attestations = batch.len(),
+            why = %why,
+            "the store refused a call of attestations; they stay owed"
+        );
+        self.report(|report| {
+            let refused = batch.iter().map(|entry| RefusedAttestation {
+                id: entry.owed.id.clone(),
+                why: why.clone(),
+            });
+            report.held_back.extend(refused);
+        });
+    }
+
+    /// Sends everything owed, a chunk at a time, in one order: what is held back is passed
+    /// over until the next pass.
+    pub(super) async fn send(&self, repository: &Repository) -> Result<(), AttestError> {
+        let mut last = None;
+        loop {
+            let owed = self
+                .db
+                .owed_attestations(self.repo, self.remote, last.as_ref(), CHUNK)?;
+            let Some(end) = owed.last() else {
+                return Ok(());
+            };
+            last = Some(end.clone());
+            let entries = self.load(owed).await?;
             let rows: Vec<NewAttestation> = entries.iter().map(|entry| entry.row.clone()).collect();
             let plan = repository.attestation_batches(&rows);
             let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
             for row in plan.too_large {
                 if let Some(entry) = entries[row].take() {
                     let limit = plan.max_bytes;
-                    self.refuse(
-                        &entry.owed,
-                        format!("it is over the store's limit of {limit} bytes a call"),
-                    )?;
+                    let why = format!("it is over the store's limit of {limit} bytes a call");
+                    self.refuse(&entry.owed, &why)?;
                 }
             }
             for batch in plan.batches {
+                // Nothing goes on for a remote or a repository removed meanwhile.
+                self.present()?;
                 let batch = batch
                     .into_iter()
                     .filter_map(|row| entries[row].take())
@@ -516,7 +588,6 @@ impl Step<'_> {
                 self.put(repository, batch).await?;
             }
         }
-        Ok(())
     }
 
     /// Sends one batch. The call is all or nothing, so what is refused is dropped, or sent
@@ -530,7 +601,8 @@ impl Step<'_> {
             while !batch.is_empty() {
                 let rows: Vec<NewAttestation> =
                     batch.iter().map(|entry| entry.row.clone()).collect();
-                let (at, code, witness, why) = match repository.put_attestations(&rows).await {
+                let answer = within(CALL_BUDGET, repository.put_attestations(&rows)).await?;
+                let (at, code, witness, why) = match answer {
                     Ok(_) => break,
                     Err(SyncError::AttestationRefused {
                         row,
@@ -538,13 +610,26 @@ impl Step<'_> {
                         witness,
                         why,
                     }) if row < batch.len() => (row, code, witness, why),
+                    Err(error) if about_request(&error) => {
+                        self.hold_back(&batch, &error);
+                        batch.clear();
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 };
                 let row = &batch[at].row;
                 if code == "certificate_held" && !row.attestation.certificate.is_empty() {
                     if !listed {
                         listed = true;
-                        self.drop_held_certificates(repository, &mut batch).await?;
+                        match self.drop_held_certificates(repository, &mut batch).await {
+                            Ok(()) => {}
+                            Err(AttestError::Store(error)) if about_request(&error) => {
+                                self.hold_back(&batch, &error);
+                                batch.clear();
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     // Another writer's put can land between the listing and this one.
                     if !batch[at].row.attestation.certificate.is_empty() {
@@ -567,7 +652,7 @@ impl Step<'_> {
                     unlinked.push(entry);
                 } else {
                     let entry = batch.remove(at);
-                    self.refuse(&entry.owed, format!("{code}: {why}"))?;
+                    self.refuse(&entry.owed, &format!("{code}: {why}"))?;
                 }
             }
             self.sent(batch)?;
@@ -603,7 +688,7 @@ impl Step<'_> {
         }
         self.report(|report| {
             report.sent += sent;
-            report.omitted.extend(omitted);
+            report.omitted.extend(omitted.iter().cloned());
         });
         let settled: Vec<OwedAttestation> = batch
             .into_iter()
@@ -624,7 +709,7 @@ impl Step<'_> {
             ids: batch.iter().map(|entry| entry.owed.id.clone()).collect(),
             ..AttestationQuery::default()
         };
-        let held = repository.list_attestations(query).await?;
+        let held = within(CALL_BUDGET, repository.list_attestations(query)).await??;
         let authorities = self.db.authorities()?;
         for stored in held {
             let held = &stored.attestation;
@@ -668,60 +753,51 @@ impl Step<'_> {
 
     /// The owed rows as they are sent. One that is gone is settled, and one that cannot be sent
     /// is refused here.
-    fn load(&self, planned: &[Planned]) -> Result<Vec<Entry>, AttestError> {
+    async fn load(&self, owed: Vec<OwedAttestation>) -> Result<Vec<Entry>, AttestError> {
         let mut rows = Vec::new();
-        for one in planned {
-            let (kind, id) = (one.owed.kind, &one.owed.id);
-            if let Some(row) = self.db.signed_row(self.repo, kind, id)? {
+        let mut links = Vec::new();
+        for one in owed {
+            if let Some(row) = self.db.signed_row(self.repo, one.kind, &one.id)? {
+                links.push(match one.kind {
+                    AttestationKind::Evidence => self.db.evidence_changes(self.repo, &one.id)?,
+                    AttestationKind::Provenance => Vec::new(),
+                });
                 rows.push((one, row));
                 continue;
             }
             tracing::info!(
-                attestation = %id,
+                attestation = %one.id,
                 "an attestation was removed here before it was sent"
             );
-            self.settle(std::slice::from_ref(&one.owed))?;
+            self.settle(std::slice::from_ref(&one))?;
+        }
+        // Only the links whose commits the remote was given are named to it.
+        let commits: BTreeSet<ObjectId> = links
+            .iter()
+            .flatten()
+            .filter_map(|link: &EvidenceChange| object_id(&link.commit_id))
+            .collect();
+        let given = self.given(commits.into_iter().collect()).await?;
+        for links in &mut links {
+            links.retain(|link| {
+                object_id(&link.commit_id).is_some_and(|commit| given.contains(&commit))
+            });
         }
         let keys: BTreeSet<&str> = rows.iter().map(|(_, row)| row.key_id.as_str()).collect();
         let signers = self.signers(&keys.into_iter().collect::<Vec<_>>())?;
         let authorities = self.db.authorities()?;
 
         let mut entries = Vec::new();
-        for (one, row) in rows {
+        for ((one, row), links) in rows.into_iter().zip(links) {
             let Some(public_key) = row.public_key else {
-                self.refuse(&one.owed, "its signing key is not recorded here".to_owned())?;
+                self.refuse(&one, "its signing key is not recorded here")?;
                 continue;
             };
             let signer = signers.get(&row.key_id);
-            // The envelope in canonical form, and the change ids to send with it.
-            let checked = match one.owed.kind {
-                AttestationKind::Evidence => {
-                    Verified::check(&row.envelope, &public_key).map(|verified| {
-                        // A person's pass is about the diff they read, so only the change
-                        // the add that stored it named goes with it (ADR 0112).
-                        let persons_pass = verified.index.result == Outcome::Pass
-                            && signer.is_some_and(|signer| signer.human);
-                        let change_ids: BTreeSet<String> = one
-                            .links
-                            .iter()
-                            .filter(|link| link.first_add || !persons_pass)
-                            .map(|link| link.change_id.clone())
-                            .collect();
-                        (verified.canonical, change_ids)
-                    })
-                }
-                AttestationKind::Provenance => {
-                    provenance::check(&row.envelope, &public_key).map(|checked| {
-                        let change_id = checked.record.change_id;
-                        (checked.canonical, BTreeSet::from([change_id]))
-                    })
-                }
-            };
-            let checked = checked.ok().filter(|(canonical, _)| {
-                *canonical == row.envelope && sha256_hex(canonical) == one.owed.id
-            });
-            let Some((_, change_ids)) = checked else {
-                self.refuse(&one.owed, "its stored envelope does not verify".to_owned())?;
+            let human = signer.is_some_and(|signer| signer.human);
+            let Some(change_ids) = change_ids_of(&one, &row.envelope, &public_key, &links, human)
+            else {
+                self.refuse(&one, "its stored envelope does not verify")?;
                 continue;
             };
             let mut omitted = Vec::new();
@@ -734,7 +810,7 @@ impl Step<'_> {
                 }
                 None => Default::default(),
             };
-            let (witnesses, beyond) = self.witnesses(&one.owed.id, &authorities)?;
+            let (witnesses, beyond) = self.witnesses(&one.id, &authorities)?;
             if beyond > 0 {
                 omitted.push(Part::Witnesses { count: beyond });
             }
@@ -748,7 +824,7 @@ impl Step<'_> {
                 omitted.push(Part::ChangeIds { count });
             }
             entries.push(Entry {
-                owed: one.owed.clone(),
+                owed: one,
                 row: NewAttestation {
                     attestation: v1::Attestation {
                         envelope: row.envelope,
