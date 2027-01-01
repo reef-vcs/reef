@@ -30,7 +30,7 @@ use crate::limits::address_of;
 /// Between two warnings that one bound is refusing.
 const WARN_EVERY: Duration = Duration::from_secs(10);
 /// Every `limit` and `state` a refusal is counted under.
-const LIMITS: [&str; 15] = [
+const LIMITS: [&str; 16] = [
     "connections",
     "connections_per_address",
     "handshakes_per_address",
@@ -46,6 +46,7 @@ const LIMITS: [&str; 15] = [
     "fetch_streams_per_repository",
     "fetch_memory",
     "fetch_walk",
+    "fetch_wide",
 ];
 const STATES: [TokenState; 3] = [
     TokenState::Unknown,

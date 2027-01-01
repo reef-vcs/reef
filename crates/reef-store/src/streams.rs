@@ -49,9 +49,15 @@ pub(crate) const MEMORY: usize = 320 << 20;
 const RESERVED: usize = 8 * STREAM_BYTES;
 /// The most a token holds while it counts as fetching something small.
 const SMALL: usize = STREAM_BYTES + (1 << 20);
-/// How many wide plans run at once; the next one waits. Each churns through
-/// buffers that the allocator may keep after they are freed.
+/// How many wide plans run at once, one of a token at most; the next one
+/// waits. Each churns through buffers that the allocator may keep after they
+/// are freed.
 const WIDE_PLANS: usize = 2;
+/// How long a plan waits for its place among them before it is refused.
+pub(crate) const WIDE_WAIT: Duration = Duration::from_secs(30);
+/// A plan is wide once a round reads this much of its segments, or once it
+/// holds much.
+pub(crate) const WIDE_ROUND: u64 = 1 << 20;
 /// What the replica's plans may have in hand of trees and chunk lists at once,
 /// read and being decoded. A round waits for its part of it.
 const DECODING: usize = 128 << 20;
@@ -63,8 +69,13 @@ pub(crate) const STALL: Duration = Duration::from_secs(60);
 /// How long an ending may wait to be taken before the connection is closed.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
 /// The most tree entries one walk looks at: many times what a repository of a
-/// million objects holds, and a few seconds of one core.
+/// million objects holds, and a few seconds of one core. Each round of reads
+/// costs [`ROUND_COST`] of it too.
 pub(crate) const WALK_WORK: u64 = 1 << 26;
+/// What a round of reads costs of a plan's [`WALK_WORK`]. A walk takes a round
+/// for each level it cannot see past, so a chain of trees about 4,000 deep is
+/// the deepest a plan follows.
+pub(crate) const ROUND_COST: u64 = 1 << 14;
 /// Between two looks at whether a stream may go on.
 const JUDGE_EVERY: Duration = Duration::from_secs(1);
 
@@ -142,6 +153,8 @@ impl Drop for Entry {
 pub(crate) struct Turns {
     /// Its share of the database reads streams have under way.
     pub(crate) reads: Arc<Semaphore>,
+    /// Its one place among the wide plans.
+    pub(crate) wide: Arc<Semaphore>,
 }
 
 /// Why a stream ends before its last frame.
@@ -228,6 +241,8 @@ pub(crate) struct Streams {
     stall: Duration,
     grace: Duration,
     walk_work: u64,
+    wide_wait: Duration,
+    wide_round: u64,
 }
 
 /// The bounds a test shortens.
@@ -238,6 +253,8 @@ pub(crate) struct Bounds {
     pub(crate) grace: Duration,
     pub(crate) walk_work: u64,
     pub(crate) reads: usize,
+    pub(crate) wide_wait: Duration,
+    pub(crate) wide_round: u64,
 }
 
 /// The replica's part for trees being decoded, in KiB.
@@ -245,11 +262,17 @@ pub(crate) struct Bounds {
 pub(crate) struct Decoding(Arc<Semaphore>);
 
 impl Decoding {
-    /// A part for `bytes` of encodings, once there is one; all of it for more
-    /// than it holds.
-    pub(crate) async fn part(&self, bytes: u64) -> Result<OwnedSemaphorePermit, Status> {
-        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        let kib = (bytes.saturating_mul(DECODED).min(DECODING) >> 10).max(1);
+    /// A part for a read that spans `span` bytes and takes `bytes` of
+    /// encodings from it, once there is one; all of it for more than it holds.
+    pub(crate) async fn part(
+        &self,
+        bytes: usize,
+        span: usize,
+    ) -> Result<OwnedSemaphorePermit, Status> {
+        // What lies between the encodings is held twice while it arrives.
+        let taken = bytes.saturating_mul(DECODED);
+        let taken = taken.saturating_add(span.saturating_mul(2));
+        let kib = (taken.min(DECODING) >> 10).max(1);
         let kib = u32::try_from(kib).unwrap_or(u32::MAX);
         let part = self.0.clone().acquire_many_owned(kib).await;
         part.map_err(|_| unavailable(RETRY_AFTER_MS))
@@ -264,6 +287,8 @@ pub(crate) struct Opened {
     pub(crate) decoding: Decoding,
     /// The places of wide plans.
     pub(crate) wide: Arc<Semaphore>,
+    pub(crate) wide_wait: Duration,
+    pub(crate) wide_round: u64,
     /// The most tree entries its plan may look at.
     pub(crate) walk_work: u64,
     judge: Arc<Judge>,
@@ -293,6 +318,8 @@ impl Streams {
             stall: bounds.stall,
             grace: bounds.grace,
             walk_work: bounds.walk_work,
+            wide_wait: bounds.wide_wait,
+            wide_round: bounds.wide_round,
         }
     }
 
@@ -304,6 +331,7 @@ impl Streams {
         all.retain(|_, turns| turns.strong_count() > 0);
         let turns = Arc::new(Turns {
             reads: Arc::new(Semaphore::new(self.own_reads)),
+            wide: Arc::new(Semaphore::new(1)),
         });
         all.insert(token_id.to_owned(), Arc::downgrade(&turns));
         turns
@@ -348,6 +376,8 @@ impl Streams {
             reads: self.reads.clone(),
             decoding: self.decoding.clone(),
             wide: self.wide.clone(),
+            wide_wait: self.wide_wait,
+            wide_round: self.wide_round,
             walk_work: self.walk_work,
             judge: self.judge.clone(),
             peer,
@@ -505,5 +535,30 @@ impl<T> Stream for Body<T> {
         };
         self.receiver = None;
         Poll::Ready(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoding() -> Decoding {
+        Decoding(Arc::new(Semaphore::new(DECODING >> 10)))
+    }
+
+    /// A read of the widest tree takes a part; one that takes more than there
+    /// is takes all of it, and the next waits for it.
+    #[tokio::test]
+    async fn a_read_larger_than_the_limit_takes_all_of_it_and_no_more() {
+        let decoding = decoding();
+        let part = decoding.part(1 << 20, 2 << 20).await.unwrap();
+        assert_eq!(part.num_permits(), (8 << 10) + (4 << 10));
+        drop(part);
+        let all = decoding.part(64 << 20, 64 << 20).await.unwrap();
+        assert_eq!(all.num_permits(), DECODING >> 10);
+        let next = timeout(Duration::from_millis(100), decoding.part(1, 1)).await;
+        assert!(next.is_err(), "a part beside all of it");
+        drop(all);
+        assert_eq!(decoding.part(0, 0).await.unwrap().num_permits(), 1);
     }
 }

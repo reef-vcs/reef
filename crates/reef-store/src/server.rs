@@ -94,6 +94,10 @@ pub struct Timings {
     pub stream_memory: usize,
     /// The most tree entries one fetch's walk looks at.
     pub stream_walk_work: u64,
+    /// How long a wide fetch plan waits for its place.
+    pub stream_wide_wait: Duration,
+    /// What one round of a plan reads before the plan counts as wide.
+    pub stream_wide_round: u64,
 }
 
 impl Default for Timings {
@@ -114,6 +118,8 @@ impl Default for Timings {
             stream_grace: streams::GRACE,
             stream_memory: streams::MEMORY,
             stream_walk_work: streams::WALK_WORK,
+            stream_wide_wait: streams::WIDE_WAIT,
+            stream_wide_round: streams::WIDE_ROUND,
         }
     }
 }
@@ -268,6 +274,8 @@ impl Server {
                 stall: timings.stream_stall,
                 grace: timings.stream_grace,
                 walk_work: timings.stream_walk_work,
+                wide_wait: timings.stream_wide_wait,
+                wide_round: timings.stream_wide_round,
                 reads: config.database.max_connections / 2,
             },
         );

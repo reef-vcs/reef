@@ -12,7 +12,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
@@ -22,8 +22,8 @@ use reef_api::store::v1::object_service_client::ObjectServiceClient;
 use reef_api::v1::Access;
 use reef_client::remote::{RemoteUrl, tls_connect};
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, Tree};
-use reef_store::bucket::Condition;
 use reef_store::bucket::fault::{FailPoint, FaultBucket, KeyMatch};
+use reef_store::bucket::{Bucket, BucketError, Condition, Key, List, ListPage, Put};
 use reef_store::clock::SystemClock;
 use reef_store::testing::{ManualClock, Timings};
 use reef_store::{Seams, Server, ServerHandle};
@@ -1011,17 +1011,24 @@ async fn a_walk_looks_at_only_so_many_entries() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    let timings = Timings {
-        stream_walk_work: 19,
-        ..Timings::default()
-    };
-    let served = Served::timed(&services, timings).await;
-    let (root, blobs) = wide(20, 1);
-    put_many(&served.at, &blobs).await;
-    served.at.put(&[&root]).await;
-    let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &[]);
-    let status = served.at.objects(request).await.unwrap_err();
-    refused(&status, "fetch_walk");
+    // Two rounds, each costing 16,384, and the tree's 20 entries.
+    for (work, passes) in [(32_787, false), (32_788, true)] {
+        let timings = Timings {
+            stream_walk_work: work,
+            ..Timings::default()
+        };
+        let served = Served::timed(&services, timings).await;
+        let (root, blobs) = wide(20, 1);
+        put_many(&served.at, &blobs).await;
+        served.at.put(&[&root]).await;
+        let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &[]);
+        let got = served.at.objects(request).await;
+        if passes {
+            assert_eq!(of_objects(&got.unwrap()).objects.len(), 21);
+        } else {
+            refused(&got.unwrap_err(), "fetch_walk");
+        }
+    }
 }
 
 /// More missing ids than one frame lists go on the frames that follow, and
@@ -1483,4 +1490,329 @@ async fn an_ending_other_than_a_stall_leaves_the_connection_a_while() {
         sleep(Duration::from_millis(300)).await;
     }
     assert_eq!(of_objects(&frames).objects.len(), ids.len());
+}
+
+/// A tree of directories, each holding one tree of one file nobody stored.
+fn directories(count: u32) -> (Encoded, Vec<Encoded>) {
+    let below: Vec<Encoded> = (0..count)
+        .map(|at| {
+            let file = blob(&at.to_le_bytes());
+            let name = format!("f{at}");
+            tree(&[(name.as_str(), self::file(&file))])
+        })
+        .collect();
+    let names: Vec<String> = (0..count).map(|at| format!("d{at:06}")).collect();
+    let entries: Vec<(&str, EntryValue<'_>)> = names
+        .iter()
+        .zip(&below)
+        .map(|(name, (id, _))| (name.as_str(), EntryValue::Tree(*id)))
+        .collect();
+    (tree(&entries), below)
+}
+
+/// Each round of reads costs a walk, so a tree too deep to see past is
+/// refused, and one as large that is broad is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_round_of_reads_costs_a_walk() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_walk_work: 200_000,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let (broad, below) = directories(400);
+    put_many(&served.at, &below).await;
+    served.at.put(&[&broad]).await;
+    let mut chain = vec![tree(&[])];
+    for _ in 0..40 {
+        let under = chain.last().unwrap().0;
+        chain.push(tree(&[("d", EntryValue::Tree(under))]));
+    }
+    put_many(&served.at, &chain).await;
+
+    let request = objects_request(&served.at.repo, &[broad.0], TREES, &[], &[]);
+    let got = of_objects(&served.at.objects(request).await.unwrap());
+    assert_eq!(got.objects.len(), 401);
+    let top = chain.last().unwrap().0;
+    let request = objects_request(&served.at.repo, &[top], TREES, &[], &[]);
+    let status = served.at.objects(request).await.unwrap_err();
+    refused(&status, "fetch_walk");
+}
+
+/// The store's bucket, holding back the reads of keys that name one
+/// repository until it is opened, and counting the bytes being read at once.
+struct Gate {
+    inner: Arc<dyn Bucket>,
+    held: std::sync::Mutex<Option<String>>,
+    open: tokio::sync::watch::Sender<bool>,
+    reading: AtomicU64,
+    most: AtomicU64,
+}
+
+impl Gate {
+    fn over(inner: Arc<dyn Bucket>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            held: std::sync::Mutex::default(),
+            open: tokio::sync::watch::Sender::new(false),
+            reading: AtomicU64::new(0),
+            most: AtomicU64::new(0),
+        })
+    }
+
+    fn hold(&self, repository: &str) {
+        *self.held.lock().unwrap() = Some(format!("r/{repository}/"));
+    }
+
+    fn open(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl Bucket for Gate {
+    async fn put(
+        &self,
+        key: &Key,
+        bytes: hyper::body::Bytes,
+        condition: Condition,
+    ) -> Result<Put, BucketError> {
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<Option<(hyper::body::Bytes, String)>, BucketError> {
+        let Some(wanted) = range.clone() else {
+            return self.inner.get(key, range).await;
+        };
+        let held = self.held.lock().unwrap().clone();
+        if held.is_some_and(|held| key.as_str().contains(&held)) {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+        }
+        let length = wanted.end - wanted.start;
+        let now = self.reading.fetch_add(length, Ordering::Relaxed) + length;
+        self.most.fetch_max(now, Ordering::Relaxed);
+        // Long enough for the reads of one round to be under way together.
+        sleep(Duration::from_millis(100)).await;
+        let read = self.inner.get(key, range).await;
+        self.reading.fetch_sub(length, Ordering::Relaxed);
+        read
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
+/// A served store behind a [`Gate`].
+async fn gated(services: &TestServices, timings: Timings) -> (Served, Arc<Gate>) {
+    let gate = Arc::new(std::sync::OnceLock::new());
+    let made = gate.clone();
+    let served = Served::with(services, timings, move |seams| {
+        let inner = seams.bucket.take().expect("a bucket");
+        let gate = made.get_or_init(|| Gate::over(inner));
+        seams.bucket = Some(gate.clone());
+    })
+    .await;
+    let gate = gate.get().expect("a gate").clone();
+    (served, gate)
+}
+
+/// A repository of its own with one tree of over 1 MiB, which makes the plan
+/// of a fetch of it wide.
+async fn wide_tree(served: &Served, name: &str) -> (At, ObjectId) {
+    let repo = client::create(&served.at.channel, &served.admin, name)
+        .await
+        .unwrap()
+        .repository
+        .unwrap()
+        .id;
+    let at = At {
+        channel: served.at.channel.clone(),
+        token: served.at.token.clone(),
+        repo,
+    };
+    let (root, _) = wide(30_000, 1);
+    assert!(root.1.len() > PART);
+    at.put_large(&root).await;
+    (at, root.0)
+}
+
+/// A fetch of the trees under `root`, by `token`, as it runs.
+fn fetching(
+    at: &At,
+    token: &str,
+    root: ObjectId,
+) -> tokio::task::JoinHandle<Result<Vec<v1::FetchObjectsResponse>, Status>> {
+    let at = At {
+        channel: at.channel.clone(),
+        token: token.to_owned(),
+        repo: at.repo.clone(),
+    };
+    tokio::spawn(async move {
+        let request = objects_request(&at.repo, &[root], TREES, &[], &[]);
+        at.objects(request).await
+    })
+}
+
+/// One token's wide plans take one place between them, so another token's
+/// goes ahead of the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_token_takes_one_wide_place() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let (served, gate) = gated(&services, Timings::default()).await;
+    let (slow, slow_root) = wide_tree(&served, "slow").await;
+    let (other, other_root) = wide_tree(&served, "other").await;
+    gate.hold(&slow.repo);
+    let held = [0, 1].map(|_| fetching(&slow, &served.readers[0], slow_root));
+    sleep(Duration::from_secs(1)).await;
+    let got = timeout(
+        Duration::from_secs(10),
+        fetching(&other, &served.readers[1], other_root),
+    )
+    .await
+    .expect("another token's plan")
+    .unwrap();
+    assert_eq!(of_objects(&got.unwrap()).objects.len(), 1);
+    gate.open();
+    for fetch in held {
+        assert_eq!(of_objects(&fetch.await.unwrap().unwrap()).objects.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_wide_plan_waits_and_then_runs() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let (served, gate) = gated(&services, Timings::default()).await;
+    let (slow, slow_root) = wide_tree(&served, "slow").await;
+    let (other, other_root) = wide_tree(&served, "other").await;
+    gate.hold(&slow.repo);
+    let held = [0, 1].map(|nth| fetching(&slow, &served.readers[nth], slow_root));
+    sleep(Duration::from_secs(1)).await;
+    let third = fetching(&other, &served.readers[2], other_root);
+    sleep(Duration::from_secs(2)).await;
+    assert!(!third.is_finished(), "a third wide plan beside two");
+    gate.open();
+    assert_eq!(of_objects(&third.await.unwrap().unwrap()).objects.len(), 1);
+    for fetch in held {
+        fetch.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_plan_waits_only_so_long() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_wide_wait: Duration::from_secs(1),
+        ..Timings::default()
+    };
+    let (served, gate) = gated(&services, timings).await;
+    let (slow, slow_root) = wide_tree(&served, "slow").await;
+    let (other, other_root) = wide_tree(&served, "other").await;
+    gate.hold(&slow.repo);
+    let held = [0, 1].map(|nth| fetching(&slow, &served.readers[nth], slow_root));
+    sleep(Duration::from_secs(1)).await;
+    let third = fetching(&other, &served.readers[2], other_root);
+    let status = timeout(Duration::from_secs(10), third)
+        .await
+        .expect("an answer")
+        .unwrap()
+        .unwrap_err();
+    refused(&status, "fetch_wide");
+    gate.open();
+    for fetch in held {
+        fetch.await.unwrap().unwrap();
+    }
+}
+
+/// Small trees uploaded among files share their segments with them, and a
+/// round that reads the trees reads what lies between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_planning_reads_only_so_much_of_the_segments() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let (served, gate) = gated(&services, Timings::default()).await;
+    let mut trees = Vec::new();
+    for segment in 0..6_u32 {
+        let files: Vec<Encoded> = (0..14_u32)
+            .map(|at| blob(&[(segment * 14 + at).to_le_bytes().repeat(50 << 10)].concat()))
+            .collect();
+        let small: Vec<Encoded> = (0..8_u32)
+            .map(|at| {
+                let absent = blob(&[segment.to_le_bytes(), at.to_le_bytes()].concat());
+                tree(&[("f", file(&absent))])
+            })
+            .collect();
+        let bytes = files.iter().chain(&small).map(|(_, b)| b.clone()).collect();
+        client::put(
+            &served.at.channel,
+            &served.at.token,
+            &served.at.repo,
+            bytes,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        trees.extend(small);
+    }
+    let names: Vec<String> = (0..trees.len()).map(|at| format!("d{at:03}")).collect();
+    let entries: Vec<(&str, EntryValue<'_>)> = names
+        .iter()
+        .zip(&trees)
+        .map(|(name, (id, _))| (name.as_str(), EntryValue::Tree(*id)))
+        .collect();
+    let root = tree(&entries);
+    served.at.put(&[&root]).await;
+    gate.most.store(0, Ordering::Relaxed);
+    let request = objects_request(&served.at.repo, &[root.0], TREES, &[], &[]);
+    let got = of_objects(&served.at.objects(request).await.unwrap());
+    assert_eq!(got.objects.len(), 1 + trees.len());
+    let most = gate.most.load(Ordering::Relaxed);
+    assert!(most <= 12 << 20, "{most} bytes read at once");
+}
+
+/// A large object is counted twice while it is read: the bytes, and the copy
+/// that is hashed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_object_is_counted_twice_while_it_is_read() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    // One token has 12 MiB: room for a stream and 5 MiB once, and not twice.
+    let timings = Timings {
+        stream_memory: 24 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let (large, _) = wide(125_000, 1);
+    assert!(
+        (5 << 20..6 << 20).contains(&large.1.len()),
+        "{}",
+        large.1.len()
+    );
+    served.at.put_large(&large).await;
+    let request = objects_request(&served.at.repo, &[large.0], EXACT, &[], &[]);
+    let status = served.at.objects(request).await.unwrap_err();
+    assert_eq!(metadata(&status, "limit"), "fetch_memory", "{status:?}");
 }

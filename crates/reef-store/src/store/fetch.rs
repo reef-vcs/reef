@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use reef_api::store::v1;
 use reef_objects::{Kind, ObjectId};
@@ -21,14 +22,15 @@ use reef_store_core::fetch::{
 use reef_store_core::limits::MAX_PART;
 use reef_store_core::names::RepoId;
 use reef_store_core::tokens::{Cursor, Fingerprint, make};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 use tonic::Status;
 use tonic::codegen::BoxStream;
 
 use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Stored};
 use crate::segment::SegmentId;
-use crate::streams::{Decoding, Entry, Opened, Outlet, Turns};
+use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns};
 
 /// The object bytes of one frame, short of an object that is larger. A stream
 /// has several messages' worth of buffers under way, each as large as its
@@ -42,17 +44,16 @@ const GROUP: usize = 1_024;
 const GROUP_SPAN: usize = 2 << 20;
 /// The rows one query of the sending reads.
 const ROWS: usize = 1_000;
-/// The most bytes of trees and chunk lists one round of the planning reads,
-/// at least one object's.
-const ROUND_BYTES: u64 = 8 << 20;
+/// The most one round of the planning reads of its segments, the gaps between
+/// its trees and chunk lists included, at least one object's.
+const ROUND_SPAN: usize = 8 << 20;
 /// The most commits one query of the planning answers.
 const ANCESTORS: usize = 10_000;
 /// How much of a query's answer arrives before it is counted again.
 const COUNTED_EVERY: usize = 256 << 10;
-/// A plan is wide once a round reads this much of trees and chunk lists, or
-/// once it holds [`WIDE_HELD`].
-const WIDE_ROUND: u64 = 1 << 20;
-const WIDE_HELD: usize = 4 << 20;
+/// A plan is wide once it holds this much: more than the trees a walk keeps
+/// ahead of itself.
+const WIDE_HELD: usize = 24 << 20;
 
 /// What a stream will carry.
 #[derive(Default)]
@@ -82,6 +83,8 @@ struct Fetch {
     turns: Arc<Turns>,
     decoding: Decoding,
     wide: Arc<Semaphore>,
+    wide_wait: Duration,
+    wide_round: u64,
     walk_work: u64,
 }
 
@@ -132,11 +135,32 @@ impl Fetch {
         .map_err(|_| unavailable(RETRY_AFTER_MS))?
     }
 
-    /// One of the places of wide plans, held until its plan is made. No
-    /// holder waits for a reader.
-    async fn wide_place(&self) -> Result<OwnedSemaphorePermit, Status> {
-        let place = self.wide.clone().acquire_owned().await;
-        place.map_err(|_| unavailable(RETRY_AFTER_MS))
+    /// The token's place among the wide plans and one of the replica's, held
+    /// until the plan is made. No holder waits for a reader.
+    async fn wide_place(&self) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Status> {
+        let places = async {
+            let own = self.turns.wide.clone().acquire_owned().await?;
+            let all = self.wide.clone().acquire_owned().await?;
+            Ok((own, all))
+        };
+        let Ok(places) = timeout(self.wide_wait, places).await else {
+            self.replica
+                .metrics
+                .refused("fetch_wide", self.repository());
+            return Err(exhausted("fetch_wide", RETRY_AFTER_MS));
+        };
+        places.map_err(|_: AcquireError| unavailable(RETRY_AFTER_MS))
+    }
+
+    /// Refuses a plan that has looked at more than it may.
+    fn walked(&self, work: u64) -> Result<(), Status> {
+        if work <= self.walk_work {
+            return Ok(());
+        }
+        self.replica
+            .metrics
+            .refused("fetch_walk", self.repository());
+        Err(exhausted("fetch_walk", RETRY_AFTER_MS))
     }
 
     async fn rows(&self, ids: Vec<ObjectId>) -> Result<HashMap<ObjectId, Stored>, Status> {
@@ -209,6 +233,7 @@ impl Fetch {
         // Held from before a round's bytes are read until they are decoded.
         let mut part = None;
         let mut wide = None;
+        let mut rounds = 0_u64;
         loop {
             (walker, plan) = off_thread(&self.entry, move || {
                 for (id, encoding) in fed {
@@ -228,20 +253,16 @@ impl Fetch {
             .await?;
             drop(part.take());
             self.entry.holds(plan.bytes() + walker.held_bytes())?;
-            if walker.work() > self.walk_work {
-                self.replica
-                    .metrics
-                    .refused("fetch_walk", self.repository());
-                return Err(exhausted("fetch_walk", RETRY_AFTER_MS));
-            }
             let wanted = walker.wants();
+            rounds += u64::from(!wanted.is_empty());
+            self.walked(walker.work() + rounds * ROUND_COST)?;
             if wanted.is_empty() {
                 return Ok(plan);
             }
             let rows = self.rows(wanted.clone()).await?;
             (fed, leaves) = (Vec::new(), Vec::new());
             let mut chosen = HashMap::new();
-            let mut bytes = 0;
+            let (mut bytes, mut span) = (0, Span::default());
             for id in wanted {
                 match rows.get(&id) {
                     None => fed.push((id, None)),
@@ -249,8 +270,9 @@ impl Fetch {
                         if walks && matches!(row.facts.kind, Kind::Tree | Kind::ChunkList) =>
                     {
                         // One past the bound is asked for again.
-                        if bytes == 0 || bytes + u64::from(row.size) <= ROUND_BYTES {
-                            bytes += u64::from(row.size);
+                        if chosen.is_empty() || span.with(row) <= ROUND_SPAN {
+                            span.add(row);
+                            bytes += row.size as usize;
                             chosen.insert(id, *row);
                         }
                     }
@@ -258,11 +280,12 @@ impl Fetch {
                 }
             }
             // Before the part of `decoding`, whose holders wait for nothing.
-            if wide.is_none() && (bytes >= WIDE_ROUND || walker.held_bytes() >= WIDE_HELD) {
+            let large = span.bytes as u64 >= self.wide_round || walker.held_bytes() >= WIDE_HELD;
+            if wide.is_none() && large {
                 wide = Some(self.wide_place().await?);
             }
-            if bytes > 0 {
-                part = Some(self.decoding.part(bytes).await?);
+            if !chosen.is_empty() {
+                part = Some(self.decoding.part(bytes, span.bytes).await?);
             }
             let mut read = self.encodings(&chosen).await?;
             // One the bucket lost or altered is fed as one not stored.
@@ -292,6 +315,7 @@ impl Fetch {
                 // A query answers the ids asked about before their ancestors,
                 // so no more of them than it may answer.
                 for some in unread.chunks(ANCESTORS / 2) {
+                    looked += ROUND_COST;
                     let held = 2 * planner.held_bytes() + graph_bytes(&graph);
                     graph.extend(self.ancestors(some.to_vec(), held).await?);
                 }
@@ -311,12 +335,7 @@ impl Fetch {
                     tokio::task::yield_now().await;
                 }
             }
-            if looked > self.walk_work {
-                self.replica
-                    .metrics
-                    .refused("fetch_walk", self.repository());
-                return Err(exhausted("fetch_walk", RETRY_AFTER_MS));
-            }
+            self.walked(looked)?;
             if wide.is_none() && planner.held_bytes() >= WIDE_HELD {
                 wide = Some(self.wide_place().await?);
             }
@@ -444,27 +463,48 @@ fn graph_bytes(graph: &HashMap<ObjectId, Parents>) -> usize {
     graph.capacity() * 2 * size_of::<ObjectId>()
 }
 
+/// What reading some of a repository's objects spans of its segments: from the
+/// first byte wanted of each to the last, gaps included.
+#[derive(Default)]
+struct Span {
+    wanted: HashMap<SegmentId, (usize, usize)>,
+    bytes: usize,
+}
+
+impl Span {
+    /// The segment's part once `row` is read too, and the whole span then.
+    fn grown(&self, row: &Stored) -> ((usize, usize), usize) {
+        let (start, end) = (row.offset as usize, (row.offset + row.size) as usize);
+        let held = self.wanted.get(&row.segment).copied();
+        let (low, high) = held.map_or((start, end), |(low, high)| (low.min(start), high.max(end)));
+        let before = held.map_or(0, |(low, high)| high - low);
+        ((low, high), self.bytes + (high - low) - before)
+    }
+
+    fn with(&self, row: &Stored) -> usize {
+        self.grown(row).1
+    }
+
+    fn add(&mut self, row: &Stored) {
+        let (part, bytes) = self.grown(row);
+        self.wanted.insert(row.segment, part);
+        self.bytes = bytes;
+    }
+}
+
 /// How many of `ids`, from the first, have their bytes read together: a
 /// frame's worth of objects, and no more than [`GROUP_SPAN`] of their
 /// segments.
 fn group_len(ids: &[ObjectId], rows: &HashMap<ObjectId, Stored>) -> usize {
-    let (mut bytes, mut span, mut length) = (0, 0, 0);
-    // The first and last byte wanted of each segment.
-    let mut wanted: HashMap<SegmentId, (usize, usize)> = HashMap::new();
+    let (mut bytes, mut span, mut length) = (0, Span::default(), 0);
     for id in ids.iter().take(GROUP) {
         if let Some(row) = rows.get(id) {
-            let (start, size) = (row.offset as usize, row.size as usize);
-            let held = wanted.get(&row.segment).copied();
-            let (low, high) = held.map_or((start, start + size), |(low, high)| {
-                (low.min(start), high.max(start + size))
-            });
-            let grown = high - low - held.map_or(0, |(low, high)| high - low);
-            if length > 0 && (bytes + size > FRAME_BYTES || span + grown > GROUP_SPAN) {
+            let size = row.size as usize;
+            if length > 0 && (bytes + size > FRAME_BYTES || span.with(row) > GROUP_SPAN) {
                 break;
             }
             bytes += size;
-            span += grown;
-            wanted.insert(row.segment, (low, high));
+            span.add(row);
         }
         length += 1;
     }
@@ -553,6 +593,8 @@ impl Replica {
             turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
+            wide_wait: opened.wide_wait,
+            wide_round: opened.wide_round,
             walk_work: opened.walk_work,
         };
         opened.serve(move |outlet| async move {
@@ -590,6 +632,8 @@ impl Replica {
             turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
+            wide_wait: opened.wide_wait,
+            wide_round: opened.wide_round,
             walk_work: opened.walk_work,
         };
         opened.serve(move |outlet| async move {
