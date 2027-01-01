@@ -87,9 +87,11 @@ impl Walking {
     }
 }
 
-/// Whether `part` can add nothing to a partial upload: it ends its object.
-fn ends_its_object(part: &ValidPart) -> bool {
-    !part.data.is_empty() && part.offset + part.data.len() as u64 == part.size
+/// Whether `part` can add nothing to a partial upload: it only asks what is
+/// held (an empty part at offset 0, as a client begins and resumes), or it ends
+/// its object.
+fn adds_nothing(part: &ValidPart) -> bool {
+    (part.data.is_empty() && part.offset == 0) || part.offset + part.data.len() as u64 == part.size
 }
 
 /// Sorted, each id once: the order rows are locked in.
@@ -177,13 +179,13 @@ impl Replica {
         let repo = self.writable(granted)?;
         let valid = blocking(move || validate_put(request)).await??;
         let quota = self.quota;
-        // A call that only completes uploads stores what `partial_bytes`
-        // holds, which it then no longer does.
-        let completes = valid.wholes.is_empty()
+        // Finishing an upload is what frees `partial_bytes`, and a client asks
+        // what is held before it sends the last part.
+        let finishing = valid.wholes.is_empty()
             && !valid.parts.is_empty()
-            && valid.parts.iter().all(ends_its_object);
+            && valid.parts.iter().all(adds_nothing);
         let read = self.pool.read(async |client| {
-            let over = usage::over_quota(client, repo, &quota, completes).await;
+            let over = usage::over_quota(client, repo, &quota, finishing).await;
             let window = objects::retention(client).await;
             Ok((over?, window?))
         });

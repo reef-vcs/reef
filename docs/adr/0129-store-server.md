@@ -1301,7 +1301,7 @@ What building `CheckObjects` and `PutObjects` settled or changed.
 
 **The completing part (decision 5).** The parts are read and the object verified before the pending segment row is inserted, so an object that does not verify leaves no row. The row is still committed before the PUT. A replica assembles 4 objects at once, not 16: the widest, a tree of 16 MiB, takes about 150 MiB while it is verified and committed (measured on macOS), and decision 10 sizes a replica at 2 GiB with up to 1 GiB of it for a collector's mark.
 
-**Quotas (decision 10).** The bytes of pending segments count against `unanchored_bytes`, since the bucket may hold them; the orphan sweep (PR 6) frees them. `partial_bytes` does not refuse a call whose every part ends its object and that carries no whole object, since finishing an upload is what frees its bytes. The other quotas do.
+**Quotas (decision 10).** The bytes of pending segments count against `unanchored_bytes`, since the bucket may hold them; the orphan sweep (PR 6) frees them. `partial_bytes` does not refuse a call that carries no whole object and whose every part asks what is held (empty, at offset 0) or ends its object: finishing an upload is what frees its bytes, and a client asks before it sends the last part. The other quotas do.
 
 **What a refused `PutObjects` keeps.** Sizes of parts that cannot go together are refused before anything is stored. What fails later keeps the whole objects and earlier parts, and `MemoryStore` does the same.
 

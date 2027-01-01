@@ -57,13 +57,14 @@ pub(crate) async fn add(
 /// The quota `repo` is at or over, by the name `RESOURCE_EXHAUSTED` carries;
 /// `None` while it is under all four. Expired staging bookmarks count, and so
 /// do the bytes of segments still pending, which the bucket may hold; the
-/// repository's own limits stand in for the configured ones. A call that only
-/// `completes` uploads is not held to `partial_bytes`, which it frees.
+/// repository's own limits stand in for the configured ones. A call that is
+/// only `finishing` uploads, asking what is held or sending a last part, is not
+/// held to `partial_bytes`.
 pub(crate) async fn over_quota(
     client: &impl GenericClient,
     repo: RepoId,
     quota: &QuotaConfig,
-    completes: bool,
+    finishing: bool,
 ) -> Result<Option<&'static str>, DbError> {
     let limit = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
     let row = client
@@ -108,7 +109,7 @@ pub(crate) async fn over_quota(
         .enumerate()
         .find(|(at, name)| {
             row.get::<_, Option<bool>>(*at) == Some(true)
-                && !(completes && *name == "partial_bytes")
+                && !(finishing && *name == "partial_bytes")
         })
         .map(|(_, name)| name))
 }

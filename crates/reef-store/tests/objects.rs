@@ -42,6 +42,7 @@ const PART: usize = 1 << 20;
 const MISSING: i32 = v1::ObjectState::Missing as i32;
 const PRESENT: i32 = v1::ObjectState::Present as i32;
 const COMPLETE: i32 = v1::ObjectState::Complete as i32;
+const UNSPECIFIED: i32 = v1::ObjectState::Unspecified as i32;
 
 /// An object's id and canonical encoding.
 type Encoded = (ObjectId, Vec<u8>);
@@ -1919,6 +1920,16 @@ async fn at_the_partial_quota_the_last_parts_still_go_through() {
         "partial_bytes"
     );
     // The other limits hold for a call that only completes.
+    // `reef-sync` asks what is held before it sends a part: how a person's
+    // retry of an interrupted upload begins.
+    let probe = |object: &Encoded| v1::ObjectPart {
+        data: Vec::new(),
+        ..part(object, 0)
+    };
+    for (object, received) in [(&a, PART as u64), (&c, 0)] {
+        let held = served.put_part(&served.token, probe(object)).await;
+        assert_eq!((held.received, held.state), (received, UNSPECIFIED));
+    }
     let sql = served.sql().await;
     sql.batch_execute("UPDATE repositories SET quota_unanchored_objects = 0")
         .await
