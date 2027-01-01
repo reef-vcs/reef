@@ -431,8 +431,11 @@ async fn repo_register_and_list() {
     let mut again = reef(&daemon);
     again.current_dir(first_entry(&root, true));
     let output = run(again, &["repo", "register"]).await;
-    let text = failed(&output, 4, "already_exists");
-    assert!(text.contains(&id), "{text}");
+    let answer = json(&output);
+    assert_eq!(answer["id"], id.as_str());
+    assert_eq!(answer["already_registered"], true, "{answer}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("already registered"), "{said}");
 }
 
 // 4

@@ -14,11 +14,13 @@ use jj_lib::op_store::{OpStore as _, Operation, OperationId, View};
 use jj_lib::protos::local_working_copy::TreeState;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
+use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use jj_lib::workspace_store::WorkspaceStore as _;
 use prost::Message as _;
 
 use super::source::{Source, parse_tree};
-use super::{MigrateError, Result, Watch, io_at};
+use super::{MigrateError, Result, Watch, io_at, quoted};
+use crate::jj::gc::{names_workspace, same_repository};
 use crate::jj::workspace::REEF_WORKSPACE_PREFIX;
 
 /// The longest symlink target a Reef symlink object holds (ADR 0128 decision 2).
@@ -152,7 +154,12 @@ impl Plan {
         }
 
         let mut seen = Seen::default();
-        for (name, path) in workspaces(source, workspace_root, workspace_names)? {
+        for (name, path) in workspaces(
+            &source.layout.repo_path,
+            &source.jj,
+            workspace_root,
+            workspace_names,
+        )? {
             for tree in tree_state_trees(source, &name, &path)? {
                 let needed_by = format!(" (checked out in workspace `{}`)", name.as_str());
                 seen.walk(source, &mut plan, tree, &needed_by, watch)?;
@@ -401,13 +408,24 @@ impl Seen {
     }
 }
 
-/// Where each of the workspaces `names` is checked out.
+/// The name of the workspace whose `checkout` file is at `checkout`.
+pub(super) fn checked_out(checkout: &Path) -> Result<WorkspaceNameBuf> {
+    let bytes = std::fs::read(checkout).map_err(io_at(checkout))?;
+    let checkout = jj_lib::protos::local_working_copy::Checkout::decode(&*bytes)
+        .map_err(MigrateError::load)?;
+    Ok(checkout.workspace_name.into())
+}
+
+/// Where each of the workspaces `names` is checked out. `jj` names the repository at
+/// `repo_path`, to start a command an error prints. A directory that is recorded for a
+/// workspace and is not it is refused: nothing there is read or locked.
 pub(super) fn workspaces(
-    source: &Source,
+    repo_path: &Path,
+    jj: &str,
     workspace_root: &Path,
     names: BTreeSet<WorkspaceNameBuf>,
 ) -> Result<Vec<(WorkspaceNameBuf, PathBuf)>> {
-    let dir = source.layout.repo_path.join("workspace_store");
+    let dir = repo_path.join("workspace_store");
     // Loading a store with no map would write one.
     let store = dir
         .join("index")
@@ -415,30 +433,85 @@ pub(super) fn workspaces(
         .then(|| SimpleWorkspaceStore::load(&dir))
         .transpose()
         .map_err(MigrateError::load)?;
-    let checkout = workspace_root.join(".jj/working_copy/checkout");
-    let checkout = std::fs::read(&checkout).map_err(io_at(&checkout))?;
-    let here = jj_lib::protos::local_working_copy::Checkout::decode(&*checkout)
-        .map_err(MigrateError::load)?
-        .workspace_name;
+    let here = checked_out(&workspace_root.join(".jj/working_copy/checkout"))?;
     names
         .into_iter()
         .map(|name| {
-            let mapped = match &store {
-                Some(store) => store.get_workspace_path(&name)?,
-                None => None,
+            // The workspace this is run in is here, whatever the map says: a copied or
+            // moved repository's map may still name where it was.
+            let path = if name == here {
+                Some(workspace_root.to_owned())
+            } else {
+                match &store {
+                    Some(store) => store.get_workspace_path(&name)?,
+                    None => None,
+                }
             };
-            let path =
-                mapped.or_else(|| (name.as_str() == here).then(|| workspace_root.to_owned()));
-            match path {
-                Some(path) => Ok((name, path)),
-                None => Err(MigrateError::Workspace {
-                    name: name.as_str().to_owned(),
-                    reason: "has no recorded directory".to_owned(),
-                    jj: source.jj.clone(),
-                }),
+            let refused = |reason: String, path: Option<&Path>| MigrateError::Workspace {
+                name: name.as_str().to_owned(),
+                reason,
+                forget: forget_command(jj, name.as_str(), path),
+            };
+            let Some(path) = path else {
+                return Err(refused("has no recorded directory".to_owned(), None));
+            };
+            if let Some(reason) = foreign(&path, repo_path, name.as_str())? {
+                return Err(refused(reason, Some(&path)));
             }
+            Ok((name, path))
         })
         .collect()
+}
+
+/// Why the workspace in `path` is not `name` of the repository at `repo_path`, if it is one.
+/// A directory with no `.jj` is left for the read of its working copy to report.
+fn foreign(path: &Path, repo_path: &Path, name: &str) -> Result<Option<String>> {
+    if !path.join(".jj").is_dir() {
+        return Ok(None);
+    }
+    let ours = DefaultWorkspaceLoaderFactory
+        .create(path)
+        .is_ok_and(|loader| same_repository(loader.repo_path(), repo_path));
+    if !ours {
+        return Ok(Some(format!(
+            "is recorded at {}, whose `.jj/repo` does not name this repository",
+            path.display()
+        )));
+    }
+    let checkout = path.join(".jj/working_copy/checkout");
+    if !checkout.is_file() {
+        return Ok(None);
+    }
+    let recorded = checked_out(&checkout)?;
+    Ok((!names_workspace(recorded.as_str(), name)).then(|| {
+        format!(
+            "is recorded at {}, which is now workspace `{}`",
+            path.display(),
+            recorded.as_str()
+        )
+    }))
+}
+
+/// The command that forgets workspace `name`, recorded at `path`, and changes nothing
+/// there. `jj workspace forget` deletes a `.git` file in the recorded directory, whatever
+/// repository it belongs to, and then prunes git's worktrees, so one there is moved aside
+/// meanwhile.
+fn forget_command(jj: &str, name: &str, path: Option<&Path>) -> String {
+    let forget = format!("{jj} workspace forget -- {}", quoted(name));
+    let Some(link) = path.map(|path| path.join(".git")) else {
+        return forget;
+    };
+    let aside = link.with_file_name(".git.reef-aside");
+    // A run of this command that stopped halfway leaves the file aside.
+    if !link.is_file() && (link.exists() || !aside.is_file()) {
+        return forget;
+    }
+    let link = quoted(&link.to_string_lossy()).into_owned();
+    let aside = quoted(&aside.to_string_lossy()).into_owned();
+    format!(
+        "[ -e {aside} ] && [ ! -e {link} ] || mv {link} {aside} && \
+         {{ {forget}; mv {aside} {link}; }}"
+    )
 }
 
 /// The trees the working copy of the workspace at `path` was last written from, which a
@@ -452,7 +525,7 @@ pub(super) fn tree_state_trees(
     let bytes = std::fs::read(&state).map_err(|error| MigrateError::Workspace {
         name: name.as_str().to_owned(),
         reason: format!("cannot be read at {}: {error}", state.display()),
-        jj: source.jj.clone(),
+        forget: forget_command(&source.jj, name.as_str(), Some(path)),
     })?;
     let state = TreeState::decode(&*bytes).map_err(MigrateError::load)?;
     #[allow(

@@ -340,6 +340,14 @@ impl ReefBackend {
         Ok(Self::with_cache(Arc::new(cache), source))
     }
 
+    /// [`ReefBackend::load`] of a store no other process has open, whose index is then not
+    /// mapped: migration's staging store.
+    pub(crate) fn load_unshared(store_path: &Path) -> Result<Self, BackendLoadError> {
+        let cache =
+            ObjectCache::open_unshared(&store_path.join("reef")).map_err(BackendLoadError::new)?;
+        Ok(Self::with_cache(Arc::new(cache), None))
+    }
+
     fn with_cache(cache: Arc<ObjectCache>, source: Option<Arc<dyn ObjectSource>>) -> Self {
         Self {
             store: Arc::new(StoreAccess {

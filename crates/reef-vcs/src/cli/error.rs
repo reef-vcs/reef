@@ -99,6 +99,15 @@ pub(crate) enum CliError {
         /// The deadline.
         after: Duration,
     },
+    /// A migration check did not answer within `--timeout`.
+    #[error(
+        "the check did not finish within {} (--timeout); it was cancelled, and nothing changed",
+        humantime::format_duration(*after)
+    )]
+    CheckTimeout {
+        /// The deadline.
+        after: Duration,
+    },
     /// A workspace create did not answer within its deadline (#188).
     #[error(
         "the daemon did not create the workspace within {} (--timeout); a base checkout it started goes on",
@@ -152,8 +161,8 @@ pub(crate) enum CliError {
     /// `ws run` could not install its signal handlers.
     #[error("install signal handlers")]
     Signals(#[source] io::Error),
-    /// A command refused with a kind of its own, such as `repo register` on
-    /// a registered repository (`AlreadyExists`).
+    /// A command refused with a kind of its own, such as `repo migrate`
+    /// without `--check` (`Unsupported`).
     #[error("{message}")]
     Refused {
         /// The kind, and so the exit code.
@@ -230,6 +239,9 @@ impl CliError {
             Self::Timeout { .. } => Some(Advice::hint(
                 "Retry with a longer --timeout; the request may have finished anyway. A create that timed out keeps no workspace: the daemon undoes it, or releases it if it finished, so run it again.",
             )),
+            Self::CheckTimeout { .. } => {
+                Some(Advice::hint("Run it again with a longer --timeout."))
+            }
             Self::CreateTimeout { .. } => Some(Advice::hint(
                 "A create that builds the base cache (the first in a repository, and on overlay or copy each new tree) checks the whole tree out, which can take minutes on a large one and goes on after the CLI quits: run the command again, which waits for that checkout instead of starting another, or pass a longer --timeout.",
             )),
@@ -277,6 +289,7 @@ impl Classify for CliError {
             Self::NotRunning { .. }
             | Self::Autostart { .. }
             | Self::Timeout { .. }
+            | Self::CheckTimeout { .. }
             | Self::CreateTimeout { .. } => ErrorKind::Unavailable,
             Self::Config(error) => error.kind(),
             Self::Logging(error) => error.kind(),

@@ -63,7 +63,7 @@ ID                ROOT                             COLOCATED  REGISTERED
 27454214f4ebdade  /Users/you/src/path-to-regexp    true       2026-10-23T20:02:27.803Z
 ```
 
-That added a `.jj/` directory and one line, `/.jj/`, to `.git/info/exclude`, so `git status` stays clean. `git` keeps working as before. To undo it: `reef repo forget .` and `rm -rf .jj`. `reef repo register` does the same registration explicitly.
+That added a `.jj/` directory and one line, `/.jj/`, to `.git/info/exclude`, so `git status` stays clean. `git` keeps working as before. To undo it: `reef repo forget .` and `rm -rf .jj`. `reef repo register` does the same registration explicitly, and run again on a registered repository it takes in the branches, tags and `HEAD` that git has and jj does not yet.
 
 Reef starts each new workspace on your default branch: `main`, else the branch `origin/HEAD` names (`git clone` sets it), else `master` or `trunk`, else the same on `origin`. Here that is `master`. In a repository with none of these, a workspace starts on top of your checkout's own uncommitted state, and `reef ws create` and `reef ws run` say so; pass `--new-on <branch>` there.
 

@@ -14,7 +14,7 @@ use jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OpStore as _;
 use jj_lib::ref_name::WorkspaceNameBuf;
-use jj_lib::repo::RepoLoader;
+use jj_lib::repo::{RepoLoader, StoreFactories};
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace_store::WorkspaceStore as _;
 use reef_objects::git::{BlobHasher, GitEntry, commit_id, tree_id};
@@ -24,7 +24,7 @@ use reef_pack::{Converted, MapKind, MigrationRecord, ObjectCache};
 use super::convert::{Map, git_hash};
 use super::operations::{Rewritten, map_predecessors, map_view};
 use super::plan::{Plan, git_id, is_reefs_own, tree_state_trees, view_commits, workspaces};
-use super::source::{Source, parse_tree};
+use super::source::{RawEntry, Source, parse_tree};
 use super::{MigrateError, Result, Step, Watch, io_at};
 use crate::jj::factories::{NoSources, store_factories};
 use crate::jj::fence::ReefWorkspaceStore;
@@ -349,6 +349,13 @@ impl Reader<'_> {
         };
         let data = self.source.read(git, Kind::Tree, String::new)?;
         let mut raw = parse_tree(&data, git)?;
+        // The converter read the tree with the same parser, so an entry it skips would be
+        // missing on both sides: every byte must be some entry's.
+        let id_len = self.source.hash.len_in_bytes();
+        let entry_len = |entry: &RawEntry<'_>| entry.mode.len() + entry.name.len() + id_len + 2;
+        if raw.iter().map(entry_len).sum::<usize>() != data.len() {
+            return Err(differs(format_args!("tree {git} is not read whole")));
+        }
         raw.sort_by_key(|entry| entry.name);
         if raw.len() != stored.entries.len() {
             return Err(differs(format_args!("tree {git} has other entries")));
@@ -452,6 +459,12 @@ impl Reader<'_> {
         if read != size || id != git.as_bytes() {
             return Err(differs(format_args!("file {git} holds other bytes")));
         }
+        // The backend takes the sizes in new trees from here.
+        if self.cache.file_size(&reef)? != Some(size) {
+            return Err(differs(format_args!(
+                "file {git} has another size recorded"
+            )));
+        }
         self.sizes.insert(reef, size);
         self.leaf(MapKind::File, reef, git, id)
     }
@@ -526,7 +539,7 @@ async fn check_workspaces(
         let users = view.wc_commit_ids.keys();
         names.extend(users.filter(|name| !is_reefs_own(name.as_str())).cloned());
     }
-    let wanted = workspaces(source, &source.root, names)?;
+    let wanted = workspaces(&source.layout.repo_path, &source.jj, &source.root, names)?;
     let map =
         ReefWorkspaceStore::load(&staging.join("workspace_store")).map_err(MigrateError::load)?;
     for (name, path) in &wanted {
@@ -543,6 +556,16 @@ async fn check_workspaces(
     Ok(wanted)
 }
 
+/// The factories staging is read back with: its databases are not mapped.
+fn staging_factories() -> StoreFactories {
+    let mut factories = store_factories(Arc::new(NoSources));
+    factories.add_backend(
+        ReefBackend::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(ReefBackend::load_unshared(store_path)?))),
+    );
+    factories
+}
+
 /// Opens the staging repository afresh and compares it with the source.
 pub(super) async fn read_back(
     source: &Source,
@@ -553,7 +576,7 @@ pub(super) async fn read_back(
     settings: &UserSettings,
     watch: &mut Watch<'_>,
 ) -> Result<Unresolved> {
-    let factories = store_factories(Arc::new(NoSources));
+    let factories = staging_factories();
     let loader = RepoLoader::init_from_file_system(settings, staging, &factories)
         .map_err(MigrateError::load)?;
     let backend = loader

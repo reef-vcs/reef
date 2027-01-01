@@ -101,11 +101,11 @@ use reef_api::v1::{
     GetRepositoryRequest, GetRepositoryResponse, GetWorkspaceMapRequest, GetWorkspaceMapResponse,
     GetWorkspaceRequest, GetWorkspaceResponse, IfNotJj, ListRepositoriesRequest,
     ListRepositoriesResponse, ListStoresRequest, ListStoresResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, MoveWorkspaceRequest, MoveWorkspaceResponse, QuiesceRequest,
-    QuiesceResponse, RegisterRepositoryRequest, RegisterRepositoryResponse,
-    ReleaseWorkspaceRequest, ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse,
-    Repository, ResumeRequest, ResumeResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
-    StoreInfo, Workspace,
+    ListWorkspacesResponse, MigrateAction, MigrateRepositoryRequest, MigrateRepositoryResponse,
+    MoveWorkspaceRequest, MoveWorkspaceResponse, QuiesceRequest, QuiesceResponse,
+    RegisterRepositoryRequest, RegisterRepositoryResponse, ReleaseWorkspaceRequest,
+    ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse, Repository, ResumeRequest,
+    ResumeResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, StoreInfo, Workspace,
 };
 use reef_api::v1::{
     ClearPresenceRequest, ReportPresenceRequest, ReportPresenceResponse, SubscribePresenceRequest,
@@ -1262,6 +1262,26 @@ impl Client {
         };
         self.call("Backup", self.maintenance().backup(request))
             .await
+    }
+
+    /// `MaintenanceService.MigrateRepository`: `action` on `repo`. Progress
+    /// as it goes, the last message with the result; an error ends the
+    /// stream instead. Dropping the stream cancels. Converts the whole
+    /// repository, so the caller sets its own deadline.
+    pub async fn migrate_repository(
+        &self,
+        repo: &str,
+        action: MigrateAction,
+    ) -> Result<tonic::Streaming<MigrateRepositoryResponse>, ClientError> {
+        let request = MigrateRepositoryRequest {
+            repo: repo.to_owned(),
+            action: action.into(),
+        };
+        self.call(
+            "MigrateRepository",
+            self.maintenance().migrate_repository(request),
+        )
+        .await
     }
 
     /// `MaintenanceService.Quiesce` (R1.18) of `repo` (empty for every

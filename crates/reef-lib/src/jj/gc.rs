@@ -572,14 +572,7 @@ impl Repo {
         let workspace_loader = DefaultWorkspaceLoaderFactory
             .create(&dir)
             .map_err(|error| skip(&dir, format!("cannot load it: {}", ErrorChain(&error))))?;
-        let same_repo = match (
-            std::fs::canonicalize(workspace_loader.repo_path()),
-            std::fs::canonicalize(self.repo_path()),
-        ) {
-            (Ok(theirs), Ok(ours)) => theirs == ours,
-            _ => false,
-        };
-        if !same_repo {
+        if !same_repository(workspace_loader.repo_path(), self.repo_path()) {
             return Err(skip(&dir, "it belongs to another repository".into()));
         }
         match workspace_loader.get_working_copy_type() {
@@ -601,7 +594,7 @@ impl Repo {
         // view now uses (removed and added again) is that name's, and its lock
         // may already be GC's own.
         let names_this = |checkout: &Checkout| {
-            if checkout.workspace_name.is_empty() || checkout.workspace_name == name {
+            if names_workspace(&checkout.workspace_name, name) {
                 Ok(())
             } else {
                 Err(skip(
@@ -1000,32 +993,58 @@ fn read_checkout(state_path: &Path) -> io::Result<Checkout> {
     Checkout::decode(&*bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Takes jj's working-copy lock in `state_path`, polling until `deadline`;
-/// `None` while another process holds it. The lock file is given the
-/// checkout's owner, as jj would have created it: a daemon running as root
-/// must not leave a file the user's `jj` cannot open, then or after a crash.
-fn lock_checkout(state_path: &Path, deadline: Instant) -> Result<Option<FileLock>, FileLockError> {
+/// Whether a workspace whose repository is at `theirs` is one of the repository at `ours`.
+pub(super) fn same_repository(theirs: &Path, ours: &Path) -> bool {
+    match (std::fs::canonicalize(theirs), std::fs::canonicalize(ours)) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        _ => false,
+    }
+}
+
+/// Whether a checkout that names `recorded` is workspace `name`'s. Old ones name none.
+pub(super) fn names_workspace(recorded: &str, name: &str) -> bool {
+    recorded.is_empty() || recorded == name
+}
+
+/// Takes jj's working-copy lock in `state_path`, as [`lock_as_jj`] does.
+pub(super) fn lock_checkout(
+    state_path: &Path,
+    deadline: Instant,
+) -> Result<Option<FileLock>, FileLockError> {
+    lock_as_jj(
+        &state_path.join("working_copy.lock"),
+        &state_path.join("checkout"),
+        deadline,
+    )
+}
+
+/// Takes jj's lock file at `lock_path`, polling until `deadline`; `None`
+/// while another process holds it. The file is given the owner of `owned`,
+/// as jj would have created it: a daemon running as root must not leave a
+/// file the user's `jj` cannot open, then or after a crash.
+pub(super) fn lock_as_jj(
+    lock_path: &Path,
+    owned: &Path,
+    deadline: Instant,
+) -> Result<Option<FileLock>, FileLockError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let lock_path = state_path.join("working_copy.lock");
     let lock = loop {
-        match FileLock::try_lock(lock_path.clone())? {
+        match FileLock::try_lock(lock_path.to_owned())? {
             Some(lock) => break lock,
             None if Instant::now() < deadline => std::thread::sleep(CHECKOUT_LOCK_POLL),
             None => return Ok(None),
         }
     };
-    if let (Ok(checkout), Ok(file)) = (
-        std::fs::metadata(state_path.join("checkout")),
-        std::fs::metadata(&lock_path),
-    ) && (file.uid(), file.gid()) != (checkout.uid(), checkout.gid())
+    if let (Ok(checkout), Ok(file)) = (std::fs::metadata(owned), std::fs::metadata(lock_path))
+        && (file.uid(), file.gid()) != (checkout.uid(), checkout.gid())
         && let Err(error) =
-            std::os::unix::fs::chown(&lock_path, Some(checkout.uid()), Some(checkout.gid()))
+            std::os::unix::fs::chown(lock_path, Some(checkout.uid()), Some(checkout.gid()))
     {
         tracing::warn!(
             path = %lock_path.display(),
             error = %error,
-            "cannot give jj's lock file the checkout's owner"
+            "cannot give jj's lock file its owner"
         );
     }
     Ok(Some(lock))

@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, or to what a call answers beside it (response
 /// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 84;
+pub const API_REVISION: u32 = 85;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -330,6 +330,11 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 9d-1: the `reef-resolved-from` response metadata, which is no
     // part of the descriptors.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
+    // `MigrateAction`, and `MigrateStep`; `RegisterRepositoryResponse`'s
+    // `imported_branches`, `imported_tags`, `imported_head`,
+    // `abandoned_commits` and `unreadable_refs`.
+    "32fbdac46f4abb2ca014f06bb5d0fd1b4eec5dfb1b84f5d46441ee0e5d548521",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -465,6 +470,8 @@ pub mod error {
     /// A declared RPC this daemon does not implement yet. Metadata:
     /// `method`.
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+    /// Another migration check holds the repository.
+    pub const MIGRATION_IN_PROGRESS: &str = "MIGRATION_IN_PROGRESS";
     /// A method this daemon does not know: the client is newer. Metadata:
     /// `method`, `daemon_version`, `api_revision`.
     pub const UNKNOWN_METHOD: &str = "UNKNOWN_METHOD";
