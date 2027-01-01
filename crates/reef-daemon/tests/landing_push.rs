@@ -1369,3 +1369,43 @@ async fn a_push_carries_no_evidence_provenance_or_conflicts() {
         );
     }
 }
+
+// A landing reads git's refs whoever holds jj's lock on syncing with them: one
+// that went on with what it had would push what was taken off `main`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_taken_off_main_is_not_pushed_while_the_sync_lock_is_held() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let change = fx.change(&fx.base, "a.txt").await;
+    let tree = format!("{}^{{tree}}", fx.base);
+    let args = ["commit-tree", &tree, "-p", &fx.base, "-m", "removed"];
+    let removed = git(&fx.store, &args);
+    git(&fx.store, &["update-ref", "refs/heads/main", &removed]);
+    // Proposing imports it.
+    fx.propose(&change.commit_id).await;
+    git(&fx.store, &["update-ref", "refs/heads/main", &fx.base]);
+    let lock = fx.repo.root.join(".jj/repo/git_import_export.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+
+    let landing = fx
+        .client()
+        .land_change(LandChangeRequest {
+            repo: fx.repo.id.clone(),
+            revision: change.commit_id.clone(),
+            wait_ms: 60_000,
+            actor: v1::TransitionActor::Agent.into(),
+            ..LandChangeRequest::default()
+        })
+        .await
+        .unwrap()
+        .landing
+        .unwrap();
+
+    assert_eq!(landing.outcome(), Outcome::Landed, "{landing:#?}");
+    let pushed = git_lines(&fx.remote, &["log", "--format=%H", "main"]);
+    assert_eq!(pushed.len(), 2, "{pushed:?}");
+    assert!(!pushed.contains(&removed), "{pushed:?}");
+}

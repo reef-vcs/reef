@@ -15,7 +15,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use assert_cmd::assert::OutputAssertExt as _;
-use reef_daemon::testing::TestDaemon;
+use reef_daemon::testing::{TestDaemon, test_settings};
+use reef_lib::jj::{OpKind, OpMeta, Repo};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -203,6 +204,114 @@ async fn fresh_git_repo_gets_agents_md_only() {
         pairs(&[("AGENTS.md", "unchanged")])
     );
     assert_eq!(stderr(&output), "");
+}
+
+/// `reef` with `args` from the root of `repo`, against `daemon`.
+async fn reef_at(repo: &Fixture, daemon: &TestDaemon, args: &[&str]) -> Output {
+    let mut command = repo.reef(daemon.state_dir());
+    command.args(args);
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+/// Runs `with` on the jj repository at `root`, off the test's runtime.
+async fn with_jj<T: Send + 'static>(
+    root: &Path,
+    with: impl AsyncFnOnce(&Path) -> T + Send + 'static,
+) -> T {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || pollster::block_on(with(&root)))
+        .await
+        .unwrap()
+}
+
+/// Gives the git repository at `root` a `.jj` as `jj git init` does: `HEAD`
+/// checked out and the refs imported.
+async fn jj_git_init(root: &Path) {
+    with_jj(root, async |root| {
+        let mut repo = Repo::init_in_git_repo(root, &test_settings(), None)
+            .await
+            .unwrap();
+        let meta = OpMeta::new(OpKind::Other, "import git refs");
+        repo.import_git_refs(&meta).await.unwrap();
+    })
+    .await;
+}
+
+// A first registration imports nothing into a jj repository that was there
+// before, so a `jj` command syncing with git does not stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_init_of_a_jj_repository_does_not_wait_for_jj() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    jj_git_init(&repo.root).await;
+    let lock = fs::File::create(repo.root.join(".jj/repo/git_import_export.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    let output = reef_at(&repo, &daemon, &["init"]).await;
+
+    assert_eq!(
+        actions(&json(&output), &repo.root),
+        pairs(&[("AGENTS.md", "wrote")])
+    );
+    assert!(repo.read("AGENTS.md").contains("reef ws run"));
+}
+
+// A first registration of a jj repository hides no commit; the next hides what
+// git no longer reaches, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_register_of_a_jj_repository_hides_no_commit() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    let root = &repo.root;
+    let main = repo.read(".git/refs/heads/main").trim().to_owned();
+    let empty = reef_testing::git::raw_tree(root, &[]);
+    let blob = reef_testing::git::blob(root, b"of its own\n");
+    let other = reef_testing::git::raw_tree(root, &[("100644", b"file", &blob)]);
+    let on = |branch: &str, tree: &str, parent: &str| {
+        reef_testing::git::commit_tree(root, branch, tree, Some(parent))
+    };
+    // `back` goes back one commit, and `gone` goes: a commit each to hide.
+    let back = on("refs/heads/back", &empty, &main);
+    on("refs/heads/back", &empty, &back);
+    on("refs/heads/gone", &other, &main);
+    jj_git_init(root).await;
+    fs::remove_file(root.join(".git/refs/heads/gone")).unwrap();
+    repo.write(".git/refs/heads/back", &format!("{back}\n"));
+    let op = || {
+        with_jj(root, async |root| {
+            let repo = Repo::open(root, &test_settings()).await.unwrap();
+            repo.op_id()
+        })
+    };
+    let before = op().await;
+
+    let output = reef_at(&repo, &daemon, &["repo", "register"]).await;
+    assert_eq!(json(&output)["abandoned_commits"], 0);
+    assert!(!stderr(&output).contains("hid"), "{}", stderr(&output));
+    assert_eq!(op().await, before);
+
+    let output = reef_at(&repo, &daemon, &["repo", "register"]).await;
+    assert_eq!(json(&output)["abandoned_commits"], 2);
+    let said = "hid 2 commits that git no longer reaches";
+    assert!(stderr(&output).contains(said), "{}", stderr(&output));
+}
+
+// What cannot be taken into a new `.jj` does not stop the registration.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_init_passes_over_a_branch_git_cannot_read() {
+    let daemon = TestDaemon::start().await;
+    let repo = Fixture::new();
+    repo.write(".git/refs/heads/broken", "not a commit\n");
+
+    let output = reef_at(&repo, &daemon, &["init"]).await;
+
+    assert_eq!(
+        actions(&json(&output), &repo.root),
+        pairs(&[("AGENTS.md", "wrote")])
+    );
+    assert!(repo.read("AGENTS.md").contains("reef ws run"));
 }
 
 /// #192: `--local` checks for its git working tree before it registers the

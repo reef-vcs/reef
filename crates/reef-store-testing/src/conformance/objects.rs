@@ -1297,3 +1297,92 @@ pub(crate) async fn retained_until_is_a_day_ahead(suite: &Suite) -> Result<(), C
     )?;
     finish(&skips)
 }
+
+/// `commits_over_the_limits_are_refused`: a store takes a commit of at most
+/// 1,024 parents and 2,047 trees, refuses a call that carries one over either,
+/// sent whole or in parts, naming it, and stores nothing of that call.
+pub(crate) async fn commits_over_the_limits_are_refused(suite: &Suite) -> Result<(), CaseError> {
+    let repo = suite.fresh_repo("commit-limits", "").await?.id;
+    let write = &suite.tokens.write;
+    let parents = |count: u32| -> Vec<ObjectId> {
+        (0..count)
+            .map(|at| ObjectId::of(&at.to_le_bytes()))
+            .collect()
+    };
+    let over_parents = fixtures::commit(parents(1_025), ObjectId::EMPTY_TREE, [1; 16]);
+    let over_trees = fixtures::commit_with_trees(
+        vec![ObjectId::ROOT_COMMIT],
+        vec![ObjectId::EMPTY_TREE; 2_049],
+        [2; 16],
+    );
+    // Large enough to go in parts.
+    let over_in_parts = fixtures::commit(parents(40_000), ObjectId::EMPTY_TREE, [3; 16]);
+    let beside = fixtures::blob(b"beside a refused commit");
+    let refused = [
+        (over_parents, "commit_parents", 1_025),
+        (over_trees, "commit_trees", 2_049),
+        (over_in_parts, "commit_parents", 40_000),
+    ];
+    for ((id, encoding), limit, count) in refused {
+        let sent = if encoding.len() <= PART {
+            let objects = vec![beside.1.clone(), encoding];
+            suite.put_objects(write, &repo, objects, Vec::new()).await
+        } else {
+            let mut sent = None;
+            for (nth, data) in encoding.chunks(PART).enumerate() {
+                let part = v1::ObjectPart {
+                    id: id.as_bytes().to_vec(),
+                    size: encoding.len() as u64,
+                    offset: (nth * PART) as u64,
+                    data: data.to_vec(),
+                    complete: false,
+                };
+                sent = Some(
+                    suite
+                        .put_objects(write, &repo, Vec::new(), vec![part])
+                        .await,
+                );
+            }
+            need(sent, "a commit over 1 MiB has parts")?
+        };
+        let detail = expect_error(
+            "PutObjects of a commit over a limit",
+            sent,
+            tonic::Code::InvalidArgument,
+            reef_api::v1::ErrorKind::InvalidArgument,
+            "",
+        )?;
+        for (key, value) in [
+            ("limit", limit.to_owned()),
+            ("count", count.to_string()),
+            ("id", id.hex()),
+        ] {
+            ensure(
+                detail.metadata.get(key) == Some(&value),
+                format!("the refusal's {key} is not {value}: {:?}", detail.metadata),
+            )?;
+        }
+        let ids = vec![id.as_bytes().to_vec(), beside.0.as_bytes().to_vec()];
+        let checked = ok(
+            "CheckObjects of a refused commit",
+            suite.check_objects(write, &repo, ids).await,
+        )?;
+        ensure(
+            checked.states == vec![i32::from(v1::ObjectState::Missing); 2],
+            format!("a refused call stored something: {:?}", checked.states),
+        )?;
+    }
+    let most_parents = fixtures::commit(parents(1_024), ObjectId::EMPTY_TREE, [4; 16]);
+    let most_trees = fixtures::commit_with_trees(
+        vec![ObjectId::ROOT_COMMIT],
+        vec![ObjectId::EMPTY_TREE; 2_047],
+        [5; 16],
+    );
+    ok(
+        "PutObjects of commits at the limits",
+        suite
+            .put_objects(write, &repo, vec![most_parents.1, most_trees.1], Vec::new())
+            .await,
+    )?;
+    Ok(())
+}

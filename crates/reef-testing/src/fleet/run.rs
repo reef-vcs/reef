@@ -351,16 +351,11 @@ fn scenario_inner(ctx: &Ctx<'_>, spec: &RepoSpec, repo: &mut RepoReport) -> Resu
         prepared.head = declare_stores(ctx, &prepared)?;
     }
     // `--limit both` runs the scenario twice against one daemon: the
-    // second finds the repository registered.
-    match ctx.reef_ok(
+    // second finds the repository registered, which is no error.
+    ctx.reef_ok(
         &["repo", "register", &prepared.dir.to_string_lossy()],
         &prepared.dir,
-    ) {
-        Err(error) if error.contains("already registered") => {}
-        other => {
-            other?;
-        }
-    }
+    )?;
     if config.variant.stores == Toggle::On {
         build_stores(ctx, &prepared)?;
     }

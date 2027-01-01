@@ -210,6 +210,16 @@ pub fn exhausted(limit: &str, retry_after_ms: u64) -> Status {
     )
 }
 
+/// A call that needs more than `limit` allows one call, however long it
+/// waits: `INVALID_ARGUMENT`, which a client does not retry.
+pub fn beyond(limit: &str) -> Status {
+    invalid_argument(
+        "",
+        "the request needs more than the store allows one call",
+        BTreeMap::from([("limit".to_owned(), limit.to_owned())]),
+    )
+}
+
 /// `UNAVAILABLE` with metadata `retry_after_ms`.
 pub fn unavailable(retry_after_ms: u64) -> Status {
     failure(

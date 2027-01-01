@@ -42,7 +42,7 @@ use reef_lib::jj::snapshot::{SnapshotError, Unfinished};
 use reef_lib::jj::workspace::{CommitLookupError, ResetError};
 use reef_lib::jj::{
     CheckoutSummary, CheckoutTreeError, CommitIdHex, CreateWorkspaceError, ForgetWorkspaceError,
-    ImportRefsError, MovePointerError, OpKind, OpMeta, OpenError, Repo, ResolveError,
+    ImportRefsError, MovePointerError, OpKind, OpMeta, OpenError, Repo, ResolveError, TakeInError,
 };
 use reef_lib::spec::SpecError;
 use tokio_util::sync::CancellationToken;
@@ -521,6 +521,9 @@ pub enum ManagerError {
     /// Importing a colocated repository's git refs failed.
     #[error(transparent)]
     ImportRefs(#[from] ImportRefsError),
+    /// Taking in what git has, for a repository registered again, failed.
+    #[error(transparent)]
+    TakeIn(Box<TakeInError>),
     /// A repository or workspace could not be opened or reloaded.
     #[error(transparent)]
     Open(#[from] OpenError),
@@ -788,6 +791,13 @@ pub enum ManagerError {
     },
 }
 
+// Boxed: it is as large as the errors it holds.
+impl From<TakeInError> for ManagerError {
+    fn from(error: TakeInError) -> Self {
+        Self::TakeIn(Box::new(error))
+    }
+}
+
 impl Classify for ManagerError {
     fn kind(&self) -> ErrorKind {
         match self {
@@ -801,6 +811,7 @@ impl Classify for ManagerError {
             Self::Resolve(error) => error.kind(),
             Self::Revision(error) => error.kind(),
             Self::ImportRefs(error) => error.kind(),
+            Self::TakeIn(error) => error.kind(),
             Self::Open(error) => error.kind(),
             Self::Forget(error) => error.kind(),
             Self::Read(error) => error.kind(),
@@ -862,6 +873,14 @@ impl Advise for ManagerError {
             Self::Register(error) => error.advice(),
             Self::Store(error) => error.advice(),
             Self::Disk(error) => Some(error.advice()),
+            // A damaged commit under a branch's tip is found only by the import: this
+            // is where its next step leads on from.
+            Self::TakeIn(error) => error.fsck().map(|next| {
+                Advice::run(
+                    "If git cannot read an object the import needs, `git fsck` names it.",
+                    next,
+                )
+            }),
             Self::NotRegistered(path) => Some(unregistered_advice(path)),
             Self::RepoGone { .. } => Some(Advice::run(
                 reef_api::error::REPOSITORY_DIRECTORY_GONE_HINT,

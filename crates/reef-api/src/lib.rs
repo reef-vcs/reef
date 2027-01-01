@@ -330,12 +330,14 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 9d-1: the `reef-resolved-from` response metadata, which is no
     // part of the descriptors.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
-    // R4.03 PR 9e-2 (#798), which takes revision 85:
-    // `MaintenanceService.MigrateRepository`.
+    // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
+    // `MigrateAction`, and `MigrateStep`; `RegisterRepositoryResponse`'s
+    // `imported_branches`, `imported_tags`, `imported_head`,
+    // `abandoned_commits` and `unreadable_refs`.
     "32fbdac46f4abb2ca014f06bb5d0fd1b4eec5dfb1b84f5d46441ee0e5d548521",
     // R4.14: `GetWorkspaceResponse.own_git` and
     // `ListRepositoriesResponse.own_git`.
-    "c571ab82e920fdae4b05c67e254bfec618b7d6832c2c6ec04f2d81e9612723e1",
+    "02277b4c3e743023ba7c994f7412c5e18dc948457726c3461804eae167c824e6",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -471,6 +473,8 @@ pub mod error {
     /// A declared RPC this daemon does not implement yet. Metadata:
     /// `method`.
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+    /// Another migration check holds the repository.
+    pub const MIGRATION_IN_PROGRESS: &str = "MIGRATION_IN_PROGRESS";
     /// A method this daemon does not know: the client is newer. Metadata:
     /// `method`, `daemon_version`, `api_revision`.
     pub const UNKNOWN_METHOD: &str = "UNKNOWN_METHOD";

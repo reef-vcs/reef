@@ -196,6 +196,14 @@ impl Out {
         }
     }
 
+    /// [`Out::note`] over the line before, which a terminal shows.
+    #[expect(clippy::print_stderr, reason = "the CLI's notes go to stderr")]
+    pub(crate) fn rewrite(&self, text: &str) {
+        if !self.quiet {
+            eprint!("\r{text}\x1b[K");
+        }
+    }
+
     /// Bytes on stdout as they are. A closed stdout (`reef ws list | head`)
     /// is not a failure.
     pub(crate) fn raw(&self, bytes: &[u8]) -> Result<(), CliError> {

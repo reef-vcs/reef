@@ -20,7 +20,7 @@ use crate::backup::{self, BackupStats};
 use crate::gc::{self, GcStats};
 use crate::gitmap::{self, GitMap, MapKind};
 use crate::hook::{self, HookPoint};
-use crate::index::Index;
+use crate::index::{Index, Sharing};
 use crate::pack::{self, PACK_HEADER_LEN, PACK_SEAL_BYTES, RecordReadError};
 use crate::rebuild::{self, RebuildStats};
 use crate::recover;
@@ -446,12 +446,22 @@ impl ObjectCache {
     /// they exist) and recovers any dead packs. A directory that already holds packs but no
     /// index is refused: the index must be rebuilt from the packs, never created empty.
     pub fn init(dir: &Path) -> Result<Self, CacheError> {
+        Self::init_as(dir, Sharing::Shared)
+    }
+
+    /// [`ObjectCache::init`] for a directory no other process may have open meanwhile, whose
+    /// index is then not mapped, so losing its volume gives errors and no `SIGBUS`.
+    pub fn init_unshared(dir: &Path) -> Result<Self, CacheError> {
+        Self::init_as(dir, Sharing::Unshared)
+    }
+
+    fn init_as(dir: &Path, sharing: Sharing) -> Result<Self, CacheError> {
         std::fs::create_dir_all(dir.join("packs"))?;
         sync_dir(dir)?;
         sync_dir(&dir.join("packs"))?;
         ensure_format(dir)?;
         if dir.join("index.sqlite3").exists() {
-            return Self::open(dir);
+            return Self::open_as(dir, sharing);
         }
         let packs_dir = dir.join("packs");
         let missing_index = || {
@@ -476,14 +486,14 @@ impl ObjectCache {
         }
         if dir.join("index.sqlite3").exists() {
             format_file.lock_shared()?;
-            return Self::open_locked(dir, format_file);
+            return Self::open_locked(dir, format_file, sharing);
         }
         if has_pack_entries(&packs_dir)? {
             return Err(missing_index());
         }
         let temp = dir.join("index.sqlite3.init");
         remove_index_files(&temp);
-        let created = Index::create_at(&temp).and_then(Index::finish);
+        let created = Index::create_at(&temp, sharing).and_then(Index::finish);
         if let Err(error) = created {
             remove_index_files(&temp);
             return Err(error);
@@ -494,12 +504,22 @@ impl ObjectCache {
         // Downgrade the exclusive lock already held on this descriptor to shared, so the
         // instance lock never passes through a released state.
         format_file.lock_shared()?;
-        Self::open_locked(dir, format_file)
+        Self::open_locked(dir, format_file, sharing)
     }
 
     /// Opens an existing cache and recovers only packs whose lock it can take. A missing index
     /// is an error that points at `rebuild_index`.
     pub fn open(dir: &Path) -> Result<Self, CacheError> {
+        Self::open_as(dir, Sharing::Shared)
+    }
+
+    /// [`ObjectCache::open`] for a directory no other process may have open meanwhile, as
+    /// [`ObjectCache::init_unshared`] is.
+    pub fn open_unshared(dir: &Path) -> Result<Self, CacheError> {
+        Self::open_as(dir, Sharing::Unshared)
+    }
+
+    fn open_as(dir: &Path, sharing: Sharing) -> Result<Self, CacheError> {
         let format = std::fs::read(dir.join("format"))?;
         if format != FORMAT {
             return Err(CacheError::UnsupportedFormat(format!(
@@ -508,11 +528,15 @@ impl ObjectCache {
             )));
         }
         let instance_lock = acquire_instance_lock(dir)?;
-        Self::open_locked(dir, instance_lock)
+        Self::open_locked(dir, instance_lock, sharing)
     }
 
-    fn open_locked(dir: &Path, instance_lock: LockedFile) -> Result<Self, CacheError> {
-        let index = Index::open(dir)?;
+    fn open_locked(
+        dir: &Path,
+        instance_lock: LockedFile,
+        sharing: Sharing,
+    ) -> Result<Self, CacheError> {
+        let index = Index::open(dir, sharing)?;
         recover::run(&index, &dir.join("packs"))?;
         Ok(ObjectCache {
             dir: dir.to_path_buf(),
