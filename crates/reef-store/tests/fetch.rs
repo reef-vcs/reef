@@ -1802,6 +1802,55 @@ async fn a_round_of_planning_reads_only_so_much_of_the_segments() {
     assert_eq!(got.objects.len(), 1 + trees.len());
 }
 
+/// What lies between two wanted objects 64 KiB or more apart is not read, and
+/// is not counted: trees among large files are still read in one round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_counts_what_it_reads_not_what_lies_between() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    // Three rounds' worth: the root's, one for the trees, and one to spare.
+    let timings = Timings {
+        stream_walk_work: 3 * (1 << 14) + 1_000,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let mut trees = Vec::new();
+    for segment in 0..12_u32 {
+        let files: Vec<Encoded> = (0..12_u32)
+            .map(|at| blob(&(segment * 12 + at).to_le_bytes().repeat(50 << 10)))
+            .collect();
+        let small: Vec<Encoded> = (0..8_u32)
+            .map(|at| {
+                let absent = blob(&[segment.to_le_bytes(), at.to_le_bytes()].concat());
+                tree(&[("f", file(&absent))])
+            })
+            .collect();
+        let bytes = files.iter().chain(&small).map(|(_, b)| b.clone()).collect();
+        client::put(
+            &served.at.channel,
+            &served.at.token,
+            &served.at.repo,
+            bytes,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        trees.extend(small);
+    }
+    let names: Vec<String> = (0..trees.len()).map(|at| format!("d{at:03}")).collect();
+    let entries: Vec<(&str, EntryValue<'_>)> = names
+        .iter()
+        .zip(&trees)
+        .map(|(name, (id, _))| (name.as_str(), EntryValue::Tree(*id)))
+        .collect();
+    let root = tree(&entries);
+    served.at.put(&[&root]).await;
+    let request = objects_request(&served.at.repo, &[root.0], TREES, &[], &[]);
+    let got = of_objects(&served.at.objects(request).await.unwrap());
+    assert_eq!(got.objects.len(), 1 + trees.len());
+}
+
 /// A large object is counted twice while it is read: the bytes, and the copy
 /// that is hashed.
 #[tokio::test(flavor = "multi_thread")]

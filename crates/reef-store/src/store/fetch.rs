@@ -8,7 +8,7 @@
 //! step holds a database connection while it waits for the bucket or for the
 //! reader.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use tokio::time::timeout;
 use tonic::Status;
 use tonic::codegen::BoxStream;
 
+use super::reader::MERGE_GAP;
 use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Stored};
 use crate::segment::SegmentId;
@@ -37,8 +38,8 @@ use crate::streams::{Decoding, Entry, Opened, Outlet, ROUND_COST, Turns};
 /// has several messages' worth of buffers under way, each as large as its
 /// largest, so this is a sixth of what a client takes.
 const FRAME_BYTES: usize = 512 << 10;
-/// The most objects whose bytes are read together, and the most of any
-/// segment that read may span, gaps between them included. Each read is a
+/// The most objects whose bytes are read together, and the most bytes of
+/// their segments that read may take, gaps between them included. Each read is a
 /// round trip to the bucket, so a million small files must not take a million
 /// of them.
 const GROUP: usize = 1_024;
@@ -464,32 +465,65 @@ fn graph_bytes(graph: &HashMap<ObjectId, Parents>) -> usize {
     graph.capacity() * 2 * size_of::<ObjectId>()
 }
 
-/// What reading some of a repository's objects spans of its segments: from the
-/// first byte wanted of each to the last, gaps included.
+/// What reading some of a repository's objects takes from its segments: the
+/// ranges the reader asks for, which join objects under [`MERGE_GAP`] apart,
+/// gaps included.
 #[derive(Default)]
 struct Span {
-    wanted: HashMap<SegmentId, (usize, usize)>,
+    /// Each segment's ranges, from where each starts to where it ends.
+    ranges: HashMap<SegmentId, BTreeMap<u64, u64>>,
+    bytes: usize,
+}
+
+/// The range that holds one more object, and the ranges it takes the place of.
+struct Joined {
+    range: (u64, u64),
+    replaced: Vec<u64>,
+    /// What the ranges of every segment come to then.
     bytes: usize,
 }
 
 impl Span {
-    /// The segment's part once `row` is read too, and the whole span then.
-    fn grown(&self, row: &Stored) -> ((usize, usize), usize) {
-        let (start, end) = (row.offset as usize, (row.offset + row.size) as usize);
-        let held = self.wanted.get(&row.segment).copied();
-        let (low, high) = held.map_or((start, end), |(low, high)| (low.min(start), high.max(end)));
-        let before = held.map_or(0, |(low, high)| high - low);
-        ((low, high), self.bytes + (high - low) - before)
+    fn joined(&self, row: &Stored) -> Joined {
+        let mut start = u64::from(row.offset);
+        let mut end = start + u64::from(row.size);
+        let (mut replaced, mut before) = (Vec::new(), 0);
+        if let Some(ranges) = self.ranges.get(&row.segment) {
+            let earlier = ranges.range(..=start).next_back();
+            if let Some((&from, &to)) = earlier.filter(|(_, to)| start < **to + MERGE_GAP) {
+                replaced.push(from);
+                before += to - from;
+                (start, end) = (from, end.max(to));
+            }
+            for (&from, &to) in ranges.range(u64::from(row.offset) + 1..) {
+                if from >= end + MERGE_GAP {
+                    break;
+                }
+                replaced.push(from);
+                before += to - from;
+                end = end.max(to);
+            }
+        }
+        Joined {
+            range: (start, end),
+            replaced,
+            bytes: self.bytes + usize::try_from(end - start - before).unwrap_or(usize::MAX),
+        }
     }
 
+    /// What it comes to once `row` is read too.
     fn with(&self, row: &Stored) -> usize {
-        self.grown(row).1
+        self.joined(row).bytes
     }
 
     fn add(&mut self, row: &Stored) {
-        let (part, bytes) = self.grown(row);
-        self.wanted.insert(row.segment, part);
-        self.bytes = bytes;
+        let joined = self.joined(row);
+        let ranges = self.ranges.entry(row.segment).or_default();
+        for from in joined.replaced {
+            ranges.remove(&from);
+        }
+        ranges.insert(joined.range.0, joined.range.1);
+        self.bytes = joined.bytes;
     }
 }
 

@@ -16,7 +16,7 @@ use crate::metrics::StoreMetrics;
 use crate::segment::{SegmentId, segment_key};
 
 /// Objects of one segment closer than this are read by one ranged GET.
-const MERGE_GAP: u64 = 64 << 10;
+pub(super) const MERGE_GAP: u64 = 64 << 10;
 /// Ranged GETs of one read in flight; the client bounds the replica's.
 const IN_FLIGHT: usize = 16;
 
