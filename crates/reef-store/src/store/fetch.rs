@@ -248,7 +248,9 @@ impl Fetch {
         let mut wide = None;
         let mut rounds = 0_u64;
         loop {
-            (walker, plan) = off_thread(&self.entry, move || {
+            // Looking ahead takes as long as walking, so it is done here too.
+            let wanted;
+            (walker, plan, wanted) = off_thread(&self.entry, move || {
                 for (id, encoding) in fed {
                     walker.feed(id, encoding.as_deref());
                 }
@@ -261,12 +263,12 @@ impl Fetch {
                         Emit::Missing(id) => plan.missing.push(id),
                     }
                 }
-                (walker, plan)
+                let wanted = walker.wants();
+                (walker, plan, wanted)
             })
             .await?;
             drop(part.take());
             self.entry.holds(plan.bytes() + walker.held_bytes())?;
-            let wanted = walker.wants();
             rounds += u64::from(!wanted.is_empty());
             self.walked(walker.work() + rounds * ROUND_COST)?;
             if wanted.is_empty() {
@@ -298,7 +300,11 @@ impl Fetch {
                 wide = Some(self.wide_place().await?);
             }
             if !chosen.is_empty() {
-                part = Some(self.decoding.part(bytes, span.bytes).await?);
+                part = Some(
+                    self.decoding
+                        .part(bytes, span.bytes, wide.is_some())
+                        .await?,
+                );
             }
             let mut read = self.encodings(&chosen).await?;
             // One the bucket lost or altered is fed as one not stored.
@@ -312,6 +318,8 @@ impl Fetch {
         let mut graph: HashMap<ObjectId, Parents> = HashMap::new();
         // The ids the plan asked for and the parents it was told of.
         let mut looked = 0_u64;
+        // What `looked` was when the task last made way for others.
+        let mut yielded = 0_u64;
         let mut rounds = 0_u32;
         let mut wide = None;
         while let Some(ids) = planner.wants() {
@@ -343,8 +351,9 @@ impl Fetch {
                     Some(None) => planner.feed_other(id),
                     None => planner.feed(id, None),
                 }
-                // One commit can name half a million parents.
-                if looked.is_multiple_of(1 << 14) {
+                // One commit can name a thousand parents.
+                if looked - yielded >= 1 << 14 {
+                    yielded = looked;
                     tokio::task::yield_now().await;
                 }
             }

@@ -264,6 +264,15 @@ const KEPT_BYTES: usize = 16 << 20;
 /// The most a round looks ahead of the walk: places it will come to, and the
 /// entries of the trees it reads there.
 const AHEAD: usize = 1 << 16;
+/// How many places looked ahead at, and how many bytes of a tree or chunk list
+/// read, count as one tree entry of [`TreeWalker::work`]. A look costs little
+/// beside an entry walked, and counted in full it would refuse wide histories.
+/// Bytes read once are what a walk is for. The same ones read again, under
+/// another prefix or beside other haves, are what one stored tree can be made to
+/// cost without end.
+const LOOKS: u64 = 16;
+const READ_BYTES: u64 = 256;
+const READ_AGAIN_BYTES: u64 = 16;
 
 impl At {
     fn bytes(&self) -> usize {
@@ -486,6 +495,8 @@ pub struct TreeWalker {
     absent: HashSet<u128>,
     /// The trees walked, each with what bounded its walk.
     walked: HashSet<u128>,
+    /// The trees and chunk lists fed, so that another read of one is counted.
+    read: HashSet<u128>,
     /// The bytes of the request's prefixes, which the walk keeps.
     prefix_bytes: usize,
     /// The bytes of what the stack's trees hold beside their places.
@@ -510,6 +521,7 @@ impl TreeWalker {
             missing: HashSet::new(),
             absent: HashSet::new(),
             walked: HashSet::new(),
+            read: HashSet::new(),
             prefix_bytes: prefixes
                 .0
                 .iter()
@@ -540,8 +552,12 @@ impl TreeWalker {
     /// below one. It asks for no more than it has room to keep, and what it
     /// drops for room is what it comes to last: what it fed and dropped would
     /// have to be read again.
+    ///
+    /// Looking ahead takes as long as the walk itself can, and what it looks
+    /// at counts toward [`TreeWalker::work`].
     pub fn wants(&mut self) -> Vec<ObjectId> {
-        let (mut wanted, comes_to) = self.look_ahead();
+        let (mut wanted, comes_to, looked) = self.look_ahead();
+        self.work += looked as u64 / LOOKS;
         if self.loaded.len() > KEPT || self.loaded_bytes > KEPT_BYTES {
             self.keep_first(&comes_to);
         }
@@ -580,7 +596,7 @@ impl TreeWalker {
     /// What the walk comes to from here, as far as it can tell: the ids it
     /// still has to be fed, at most [`WANTED`], and all it will need, each in
     /// its own order.
-    fn look_ahead(&self) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    fn look_ahead(&self) -> (Vec<ObjectId>, Vec<ObjectId>, usize) {
         let mut wanted = Vec::new();
         let mut comes_to = Vec::new();
         let mut named = HashSet::new();
@@ -650,12 +666,17 @@ impl TreeWalker {
                 _ => {}
             }
         }
-        (wanted, comes_to)
+        (wanted, comes_to, looked)
     }
 
     /// Supplies the encoding for a wanted id; `None` when not stored. Only
     /// the decoded form the walk uses is kept.
     pub fn feed(&mut self, id: ObjectId, encoding: Option<&[u8]>) {
+        if let Some(bytes) = encoding {
+            let first = self.read.insert(short(&id));
+            let rate = if first { READ_BYTES } else { READ_AGAIN_BYTES };
+            self.work += bytes.len() as u64 / rate;
+        }
         let loaded = match encoding {
             None => Loaded::Absent,
             Some(bytes) => match reef_objects::decode(bytes) {
@@ -698,7 +719,8 @@ impl TreeWalker {
 
     /// About what the walk holds in memory.
     pub fn held_bytes(&self) -> usize {
-        (self.emitted.capacity() + self.walked.capacity()) * (size_of::<u128>() + 1)
+        (self.emitted.capacity() + self.walked.capacity() + self.read.capacity())
+            * (size_of::<u128>() + 1)
             + (self.missing.capacity() + self.absent.capacity()) * (size_of::<u128>() + 1)
             + self.stack.capacity() * size_of::<Visit>()
             + self.loaded.capacity() * size_of::<(ObjectId, Loaded)>()
@@ -707,7 +729,9 @@ impl TreeWalker {
             + self.have_bytes
     }
 
-    /// How many tree entries the walk has looked at.
+    /// What the walk has cost, in tree entries looked at: the entries of the
+    /// trees it went through, with its looking ahead and the bytes it was fed
+    /// counted as so many of them.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -1503,6 +1527,44 @@ mod tests {
         // Two trees a root, the file each changes, and the one none stored:
         // what was read and dropped for room would be counted again.
         assert!(loads <= 2_000 + 1_000 + 1 + 100, "{loads} loads");
+    }
+
+    /// Reading a tree again costs more than reading it the first time, and so
+    /// does looking ahead.
+    #[test]
+    fn what_is_read_again_and_looked_ahead_at_is_work() {
+        let mut store = Store::new();
+        let names: Vec<String> = (0..1_000).map(|at| format!("f{at:06}")).collect();
+        let absent = EntryValue::File {
+            id: ObjectId::of(b"never stored"),
+            executable: false,
+            size: 1,
+        };
+        let entries: Vec<(&str, EntryValue<'_>)> = names
+            .iter()
+            .map(|name| (name.as_str(), absent.clone()))
+            .collect();
+        let tree = tree_of(&mut store, &entries);
+        let bytes = store[&tree].len() as u64;
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: vec![tree.as_bytes().to_vec()],
+            closure: v1::Closure::Files.into(),
+            path_prefixes: Vec::new(),
+            have_ids: Vec::new(),
+            resume_token: String::new(),
+        })
+        .expect("a valid fetch");
+        let mut walker = TreeWalker::new(&valid);
+        walker.feed(tree, Some(&store[&tree]));
+        assert_eq!(walker.work(), bytes / READ_BYTES);
+        walker.feed(tree, Some(&store[&tree]));
+        assert_eq!(walker.work(), bytes / READ_BYTES + bytes / READ_AGAIN_BYTES);
+        // 1,000 places behind the one tree, looked at for the absent file.
+        let before = walker.work();
+        while walker.next().is_some() {}
+        walker.wants();
+        assert!(walker.work() >= before + 1_000 + 1_000 / LOOKS);
     }
 
     /// A file nobody stored is asked for once, however many names it has.

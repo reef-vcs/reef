@@ -61,6 +61,9 @@ pub(crate) const WIDE_ROUND: u64 = 1 << 20;
 /// What the replica's plans may have in hand of trees and chunk lists at once,
 /// read and being decoded. A round waits for its part of it.
 const DECODING: usize = 128 << 20;
+/// What of [`DECODING`] no wide plan takes, so that the others are not kept
+/// behind the reads of one.
+const NARROW_DECODING: usize = 32 << 20;
 /// What a byte of a tree takes while it is read and decoded: the bytes twice,
 /// its entries twice, and the walk's place for each.
 const DECODED: usize = 8;
@@ -269,23 +272,55 @@ pub(crate) struct Bounds {
 
 /// The replica's part for trees being decoded, in KiB.
 #[derive(Clone)]
-pub(crate) struct Decoding(Arc<Semaphore>);
+pub(crate) struct Decoding {
+    all: Arc<Semaphore>,
+    /// What of it wide plans have between them.
+    wide: Arc<Semaphore>,
+}
+
+/// One read's part, given back when dropped.
+pub(crate) struct Part {
+    _wide: Option<OwnedSemaphorePermit>,
+    _all: OwnedSemaphorePermit,
+}
 
 impl Decoding {
+    fn new() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(DECODING >> 10)),
+            wide: Arc::new(Semaphore::new((DECODING - NARROW_DECODING) >> 10)),
+        }
+    }
+
     /// A part for a read that spans `span` bytes and takes `bytes` of
-    /// encodings from it, once there is one; all of it for more than it holds.
-    pub(crate) async fn part(
-        &self,
-        bytes: usize,
-        span: usize,
-    ) -> Result<OwnedSemaphorePermit, Status> {
+    /// encodings from it, once there is one. A read that takes more than a
+    /// plan of its width may have takes all of that: `wide` plans leave the
+    /// others [`NARROW_DECODING`].
+    pub(crate) async fn part(&self, bytes: usize, span: usize, wide: bool) -> Result<Part, Status> {
         // What lies between the encodings is held twice while it arrives.
         let taken = bytes.saturating_mul(DECODED);
         let taken = taken.saturating_add(span.saturating_mul(2));
-        let kib = (taken.min(DECODING) >> 10).max(1);
+        let most = if wide {
+            DECODING - NARROW_DECODING
+        } else {
+            DECODING
+        };
+        let kib = (taken.min(most) >> 10).max(1);
         let kib = u32::try_from(kib).unwrap_or(u32::MAX);
-        let part = self.0.clone().acquire_many_owned(kib).await;
-        part.map_err(|_| unavailable(RETRY_AFTER_MS))
+        let take = async |places: &Arc<Semaphore>| {
+            let part = places.clone().acquire_many_owned(kib).await;
+            part.map_err(|_| unavailable(RETRY_AFTER_MS))
+        };
+        // The wide plans' own first, so that one waiting for it holds nothing.
+        let wide = if wide {
+            Some(take(&self.wide).await?)
+        } else {
+            None
+        };
+        Ok(Part {
+            _wide: wide,
+            _all: take(&self.all).await?,
+        })
     }
 }
 
@@ -321,7 +356,7 @@ impl Streams {
             reads: Arc::new(Semaphore::new(bounds.reads.max(1))),
             own_reads: (bounds.reads / 2).max(1),
             turns: Mutex::default(),
-            decoding: Decoding(Arc::new(Semaphore::new(DECODING >> 10))),
+            decoding: Decoding::new(),
             wide: Arc::new(Semaphore::new(WIDE_PLANS)),
             judge: Arc::new(judge),
             metrics,
@@ -552,23 +587,35 @@ impl<T> Stream for Body<T> {
 mod tests {
     use super::*;
 
-    fn decoding() -> Decoding {
-        Decoding(Arc::new(Semaphore::new(DECODING >> 10)))
-    }
-
     /// A read of the widest tree takes a part; one that takes more than there
     /// is takes all of it, and the next waits for it.
     #[tokio::test]
     async fn a_read_larger_than_the_limit_takes_all_of_it_and_no_more() {
-        let decoding = decoding();
-        let part = decoding.part(1 << 20, 2 << 20).await.unwrap();
-        assert_eq!(part.num_permits(), (8 << 10) + (4 << 10));
+        let decoding = Decoding::new();
+        let free = |decoding: &Decoding| decoding.all.available_permits();
+        let part = decoding.part(1 << 20, 2 << 20, false).await.unwrap();
+        assert_eq!(free(&decoding), (DECODING >> 10) - (8 << 10) - (4 << 10));
         drop(part);
-        let all = decoding.part(64 << 20, 64 << 20).await.unwrap();
-        assert_eq!(all.num_permits(), DECODING >> 10);
-        let next = timeout(Duration::from_millis(100), decoding.part(1, 1)).await;
+        let all = decoding.part(64 << 20, 64 << 20, false).await.unwrap();
+        assert_eq!(free(&decoding), 0);
+        let next = timeout(Duration::from_millis(100), decoding.part(1, 1, false)).await;
         assert!(next.is_err(), "a part beside all of it");
         drop(all);
-        assert_eq!(decoding.part(0, 0).await.unwrap().num_permits(), 1);
+        let _small = decoding.part(0, 0, false).await.unwrap();
+        assert_eq!(free(&decoding), (DECODING >> 10) - 1);
+    }
+
+    /// However much wide plans read, a part is left that the others take at
+    /// once.
+    #[tokio::test]
+    async fn wide_plans_leave_the_others_a_part() {
+        let decoding = Decoding::new();
+        let wide = decoding.part(64 << 20, 64 << 20, true).await.unwrap();
+        assert_eq!(decoding.all.available_permits(), NARROW_DECODING >> 10);
+        let second = timeout(Duration::from_millis(100), decoding.part(1, 1, true)).await;
+        assert!(second.is_err(), "a second wide part beside all they have");
+        let narrow = timeout(Duration::from_millis(100), decoding.part(1 << 20, 0, false)).await;
+        assert!(narrow.is_ok_and(|part| part.is_ok()), "a narrow part waits");
+        drop(wide);
     }
 }

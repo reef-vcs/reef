@@ -996,8 +996,9 @@ async fn a_walk_looks_at_only_so_many_entries() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
-    // Two rounds, each costing 16,384, and the tree's 20 entries.
-    for (work, passes) in [(32_787, false), (32_788, true)] {
+    // Two rounds, each costing 16,384, the tree's 20 entries, 3 for the
+    // bytes of the tree and 1 for looking ahead.
+    for (work, passes) in [(32_791, false), (32_792, true)] {
         let timings = Timings {
             stream_walk_work: work,
             ..Timings::default()
