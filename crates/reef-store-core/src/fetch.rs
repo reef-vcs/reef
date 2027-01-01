@@ -621,6 +621,9 @@ impl TreeWalker {
                 (Task::Tree(at), Some(Loaded::Tree(tree))) => {
                     let haves = at.haves.as_deref();
                     // A tree too wide to go into waits until the walk is there.
+                    if tree.entries.len() >= AHEAD.saturating_sub(looked) && !wanted.is_empty() {
+                        break;
+                    }
                     if tree.entries.len() < AHEAD.saturating_sub(looked)
                         && entered.insert(Self::walk_of(visit.id, at.within, haves))
                     {
@@ -1400,9 +1403,15 @@ mod tests {
     /// The rounds a walk of `root` takes with everything asked for fed, and
     /// the objects fed.
     fn rounds(store: &Store, root: ObjectId) -> (usize, usize) {
+        rounds_of(store, &[root], usize::MAX)
+    }
+
+    /// The rounds and loads of one walk of `roots`, fed as a server feeds
+    /// one: no more than `most` bytes a round, and the first it is asked for.
+    fn rounds_of(store: &Store, roots: &[ObjectId], most: usize) -> (usize, usize) {
         let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
             repository: "0000000000000001".to_owned(),
-            ids: vec![root.as_bytes().to_vec()],
+            ids: roots.iter().map(|root| root.as_bytes().to_vec()).collect(),
             closure: v1::Closure::Files.into(),
             path_prefixes: Vec::new(),
             have_ids: Vec::new(),
@@ -1418,9 +1427,16 @@ mod tests {
                 return (rounds, loads);
             }
             rounds += 1;
-            loads += wants.len();
+            let mut fed = 0;
             for id in wants {
-                walker.feed(id, store.get(&id).map(Vec::as_slice));
+                let encoding = store.get(&id);
+                let size = encoding.map_or(0, Vec::len);
+                if fed > 0 && fed + size > most {
+                    continue;
+                }
+                fed += size;
+                loads += 1;
+                walker.feed(id, encoding.map(Vec::as_slice));
             }
         }
     }
@@ -1457,6 +1473,36 @@ mod tests {
         let (rounds, loads) = rounds(&store, root);
         assert_eq!(loads, 1 + 3_000 + 9_000);
         assert!(rounds <= 20, "{rounds} rounds");
+    }
+
+    /// A history read as its roots, with directories too wide to look past,
+    /// reads each tree once: what lies behind one waits for the walk.
+    #[test]
+    fn many_roots_over_wide_directories_read_each_tree_once() {
+        let mut store = Store::new();
+        let absent = ObjectId::of(b"never stored");
+        let file = |id| EntryValue::File {
+            id,
+            executable: false,
+            size: 1,
+        };
+        let names: Vec<String> = (0..2_000).map(|at| format!("f{at:06}")).collect();
+        let mut wide = |first: &str, below: EntryValue<'static>| {
+            let mut entries = vec![(first, below)];
+            entries.extend(names.iter().map(|name| (name.as_str(), file(absent))));
+            tree_of(&mut store, &entries)
+        };
+        let roots: Vec<ObjectId> = (0..1_000_u32)
+            .map(|at| {
+                let changed = ObjectId::of(&at.to_le_bytes());
+                let below = wide("a", file(changed));
+                wide("a", EntryValue::Tree(below))
+            })
+            .collect();
+        let (_, loads) = rounds_of(&store, &roots, 8 << 20);
+        // Two trees a root, the file each changes, and the one none stored:
+        // what was read and dropped for room would be counted again.
+        assert!(loads <= 2_000 + 1_000 + 1 + 100, "{loads} loads");
     }
 
     /// A file nobody stored is asked for once, however many names it has.
