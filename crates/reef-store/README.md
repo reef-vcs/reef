@@ -4,10 +4,12 @@ The Reef store server (R4.02, ADR 0129): the `reef.store.v1` protocol over
 Postgres and an S3-compatible bucket.
 
 It is built in parts. `serve` answers `RepositoryService` (`GetStoreInfo`,
-`CreateRepository`, `GetRepository`) over TLS, on a loopback address only: it
-does not yet read PROXY protocol, back off an address that guesses tokens, limit
-connections or close one that shows no token, and it has no ops port. The other
-four services answer `UNIMPLEMENTED`. The crate also holds:
+`CreateRepository`, `GetRepository`) and `ObjectService`'s uploads
+(`CheckObjects`, `PutObjects`) over TLS. Its download streams and the other
+three services answer `UNIMPLEMENTED`. To run it on a network, read
+[docs/store-server.md](../../docs/store-server.md): the limits on connections,
+addresses and tokens, PROXY protocol, the ops port, what to alert on and how to
+stop it. The crate also holds:
 
 - the bucket client: five S3 operations signed with SigV4, with timeouts,
   retries and a bound on requests in flight;
@@ -41,7 +43,10 @@ server by the pin.
 - `token create --scope read|write|admin --label <text> [--expires <duration>]`
   prints a token once; only a digest of its secret is kept. `token list` shows
   every token without it, and `token revoke <id>` ends one. A serving replica
-  hears of both at once, and reads the tokens every 5 s besides. A revoked
+  hears of both at once, and reads the tokens every 5 s besides. `token revoke`,
+  `key rotate` and `key rewrap` also note what they did in the bucket, so that a
+  restored database cannot take it back, and exit 1 where they could not
+  ([docs/store-server.md](../../docs/store-server.md#what-a-restore-cannot-take-back)). A revoked
   token stops working within 30 s: a replica whose last good read of the tokens
   is over 18 s old refuses every call as `UNAVAILABLE`, `cause`
   `tokens_unread`, until it can read them. The one exception is a failover that
@@ -54,6 +59,8 @@ server by the pin.
   says so, and the token keeps working until then;
 - `pin` prints the SPKI pin of the certificate `serve` presents. For a
   generated identity that is one `serve` has made;
+- `health` asks the server on this machine, over its ops port, whether it is
+  ready, and exits 0 or 1;
 - `migrate` brings the database's schema up to date;
 - `init [--create-kek]` makes a database and a bucket prefix into a store;
   run again after a failure, it finishes what is missing. `--create-kek` makes
@@ -67,7 +74,9 @@ server by the pin.
   again;
 - `key rewrap` reseals every signing key and the TLS identity under the first
   KEK, which every replica must already list. It names each retired key it
-  cannot open, moves the rest, and exits 2.
+  cannot open, moves the rest, and exits 2. For a KEK that leaked, list the new
+  one first on every replica, run `key rewrap`, then `key rotate`: the other
+  order puts the new signing key under the leaked KEK.
 
 Logs go to stderr. `REEF_LOG` is the filter and `REEF_LOG_FORMAT` the format,
 `auto`, `pretty` or `json`.
@@ -78,7 +87,7 @@ A whole configuration, for a database and a bucket on this machine:
 
 ```toml
 [listen]
-address = "127.0.0.1:7470"   # a loopback address; the default, 0.0.0.0:7470, is refused
+address = "127.0.0.1:7470"   # default: 0.0.0.0:7470
 
 [database]
 url = "postgresql://reef@localhost/reef"   # no password in it
@@ -102,6 +111,15 @@ Relative paths are read from the directory the command runs in.
 What else may be set, with its default:
 
 ```toml
+[listen]
+trusted_proxies = []         # load balancers that send PROXY protocol v2, by exact address
+max_connections = 4096
+max_connections_per_address = 256
+
+[ops]
+address = "127.0.0.1:9464"   # health, readiness and metrics
+tls = false                  # true: required off loopback
+
 [tls]                        # with neither file, the store makes an identity and keeps it sealed
 # cert_file = "cert.pem"     # read again when the files change
 # key_file = "key.pem"
@@ -116,6 +134,7 @@ plaintext_ok = false         # true: tls = "disable" to another machine
 [bucket]
 region = "us-east-1"
 prefix = ""                  # one bucket can hold several stores
+# instance = "s3:443"        # default: the endpoint's host:port
 path_style = true            # false: name.endpoint/key
 plaintext_ok = false         # true: http:// to another machine
 # ca_file = "s3-ca.pem"
@@ -124,12 +143,18 @@ plaintext_ok = false         # true: http:// to another machine
 drain = "5s"
 grace = "20s"
 
+[quota]                      # per repository, of what no ref reaches
+unanchored_objects = 4000000
+unanchored_bytes = 17179869184
+unanchored_edge_bytes = 268435456
+partial_bytes = 1073741824   # received parts of objects over 1 MiB
+
 [ownership]
 # instance = "production"    # default: database.url's host:port/dbname
 # system_identifier = 0      # only where pg_control_system() is revoked
 ```
 
-A call has 30 s, a TLS handshake 10 s, with 256 under way at once.
+A call has 30 s, and a TLS handshake 10 s.
 
 ## The database
 
@@ -151,9 +176,9 @@ The role needs no superuser or replication privilege. It needs:
   `ownership.system_identifier`: a database moved to another cluster under the
   same oid is then not told apart by it.
 
-A replica takes up to `database.max_connections` pooled connections and three
-of its own: for its lock, for its notices and for reading its tokens. So three
-replicas at the default want up to 105, more than the 97 that Postgres's
+A replica takes up to `database.max_connections` pooled connections and four
+of its own: for its lock, for its notices, for reading its tokens and for its
+readiness. So three replicas at the default want up to 108, more than the 97 that Postgres's
 default `max_connections` leaves an ordinary role: raise it, or lower
 `database.max_connections`.
 
@@ -208,7 +233,11 @@ the store checks itself.
 ## Ownership
 
 A replica may write only while the bucket's ownership record, `meta/owner`,
-names its database. It reads the record every 5 s, and each answer is good for
+names its database and where it lies, `{address}/{name}/{prefix}`, the address
+being `bucket.instance` or the endpoint's `host:port`, so that a copy of the
+store's files is not written as the store
+([docs/store-server.md](../../docs/store-server.md#one-bucket-one-name)). It reads the record
+every 5 s, and each answer is good for
 30 s from when it was asked for. The bucket, and anything in front of it, must
 answer a GET with the latest object: `init` and each start refuse one that
 answers with a replaced object.

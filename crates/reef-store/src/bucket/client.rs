@@ -201,6 +201,33 @@ impl Client {
             .await
     }
 
+    /// [`Client::put`] under `attempts`.
+    pub async fn put_under(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+        attempts: Attempts<'_>,
+    ) -> Result<Put, BucketError> {
+        let until = Instant::now() + OPERATION;
+        self.put_with(key, bytes, condition, attempts, until).await
+    }
+
+    /// [`Client::put`] in one attempt, for a writer that tries again itself
+    /// and says in its own words what failed.
+    pub(crate) async fn put_once(
+        &self,
+        key: &Key,
+        bytes: Bytes,
+        condition: Condition,
+    ) -> Result<Put, BucketError> {
+        let attempts = Attempts {
+            retries: 0,
+            ..Attempts::default()
+        };
+        self.put_under(key, bytes, condition, attempts).await
+    }
+
     async fn put_with(
         &self,
         key: &Key,

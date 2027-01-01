@@ -744,13 +744,15 @@ pub(crate) fn main() -> ExitCode {
     if background {
         runtime.shutdown_background();
     }
-    match result {
+    let code = match result {
         Ok(code) => code,
         Err(error) => {
             out.error(&error);
             ExitCode::from(error.exit_code())
         }
-    }
+    };
+    out.note_git_id();
+    code
 }
 
 /// The running daemon could not serve the command (`incompatible`, a
@@ -995,7 +997,7 @@ pub(crate) async fn connect_with(
         };
         REMOTE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(Ctx {
-            client,
+            client: client.noting_git_ids(out.git_id_mark()),
             out: out.clone(),
             timeout: global.timeout.unwrap_or(DEFAULT_TIMEOUT),
             timeout_flag: global.timeout,
@@ -1009,7 +1011,7 @@ pub(crate) async fn connect_with(
     let client = match Client::connect(socket).await {
         Ok(client) => client,
         Err(ClientError::Connect { .. }) if !global.no_autostart => {
-            let started = autostart::start(global, &config).await?;
+            let started = autostart::start(global, out, &config).await?;
             if started.spawned {
                 out.note(&format!("reef: started daemon (pid {})", started.pid));
             }
@@ -1029,7 +1031,7 @@ pub(crate) async fn connect_with(
         None => client,
     };
     Ok(Ctx {
-        client,
+        client: client.noting_git_ids(out.git_id_mark()),
         out: out.clone(),
         timeout: global.timeout.unwrap_or(DEFAULT_TIMEOUT),
         timeout_flag: global.timeout,

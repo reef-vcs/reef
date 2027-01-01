@@ -65,9 +65,9 @@ pub mod store {
 }
 
 /// The revision of `reef.api.v1` this build serves. It increases by one with
-/// every change to the schema, and [`API_DIGEST`] changes with it; v1 only
-/// grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 84;
+/// every change to the schema, or to what a call answers beside it (response
+/// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
+pub const API_REVISION: u32 = 85;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -327,6 +327,9 @@ pub const API_DIGESTS: &[&str] = &[
     "1bfdd66cacd5d5a4ee057be51c77fc3195f1d1ca0ecbcdcd0b2bb4d8563d9b11",
     // #738: `Workspace.workspaces_above_unread`.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.03 PR 9d-1: the `reef-resolved-from` response metadata, which is no
+    // part of the descriptors.
+    "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
     // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
     // `MigrateAction`, and `MigrateStep`; `RegisterRepositoryResponse`'s
     // `imported_branches`, `imported_tags`, `imported_head`,
@@ -418,6 +421,11 @@ pub const EXECUTOR_PROTOCOL: u32 = 2;
 /// workspace's owner is the agent. It names who caused the write; it is
 /// not authentication.
 pub const AGENT_METADATA: &str = "reef-agent";
+
+/// The gRPC response metadata key set when a revision of the request was a git
+/// commit id from before the repository moved to the Reef backend (ADR 0128
+/// decision 15). Its value is `git`.
+pub const RESOLVED_FROM_METADATA: &str = "reef-resolved-from";
 
 /// The longest `reef-agent` value, in bytes.
 pub const AGENT_MAX_BYTES: usize = 256;

@@ -116,7 +116,7 @@ impl Manager {
                 .move_detached(id, start, missing_stores, agent)
                 .await
         };
-        tokio::spawn(task.instrument(tracing::Span::current())).await?
+        crate::old_ids::spawn(task.instrument(tracing::Span::current())).await?
     }
 
     #[allow(

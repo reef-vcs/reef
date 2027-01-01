@@ -991,7 +991,7 @@ pub async fn transition(
     let span = tracing::Span::current();
     #[cfg(any(test, feature = "testing"))]
     let _caller_gone = crate::testing::transition_caller();
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             // The request's token slot stays held until the transition's
             // work, including a supersede's rewrite, ends (#614).
@@ -1698,7 +1698,7 @@ pub async fn undo(
 ) -> Result<UndoOutcome, LifecycleError> {
     let state = Arc::clone(state);
     let span = tracing::Span::current();
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             // The request's token slot stays held until the undo's work,
             // including a rewrite of the view, ends (#614).

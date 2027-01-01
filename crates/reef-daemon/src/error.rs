@@ -27,7 +27,7 @@ use reef_lib::jj::diff::{EntryKind, PathError};
 use reef_lib::jj::files::{EditError, EditProblem, FileError};
 use reef_lib::jj::migrate::MigrateError;
 use reef_lib::jj::oplog::OpLookupError;
-use reef_lib::jj::revset::RevisionError;
+use reef_lib::jj::revset::{OldId, RevisionError};
 use reef_lib::jj::rewrite::RewriteError;
 use reef_lib::jj::undo::UndoError;
 use tonic::{Code, Status};
@@ -1074,6 +1074,25 @@ fn undo_advice(error: &UndoError) -> Option<Advice> {
 /// How to fix a revision that did not resolve (R2.02).
 fn revision_advice(error: &RevisionError) -> Option<Advice> {
     match error {
+        RevisionError::NotFound {
+            old: Some(OldId::Partial),
+            ..
+        } => Some(Advice::hint(
+            "Give all of the old commit id: 40 hex digits, or 64 in a SHA-256 repository.",
+        )),
+        RevisionError::NotFound {
+            old: Some(OldId::Moved(now)),
+            ..
+        } => Some(Advice::hint(format!(
+            "Use {} in place of the old id.",
+            now.as_str()
+        ))),
+        RevisionError::NotFound {
+            old: Some(OldId::Unpaired),
+            ..
+        } => Some(Advice::hint(
+            "Name the change by its change id, which `reef log` shows.",
+        )),
         RevisionError::NotFound { candidates, .. } if !candidates.is_empty() => Some(Advice::hint(
             format!("Did you mean {}?", candidates.join(", ")),
         )),

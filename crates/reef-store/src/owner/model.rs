@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use super::beat::{Answer, Ask, Beat, Found};
 use super::lease::{Held, LEASE, Lease};
-use super::record::{DbIdentity, Id, OwnerRecord, Row};
+use super::record::{DbIdentity, Here, Id, OwnerRecord, Row};
 
 const TICK: Duration = Duration::from_secs(10);
 const NOW: Duration = Duration::from_secs(1000);
@@ -65,6 +65,13 @@ fn identity() -> DbIdentity {
         system_identifier: 7,
         database_oid: 7,
         instance: String::new(),
+    }
+}
+
+fn here() -> Here {
+    Here {
+        identity: identity(),
+        home: String::new(),
     }
 }
 
@@ -109,6 +116,7 @@ impl Record {
                 database_oid,
                 ..identity()
             },
+            home: Some(here().home),
             heartbeat_ms: 0,
         }
     }
@@ -160,14 +168,14 @@ fn held(mark: Mark) -> Held {
         age: 0,
     };
     lease(Some(heard))
-        .held(&identity(), NOW)
+        .held(&here(), NOW)
         .expect("a lease just heard")
 }
 
 /// The real beat, from the record `over` it read to the commit it asks for on
 /// reading the row `from` on `on`, and what that would commit.
 fn judged(over: Mark, from: Mark, on: Server) -> Option<(Beat, Mark)> {
-    let (mut beat, _) = Beat::start(identity(), write_id(on), 0);
+    let (mut beat, _) = Beat::start(here(), write_id(on), 0);
     beat.step(Answer::Record(Some(Found {
         record: Record::Ours(over).body(),
         etag: String::new(),
@@ -375,7 +383,7 @@ impl World {
 
     /// Whether the replica has a lease.
     fn valid(&self) -> bool {
-        lease(self.lease).held(&identity(), NOW).is_some()
+        lease(self.lease).held(&here(), NOW).is_some()
     }
 
     /// The replica hears `record`, from a GET sent `age` ticks ago.
@@ -665,7 +673,7 @@ fn request_moves(config: Config, world: &World, out: &mut Moves) {
         Request::Keys(op) => {
             // `still` asks only for a lease under the same owner, which every
             // record of this database names.
-            if lease(world.lease).still(&held(FIRST), &identity(), NOW) {
+            if lease(world.lease).still(&held(FIRST), &here(), NOW) {
                 let mut next = world.clone();
                 next.key = next.key.or(Some(op));
                 next.request = None;

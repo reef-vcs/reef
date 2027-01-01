@@ -3477,3 +3477,88 @@ async fn a_backup_names_the_links_it_does_not_follow() {
     let expected = ["config", "lfs", "modules"].map(|name| outside.join(name));
     assert_eq!(named, expected.into_iter().collect());
 }
+
+/// Sets `on_store` on every object of the Reef repository at `root`, and returns how many.
+fn mark_all(root: &Path) -> usize {
+    rusqlite::Connection::open(root.join(".jj/repo/store/reef/index.sqlite3"))
+        .unwrap()
+        .execute("UPDATE objects SET on_store = 1", [])
+        .unwrap()
+}
+
+fn marked(root: &Path) -> i64 {
+    rusqlite::Connection::open(root.join(".jj/repo/store/reef/index.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM objects WHERE on_store != 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A restore that stops once its database is in place leaves no store mark behind: not on a
+/// repository it never copies, not on one it had yet to replace, and not on one it was
+/// restoring elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_stops_half_way_leaves_no_store_marks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    #[derive(Clone, Copy, Debug)]
+    enum Restoring {
+        Another,
+        All,
+        Elsewhere,
+    }
+    let mut left = Vec::new();
+    for restoring in [Restoring::Another, Restoring::All, Restoring::Elsewhere] {
+        let (daemon, root) = colocated().await;
+        let (git_repo, commit) = register_with_work(&daemon, &root).await;
+        git(&root, &["update-ref", "refs/heads/foo", &commit]);
+        // Registered after it, so a restore of both replaces it second.
+        let reef = register(&daemon, "reef", |root| {
+            init_synthetic_repo_on(root, Preset::Small, TestBackend::Reef);
+        })
+        .await;
+        let dest = daemon.tmp.path().join("backup");
+        backup(&daemon, &dest, "").await;
+        let elsewhere = daemon.tmp.path().join("elsewhere");
+        let stopped = daemon.stop_keeping().await;
+        assert!(mark_all(&reef.root) > 0);
+        let mut opts = options(&stopped.config, &stopped.config.paths.state_dir);
+        opts.force = true;
+        // A directory that cannot be written stops the restore.
+        let locked = match restoring {
+            Restoring::Another => {
+                opts.repo = Some(git_repo.parse().unwrap());
+                root.join(".git/refs/heads")
+            }
+            Restoring::All => root.join(".git/refs/heads"),
+            Restoring::Elsewhere => {
+                std::fs::create_dir_all(elsewhere.join(".jj")).unwrap();
+                opts.repo = Some(reef.id.parse().unwrap());
+                opts.root = Some(elsewhere.clone());
+                elsewhere.clone()
+            }
+        };
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        if std::fs::write(locked.join("probe"), "").is_ok() {
+            return; // Root writes anyway.
+        }
+
+        let error = run_restore(&dest, opts).await.unwrap_err();
+        mode(0o755);
+
+        assert!(
+            matches!(error, RestoreError::Unfinished { .. }),
+            "{restoring:?}: {error:?}"
+        );
+        left.push((restoring, marked(&reef.root)));
+    }
+    assert!(
+        left.iter().all(|(_, marks)| *marks == 0),
+        "marks left: {left:?}"
+    );
+}

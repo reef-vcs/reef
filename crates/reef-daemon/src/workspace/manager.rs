@@ -1451,7 +1451,7 @@ mod tests {
         let lock = manager.repo_lock(repo);
         let create = lock.read().await;
 
-        let forgetting = tokio::spawn({
+        let forgetting = crate::old_ids::spawn({
             let manager = Arc::clone(&manager);
             async move { manager.forget_repository(repo).await }
         });

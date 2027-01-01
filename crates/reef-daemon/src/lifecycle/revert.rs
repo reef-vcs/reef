@@ -88,7 +88,7 @@ pub async fn revert(
         &request.destination,
         &request.commits,
     )?;
-    tokio::spawn(
+    crate::old_ids::spawn(
         async move {
             // The request's token slot stays held until the revert's work,
             // including its rewrite, ends (#614).

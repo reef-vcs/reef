@@ -30,6 +30,43 @@ fn row(found: &tokio_postgres::Row) -> SigningKeyRow {
 
 const COLUMNS: &str = "SELECT key_id, public_key, sealed_pkcs8, kek_id FROM signing_keys";
 
+/// A key with when it was made and, where it was, retired.
+pub(crate) struct KeyHistory {
+    pub(crate) row: SigningKeyRow,
+    pub(crate) created_at: SystemTime,
+    pub(crate) retired_at: Option<SystemTime>,
+}
+
+const HISTORY: &str = "SELECT key_id, public_key, sealed_pkcs8, kek_id, created_at, retired_at
+     FROM signing_keys";
+
+fn with_history(found: &tokio_postgres::Row) -> KeyHistory {
+    KeyHistory {
+        row: row(found),
+        created_at: found.get(4),
+        retired_at: found.get(5),
+    }
+}
+
+/// Every key, oldest first.
+pub(crate) async fn history(client: &impl GenericClient) -> Result<Vec<KeyHistory>, DbError> {
+    let found = client
+        .query(&format!("{HISTORY} ORDER BY created_at, key_id"), &[])
+        .await?;
+    Ok(found.iter().map(with_history).collect())
+}
+
+/// The key `key_id`; `None` where there is none by it.
+pub(crate) async fn one(
+    client: &impl GenericClient,
+    key_id: &str,
+) -> Result<Option<KeyHistory>, DbError> {
+    let found = client
+        .query_opt(&format!("{HISTORY} WHERE key_id = $1"), &[&key_id])
+        .await?;
+    Ok(found.as_ref().map(with_history))
+}
+
 /// The current key.
 pub(crate) async fn current(client: &impl GenericClient) -> Result<Option<SigningKeyRow>, DbError> {
     let found = client

@@ -1,9 +1,15 @@
 //! [`Store`]: one replica, over its database and its bucket, with
-//! `RepositoryService`'s three calls as plain methods.
+//! `RepositoryService`'s three calls as plain methods. `ObjectService`'s are
+//! the replica's own, which take a repository the authorizer granted.
 
 mod access;
 mod error;
+mod objects;
+mod parts;
+mod reader;
+mod write;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +25,7 @@ use reef_store_core::limits::{
 use reef_store_core::names::{RepoId, RepositoryRef};
 use reef_store_core::repository::{create_operation, decide_create, name_taken, validate_create};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_postgres::error::SqlState;
@@ -27,18 +33,30 @@ use tonic::Status;
 
 use crate::bucket::{Bucket, BucketError, BucketMetrics, Client, Key};
 use crate::clock::Clock;
-use crate::config::Config;
+use crate::config::{Config, QuotaConfig};
 use crate::db::ledger::Kind;
 use crate::db::repos::{self, Repository};
 use crate::db::{self, Database, DbError, Pool, commit, meta, migrate};
+use crate::kept::{CatchUp, Kept};
 use crate::keys::Keks;
 use crate::ledger::{Ledger, LedgerError};
-use crate::owner::record::{DbIdentity, OwnerRecord, Row};
+use crate::metrics::StoreMetrics;
+use crate::owner::record::{DbIdentity, Here, OwnerRecord, Row};
 use crate::owner::{
     self, BEAT, Home, Limits, Owner, POLL, POLL_LIMIT, RETRY, STEP_LIMIT, TURN_LIMIT, Tick, Writes,
 };
-use access::Granted;
+pub(crate) use access::Granted;
 pub use error::StartError;
+pub(crate) use reader::ObjectReader;
+
+/// How many objects over 1 MiB a replica assembles at once. One keeps its
+/// place while it is verified, committed and walked, about 150 MiB for the
+/// widest, a tree of 16 MiB.
+const ASSEMBLIES: usize = 2;
+/// How many completeness walks a replica runs at once; the next one waits.
+/// With [`ASSEMBLIES`], the most measured was about 620 MiB, which a replica
+/// of 2 GiB holds beside a collector's mark of 1 GiB.
+const WALKS: usize = 2;
 
 /// What a refused caller waits before it tries again.
 pub(crate) const RETRY_AFTER_MS: u64 = 1000;
@@ -110,6 +128,18 @@ pub(crate) async fn read_record(
         .ok_or_else(|| StartError::Record("meta/owner is not an ownership record".to_owned()))
 }
 
+/// Refuses where `record` calls its bucket by another name than `home`: the
+/// files are reached by another address, or are a copy.
+pub(crate) fn check_home(record: &OwnerRecord, home: &str) -> Result<(), StartError> {
+    match &record.home {
+        Some(recorded) if !record.home_is(home) => Err(StartError::OtherHome {
+            recorded: recorded.clone(),
+            configured: home.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses where `record` names this database but for `ownership.instance`.
 pub(crate) fn check_instance(
     record: &OwnerRecord,
@@ -125,6 +155,31 @@ pub(crate) fn check_instance(
         system_identifier: identity.system_identifier,
         database_oid: identity.database_oid,
     })
+}
+
+/// The ownership record in the bucket, and what it has to name for this
+/// replica to act under it. A record of another store is refused, and one
+/// that calls the bucket by another name.
+async fn whose_bucket(
+    bucket: &Client,
+    config: &Config,
+    database: &Database,
+    row: Row,
+) -> Result<(Option<OwnerRecord>, Here), StartError> {
+    let record = read_record(bucket, &config.bucket.prefix).await?;
+    if let Some(record) = &record
+        && record.store_id != row.store_id
+    {
+        return Err(StartError::OtherStore(format!("store {}", record.store_id)));
+    }
+    let here = Here {
+        identity: owner::identity(row, database, &config.ownership),
+        home: config.bucket.home(),
+    };
+    if let Some(record) = &record {
+        check_home(record, &here.home)?;
+    }
+    Ok((record, here))
 }
 
 /// A replica's loop ended, which none does by itself.
@@ -153,13 +208,27 @@ pub(crate) struct Replica {
     pub(crate) pool: Pool,
     pub(crate) owner: Arc<Owner>,
     ledger: Ledger,
-    writes: Arc<Writes>,
-    clock: Arc<dyn Clock>,
+    pub(crate) writes: Arc<Writes>,
+    pub(crate) clock: Arc<dyn Clock>,
     authorizer: Arc<dyn Authorizer>,
+    pub(crate) bucket: Arc<Client>,
+    /// Where the ownership record is in the bucket.
+    pub(crate) record_key: Key,
     /// The keys that open what the database holds sealed.
     pub(crate) keks: Arc<Keks>,
     /// What a listener needs of the database outside the pool.
     pub(crate) database: Database,
+    reader: ObjectReader,
+    /// `bucket.prefix`.
+    prefix: String,
+    quota: QuotaConfig,
+    assemblies: Arc<Semaphore>,
+    walks: Arc<Semaphore>,
+    pub(crate) metrics: StoreMetrics,
+    /// The bucket's notes, and the ids of the tokens it held them of at
+    /// start.
+    pub(crate) kept: Kept,
+    pub(crate) noted: Arc<HashSet<String>>,
 }
 
 /// One replica of the store. Dropping it stops its loops.
@@ -178,15 +247,29 @@ impl Store {
         clock: Arc<dyn Clock>,
         authorizer: Arc<dyn Authorizer>,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, authorizer, Knobs::default()).await
+        let knobs = Knobs::default();
+        Self::start(
+            config,
+            bucket,
+            clock,
+            authorizer,
+            knobs,
+            &mut Registry::default(),
+        )
+        .await
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one replica's checks and parts, in the order they have to pass and exist"
+    )]
     pub(crate) async fn start(
         config: &Config,
         bucket: Arc<dyn Bucket>,
         clock: Arc<dyn Clock>,
         authorizer: Arc<dyn Authorizer>,
         knobs: Knobs,
+        registry: &mut Registry,
     ) -> Result<Self, StartError> {
         config.validate()?;
         let keks = Keks::load(&config.signing.kek_files)?;
@@ -221,17 +304,12 @@ impl Store {
         }
 
         let prefix = config.bucket.prefix.clone();
-        let bucket = bucket_client(bucket, &mut Registry::default());
+        let bucket = bucket_client(bucket, registry);
+        let metrics = StoreMetrics::register(registry);
         bucket.probe_conditional_writes(&prefix).await?;
-        let record = read_record(&bucket, &prefix).await?;
-        if let Some(record) = &record
-            && record.store_id != found.row.store_id
-        {
-            return Err(StartError::OtherStore(format!("store {}", record.store_id)));
-        }
-        let identity = owner::identity(found.row, &database, &config.ownership);
+        let (record, here) = whose_bucket(&bucket, config, &database, found.row).await?;
         let renamed = record.as_ref().map_or(Ok(()), |record| {
-            check_instance(record, found.row, &identity)
+            check_instance(record, found.row, &here.identity)
         });
         if signing.is_none() {
             // `init` did not finish. It refuses another instance, so sending
@@ -249,7 +327,7 @@ impl Store {
             bucket.clone(),
             record_key(&prefix)?,
             Home {
-                identity,
+                here: here.clone(),
                 system_identifier: config.ownership.system_identifier,
             },
             clock.clone(),
@@ -264,11 +342,40 @@ impl Store {
             owner.clone(),
             config.database.max_connections,
         ));
-        let ledger = Ledger::new(pool.clone(), writes.clone(), bucket, prefix, owner.clone());
+        // Before anything is served: a list that cannot be read starts nothing.
+        let kept = Kept::new(bucket.clone(), prefix.clone());
+        let noted = Arc::new(kept.revoked_tokens().await?);
+        let keks = Arc::new(keks);
+        let record_key = record_key(&prefix)?;
+        let reader = ObjectReader::new(
+            pool.clone(),
+            bucket.clone(),
+            prefix.clone(),
+            metrics.bucket_corrupt.clone(),
+        );
+        let ledger = Ledger::new(
+            pool.clone(),
+            writes.clone(),
+            bucket.clone(),
+            prefix.clone(),
+            owner.clone(),
+        );
         let mut loops = JoinSet::new();
         if knobs.background {
             loops.spawn(heartbeat_loop(owner.clone(), knobs));
             loops.spawn(poll_loop(owner.clone(), knobs.poll));
+            // Beside what is served: an older store has a note to write for
+            // each token it ever revoked.
+            let catch_up = CatchUp {
+                kept: kept.clone(),
+                pool: pool.clone(),
+                record_key: record_key.clone(),
+                here: here.clone(),
+                keks: keks.clone(),
+                clock: clock.clone(),
+                system_identifier: config.ownership.system_identifier,
+            };
+            loops.spawn(catch_up.run());
         }
         Ok(Self {
             replica: Arc::new(Replica {
@@ -278,8 +385,18 @@ impl Store {
                 writes,
                 clock,
                 authorizer,
-                keks: Arc::new(keks),
+                bucket,
+                record_key,
+                keks,
                 database,
+                reader,
+                prefix,
+                quota: config.quota,
+                assemblies: Arc::new(Semaphore::new(ASSEMBLIES)),
+                walks: Arc::new(Semaphore::new(WALKS)),
+                metrics,
+                kept,
+                noted,
             }),
             loops: Mutex::new(loops),
         })
@@ -319,11 +436,11 @@ impl Store {
             let signing = db::keys::current(client).await;
             Ok((found?, signing?))
         });
-        let (found, signing) = read.await.map_err(database)?;
-        let found =
-            found.ok_or_else(|| database(DbError::Corrupt("store_meta has no row".to_owned())))?;
+        let (found, signing) = read.await.map_err(|error| replica.failed(error))?;
+        let found = found
+            .ok_or_else(|| replica.failed(DbError::Corrupt("store_meta has no row".to_owned())))?;
         let signing = signing
-            .ok_or_else(|| database(DbError::Corrupt("no current signing key".to_owned())))?;
+            .ok_or_else(|| replica.failed(DbError::Corrupt("no current signing key".to_owned())))?;
         let limit = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Ok(v1::GetStoreInfoResponse {
             store_revision: reef_api::STORE_REVISION,
@@ -427,11 +544,16 @@ enum Attempt {
 }
 
 impl Replica {
+    /// The status of a request the database failed, which is counted.
+    pub(super) fn failed(&self, error: DbError) -> Status {
+        database(&self.metrics, error)
+    }
+
     /// The repository as a response shows it, once the ledger holds its heads.
     async fn show(&self, granted: &Granted) -> Result<v1::Repository, Status> {
         let found = granted.repository();
         if found.blocked {
-            return Err(ledger(LedgerError::Blocked));
+            return Err(ledger(&self.metrics, LedgerError::Blocked));
         }
         let now = system_time(self.clock.now_ms());
         for (kind, position) in [
@@ -441,7 +563,7 @@ impl Replica {
             self.ledger
                 .ensure(found.id, kind, found.epoch, position, now)
                 .await
-                .map_err(ledger)?;
+                .map_err(|error| ledger(&self.metrics, error))?;
         }
         Ok(v1::Repository {
             id: found.id.to_string(),
@@ -462,16 +584,22 @@ impl Replica {
     ) -> Result<Attempt, Status> {
         let (owner, clock) = (self.owner.clone(), self.clock.clone());
         let (caller, request) = (caller.clone(), request.clone());
+        let metrics = self.metrics.clone();
         self.writes
             .run(|mut client| async move {
-                let attempt = create_on(&mut client, &owner, &*clock, &caller, &request).await;
+                let started = Instant::now();
+                let attempt =
+                    create_on(&mut client, &owner, &*clock, &metrics, &caller, &request).await;
+                metrics
+                    .transaction_seconds
+                    .observe(started.elapsed().as_secs_f64());
                 if !matches!(attempt, Ok(Attempt::OldServer)) {
                     client.answered();
                 }
                 attempt
             })
             .await
-            .map_err(database)?
+            .map_err(|error| self.failed(error))?
     }
 }
 
@@ -480,9 +608,11 @@ async fn create_on(
     client: &mut tokio_postgres::Client,
     owner: &Owner,
     clock: &dyn Clock,
+    metrics: &StoreMetrics,
     caller: &Caller,
     request: &v1::CreateRepositoryRequest,
 ) -> Result<Attempt, Status> {
+    let database = |error| database(metrics, error);
     let held = owner.held().ok_or_else(not_owner)?;
     let tx = client
         .transaction()
@@ -553,7 +683,8 @@ fn not_owner() -> Status {
 }
 
 #[allow(clippy::needless_pass_by_value, reason = "it is `map_err`'s function")]
-pub(super) fn database(error: DbError) -> Status {
+fn database(metrics: &StoreMetrics, error: DbError) -> Status {
+    metrics.db_errors.inc();
     tracing::warn!(error = %error, "a request failed on the database");
     if matches!(error, DbError::Busy) {
         return unavailable_cause("writes_waiting", RETRY_AFTER_MS);
@@ -565,12 +696,12 @@ pub(super) fn database(error: DbError) -> Status {
     })
 }
 
-fn ledger(error: LedgerError) -> Status {
+fn ledger(metrics: &StoreMetrics, error: LedgerError) -> Status {
     match error {
         LedgerError::Blocked => unavailable_cause("repository_blocked", RETRY_AFTER_MS),
         LedgerError::NotOwner => not_owner(),
         LedgerError::Moved => unavailable(RETRY_AFTER_MS),
-        LedgerError::Db(error) => database(error),
+        LedgerError::Db(error) => database(metrics, error),
         LedgerError::Bucket(error) => {
             tracing::warn!(error = %error, "a request failed on the bucket");
             unavailable(RETRY_AFTER_MS)

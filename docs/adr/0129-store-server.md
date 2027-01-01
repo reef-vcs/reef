@@ -453,7 +453,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
        4. If a racing completion of the same upload won, the second transaction finds no partial and marks the segment `dead`.
 
        A completing part that does not verify fails the call with `OBJECT_INVALID` and deletes the caller's partial in a following transaction ("nothing of the object is kept").
-     - At most 16 assemblies of up to 16 MiB run at once per replica.
+     - At most 16 assemblies of up to 16 MiB run at once per replica. *(2: see the amendment of 2026-12-31.)*
    - **Reads.** `FetchObjects` and `FetchCommits` read the rows for a frame's ids and group them by segment. Ranges less than 64 KiB apart merge into one ranged GET, and at most 64 bucket requests run at once per replica. R4.02 keeps no object cache; R4.19 measures whether one is needed.
    - **Five S3 operations**: PutObject (with `If-None-Match: *` and `If-Match` for the ledger and the fence), GetObject with `Range`, HeadObject, DeleteObject, and ListObjectsV2 with `prefix`, `delimiter`, `start-after` and `max-keys`.
      - The store needs conditional PUTs, `If-None-Match: *` and `If-Match`, and every 412 is followed by a GET that recognizes the store's own write (decision 8). `serve` probes both at start, and refuses a bucket without them.
@@ -622,6 +622,8 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      - the owning database's *identity*: `system_identifier` (from `pg_control_system()`, which a non-superuser can read), the database oid, and `ownership.instance`, an operator-configured name defaulting to the configured database URL's `host:port/dbname`;
      - `heartbeat_ms`, informational only.
 
+     *(Added to: see the amendment of 2026-12-31.)*
+
      `store_meta` holds `store_id`, `owner_id`, `owner_generation`, and the pending pair `owner_pending_generation` and `owner_pending_write_id`.
      - **The heartbeat.** *(Replaced: see the amendment of 2026-12-29 for PR 2b.)* One replica at a time, the holder of the session lock `(0x52454546, 3)` on a dedicated connection, advances the generation once at start and then every 10 s:
        1. Read the record and its ETag. The record must name this database: its `store_id` and `owner_id` equal the database's, its identity equals this database's identity, and its generation is the database's `owner_generation`, or that plus one with the pending `write_id` (this database's own write whose step 4 was lost). Otherwise this database is not the owner, and the replica stops advancing.
@@ -692,12 +694,14 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
      2. Restore Postgres only to a point that is within the retention window, less `gc.skew_margin`, at the moment `restore-finish` runs.
      3. End every restore with `restore-finish --takeover <owner_id>`. Choose the restore point before running it: once the new owner's orphan sweep has run, a second restore of the same store to a later point can lose bytes that were pending in the first. Run `sweep-unknown` only afterwards, as its own step.
      4. When both layers are restored, put the bucket's restore point at or after the database's, and before the database's plus the window. The store writes bytes before rows, so a copy is consistent when its rows are no newer than its bytes. design.md's "an object storage backup taken before the database backup" (`:228`) holds only for a bucket kept live, not for one restored from a snapshot taken before the database's.
+
+     *(Rules 1, 2 and 4 are replaced: see the amendment of 2026-12-31.)*
    - **Residual**, stated in S-449 and S-453:
      - A restored database that never reaches a position the lost history showed keeps serving its own new positions to new clients. That is correct: clients that saw the lost positions refuse the lower head.
      - `--force`, and `--same-history`'s judgement that nothing was lost, are the operator's word. G1 still holds after either, because the ledger is checked at every showing.
      - **An asynchronous failover that loses the heartbeat's step-2 commit** (the pending pair), while step 3's PUT landed, leaves the database one generation behind the record, with no pending `write_id` to recognize. The replica stops advancing, and writes are refused with `not_owner`. The recovery is cheap and loses nothing: `restore-finish --takeover <owner_id> --same-history`, which raises no epoch when the bucket shows nothing was lost. The store does not accept `g + 1` without the pending `write_id`, because that would let any database carrying this identity claim the fence.
      - **`pg_control_system()` on a managed service.** Vanilla PostgreSQL 14 to 18 grants it to every role. A provider that revokes it needs `GRANT EXECUTE ON FUNCTION pg_control_system() TO <role>`, or `ownership.system_identifier` set by the operator, which `serve` then uses instead.
-     - **Unverified: whether `pg_upgrade` keeps `system_identifier`.** If it does not, a major-version upgrade leaves the store a non-owner until `restore-finish --takeover <owner_id> --same-history`. R4.18's runbook says so.
+     - **Unverified: whether `pg_upgrade` keeps `system_identifier`.** If it does not, a major-version upgrade leaves the store a non-owner until `restore-finish --takeover <owner_id> --same-history`. R4.18's runbook says so. *(Settled: see the amendment of 2026-12-31.)*
 
 9. **Subscriptions: one `LISTEN` per replica feeding `reef-broker`, the log as the fallback, three refusals and no hang.**
    - **The feed.** Each replica holds one dedicated Postgres connection, outside the pool, that runs `LISTEN reef_store`.
@@ -739,7 +743,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - collecting subtracts them;
       - parts add to `partial_bytes`, and completing or collecting a partial subtracts them.
 
-      `PutObjects` (decision 7, step (b)) refuses while a repository's sums are at or over any of `quota.unanchored_bytes` (16 GiB), `quota.unanchored_objects` (4,000,000), `quota.unanchored_edge_bytes` (256 MiB) or `quota.partial_bytes` (1 GiB), or the repository's own overrides (`quota set`). The refusal is `RESOURCE_EXHAUSTED` with an empty reason, metadata `limit` naming the quota, and `retry_after_ms` 1000.
+      `PutObjects` (decision 7, step (b)) refuses while a repository's sums are at or over any of `quota.unanchored_bytes` (16 GiB), `quota.unanchored_objects` (4,000,000), `quota.unanchored_edge_bytes` (256 MiB) or `quota.partial_bytes` (1 GiB), or the repository's own overrides (`quota set`). The refusal is `RESOURCE_EXHAUSTED` with an empty reason, metadata `limit` naming the quota, and `retry_after_ms` 1000. *(Changed for pending segments and `partial_bytes`: see the amendment of 2026-12-31.)*
       - **A push larger than the quota lands in steps, through a staging bookmark.** The quota counts only *unanchored* objects, and a ref's `UpdateRefs` anchors everything its target reaches. So a client whose push is refused with an `unanchored_*` `limit` anchors what it has uploaded:
         1. It creates or fast-forwards its staging bookmark `reef/push/<push-id>` (16 hex, random per push) to the newest commit whose whole closure it has uploaded (the push uploads parents and trees first), then resumes.
         2. At the end, it compare-and-sets the real bookmark once, to the tip, and deletes the staging bookmark; its closure stays anchored.
@@ -766,7 +770,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 
       Its memory is bounded by the quota: at most the unanchored edge bytes (256 MiB) plus about 100 bytes per unanchored object (4,000,000), about 650 MiB at the defaults, and never more than `gc.mark_memory_limit` (1 GiB).
       - A mark whose repository's counters would exceed that limit does not start. That can only happen if the limit was lowered after an override. The run is counted in `reef_store_gc_mark_refused_total` and logged at `error`.
-      - **Replica sizing.** A replica needs serving memory (the broker's 64 MiB, the pool, and up to 16 assemblies of 16 MiB) plus one mark. `docs/store-server.md` sizes a replica at 2 GiB. The reference compose sets `mem_limit: 2g`, and a Kubernetes limit must leave room for `gc.mark_memory_limit` above serving. Past `gc.mark_timeout` (5 min), the run ends and is retried at the next interval. With exact counters, an aborted run leaves the quota correct.
+      - **Replica sizing.** A replica needs serving memory (the broker's 64 MiB, the pool, and up to 16 assemblies of 16 MiB) plus one mark. `docs/store-server.md` sizes a replica at 2 GiB. The reference compose sets `mem_limit: 2g`, and a Kubernetes limit must leave room for `gc.mark_memory_limit` above serving. Past `gc.mark_timeout` (5 min), the run ends and is retried at the next interval. With exact counters, an aborted run leaves the quota correct. *(2 assemblies and 2 walks, about 620 MiB at the widest: see the amendment of 2026-12-31.)*
     - **The deletion**, in batches of at most 1,000 objects, in that order. Each batch is one transaction:
       1. `SET LOCAL lock_timeout = '100ms'`, then `pg_advisory_xact_lock(repo_id)`. On a timeout, the batch is retried after 1 s, at most 30 times, and then the run yields.
       2. Read the repository's `gc_resurrected` rows: in the first batch, every row; in each later batch, the rows whose id is above the highest id that existed when the previous batch held the fence. Each named object in `D` is removed from `D`, with every member of `D` it reaches (the edges are in memory). The run goes on with the rest, so a writer that keeps touching objects never stops collection.
@@ -782,7 +786,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
 
         A resurrection committed before the mark's snapshot is also in the snapshot itself: its object was extended, so it is a root, or its new parent is a root. Sparing it again is harmless. The high-water mark lives only within one run, so a sequence that restarts (after a logical-replication cutover, say) cannot mislead the next run.
       - `CheckObjects`, `PutObjects` and `UpdateRefs` phase 2 compute this from the row as it was, in the extending statement: a `WITH prev AS (… FOR UPDATE)` CTE returning `NOT prev.anchored AND prev.retained_until <= $now + $margin`.
-      - The margin covers replica clocks up to 5 minutes apart. It decides only what the collector spares, never what it deletes, so the retention case's `deadline + 60 s` still collects.
+      - The margin covers replica clocks up to 5 minutes apart. It decides only what the collector spares, never what it deletes, so the retention case's `deadline + 60 s` still collects. *(And the time from a transaction's reading of the clock to its commit: see the amendment of 2026-12-31.)*
     - **Why it never deletes what it must keep.** Every object the collector deletes is unanchored, was expired at `t0`, and, at the moment of its deletion, is unreachable from every object that is retained, anchored, or was resurrected:
       - In the mark's snapshot, nothing retained or anchored reaches a member of `D`. Retained objects are roots, and an anchored object's closure is anchored. Any object on a path to a member of `D` is in `D` too, or was reached by the mark, or is anchored.
       - After the snapshot, a member of `D` can become reachable in only three ways:
@@ -848,7 +852,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
       - At most 4,096 connections per replica, and 256 per address (an IPv4 address or an IPv6 /64), counted before TLS.
       - At most 256 handshakes at once, each with a 10 s timeout.
       - A connection that makes no authenticated request within 30 s of its handshake is closed (0049 decision 11).
-      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused.
+      - An address with 10 `STORE_TOKEN_INVALID` answers within a minute, and no request with a live token within the last 10 minutes, is in backoff: 60 s, doubling to an hour. Its new connections are closed before TLS, and on its open connections whatever is not a live token is refused. *(Replaced: see the amendment of 2026-12-30, PR 2c-2.)*
       - Because an address that showed a live token never enters backoff, an unauthenticated client behind a shared NAT or load balancer cannot lock out the clients beside it. Deployments behind an L4 load balancer configure PROXY protocol, or the per-address caps apply to the balancer.
       - HTTP/2: `max_concurrent_streams(1100)` (decision 9), with keepalive interval 30 s and timeout 20 s, as the daemon's remote router (`server.rs:239-241`).
       - `accept_http1` and `GrpcWebLayer` are R4.13's.
@@ -864,7 +868,7 @@ R4.02 is "Rust service, Postgres metadata, S3-compatible blob storage, the store
     - **Per-call bounds.** Every protocol bound is the core's validation, before any SQL or bucket request.
       - Per token: 32 unary calls and 16 fetch streams (`FetchObjects`, `FetchCommits`) in flight. Subscriptions are bounded by decision 9's three shares instead.
       - Per repository and replica: 32 concurrent write calls and 64 fetch streams.
-      - Per replica: a pool of 32 Postgres connections with a 2 s acquire timeout, 64 bucket requests, and 16 large-object assemblies.
+      - Per replica: a pool of 32 Postgres connections with a 2 s acquire timeout, 64 bucket requests, and 16 large-object assemblies. *(2 assemblies: see the amendment of 2026-12-31.)*
       - Every refusal is `RESOURCE_EXHAUSTED`, with an empty reason, `limit` naming the bound, and `retry_after_ms`, which clients honour (0127 decision 12).
       - Unary calls have a 30 s deadline. A fetch stream whose reader takes no frame for 60 s ends `UNAVAILABLE`.
     - **Isolation**:
@@ -1205,7 +1209,7 @@ A primary with `default_transaction_read_only` on, which some services set when 
 
 **The schema (decision 4).**
 
-- `objects` gains an index on `(repo_id, segment_id)`, for its foreign key to `segments` and the collector's `NOT EXISTS`. Without it each segment row deleted reads the whole table.
+- `objects` gains an index on `(repo_id, segment_id)`, for its foreign key to `segments` and the collector's `NOT EXISTS`. Without it each segment row deleted reads the whole table. *(On `segment_id` alone: see the amendment of 2026-12-31.)*
 - `store_meta` holds `owner_write_id` beside `owner_generation`, in place of the pending pair, and gains `takeover_owner_id`, so that a takeover that stops after its PUT can recognize its own record (PR 4).
 - A `CHECK` holds the four `blocked_*` columns all set or all null.
 - `gc_state` has no `last_run_at` or `last_deleted`: nothing reads or writes them.
@@ -1256,3 +1260,90 @@ The tokens and the signing key are read on a notice and every 5 s, and a read th
 
 **Decision 17 gains three cases**: `a_have_skips_an_equal_file` (served from PR 3), and `anchored_outlives_its_ref_by_the_window` and `a_reader_may_confirm`, which need the collector's hook (PR 6). The second tests the promise and not how a store keeps it, so it is the one that holds R4.08 to the paragraph above.
 
+## Amendment, 2026-12-30 (R4.02 PR 2c-2): the listener's bounds and the ops port
+
+**Backoff slows an address down and does not shut it out (decision 13).** Decision 13 closes every new connection of an address in backoff, for 60 s doubling to an hour. A client behind the address that had shown no token in the last 10 minutes could then not connect to show one. It took no attacker: one machine behind an office address that kept retrying with an expired token shut out everybody who opened a laptop after ten quiet minutes, for up to an hour. Decision 13 promises that this cannot happen, and "per-address backoff alone" was rejected for this reason.
+
+A token's secret is 32 random bytes (43 characters, 256 bits), so backoff protects nothing from guessing. It saves handshakes and log lines. So:
+
+- in backoff an address gets **one new connection a second**, and its others are closed before TLS;
+- a connection refused a token while its address is in backoff is closed about a second later, after the refusal has reached its client;
+- a live token on any connection of the address ends the backoff at once;
+- a backoff lasts 60 s and **does not double**. With new connections held to one a second however long it lasts, doubling saved at most the ten refusals that start the next one.
+
+One a second, and not one every two: a client retrying twenty times a minute then takes one place in three, and two such clients still leave a neighbor one in three. One handshake a second from an address costs the server nothing that matters.
+
+What remains is a neighbor that floods on purpose. It takes every place a second, as it can take the address's 256 connections and 64 handshakes. That lasts while the flood does. [store-server.md](../store-server.md#backoff) says how the operator ends it.
+
+**What else decision 13 needed.**
+
+- **Handshakes per address.** 256 under way at once, shared by all, let one address that opened 256 connections and sent nothing hold every slot, with everybody else waiting in the kernel's backlog. One address now has at most 64 under way or waiting, and accepting never waits: a connection over a bound is closed at once.
+- **Open files.** A replica with fewer descriptors than connections could be filled until it could open no connection to read its tokens over. It raises its own limit, and where that is not enough it takes fewer connections and lets no address hold more than a quarter of them.
+- **A revoked token's connections.** A connection that showed a token that has since been revoked or expired is back to having shown none, and closes 30 s later. Without this, a token could keep the connection table full after it was revoked.
+- **An open connection vouches.** An address with an open connection that showed a live token is not backed off, however long ago the token was last used.
+- **Per repository.** The only write served today is `CreateRepository`, counted by the name it asks for. The fetch streams' caps come with the fetch streams.
+
+**A connection with no live token is read only so far (decision 13).** With up to 1,100 streams and 16 KiB of headers on each, a connection that showed no token could make a replica hold about 11 MiB for its 30 s, and 4,096 of them tens of GiB. HTTP/2 lets a server lower its stream limit for one connection, but neither `tonic` nor `hyper` does. So until a connection shows a live token its first 8 requests and 32 KiB are read, and nothing after. What is left unread waits, so a client that sends a burst as it connects loses none of it. A connection still full a second later with no live token is closed, because what it goes on to send fills the kernel's buffers instead, about 2 MiB a connection on macOS. The store does not set the size of those buffers. 4,096 connections with no token then held under 1 GiB of the server's own memory, measured on macOS. A client with a dead token gets 8 answers on a connection rather than as many as it asks for.
+
+**The layers, the ops port and readiness (decisions 13 and 14).** The metrics layer is outermost, so that a call refused for its token or its token's age is counted. The refusal counter and the per-token cap are one layer outside authentication. The ops port holds 64 connections, 8 per address, each for 10 s. Readiness also fails while the tokens are too old to judge one, since every call is refused then. It reads the database over a session of its own, so that a full pool does not take a replica out of service. `reef_store_feed_connections_total`, which counts the connections made to listen, replaces decision 14's `reef_store_feed_reconnects_total`. The metrics of parts that do not exist yet come with those parts, and the rest of decision 14's list with the pull requests the brief names for each.
+
+**The notice connection is tried again within a second (decisions 9 and 14).** Readiness waits for it, and its wait doubled to 30 s, so a replica stayed unready for up to that long after its database was back. It now doubles to 1 s, and each wait is cut by up to half at random.
+
+## Amendment, 2026-12-31 (R4.18): a restore leaves the bucket alone, and what it must not take back
+
+Recoveries run against a real Postgres, its log archived, and a versioned S3 server showed three things decision 8 does not cover: a token revoked after the restore point works again; a signing key retired after it is the current key again, and its replacement is gone; and a replica given the store's database and a copy of its bucket serves, and writes the copy. They also showed that no bucket moment needs to be chosen. The split and the tests are in [R4.18's brief](../dev-tickets/phase-4/R4.18-store-backup-and-restore.md). R4.18's PR 1 builds the parts about `home` and `meta/kept/`; `restore-check`, `restore-finish`, the hold and the new bucket are built by its later pull requests.
+
+**The restore rules (decision 8, "What R4.18 must keep").** Rules 1, 2 and 4 are replaced:
+
+- **The bucket is left alone.** The database is put back to a moment, and the collector's window is what keeps the segments it names. Segments missing for another reason are brought back one by one from the bucket's versions.
+- **What proves a restore is a comparison, not a calculation with times:** every segment the database names is in the bucket, with its size. `restore-finish` looks after its takeover's 60 s wait, when the old owner can no longer delete, and stops with nothing decided if something is absent. "Restore only to a point within the window" is then advice: it says when the comparison is likely to pass. A long outage does not spoil a restore, since nothing is deleted while no owner runs.
+- **Nothing is deleted for the window plus `gc.skew_margin` after a restore**, so that a second restore, to a later moment, finds the bytes of rows that were pending at the first one's.
+- Somebody whose provider can only put a bucket back to a moment keeps rules 1, 2 and 4 as they stand. Rule 3, that every restore ends with `restore-finish --takeover`, stands for everybody.
+
+**The record names its bucket (decision 8, the fence).** `meta/owner` gains `home`, what its writer calls the place it lies in: `{address}/{name}/{prefix}`, of `bucket.name` and `bucket.prefix`, the address being `bucket.instance` or, without one, the endpoint's `host:port` (the host in lowercase, an IPv6 address in brackets in its shortest form, and the scheme's port where the endpoint names none). Every store keeps it in its bucket, so its form does not change. It is compared wherever the database's identity is: a record with another `home` gives no lease, no beat and no note. `serve` and `init` refuse it (exit 2), naming both. A record with no `home`, as an older build writes, is taken as it is, and the owner's next beat fills it in. So a copy made before any beat of this build cannot be told from the store's files. An older build reads a record with `home` and ignores it, and its beats drop it.
+
+`bucket.instance` stands for the address alone. Two replicas that reach one bucket by different addresses need one `instance`, and a copy under another bucket name or prefix is refused with it set. A store moves to another place on purpose, before `restore-finish --new-bucket` exists, with every replica stopped, by taking `home` out of the copied record and deleting `meta/owner` from the old place, so that no replica takes the old files for the store's.
+
+**Notes that a restore cannot take back (decisions 11 and 12).** Under `{prefix}meta/kept/`, which nothing deletes:
+
+- `token/{token_id}`, `{"revoked_at_ms"}`. That the object is there is the whole note: its body is not read.
+- `key/{key_id}`, `{"public_key", "sealed_pkcs8", "kek_id", "created_at_ms", "retired_at_ms"}`, the `signing_keys` row, sealed as there. A retirement in a note is never taken back.
+- `window`, the retention window, the longer winning. `retention set` writes it (R4.02 PR 6).
+
+**Who writes them.** `token revoke`, `key rotate` and `key rewrap` write after the database, so a leaked token stops working whether or not the bucket answers. Each succeeds only once its notes are written, and otherwise exits 1 saying that the database has the change and that a restore would undo it. A replica writes the notes its database calls for and the bucket lacks, beside what it serves, 16 at a time, trying again after a failure: an older store has one to write for each token it ever revoked, which must not hold up its start. A token that has expired gets none, since a restored row still says when it expired. Until a revocation's note is written, a restore of the database to before it brings the token back: that is the one gap, and the log says when it opens, and once after each start before what time every revocation has its note. The list of notes is read before anything is served all the same. Either writes only where the database owns the bucket: the record names the database's identity and the bucket's `home`, and the database's row, read after the record, covers it. So a command run on a scratch copy of the database, or on a restored one, writes nothing, with one exception. A physical copy (a base backup or a volume snapshot) keeps the system identifier and the oid. Given the store's `ownership.instance` while the store is stopped, so that no heartbeat has come since the copy was taken, nothing tells it from the store's database: a command run on it writes its note, and a replica of it would be the owner. While the store runs, a heartbeat closes this within about 10 s. It is the known limit of two databases with one identity (decision 8). A key's row is read after its note, so that a command held up between the two never puts an older row over a newer one.
+
+**Who reads them.** `serve` lists `meta/kept/token/` at its start, before it serves, and refuses those tokens whatever its database says, which closes the time before `restore-finish`. A replica that cannot list them does not start. It warns where its current signing key has a note of a retirement.
+
+**A replica that runs through a restore.** Stopping every replica is the first step of a restore, and one left running must not take a revocation back either. A revocation is final, so a replica remembers every token it has ever known to be revoked, from a note or from a read of the table, and refuses it whatever a later read says. One it never read it finds in the notes: it lists them again after its notice connection is lost and made again, before it takes tokens read since, and before every read while nothing listens. Where the list cannot be read, the tokens are not taken. They age, and past 18 s every call is refused `tokens_unread` (the amendment of 2026-12-30), so a restart of Postgres while the bucket is away refuses all calls until the bucket answers. `restore-finish` applies the notes in the transaction that commits the owner fields.
+
+**What the bucket's credential can now do.** Its holder can write a note that revokes a live token, which is less than it could do already. No note makes anything work again. The sealed signing key is in the bucket too, under the same KEK.
+
+**A KEK that leaked.** List the new KEK first on every replica, run `key rewrap`, then `key rotate`, in that order. `rewrap` moves every key and note to the new KEK, but old object versions and old backups stay under the old one until they expire, so the key they hold has to be retired too. `rotate` seals the new key under the KEK of the one it retires (the amendment of 2026-12-29, "The key commands"), so run first, or alone, it puts the new key under the leaked KEK, in the database and in its note. `rotate` keeps that rule, since a key sealed under a KEK that some replica lacks stops that replica, and nothing in the database says which KEKs the replicas hold. Neither command replaces the generated TLS identity, whose private key an old backup also holds.
+
+**Settled.** `pg_upgrade` does not keep the system identifier: from one new cluster to another on Postgres 19, the identifier became the new cluster's and the database's oid stayed. A major upgrade ends with `restore-finish --takeover <owner_id> --same-history`.
+
+## Amendment, 2026-12-31 (R4.02 PR 3a): the upload paths
+
+What building `CheckObjects` and `PutObjects` settled or changed.
+
+**What is extended (decision 7).** A call extends only rows that are not anchored. An anchored row is never collected, so writing it would only make dead tuples. Such a row still counts as held. R4.08, which un-anchors, has to keep what left a ref for one window.
+
+**What a put of a held object does.** A part of an object the store already holds extends it, since the answer reports it, and drops the caller's partial upload of it. After its parts, `PutObjects` walks the incomplete objects it answers for, as `CheckObjects` does, so that putting a parent again after its closure arrived answers `COMPLETE`, as `MemoryStore` does.
+
+**When a writer reads the clock (decision 10).** Each write transaction reads the clock after it holds the fence, and judges by that what had expired, so a call that waited, or whose machine slept, does not judge by when it began. The 5 minutes of `gc.skew_margin` therefore cover the difference between the clocks of replicas and collector, and the time from that reading to the commit. A commit that waits longer than that on a synchronous standby is not covered while the collector's mark takes no fence: PR 6 closes it by reading `t0` while it holds the exclusive fence, which it then releases. Every transaction before that reading has then committed, and the margin covers clocks only.
+
+**A walk answers for each root (decision 6).** The core's `ClosureWalk::whole` lists every object whose closure the walk found whole, whatever holes other roots have, and the flags of all of them are set. A call that loses the insert of an object to another writer sets the flag it computed on that writer's row, in the same transaction, so that no commit leaves a `complete` row naming one that is not.
+
+**What bounds a walk.** A walk reads at most 10,000 objects below those it was asked about, which do not count, and at most 16 MiB of encodings, the widest object, because it holds their edges while it walks. A replica runs 2 walks at once. A call waits 1 s for a place and then answers `PRESENT`, as it does for what a walk does not reach. A walk copies no edge list, takes time in proportion to what it reads, and runs on the blocking pool.
+
+**The completing part (decision 5).** The parts are read and the object verified before the pending segment row is inserted, so an object that does not verify leaves no row. The row is still committed before the PUT. The second transaction asks only that the upload is still there, not that `received` is unchanged: the bytes it commits were verified against the id, whatever the upload holds by then. A replica assembles 2 objects at once, not 16, and each keeps its place until its call has walked it, through a commit that goes on after the caller hung up.
+
+**What these take (decision 10).** Decision 10 sizes a replica at 2 GiB, up to 1 GiB of it for a collector's mark. With trees of 16 MiB and 390,000 entries, on a release build, 4 assemblies and 4 walks of 32 MiB peaked at 1,255 MiB, which does not fit beside the mark. A walk's memory follows its byte bound. With 16 MiB, 2 walks and 2 assemblies the most seen was 622 MiB; 4 of each took 904 MiB. What calls in flight decode of whole objects is not in these figures.
+
+**Quotas (decision 10).** The bytes of pending segments count against `unanchored_bytes`, since the bucket may hold them; the orphan sweep (PR 6) frees them. The bytes of dead segments do not count yet, which S-436 names and PR 6 decides. `partial_bytes` does not refuse a call that carries no whole object and whose every part asks what is held (empty, at offset 0) or ends its object: finishing an upload is what frees its bytes, and a client asks before it sends the last part. The other quotas do.
+
+**What a refused `PutObjects` keeps.** Sizes of parts that cannot go together are refused before anything is stored. What fails later keeps the whole objects and earlier parts, and `MemoryStore` does the same.
+
+**The schema.** Migration `0002_objects.sql` widens `objects.parent_count` to `integer`, since a commit of 16 MiB can name about 524,000 parents. It also leaves `objects_by_segment` with the segment id alone, which finds what the foreign key and the collector ask. With the repository in it, the planner used it for lookups by many object ids, taking one scan of a repository for cheaper than a descent for each id, and for one row of a repository it had no statistics for. Without statistics for a repository, the collector's own lookups by segment now read the repository instead; PR 6 keeps them on the index.
+
+**Not set yet.** `objects.generation` stays `NULL`: the fetch planner computes generations from parents.

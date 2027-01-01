@@ -18,6 +18,7 @@ use jj_lib::transaction::TransactionCommitError;
 
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
+use super::revset::{RevisionError, renamed_commit};
 use super::rewrite::{RewriteError, normalize_description};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
@@ -92,6 +93,9 @@ pub enum RevertError {
     /// Committing the operation failed.
     #[error("failed to commit the operation")]
     Commit(#[from] TransactionCommitError),
+    /// A git commit id names no commit here, or could not be looked up.
+    #[error(transparent)]
+    Revision(#[from] RevisionError),
 }
 
 impl Classify for RevertError {
@@ -109,6 +113,7 @@ impl Classify for RevertError {
             Self::Backend(error) => classify_by_source(error),
             Self::Index(error) => classify_by_source(error),
             Self::Commit(error) => classify_by_source(error),
+            Self::Revision(error) => error.kind(),
         }
     }
 }
@@ -190,8 +195,17 @@ pub async fn plan(
     wanted: &[String],
     change_id: Option<&ChangeIdHex>,
 ) -> Result<RevertPlan, RevertError> {
-    let wanted = parse_commits(repo, wanted)?;
-    let expected = CommitIdHex::of(&full_commit_id(repo, expected)?);
+    // Before any is looked up, so a long list costs nothing.
+    if wanted.len() > MAX_COMMITS {
+        return Err(RevertError::TooMany(wanted.len()));
+    }
+    let mut named = Vec::with_capacity(wanted.len());
+    for text in wanted {
+        named.push(current_name(repo, text).await?);
+    }
+    let wanted = parse_commits(repo, &named)?;
+    let expected = current_name(repo, expected).await?;
+    let expected = CommitIdHex::of(&full_commit_id(repo, &expected)?);
     let target = repo.view().get_local_bookmark(RefName::new(destination));
     let Some(head_id) = target.as_normal() else {
         return Err(RevertError::Destination(destination.to_owned()));
@@ -219,6 +233,12 @@ pub async fn plan(
         tree,
         change_id,
     })
+}
+
+/// `text`, or what its commit is called now when it is an old git commit id.
+async fn current_name(repo: &ReadonlyRepo, text: &str) -> Result<String, RevertError> {
+    let now = renamed_commit(repo, text).await?;
+    Ok(now.map_or_else(|| text.to_owned(), |now| now.as_str().to_owned()))
 }
 
 /// `texts` as commit ids: 1 to [`MAX_COMMITS`], each a full id, none twice.

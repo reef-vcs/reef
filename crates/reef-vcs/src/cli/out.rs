@@ -14,6 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal as _, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reef_client::json::{ErrorDocument, ErrorObject};
 use reef_error::Advice;
@@ -42,6 +44,17 @@ pub(crate) enum Output {
 pub(crate) struct Out {
     mode: Output,
     quiet: bool,
+    /// Set by the client once a revision the command named was a git id.
+    from_git: Arc<AtomicBool>,
+}
+
+/// An object result of a command whose revision was a git commit id from
+/// before the repository moved to the Reef backend (ADR 0128 decision 15).
+#[derive(Serialize)]
+struct FromGit<'a, T: ?Sized> {
+    #[serde(flatten)]
+    result: &'a T,
+    resolved_from: &'static str,
 }
 
 /// A value printed as a `key: value` block in text mode.
@@ -65,7 +78,26 @@ impl Out {
                 Output::Brief
             }
         });
-        Self { mode, quiet }
+        Self {
+            mode,
+            quiet,
+            from_git: Arc::default(),
+        }
+    }
+
+    /// The mark to give the client ([`reef_client::Client::noting_git_ids`]).
+    pub(crate) fn git_id_mark(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.from_git)
+    }
+
+    /// Says once, after a command, that a revision it named was an old id: a
+    /// result in text, or a JSON list, has no place for it.
+    pub(crate) fn note_git_id(&self) {
+        if self.from_git.load(Ordering::Relaxed) {
+            self.note(
+                "note: a revision named here is a git commit id from before the repository moved to Reef",
+            );
+        }
     }
 
     /// The format in effect.
@@ -95,8 +127,8 @@ impl Out {
     {
         let mut buffer = Vec::new();
         match self.mode {
-            Output::Json => json_into(&mut buffer, value),
-            Output::Brief => compact_into(&mut buffer, &brief(value)),
+            Output::Json => self.result_into(&mut buffer, value),
+            Output::Brief => self.result_into(&mut buffer, &brief(value)),
             Output::Text => value.render(&mut buffer).map_err(CliError::Stdout)?,
         }
         self.raw(&buffer)
@@ -200,7 +232,7 @@ impl Out {
             return Ok(());
         }
         let mut buffer = Vec::new();
-        self.json_into(&mut buffer, value);
+        self.result_into(&mut buffer, value);
         self.raw(&buffer)
     }
 
@@ -288,6 +320,24 @@ impl Out {
             compact_into(buffer, value);
         } else {
             json_into(buffer, value);
+        }
+    }
+
+    /// A command's result, saying `"resolved_from": "git"` when it did. Only
+    /// an object has a place for that.
+    fn result_into<T: Serialize + ?Sized>(&self, buffer: &mut Vec<u8>, value: &T) {
+        if self.from_git.load(Ordering::Relaxed)
+            && serde_json::to_value(value).is_ok_and(|value| value.is_object())
+        {
+            self.json_into(
+                buffer,
+                &FromGit {
+                    result: value,
+                    resolved_from: "git",
+                },
+            );
+        } else {
+            self.json_into(buffer, value);
         }
     }
 

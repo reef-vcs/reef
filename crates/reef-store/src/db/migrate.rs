@@ -11,7 +11,10 @@ use super::{Database, DbError, commit};
 use crate::locks::{LOCK_SPACE, MIGRATION_LOCK};
 
 /// Every migration this build knows, in order.
-const MIGRATIONS: &[(&str, &str)] = &[("0001_store", include_str!("migrations/0001_store.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_store", include_str!("migrations/0001_store.sql")),
+    ("0002_objects", include_str!("migrations/0002_objects.sql")),
+];
 
 /// No timeouts (ADR 0129 amendment): a replica waits for the one ahead of it
 /// however long its migration takes.
@@ -107,6 +110,20 @@ pub(crate) async fn require_all(client: &impl GenericClient) -> Result<(), Migra
     }
 }
 
+/// Whether every migration this build lists is applied. A database that a
+/// later build has migrated further still answers yes.
+pub(crate) async fn all_applied(client: &impl GenericClient) -> Result<bool, DbError> {
+    let versions: Vec<i32> = MIGRATIONS.iter().map(|(name, _)| version(name)).collect();
+    let applied: i64 = client
+        .query_one(
+            "SELECT count(*) FROM schema_migrations WHERE version = ANY($1)",
+            &[&versions],
+        )
+        .await?
+        .get(0);
+    Ok(usize::try_from(applied) == Ok(versions.len()))
+}
+
 /// Applies the migrations the database lacks, and returns how many.
 pub(crate) async fn run(database: &Database, now: SystemTime) -> Result<usize, MigrateError> {
     let mut session = database.session(SETTINGS).await?;
@@ -154,8 +171,10 @@ mod tests {
 
     /// blake3 of each migration, in order. A file that is merged never
     /// changes: a change is a new file, and a new digest here.
-    const MIGRATION_DIGESTS: &[&str] =
-        &["f701fb3ebb6577f0b597da486a45d42935fd4fa71db3e13f638a732be7487437"];
+    const MIGRATION_DIGESTS: &[&str] = &[
+        "f701fb3ebb6577f0b597da486a45d42935fd4fa71db3e13f638a732be7487437",
+        "aff201fda4cb34fcc461fdd1625fce44d21d234142606814b42906e97f995623",
+    ];
 
     #[test]
     fn merged_migrations_are_unchanged() {

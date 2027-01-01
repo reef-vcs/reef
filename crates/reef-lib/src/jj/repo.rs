@@ -681,7 +681,7 @@ impl Repo {
     /// nothing is lost and nothing is evicted until a store marks it
     /// complete again (ADR 0128 decision 11).
     pub fn clear_reef_on_store(reef_dir: &Path) -> Result<(), reef_pack::CacheError> {
-        ObjectCache::open(reef_dir)?.clear_on_store()
+        ObjectCache::open(reef_dir)?.clear_on_store().map(drop)
     }
 
     /// The name of this workspace, `default` for the first one.

@@ -69,6 +69,11 @@
 //! `shutdown` snapshot, R1.15; leases are left as they are), every
 //! repository thread finishes its queued jobs and stops, the socket and pid
 //! files are removed, and the lock is released. The lock file stays.
+//!
+//! The binary releases it later, after its runtime has been dropped, which
+//! waits for the work on the blocking pool that nothing cancels, such as a
+//! file's unlink ([`crate::run_then_free_lock`]): the next daemon cannot
+//! start while this one can still change what it stored (#786).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -170,6 +175,8 @@ pub struct AppState {
     pub automatic: crate::landing::Automatic,
     /// The landing push workers (R3.17).
     pub pushes: crate::landing::Pushes,
+    /// The locks of pushes to a store (R4.03).
+    pub store_pushes: crate::sync::StorePushes,
     /// Comment locks and the instruction sweep's queue (R3.12).
     pub comments: Arc<crate::comments::Comments>,
     /// Resolver assignments' locks and follower (R3.27).
@@ -367,8 +374,18 @@ pub struct DaemonHandle {
 
 impl Daemon {
     /// Runs the start sequence and returns once the socket is bound.
-    #[expect(clippy::too_many_lines, reason = "the start sequence, in its order")]
     pub async fn start(config: Config) -> Result<DaemonHandle, StartError> {
+        Box::pin(Daemon::start_keeping(config, &mut None)).await
+    }
+
+    /// [`Daemon::start`], leaving a hold of the instance lock in `kept`: the
+    /// lock then stays taken until the caller drops it, after the daemon has
+    /// stopped or failed to start ([`crate::run_then_free_lock`]).
+    #[expect(clippy::too_many_lines, reason = "the start sequence, in its order")]
+    pub async fn start_keeping(
+        config: Config,
+        kept: &mut Option<Arc<InstanceLock>>,
+    ) -> Result<DaemonHandle, StartError> {
         let paths = config.paths.clone();
         // Before the lock, which creates a file in it.
         if let Some(mode) = private_state_dir(&paths.state_dir)? {
@@ -377,7 +394,8 @@ impl Daemon {
         private_socket_dir(&paths.socket)?;
         private_workspace_base(&config)?;
         warn_if_root();
-        let lock = InstanceLock::acquire(&paths.lock)?;
+        let lock = Arc::new(InstanceLock::acquire(&paths.lock)?);
+        *kept = Some(Arc::clone(&lock));
         crate::web::WebUi::sweep(&paths.ui);
         let db = Arc::new(Db::open(&paths.db)?);
         match db.sweep_touches(crate::model::Timestamp::now()) {
@@ -524,6 +542,7 @@ impl Daemon {
             landings: crate::landing::Landings::default(),
             automatic: crate::landing::Automatic::default(),
             pushes: crate::landing::Pushes::default(),
+            store_pushes: crate::sync::StorePushes::default(),
             comments: Arc::new(crate::comments::Comments::default()),
             assignments: Arc::new(crate::assign::Assignments::default()),
             build,
@@ -1107,7 +1126,7 @@ async fn bind(socket: &Path) -> Result<UnixListener, StartError> {
 async fn supervise(
     state: Arc<AppState>,
     mut server: JoinHandle<Result<(), tonic::transport::Error>>,
-    lock: InstanceLock,
+    lock: Arc<InstanceLock>,
 ) -> Result<(), StartError> {
     let stopped_by_itself = tokio::select! {
         joined = &mut server => Some(joined),

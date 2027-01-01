@@ -55,6 +55,15 @@ CREATE TABLE git_claims (
 ) WITHOUT ROWID;
 ";
 
+/// How often the `on_store` marks were cleared. Added to existing indexes on open, under the
+/// same schema version: a build without it ignores the table.
+const MARK_CLEARS: &str = "
+CREATE TABLE IF NOT EXISTS mark_clears (
+  id       INTEGER PRIMARY KEY CHECK (id = 0),
+  clears   INTEGER NOT NULL
+);
+";
+
 /// One connection to `index.sqlite3`, shared under a mutex.
 #[derive(Debug)]
 pub(crate) struct Index {
@@ -98,7 +107,10 @@ impl Index {
         conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         conn.pragma_update(None, "user_version", USER_VERSION)?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        if let Err(error) = conn.execute_batch(SCHEMA) {
+        if let Err(error) = conn
+            .execute_batch(SCHEMA)
+            .and_then(|()| conn.execute_batch(MARK_CLEARS))
+        {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(error.into());
         }
@@ -141,6 +153,7 @@ impl Index {
                 "index application_id {application_id:#x}, user_version {user_version}"
             )));
         }
+        conn.execute_batch(MARK_CLEARS)?;
         Ok(Index {
             path,
             conn: Mutex::new(conn),

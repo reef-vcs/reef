@@ -411,7 +411,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
     for repo in state.repos.ids() {
         state.automatic.with(|inner| inner.dirty.insert(repo));
     }
-    tokio::spawn(async move {
+    crate::old_ids::spawn(async move {
         loop {
             let Some(state) = weak.upgrade() else {
                 return;

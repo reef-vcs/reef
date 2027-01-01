@@ -139,6 +139,12 @@ impl Local {
     }
 }
 
+/// Marks `ids` as a caller does after a push that no clear has crossed.
+fn mark(cache: &ObjectCache, ids: &[ObjectId]) {
+    let since = cache.clear_count().expect("the count");
+    assert!(cache.mark_on_store(ids, since).expect("marked"));
+}
+
 /// What a caller keeps, in memory: it survives a push that is cut off.
 struct Host {
     cache: Arc<ObjectCache>,
@@ -148,6 +154,8 @@ struct Host {
     /// Which save fails, from 1, and whether the id is kept first.
     crash: Mutex<Option<(usize, bool)>>,
     saves: AtomicUsize,
+    /// The ids `staging_under` was called for, in order.
+    under: Mutex<Vec<PushId>>,
     cleared: AtomicUsize,
     /// Marked again as soon as the marks are cleared.
     remarked: Mutex<Vec<ObjectId>>,
@@ -161,6 +169,7 @@ impl Host {
             next: Mutex::default(),
             crash: Mutex::default(),
             saves: AtomicUsize::new(0),
+            under: Mutex::default(),
             cleared: AtomicUsize::new(0),
             remarked: Mutex::default(),
         })
@@ -195,6 +204,14 @@ impl PushHost for Host {
         Ok(())
     }
 
+    fn staging_under(&self, id: PushId) -> Result<(), BoxError> {
+        self.under
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        Ok(())
+    }
+
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError> {
         self.saved
             .lock()
@@ -205,9 +222,10 @@ impl PushHost for Host {
 
     fn clear_marks(&self) -> Result<(), BoxError> {
         self.cleared.fetch_add(1, Ordering::SeqCst);
-        self.cache.clear_on_store()?;
+        let since = self.cache.clear_on_store()?;
         let remarked = self.remarked.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(self.cache.mark_on_store(&remarked)?)
+        self.cache.mark_on_store(&remarked, since)?;
+        Ok(())
     }
 
     fn new_staging_id(&self) -> PushId {
@@ -774,7 +792,7 @@ async fn a_push_of_nothing_new_sends_no_object() {
     let first = push(&fixture, &local, &host, &to("main", None, tip))
         .await
         .expect("pushed");
-    local.cache.mark_on_store(&first.reached).expect("marked");
+    mark(&local.cache, &first.reached);
     let changes_before = changes(&fixture.repository).await;
     let before = fixture.memory.calls().len();
 
@@ -927,10 +945,7 @@ fn on_a_marked_commit() -> (Local, ObjectId, ObjectId) {
     let mut local = Local::new();
     let first = local.commit(&[ROOT], 8);
     let tip = local.line(first, 5, 8);
-    local
-        .cache
-        .mark_on_store(&local.reached(first))
-        .expect("marked");
+    mark(&local.cache, &local.reached(first));
     (local, first, tip)
 }
 
@@ -1017,14 +1032,11 @@ async fn every_marked_neighbour_is_asked_about() {
     let held = push(&fixture, &local, &host, &to("main", None, first))
         .await
         .expect("pushed");
-    local.cache.mark_on_store(&held.reached).expect("marked");
+    mark(&local.cache, &held.reached);
     // The store never had this one, and it is the last neighbour walked, after
     // the parent and the 28 files kept.
     let never_sent = file(&local, "z".to_owned(), "never sent");
-    local
-        .cache
-        .mark_on_store(&[never_sent.1])
-        .expect("marked wrongly");
+    mark(&local.cache, &[never_sent.1]);
     files.push(never_sent);
     let root = tree(&local, &files);
     let tip = local.over(&[first], root, 2, "the second");
@@ -1137,7 +1149,9 @@ async fn an_object_gone_after_its_check_can_leave_a_quota_full_until_collection(
         .await
         .expect("room again");
 
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    // An earlier run's create was refused, which this one cannot know.
+    assert_eq!(host.saved().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1344,7 +1358,9 @@ async fn assert_late_create_is_adopted(local: &Local, tip: ObjectId, at: ObjectI
 
     running.await.expect("joined").expect("pushed");
 
-    assert_pushed(&fixture, local, &host, tip).await;
+    assert_landed(&fixture, local, tip).await;
+    // Saved before this run and not on the store when it looked.
+    assert_eq!(host.saved(), [id]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1398,6 +1414,42 @@ async fn a_create_that_lands_after_the_push_is_still_named() {
         .await
         .expect("cleaned");
     assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reused_id_stays_named_for_the_create_it_was_saved_for() {
+    let (local, first, tip) = forty_commits();
+    let fixture = fixture_with(quota(100, 10)).await;
+    let request = to("main", None, tip);
+    let host = Host::new(&local);
+    // A killed run saved the id and sent its create, which is still on its way.
+    let id = PushId(3);
+    host.save_staging_id(id).expect("saved");
+
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("pushed");
+    assert!(
+        staging_names(&fixture.repository)
+            .await
+            .contains(&id.bookmark()),
+        "staged under the id"
+    );
+    apply(
+        &fixture.repository,
+        &[bookmark(&id.bookmark(), None, Some(first))],
+    )
+    .await;
+    push(&fixture, &local, &host, &request)
+        .await
+        .expect("cleaned");
+
+    assert_eq!(
+        bookmarks(&fixture.repository).await,
+        [("main".to_owned(), tip)],
+        "no bookmark is left that nothing names"
+    );
+    assert_eq!(host.saved(), [], "a bookmark seen at the start is proven");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1673,7 +1725,10 @@ async fn a_staging_bookmark_moved_under_the_push_is_named_as_such() {
     push(&fixture, &local, &host, &request)
         .await
         .expect("run again");
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    // The second run staged under the id it inherited.
+    let saved: Vec<String> = host.saved().into_iter().map(PushId::bookmark).collect();
+    assert_eq!(saved, std::slice::from_ref(name));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1701,6 +1756,40 @@ async fn a_last_call_refused_twice_for_staging_bookmarks_names_them() {
     let error = running.await.expect("joined").expect_err("refused twice");
 
     assert!(matches!(error, PushError::StagingMoved { .. }), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_refusal_reports_the_moved_ref_rather_than_the_staging_bookmarks() {
+    let (local, tip) = with_merges();
+    let request = to("main", None, tip);
+    let calls = calls_of(quota(100, 10), &local, &request).await;
+    let fixture = fixture_with(quota(100, 10)).await;
+    let collector = another(&fixture).await;
+    let host = Host::new(&local);
+    let last = *positions(&calls, "UpdateRefs").last().expect("moved");
+    let (held, release) = fixture.memory.hold_call(last);
+    let running = start(&fixture, &local, &host, &request);
+    held.await.expect("the last call");
+    let lines = staged(&collector).await;
+    assert!(lines.len() >= 2, "{lines:?}");
+    apply(&collector, &[bookmark(&lines[0].0, Some(lines[0].1), None)]).await;
+    // ListRefs and GetRepository come between the two tries.
+    let (held_again, release_again) = fixture.memory.hold_call(3);
+    drop(release);
+    held_again.await.expect("the second try");
+    let theirs = [
+        bookmark(&lines[1].0, Some(lines[1].1), None),
+        bookmark("main", None, Some(lines[1].1)),
+    ];
+    apply(&collector, &theirs).await;
+    drop(release_again);
+
+    let error = running.await.expect("joined").expect_err("refused twice");
+
+    assert!(
+        matches!(error, PushError::Store(SyncError::RefMoved { .. })),
+        "{error}"
+    );
 }
 
 /// `count` staging bookmarks of earlier runs, more than one call deletes.
@@ -1787,7 +1876,8 @@ async fn a_saved_id_that_names_nothing_is_staged_under_next() {
             .await
             .contains(&PushId(3).bookmark())
     );
-    assert_pushed(&fixture, &local, &host, tip).await;
+    assert_landed(&fixture, &local, tip).await;
+    assert_eq!(host.saved(), [PushId(3)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1896,4 +1986,54 @@ async fn a_bookmark_further_down_is_moved_when_the_nearest_is_taken() {
 
     assert_eq!(host.saves.load(Ordering::SeqCst), 2, "no id was made");
     assert_pushed(&fixture, &local, &host, tip).await;
+}
+
+/// What ages ids by when they were saved has to hear of every later create and move.
+#[tokio::test(start_paused = true)]
+async fn every_create_and_move_under_a_saved_id_says_so() {
+    let (local, _, tip) = forty_commits();
+    let fixture = fixture_with(quota(100, 10)).await;
+    let host = Host::new(&local);
+    // Saved by an earlier run, so this one creates under it without saving it.
+    host.save_staging_id(PushId(3)).expect("saved");
+
+    push(&fixture, &local, &host, &to("main", None, tip))
+        .await
+        .expect("pushed");
+
+    let updates = count(&fixture.memory.calls(), "UpdateRefs");
+    let under = host.under.lock().expect("unpoisoned").len();
+    assert!(under > 0, "a bookmark moved");
+    // The last call moves `main`; each other one creates or moves a staging bookmark.
+    let saved = host.saves.load(Ordering::SeqCst) - 1;
+    assert_eq!(saved + under, updates - 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ref_at_a_commit_not_held_here_says_so() {
+    let fixture = fixture().await;
+    let mut their_local = Local::new();
+    let theirs = their_local.commit(&[ROOT], 3);
+    let host = Host::new(&their_local);
+    push(&fixture, &their_local, &host, &to("main", None, theirs))
+        .await
+        .expect("they pushed");
+    let mut local = Local::new();
+    // Another history: its file differs, so its ids do too.
+    local.written = 100;
+    let ours = local.commit(&[ROOT], 3);
+
+    let error = push(
+        &fixture,
+        &local,
+        &Host::new(&local),
+        &to("main", Some(theirs), ours),
+    )
+    .await
+    .expect_err("not held");
+
+    assert!(
+        matches!(error, PushError::ExpectedNotHeld { expected, .. } if expected == theirs),
+        "{error}"
+    );
 }

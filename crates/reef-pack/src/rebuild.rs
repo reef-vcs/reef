@@ -27,6 +27,9 @@ pub struct RebuildStats {
     pub objects: u64,
     /// Bytes of valid records covered by the rebuilt index.
     pub bytes: u64,
+    /// The old index's `git_map` could not be read, so any commit pairs it held are gone:
+    /// packs give back tree, file and symlink pairs, and no commit pair.
+    pub commit_pairs_lost: bool,
 }
 
 struct DamagedPack {
@@ -137,6 +140,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
     let old_index_path = dir.join("index.sqlite3");
     let old_index_exists = old_index_path.exists();
     let mut old_git_map: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut old_git_map_read = false;
     let mut old_pack_lengths: HashMap<String, i64> = HashMap::new();
     if old_index_exists && let Ok(conn) = crate::index::connect(&old_index_path) {
         if let Ok(mut statement) = conn.prepare("SELECT kind, git_id, reef_id FROM git_map")
@@ -148,6 +152,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
                 ))
             })
         {
+            old_git_map_read = true;
             for row in rows.flatten() {
                 old_git_map.push(row);
             }
@@ -177,6 +182,7 @@ pub(crate) fn rebuild_index(dir: &Path) -> Result<RebuildStats, CacheError> {
         packs: 0,
         objects: 0,
         bytes: 0,
+        commit_pairs_lost: !old_git_map_read,
     };
     let mut present: HashSet<ObjectId> = HashSet::new();
     let mut damaged: Vec<DamagedPack> = Vec::new();
@@ -1291,7 +1297,9 @@ fn the_index_rebuilds_from_packs() {
     cache.insert(&blob_encoding, false).unwrap();
     cache.insert(&tree_encoding, true).unwrap();
     cache.insert(&commit_encoding, false).unwrap();
-    cache.mark_on_store(&[commit_id]).unwrap();
+    cache
+        .mark_on_store(&[commit_id], cache.clear_count().unwrap())
+        .unwrap();
     cache.flush().unwrap();
     drop(cache);
 

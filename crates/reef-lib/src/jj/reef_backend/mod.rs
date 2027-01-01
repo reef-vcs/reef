@@ -5,7 +5,7 @@
 //! A local miss asks the `ObjectSource` when one is configured, and otherwise is
 //! `ObjectNotFound`.
 
-mod convert;
+pub(super) mod convert;
 
 pub(crate) use convert::{jj_commit_to_encoding, reef_commit_to_jj};
 
@@ -366,7 +366,11 @@ impl ReefBackend {
         &self.store.cache
     }
 
-    async fn object(&self, id: ObjectId, object_type: &'static str) -> BackendResult<Arc<[u8]>> {
+    pub(crate) async fn object(
+        &self,
+        id: ObjectId,
+        object_type: &'static str,
+    ) -> BackendResult<Arc<[u8]>> {
         load_object(&self.store, id, object_type).await
     }
 
@@ -421,7 +425,7 @@ impl ReefBackend {
     }
 
     /// A file's content length: from `file_sizes`, else from its root object.
-    async fn file_size_for(&self, id: &FileId) -> BackendResult<u64> {
+    pub(crate) async fn file_size_for(&self, id: &FileId) -> BackendResult<u64> {
         let object_id = convert::file_id(id)?;
         if let Some(size) = self
             .store

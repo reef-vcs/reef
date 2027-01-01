@@ -8,6 +8,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use reef_error::{Classify, ErrorKind};
 use reef_objects::git::{self, GitHash};
@@ -30,6 +31,12 @@ const FLUSH_BYTES: usize = 8 * 1024 * 1024;
 /// Flush once pending file sizes and claims reach this many entries, so a reader that only
 /// buffers sizes stays bounded.
 const PENDING_ENTRY_FLUSH_LIMIT: usize = 65_536;
+/// How many objects one transaction of [`ObjectCache::mark_on_store`] marks: a first push can
+/// reach millions, and others wait for the index while one runs.
+const MARK_BATCH: usize = 10_000;
+/// How long marking lets go of the index between two batches. The lock is not handed to whoever
+/// waits, so without it the next batch takes the lock back before a reader wakes.
+const MARK_PAUSE: Duration = Duration::from_millis(1);
 /// The pack format version written to `format`.
 const FORMAT: &[u8] = b"1\n";
 
@@ -109,6 +116,21 @@ pub struct Stat {
     pub on_store: bool,
     /// Unix milliseconds when the id was last written or refreshed.
     pub added_at_ms: i64,
+}
+
+/// How often the `on_store` marks of a cache had been cleared when it was read. A caller reads
+/// it before it asks the store anything, and [`ObjectCache::mark_on_store`] marks nothing from
+/// those answers once the marks were cleared since, by this instance or any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearCount(i64);
+
+fn clear_count_in(conn: &Connection) -> Result<ClearCount, CacheError> {
+    let clears = conn.query_row(
+        "SELECT coalesce((SELECT clears FROM mark_clears WHERE id = 0), 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(ClearCount(clears))
 }
 
 /// Whether [`ObjectCache::upload_order`] stops at an object marked as held by the store.
@@ -1097,31 +1119,54 @@ impl ObjectCache {
         }
     }
 
-    /// Marks the listed objects as held by the store and their whole closure.
-    pub fn mark_on_store(&self, ids: &[ObjectId]) -> Result<(), CacheError> {
-        let mut writer = lock_writer(&self.writer);
-        {
-            let mut pending = write_pending(&self.pending);
-            for id in ids {
-                if let Some(entry) = pending.get_mut(id) {
-                    entry.on_store = true;
-                }
-                set_prepared_on_store(&mut writer, id, true);
-            }
-        }
-        self.index.immediate(|conn| {
-            for id in ids {
-                conn.execute(
-                    "UPDATE objects SET on_store = 1 WHERE id = ?1",
-                    params![id.as_bytes().as_slice()],
-                )?;
-            }
-            Ok(())
-        })
+    /// How often the marks have been cleared so far.
+    ///
+    /// # Errors
+    ///
+    /// The index cannot be read.
+    pub fn clear_count(&self) -> Result<ClearCount, CacheError> {
+        clear_count_in(&self.index.conn())
     }
 
-    /// Clears `on_store` on every row after `STORE_RESTORED` or `STORE_ROLLED_BACK`.
-    pub fn clear_on_store(&self) -> Result<(), CacheError> {
+    /// Marks the listed objects as held by the store and their whole closure, unless the marks
+    /// were cleared since `since` was read: then `false`, and none of them is left marked.
+    ///
+    /// It marks in batches, so that others get at the index between them. Each batch checks the
+    /// count in its own transaction, and a clear between two takes back the earlier ones. A
+    /// stop part way leaves fewer marks, each of them right.
+    ///
+    /// It flushes first and marks only saved rows. A mark that waited in this instance's
+    /// buffer would be written after a [`ObjectCache::clear_on_store`] through another
+    /// instance on the same directory.
+    pub fn mark_on_store(&self, ids: &[ObjectId], since: ClearCount) -> Result<bool, CacheError> {
+        self.flush()?;
+        // In the index's order, so that each batch rewrites its own pages and not most of them.
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        for batch in ids.chunks(MARK_BATCH) {
+            let marked = self.index.immediate(|conn| {
+                if clear_count_in(conn)? != since {
+                    return Ok(false);
+                }
+                let mut mark =
+                    conn.prepare_cached("UPDATE objects SET on_store = 1 WHERE id = ?1")?;
+                for id in batch {
+                    mark.execute(params![id.as_bytes().as_slice()])?;
+                }
+                Ok(true)
+            })?;
+            if !marked {
+                return Ok(false);
+            }
+            hook::hit(HookPoint::MarkBatchCommitted);
+            std::thread::sleep(MARK_PAUSE);
+        }
+        Ok(true)
+    }
+
+    /// Clears `on_store` on every row, and returns the count of clears with this one in it: the
+    /// `since` for marks from answers the store gives from now on.
+    pub fn clear_on_store(&self) -> Result<ClearCount, CacheError> {
         let mut writer = lock_writer(&self.writer);
         {
             let mut pending = write_pending(&self.pending);
@@ -1137,7 +1182,12 @@ impl ObjectCache {
         }
         self.index.immediate(|conn| {
             conn.execute("UPDATE objects SET on_store = 0", [])?;
-            Ok(())
+            conn.execute(
+                "INSERT INTO mark_clears (id, clears) VALUES (0, 1)
+                 ON CONFLICT (id) DO UPDATE SET clears = clears + 1",
+                [],
+            )?;
+            clear_count_in(conn)
         })
     }
 

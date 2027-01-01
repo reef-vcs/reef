@@ -1,9 +1,19 @@
-//! ADR 0128 decision 15's commit check: whether a commit and the git commit body it names as
-//! its origin are a pair.
+//! Git ids on a Reef-backend repository (ADR 0128 decisions 15 and 16): whether a commit and
+//! the git commit body it names as its origin are a pair, which the migrator asks, and what
+//! `git_map` pairs a git id with.
+//!
+//! Only `git_map` pairs a git id with a Reef object. No claim in `git_claims` is followed.
 
 use gix::bstr::{BStr, ByteSlice as _};
-use jj_lib::backend::{ChangeId, Commit, Signature};
-use reef_objects::git::{GitHash, origin_signature};
+use jj_lib::backend::{BackendError, ChangeId, Commit, CommitId, Signature};
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use reef_objects::ObjectId;
+use reef_objects::git::{GitHash, hex, origin_signature};
+use reef_pack::{GitMap, MapKind};
+
+use super::git_tree::computed_tree_id;
+use super::reef_backend::ReefBackend;
 
 /// What jj writes to git for an empty name or email.
 const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
@@ -61,6 +71,122 @@ fn matches(git: gix::actor::SignatureRef<'_>, jj: &Signature) -> bool {
         && text(git.email) == jj.email
         && time.seconds.checked_mul(1000) == Some(jj.timestamp.timestamp.0)
         && jj.timestamp.tz_offset == time.offset.div_euclid(60)
+}
+
+/// The git ids, in hex, of the Reef tree `tree` (hex): those `git_map` pairs it with. When
+/// there are none, git's id is computed from the tree's content and recorded (ADR 0128
+/// decision 16), but only while one of `named`, the git tree ids the caller would compare it
+/// with, is paired with no tree: a paired id already says which tree it names. None for a
+/// git-backed repository, for a conflicted tree's key, and for a tree git cannot encode.
+pub async fn tree_git_ids(
+    repo: &ReadonlyRepo,
+    tree: &str,
+    named: &[String],
+) -> Result<Vec<String>, BackendError> {
+    let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
+        return Ok(Vec::new());
+    };
+    let Some(tree) = reef_id(tree) else {
+        return Ok(Vec::new());
+    };
+    let map = backend.cache().git_map();
+    let mut ids = map.to_git(MapKind::Tree, &tree).map_err(other)?;
+    if ids.is_empty()
+        && any_unpaired(&map, named)?
+        && let Some(hash) = map.id_len(MapKind::Tree).map_err(other)?.and_then(hash_of)
+    {
+        // Not read back from `git_map`, which keeps the first tree paired with a git id: two
+        // Reef trees can have one, as when one gives a file another size.
+        ids.extend(computed_tree_id(backend, tree, hash).await?);
+        backend.cache().flush().map_err(other)?;
+    }
+    Ok(ids.iter().map(|id| hex(id)).collect())
+}
+
+fn any_unpaired(map: &GitMap<'_>, named: &[String]) -> Result<bool, BackendError> {
+    for id in named.iter().filter_map(|id| git_id_bytes(id)) {
+        if map.to_reef(MapKind::Tree, &id).map_err(other)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The Reef commit (hex) that `git_map` pairs the git commit id `git` (hex) with: what a read
+/// that grants on a commit id stored before a migration may compare with a current one.
+pub fn checked_commit(repo: &ReadonlyRepo, git: &str) -> Result<Option<String>, BackendError> {
+    checked(repo, MapKind::Commit, git)
+}
+
+/// [`checked_commit`] for a tree id.
+pub fn checked_tree(repo: &ReadonlyRepo, git: &str) -> Result<Option<String>, BackendError> {
+    checked(repo, MapKind::Tree, git)
+}
+
+fn checked(repo: &ReadonlyRepo, kind: MapKind, git: &str) -> Result<Option<String>, BackendError> {
+    let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
+        return Ok(None);
+    };
+    let Some(git) = git_id_bytes(git) else {
+        return Ok(None);
+    };
+    Ok(backend
+        .cache()
+        .git_map()
+        .to_reef(kind, &git)
+        .map_err(other)?
+        .map(|id| id.hex()))
+}
+
+/// The bytes of a full git id: 40 or 64 lowercase hex digits.
+pub(crate) fn git_id_bytes(text: &str) -> Option<Vec<u8>> {
+    [GitHash::Sha1, GitHash::Sha256]
+        .into_iter()
+        .find_map(|hash| hash.parse_hex(text).ok())
+}
+
+/// How long this repository's git commit ids are, where it pairs any or holds claims of any:
+/// where a caller may hold ids from before a migration.
+pub(crate) fn git_commit_id_len(repo: &ReadonlyRepo) -> Result<Option<usize>, BackendError> {
+    let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
+        return Ok(None);
+    };
+    let len = backend.cache().git_map().id_len(MapKind::Commit);
+    len.map_err(other)
+}
+
+/// The commit of this view that `git_map` pairs the git commit id `git_id` with. A claim is
+/// never followed: any writer can make one.
+pub(crate) async fn paired_commit(
+    repo: &ReadonlyRepo,
+    git_id: &[u8],
+) -> Result<Option<CommitId>, BackendError> {
+    let Some(backend) = repo.store().backend_impl::<ReefBackend>() else {
+        return Ok(None);
+    };
+    let map = backend.cache().git_map();
+    let Some(reef) = map.to_reef(MapKind::Commit, git_id).map_err(other)? else {
+        return Ok(None);
+    };
+    let id = CommitId::from_bytes(reef.as_bytes());
+    let known = repo.index().has_id(&id).await.map_err(other)?;
+    Ok(known.then_some(id))
+}
+
+/// A Reef tree or commit id written in hex.
+fn reef_id(text: &str) -> Option<ObjectId> {
+    let id = CommitId::try_from_hex(text)?;
+    ObjectId::from_bytes(id.as_bytes()).ok()
+}
+
+fn hash_of(id_len: usize) -> Option<GitHash> {
+    [GitHash::Sha1, GitHash::Sha256]
+        .into_iter()
+        .find(|hash| hash.id_len() == id_len)
+}
+
+pub(super) fn other(error: impl std::error::Error + Send + Sync + 'static) -> BackendError {
+    BackendError::Other(Box::new(error))
 }
 
 #[cfg(test)]

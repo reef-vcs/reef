@@ -944,11 +944,10 @@ fn autostart_waits_while_the_lock_is_held() {
     lock.unlock().unwrap();
     let output = waiting.wait_with_output().unwrap();
     assert_eq!(json(&output), Value::Array(vec![]), "{}", stderr(&output));
-    assert!(
-        stderr(&output).starts_with("reef: started daemon (pid "),
-        "{}",
-        stderr(&output)
-    );
+    // It said what it waited for (#786).
+    let text = stderr(&output);
+    assert!(text.starts_with("reef: waiting up to "), "{text}");
+    assert!(text.contains("\nreef: started daemon (pid "), "{text}");
 }
 
 // 9
@@ -5665,4 +5664,78 @@ async fn land_sends_one_request_id_per_invocation() {
         2,
         "a repeated request id records no second row"
     );
+}
+
+mod resolve {
+    use std::sync::atomic::AtomicBool;
+
+    use reef_daemon::testing::{init_synthetic_repo, test_settings};
+    use reef_lib::jj::migrate::{MigrateOptions, STAGING_DIR, migrate};
+
+    use super::*;
+
+    /// R4.03 PR 9d-1: on a migrated repository a full git commit id still names its commit,
+    /// and the output says it did. A prefix of one names nothing and says why. `reef repo
+    /// migrate` is not built yet (PR 9f), so the test swaps the stores itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_id_resolves_from_git() {
+        let daemon = TestDaemon::start().await;
+        let root = daemon.tmp.path().join("migrated");
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || init_synthetic_repo(&at, Preset::Small))
+            .await
+            .unwrap();
+        json(&run(reef_at(&daemon, &root), &["repo", "register", "."]).await);
+        let before = json(&run(reef_at(&daemon, &root), &["show", "visible_heads()"]).await);
+        let old = before["commit_id"].as_str().unwrap().to_owned();
+        assert_eq!(old.len(), 40, "{before}");
+        assert_eq!(before.get("resolved_from"), None, "{before}");
+
+        let stopped = daemon.stop_keeping().await;
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let cancel = AtomicBool::new(false);
+            let options = MigrateOptions {
+                min_free_bytes: 0,
+                cancel: &cancel,
+            };
+            pollster::block_on(migrate(&at, &test_settings(), options, &mut |_| {})).unwrap();
+            std::fs::rename(at.join(".jj/repo"), at.join(".jj/repo.git-backend")).unwrap();
+            std::fs::rename(at.join(STAGING_DIR), at.join(".jj/repo")).unwrap();
+        })
+        .await
+        .unwrap();
+        let daemon = stopped.start().await;
+
+        for output in ["json", "brief"] {
+            let shown = json(&run(reef_at(&daemon, &root), &["-o", output, "show", &old]).await);
+            assert_eq!(shown["resolved_from"], "git", "{shown}");
+            let now = shown["commit_id"].as_str().unwrap();
+            assert_eq!(now.len(), 64, "{shown}");
+            let again = json(&run(reef_at(&daemon, &root), &["-o", output, "show", now]).await);
+            assert_eq!(again.get("resolved_from"), None, "{again}");
+        }
+        // Said once on stderr, also where the result has no place for it.
+        for args in [
+            &["-o", "text", "show", &old] as &[&str],
+            &["-o", "json", "file", "list", "-r", &old],
+        ] {
+            let output = run(reef_at(&daemon, &root), args).await;
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(stderr.matches("git commit id").count(), 1, "{stderr}");
+        }
+        let output = run(reef_at(&daemon, &root), &["show", "@-"]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stderr.contains("git commit id"), "{stderr}");
+        let refused = failed(
+            &run(reef_at(&daemon, &root), &["show", &old[..12]]).await,
+            3,
+            "not_found",
+        );
+        assert!(refused.contains("resolves only in full"), "{refused}");
+        assert!(
+            refused.contains("hint: Give all of the old commit id"),
+            "{refused}"
+        );
+    }
 }

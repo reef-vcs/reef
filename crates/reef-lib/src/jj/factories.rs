@@ -34,7 +34,7 @@ pub struct RemoteConfig {
 }
 
 /// Turns a store remote's configuration into an object source (ADR 0128
-/// decision 13). The daemon implements this in R4.03 PR 10 and later.
+/// decision 13). The daemon implements this in R4.03 PR 11.
 pub trait SourceResolver: Send + Sync {
     /// The source for `remote`, or `None` when no source can reach it.
     fn resolve(&self, remote: &RemoteConfig) -> Option<Arc<dyn ObjectSource>>;
