@@ -1428,7 +1428,19 @@ Work that a walk did was not counted, one call of the walker could pass the limi
 
 **The order.** A stream that waits for a shared place holds nothing that another token waits for, beyond its token's share. It takes a wide plan's place, then a database read, then its part of the decoding memory (its token's share, the wide plans' part, the replica's), then a place to walk in, whose holder waits for nothing. `streams.rs` lists them where they are defined.
 
-MEASURED
+**Measured** through a served store on a Mac, release build, with no CI job beside it. One token runs 16 streams, each asking for 5,984 trees of four files beside 16 haves of 500, 650 or 4,000 entries, their rounds just under 1 MiB of trees. The server has 4 threads and 2 places, as on a host of 4 cores, or 2 threads and 1 place. The host's cores were not restricted. The worst another token saw, over those three widths:
+
+| Another token's call | 2 places | 1 place |
+| --- | --- | --- |
+| A fetch of 3 objects | 15 ms | 82 ms |
+| `CheckObjects` of 3 ids | 7 ms | 7 ms |
+| A fetch of a tree 4 levels deep | 18 ms | 200 ms |
+| The same, beside one stream of haves of 4,000 | 21 ms | 160 ms |
+| The same, beside two such tokens, haves of 650 | 200 ms | 466 ms |
+
+`main` had no places. With the same threads its worst for the fetch of the tree was 252 ms beside one token and 2.0 s beside two. Where there is one place, the calls beside one token are slower here than there: 82 ms against 18 ms for the fetch of 3 objects, since it waits its turn. `main` also answered 9 to 18 times as many of the hostile requests of 500 and 650 entries in the same time, on as many cores as there were. That is the price of the places: one token's heavy fetches share its half of them.
+
+**What one request can still take.** The worst shape built for the walk itself, 900 trees of one file beside 16 haves of 900 entries above a chain of trees, is refused after about 4 minutes of one core, where by the count before it did not end.
 
 **What lies between the trees is not counted.** A round's reads join objects under 64 KiB apart, and the walk counts the trees alone. So one request can make a replica read about 32 GiB from the bucket to get a few small trees: 4,096 rounds of 8 MiB. A token has one plan that reads so much at a time. This is a known limit. Counting those bytes, 256 as one, was tried and refused honest clones at half of the limit: trees that are read together are seldom neighbours, so a history whose commits each change several files has full rounds all through.
 
