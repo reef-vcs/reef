@@ -83,6 +83,8 @@ The received bytes of a partial object belong to the caller's token in that repo
 
 What a refused `PutObjects` keeps. A whole object that does not verify, a part out of bounds, and parts whose sizes cannot go together (two of one object that differ, or one that differs from the caller's upload of an object the store lacks) refuse the call before anything of it is stored, as a quota does. Otherwise the whole objects are stored first and then each part in order, so a call that fails on a later part, as when assembled bytes hash to another id (that upload is dropped) or the store cannot assemble just then (`limit` `assemblies`), keeps what it had stored. Sending the call again is safe.
 
+**A commit too wide for a store.** A commit of more than 1,024 parents or 2,047 trees is `INVALID_ARGUMENT` with an empty reason and metadata `limit` (`commit_parents` or `commit_trees`), `count` and the commit's `id`, and it refuses the call as an object that does not verify does. It is a limit of the store, not of the object format ([0127](adr/0127-store-protocol.md), amendment of 2027-01-01).
+
 Both `CheckObjects` and `PutObjects` answer `retained_until`: the store will not collect an object it reported present or accepted, nor the received bytes of a partial object, before that time, referenced or not, and the time is at least 24 hours ahead.
 
 **`FetchObjects`.** `FetchObjectsRequest` holds `repository`, `ids` (at most 10,000, each 32 bytes), `closure`, `path_prefixes`, `have_ids` (at most 16 root trees) and `resume_token`. `Closure` is `CLOSURE_UNSPECIFIED` (exactly the ids named), `CLOSURE_TREES` (each id is a root tree; every tree under it), or `CLOSURE_FILES` (also every chunk list, blob and symlink). `path_prefixes` are repository paths, `/` separated, limiting a closure to those paths and their ancestors' trees; empty means everything. The store skips a subtree, a file or a symlink whose id equals a `have_id`'s at the same path. A client sends a root as a have only while it still holds that root's whole closure, as `closure` says, under the `path_prefixes` it asks for now. Otherwise it is not told about files it lacks: they are neither sent nor listed in `missing_ids`. The walk is depth first, a tree before its children, entries in tree order. More than 10,000 ids or more than 16 `have_ids` is `INVALID_ARGUMENT`.
@@ -93,7 +95,9 @@ A `FetchObjectsResponse` frame carries whole objects (`objects`, each at most 1 
 
 **`complete` from a served store** is the flag its row holds, and no walk runs for it: an object stored before what it names, and not asked about since, is reported without it though its closure is held. A client that needs to know asks `CheckObjects`.
 
-**A fetch too large for a store.** Where a request needs more than a served store allows one call, however long it waits, the answer is `INVALID_ARGUMENT` with an empty reason and metadata `limit`, which a client does not retry: `fetch_walk` for a walk over too many tree entries or rounds, and `fetch_memory` for a plan larger than one stream may hold. Fewer ids or haves in a call, or shallower wants, are the way through.
+**A fetch too large for a store.** Where a request needs more than a served store allows one call, however long it waits, the answer is `INVALID_ARGUMENT` with an empty reason and metadata `limit`, which a client does not retry: `fetch_walk` for a walk over too many tree entries or rounds, and `fetch_memory` for a plan larger than one stream may hold. Fewer ids or haves in a call, or shallower wants, are the way through. A call of thousands of root trees refused `fetch_walk` usually passes split in two. A single root too large for one call is fetched by `path_prefixes`, or by `CLOSURE_TREES` and then its files by id.
+
+**A history too long for a store.** A served store plans `FetchCommits` from the whole ancestry of the wants and the haves, so past about 1.4 million commits of it no `FetchCommits` that reaches them passes: not a clone, not one new commit with its parent as the have, and not with fewer or other haves. There is no way through yet ([#811](https://github.com/reef-vcs/reef/issues/811)).
 
 **Reading a stream.** A client reads every stream it opens, or cancels it. A served store ends a stream whose reader takes no frame for 60 s, `UNAVAILABLE`, `cause` `reader_stalled`, and closes the connection of one that does not take even that, which ends the connection's other calls too. It ends a stream whose token ends, as it refuses a call. Any ending that is not taken can close the connection, so one connection carries one party's calls. A served store holds at most 16 fetch streams for a token and 64 for a repository on each replica, and bounds the memory they hold between them: past either it refuses with `RESOURCE_EXHAUSTED`, `limit` naming the bound, which can also end a stream that has begun. The client resumes with the last `resume_token`.
 
@@ -187,6 +191,8 @@ The store serves `reef.api.v1` for the calls that make sense on it, and two addi
 | Ids per `CheckObjects`, `ConfirmObjects` or `FetchObjects` | 10,000 | `max_check_ids` |
 | `PutObjects` entries (`objects` and `parts` together) | 4,096 | `max_batch_entries` |
 | `FetchCommits` wants and haves | 1,024 each | `FetchCommitsRequest` |
+| Parents of a commit | 1,024 | `PutObjects`; the store's, not the format's |
+| Trees of a commit | 2,047 | `PutObjects`; the store's, not the format's |
 | `FetchObjects` haves | 16 | `have_ids` |
 | `UpdateRefs` updates | 1 to 1,000 | `UpdateRefsRequest.updates` |
 | `UpdateRefs` description | 1,024 bytes | `UpdateRefsRequest.description` |
