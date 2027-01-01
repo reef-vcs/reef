@@ -8,7 +8,7 @@
 //!
 //! `git_exports`, where [`Exporter`] remembers ids, is a cache. Deleting it changes no id.
 //! The landing gate neither reads nor writes it: what the gate works out it keeps in
-//! [`GateMemory`], for the life of the process.
+//! memory, for the life of the process.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
