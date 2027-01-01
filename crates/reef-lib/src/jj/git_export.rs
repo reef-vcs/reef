@@ -11,10 +11,7 @@
 //! while the store is open. A restart empties it, and so does a garbage collection, which
 //! opens the store again.
 
-#[allow(
-    dead_code,
-    reason = "the directory export, in the next change, is its caller"
-)]
+mod dir;
 mod pack;
 mod walk;
 
@@ -36,6 +33,7 @@ use reef_objects::git::{
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, decode};
 use reef_pack::{CacheError, MapKind};
 
+pub use self::dir::{DirExport, ExportDirError, ExportRequest, export_to_dir};
 pub use self::walk::{Exported, GitObjectSink};
 pub use super::git_check::OriginField;
 use super::git_check::{EMPTY_STRING_PLACEHOLDER, gix_hash, origin_difference, other};

@@ -423,7 +423,7 @@ impl Watch<'_> {
     fn check(&mut self) -> Result<()> {
         self.check_cancel()?;
         self.bytes = 0;
-        let free = free_bytes(&self.volume)?;
+        let free = free_bytes(&self.volume).map_err(io_at(&self.volume))?;
         let floor = self.options.min_free_bytes;
         if free < floor {
             return Err(MigrateError::LowDiskSpace { free, floor });
@@ -476,8 +476,9 @@ fn hit(point: Point) {
     let _ = point;
 }
 
-fn free_bytes(path: &Path) -> Result<u64> {
-    let stat = nix::sys::statvfs::statvfs(path).map_err(|errno| io_at(path)(errno.into()))?;
+/// The bytes a process that is not privileged may still write to `path`'s volume.
+pub(in crate::jj) fn free_bytes(path: &Path) -> io::Result<u64> {
+    let stat = nix::sys::statvfs::statvfs(path)?;
     #[allow(
         clippy::useless_conversion,
         reason = "the field types differ by target"
@@ -570,7 +571,7 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         git_count,
         op_store: files_size(&layout.repo_path.join("op_store"), allocated)?,
         git_extras: files_size(&layout.repo_path.join("store/extra"), allocated)?,
-        free: free_bytes(&layout.repo_path)?,
+        free: free_bytes(&layout.repo_path).map_err(io_at(&layout.repo_path))?,
     })
 }
 

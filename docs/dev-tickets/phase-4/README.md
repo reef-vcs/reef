@@ -46,7 +46,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | R4.13 | not yet briefed (Hosted web UI) | M | R4.09, R3.33, R3.40 | none listed |
 | R4.14 | not yet briefed (Harden git fetch and push, and work without a git program) | L | R3.17 | R4.16 |
 | R4.15 | not yet briefed (Deterministic change IDs on import) | S | R1.25 | none listed |
-| R4.16 | not yet briefed (Clean export of landed history) | L | R4.14, R3.16 | none listed |
+| R4.16 | not yet briefed (Clean export of landed history; built so far: one git id for each commit, [ADR 0131](../../adr/0131-one-git-id-for-each-commit.md), and the library that writes a repository out as a bare git one, [ADR 0132](../../adr/0132-export-to-a-bare-git-repository.md); no command yet) | L | R4.14, R3.16 | none listed |
 | R4.17 | not yet briefed (Signing and release engineering) | M | R1.28, R2.05, R3.39 | R6.01 |
 | R4.18 | [R4.18-store-backup-and-restore.md](R4.18-store-backup-and-restore.md) (five pull requests) | M | R4.02 | none listed |
 | R4.19 | not yet briefed (Store load test) | M | R4.11, R2.22 | none listed |

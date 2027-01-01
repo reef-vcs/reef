@@ -143,3 +143,4 @@ This index is maintained by hand. Every PR that adds an ADR or changes a status 
 | [0129](0129-store-server.md) | Store server | accepted |
 | [0130](0130-change-ids-on-git-import.md) | Change ids on git import | accepted (amended by [0131](0131-one-git-id-for-each-commit.md)) |
 | [0131](0131-one-git-id-for-each-commit.md) | One git id for each commit | accepted |
+| [0132](0132-export-to-a-bare-git-repository.md) | Writing a repository out as a bare git repository | accepted |
