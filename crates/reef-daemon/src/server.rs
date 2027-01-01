@@ -17,6 +17,7 @@
 //! through untouched.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
@@ -40,6 +41,7 @@ use reef_api::v1::status_service_server::StatusServiceServer;
 use reef_api::v1::store_service_server::StoreServiceServer;
 use reef_api::v1::symbol_service_server::SymbolServiceServer;
 use reef_api::v1::workspace_service_server::WorkspaceServiceServer;
+use reef_lib::jj::revset::RESOLVED_FROM_GIT;
 use tonic::body::Body;
 use tonic::codegen::http;
 use tonic::service::Routes;
@@ -247,7 +249,8 @@ pub(crate) fn remote_router(state: &Arc<AppState>, gate: Arc<RemoteGate>) -> Rem
 }
 
 /// Rewrites a bare `UNIMPLEMENTED` into an answer that names the version
-/// mismatch; see the module documentation.
+/// mismatch; see the module documentation. Every router has it, so it also
+/// adds `reef-resolved-from` to the answer of a call that resolved a git id.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompatLayer;
 
@@ -280,8 +283,18 @@ where
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let path = request.uri().path().to_owned();
-        let response = self.inner.call(request);
-        Box::pin(async move { Ok(rewrite(&path, response.await?)) })
+        let from_git = Arc::new(AtomicBool::new(false));
+        let response = RESOLVED_FROM_GIT.scope(Arc::clone(&from_git), self.inner.call(request));
+        Box::pin(async move {
+            let mut response = rewrite(&path, response.await?);
+            if from_git.load(Ordering::Relaxed) {
+                response.headers_mut().insert(
+                    reef_api::RESOLVED_FROM_METADATA,
+                    http::HeaderValue::from_static("git"),
+                );
+            }
+            Ok(response)
+        })
     }
 }
 

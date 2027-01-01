@@ -1770,7 +1770,7 @@ pub async fn land_change(
     let task_state = Arc::clone(state);
     let repo = request.repo;
     let span = tracing::Span::current();
-    let judged = tokio::spawn(
+    let judged = crate::old_ids::spawn(
         async move {
             // A remote request's token slot stays held until its judged
             // landing work ends (#614). The request id's lock is handed back

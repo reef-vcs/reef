@@ -26,7 +26,8 @@ pub mod fetch;
 pub mod files;
 pub mod gc;
 pub mod git;
-mod git_check;
+pub mod git_check;
+mod git_tree;
 pub mod history;
 pub mod ignore;
 pub mod land;
@@ -85,6 +86,7 @@ pub use watchman_client;
 
 // jj-lib types the daemon names without depending on jj-lib: the repository
 // thread's state (R1.03) and the cross-thread `Send + Sync` assertion on them.
+pub use jj_lib::backend::BackendError;
 pub use jj_lib::merged_tree::MergedTree;
 pub use jj_lib::operation::Operation;
 pub use jj_lib::repo::ReadonlyRepo;

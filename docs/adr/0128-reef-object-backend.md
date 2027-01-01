@@ -325,6 +325,37 @@ Steps 1 and 2 of decision 14 are `reef_lib::jj::migrate`. Where this differs fro
 - **Refusals**, beside decision 14's: a shallow clone; a git object that does not hash to its id; a tree entry whose name is not UTF-8 or that a Reef tree does not allow; a symlink target that is not UTF-8 or is over 65,535 bytes; a workspace with no recorded directory or an unreadable `tree_state`; a `.jj/repo` that is a symlink; an existing `.jj/repo.git-backend`; a link or a file at `.jj/repo.migrating`.
 - **Success means read back.** The staging repository is opened afresh, every object the rewritten operations reach is read, git's id is recomputed for every commit, tree and file and compared with the source, `git_map` must pair exactly those that match, the record must hold a row for each commit and tree read and no other, and every view and operation must equal its source under the id map. The read-back takes entry types from git's raw modes, and finds each commit's predecessors and each working copy's trees in the source again. It shares jj's reading of git with the converter. Then `PRAGMA integrity_check` must pass on the object index and the record, and every file is synced.
 
+## Amendment, 2026-12-30 (R4.03 PR 9d-1): resolving an old id, and what grants on one
+
+Where this differs from decisions 8, 15 and 16, this is newer.
+
+- **An old id resolves through `git_map` only.** No claim is checked on demand, and there is no order of claims. This replaces decision 15's "with no row it checks that id's claims as above". The machine that migrated loses nothing by it, since the migrator recorded every pair that passes the check. A machine that has only claims does not exist before PR 11.
+- **Where an old id resolves**: as a whole revision, in either case, and in the commits and expected head `reef revert` takes. Inside a larger revset it is `REVISION_NOT_FOUND`, and where it is paired the error gives the current id. Part of one says that only a full id resolves, in a repository that holds git commits. A full id as long as the repository's git ids, with no pair, says that it looks like an id from before the migration and that the change id still works. No error names a commit that only claims the id.
+- **Saying so.** The daemon sets `reef-resolved-from` on every call that resolved one, writes too. The mark is a task-local that the repository thread, the read pool and `old_ids::spawn` carry, and a test refuses `tokio::spawn` in a module that resolves revisions. The CLI adds `"resolved_from": "git"` to an object in JSON and one note on stderr. MCP tools do not say it yet (PR 9d-2).
+- **The reads that grant translate the history they join.** `lifecycle_transitions` keeps git ids while `evidence_links` is rewritten, so a carried approval names a version by its checked pair. A behavioral diff's `baseTree` and a landed head offered for reuse are translated the same way. The migrator's record grants nothing to these reads.
+- **A tree with no row is computed for the alias rule** (decision 16) only while one of the repository's `gitTree` evidence ids is paired with no tree. A paired id already says which tree it names, and a Reef repository accepts no new `gitTree` evidence. The computed id counts also where `git_map` pairs that git id with another tree first: two Reef trees can have one git id, as when one gives a file another size (S-441). Such a second tree never gets a pair, so whether evidence under the shared id counts for it depends on whether another of those evidence ids is still unpaired.
+
+### What a claim needs before it resolves anything
+
+A clone has the objects and no pair. Old ids on a clone are PR 11's or a later pull request's, and a claim may resolve there only when all of this holds. A check of claims was built in 9d-1 and taken out, because it failed two reviews and nothing could reach it yet.
+
+- **Only a commit that the store's `default_bookmark` reaches.** A commit that has landed has no approval left to gain under its old id. On a clone `trunk()` must be that bookmark and nothing else, moved only by landing. Today `trunk()` is the first bookmark that is present and not conflicted among `main`, the branch `origin/HEAD` names (which a Reef repository cannot read), `master`, `trunk`, and then the remote ones. So a writer who can create a bookmark can make its own unlanded commit count as reached: where `main` is conflicted `trunk()` falls to a `master`, and a repository that lands on `develop` has none until somebody creates `trunk`.
+- **A claim that passes is checked on each call and never written to `git_map`.** A written pair outlives the bookmark that justified it, and the reads that grant translate through `git_map`.
+- **It names a commit a person typed, and never counts for evidence.**
+- **These attacks are its tests**, each on a repository that has only claims:
+  - the child of a conflicted commit, on a copy of its parent flattened to the tree git shows;
+  - a merge copied onto parents that are copied onto another base, since a merge's own diff depends on the parents' common ancestor, which a check of the parents does not reach;
+  - a conflicted commit that jj kept in its own table, whose origin has no `jj:trees` header;
+  - a bookmark a peer creates, as above;
+  - a claim that passed, asked for again after the bookmark moved back.
+- **Its cost is bounded, and off the repository's thread.** Hashing a snapshot takes about a second for 20,000 files, so it runs where reads run, also for a write. A claim whose file lacks a chunk is passed over, and the bytes read count against the bound. One file cannot exceed the bound, counted by what is read, not by what an object says of itself. A claim left unchecked for the bound is reported as unfinished, never as a commit that does not exist, also by a caller that resolves an id on the way to something else.
+
+## Amendment, 2026-12-30 (R4.03 PR 9d-1): an index rebuild and commit pairs
+
+Where this differs from decision 8, this is newer.
+
+A rebuild copies `git_map` from the old index where it can read it, and computes tree, file and symlink pairs again from the objects. It computes no commit pair. So a rebuild that cannot read the old index loses the commit pairs, and its result says so (`commit_pairs_lost`). This replaces "a lost pairing is checked again on demand" for commits. The migrator's record still has them, and PR 12 brings them back from it before `reef fsck --rebuild-index` exists.
+
 ## Amendment, 2026-12-30 (R4.04 PR 1): what may be evicted
 
 This replaces decision 13's rule that only a row with `on_store` 1 may be evicted. It takes effect with R4.04's PR 4, and until then nothing is evicted.

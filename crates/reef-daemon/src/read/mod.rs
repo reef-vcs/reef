@@ -323,10 +323,11 @@ impl Reads {
         Fut: Future<Output = T>,
     {
         let span = tracing::Span::current();
+        let mark = crate::old_ids::Mark::current();
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _entered = span.enter();
-            crate::work::on_thread(|| pollster::block_on(read()))
+            mark.run(|| crate::work::on_thread(|| pollster::block_on(read())))
         })
         .await;
         match joined {

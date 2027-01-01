@@ -275,7 +275,7 @@ impl Manager {
                 .snapshot_detached(id, kind, description, agent)
                 .await
         };
-        tokio::spawn(task.instrument(tracing::Span::current())).await?
+        crate::old_ids::spawn(task.instrument(tracing::Span::current())).await?
     }
 
     async fn snapshot_detached(
@@ -333,7 +333,7 @@ impl Manager {
             let _slot = slot;
             manager.read_snapshot(id, arrived, agent).await
         };
-        let answer = tokio::spawn(task.instrument(tracing::Span::current())).await?;
+        let answer = crate::old_ids::spawn(task.instrument(tracing::Span::current())).await?;
         self.scheduler.read_hold_point().await;
         answer
     }
@@ -922,7 +922,7 @@ impl Manager {
                 );
             }
         };
-        tokio::spawn(task.instrument(tracing::Span::current()));
+        crate::old_ids::spawn(task.instrument(tracing::Span::current()));
     }
 
     /// Points the row, in the database and in memory, at the view's

@@ -605,7 +605,7 @@ impl WorkspaceService for WorkspacesService {
         let _cancel_when_dropped = abandoned.clone().drop_guard();
         let (reply, created) = oneshot::channel();
         let service = WorkspacesService::new(Arc::clone(&self.state));
-        tokio::spawn(
+        crate::old_ids::spawn(
             async move {
                 // A remote request's token slot stays held until the
                 // create's work, including a release, ends (#592).

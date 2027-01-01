@@ -165,6 +165,9 @@ pub struct Inserted {
 pub struct EvidenceFilter {
     /// Only evidence about this tree.
     pub tree_id: Option<String>,
+    /// Git ids that name `tree_id` too, by checked pairs (ADR 0128 decision
+    /// 16): evidence keyed `gitTree` about one of them is about `tree_id`.
+    pub tree_git_ids: Vec<String>,
     /// Only evidence linked to this change.
     pub change_id: Option<String>,
     /// Only these kinds.
@@ -639,6 +642,17 @@ impl Db {
         })
     }
 
+    /// The git tree ids `repo`'s `gitTree` evidence names.
+    pub fn git_tree_ids(&self, repo: RepoId) -> Result<Vec<String>, DbError> {
+        self.with(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT tree_id FROM evidence WHERE repo_id = ?1 AND digest = 'gitTree'",
+            )?
+            .query_map(params![repo], |row| row.get(0))?
+            .collect()
+        })
+    }
+
     /// At most `limit` of `repo`'s evidence matching `filter`, newest added
     /// first (then by id), after `cursor` (the `(added_at, id)` of the last
     /// one of the previous page).
@@ -653,8 +667,19 @@ impl Db {
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(repo.as_hex())];
         let text = |value: &str| SqlValue::Text(value.to_owned());
         if let Some(tree) = &filter.tree_id {
-            sql.push_str(" AND e.tree_id = ?");
-            values.push(text(tree));
+            if filter.tree_git_ids.is_empty() {
+                sql.push_str(" AND e.tree_id = ?");
+                values.push(text(tree));
+            } else {
+                sql.push_str(" AND e.tree_id IN (?");
+                values.push(text(tree));
+                for old in &filter.tree_git_ids {
+                    sql.push_str(", ?");
+                    values.push(text(old));
+                }
+                sql.push_str(") AND (e.tree_id = ? OR e.digest = 'gitTree')");
+                values.push(text(tree));
+            }
         }
         if let Some(change) = &filter.change_id {
             sql.push_str(
@@ -1156,5 +1181,31 @@ pub(crate) mod tests {
             .map(|found| found.row.id)
             .collect();
         assert_eq!(ids, ["e08", "e06"]);
+    }
+
+    /// An old tree id counts only for `gitTree` evidence: another kind of digest under the
+    /// same text names something else (ADR 0128 decision 16).
+    #[test]
+    fn an_old_tree_id_names_git_tree_evidence_only() {
+        let db = Db::open_in_memory().unwrap();
+        let record = repo("aaaa000000000001", "/src/app");
+        db.insert_repository(&record).unwrap();
+        for (id, digest) in [("e1", "gitTree"), ("e2", "reefTree")] {
+            let mut evidence = row(record.id, id, 100);
+            digest.clone_into(&mut evidence.digest);
+            db.insert_evidence(&key("k1"), &evidence, None).unwrap();
+        }
+        let filter = EvidenceFilter {
+            tree_id: Some("now".into()),
+            tree_git_ids: vec!["t1".into()],
+            ..EvidenceFilter::default()
+        };
+        let ids: Vec<String> = db
+            .list_evidence(record.id, &filter, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|found| found.row.id)
+            .collect();
+        assert_eq!(ids, ["e1"]);
     }
 }

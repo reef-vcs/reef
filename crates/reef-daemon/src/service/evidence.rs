@@ -49,6 +49,7 @@ use crate::db::{
 use crate::error::{Advice, Advise, status};
 use crate::identity::read::{ReadKey, key_identity, read_keys, unverified_identity};
 use crate::model::Timestamp;
+use crate::old_ids;
 
 const LIST_EVIDENCE: &str = "/reef.api.v1.EvidenceService/ListEvidence";
 
@@ -570,11 +571,11 @@ fn columns_match(index: &Index, row: &EvidenceRow) -> bool {
 fn payload_matches(filter: &EvidenceFilter, index: &Index, key_id: &str) -> bool {
     let any =
         |wanted: &[String], value: &str| wanted.is_empty() || wanted.iter().any(|w| w == value);
-    filter
-        .tree_id
-        .as_ref()
-        .is_none_or(|tree| *tree == index.tree_id)
-        && any(&filter.kinds, &index.kind)
+    filter.tree_id.as_ref().is_none_or(|tree| {
+        *tree == index.tree_id
+            || index.digest == reef_evidence::statement::GIT_TREE
+                && filter.tree_git_ids.contains(&index.tree_id)
+    }) && any(&filter.kinds, &index.kind)
         && any(&filter.results, index.result.as_str())
         && filter
             .target
@@ -1163,11 +1164,20 @@ impl EvidenceService for EvidenceHandler {
                     })
                     .await
                     .map_err(status)??;
-                Some(trees.into_iter().flatten().collect::<BTreeSet<String>>())
+                let mut trees: BTreeSet<String> = trees.into_iter().flatten().collect();
+                for tree in trees.clone() {
+                    trees.extend(old_ids::tree_names(state, repo_id, &tree).await?);
+                }
+                Some(trees)
             }
+        };
+        let tree_git_ids = match &tree {
+            Some(tree) => old_ids::tree_names(state, repo_id, tree).await?,
+            None => Vec::new(),
         };
         let filter = EvidenceFilter {
             tree_id: tree,
+            tree_git_ids,
             change_id,
             kinds: request.kinds.clone(),
             results,
@@ -1213,4 +1223,35 @@ impl EvidenceService for EvidenceHandler {
 /// Whether `text` is `len` lowercase hex digits.
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose columns were changed behind the daemon reaches this check, so it too
+    /// counts an old tree id for `gitTree` payloads only.
+    #[test]
+    fn an_old_tree_id_names_git_tree_payloads_only() {
+        let filter = EvidenceFilter {
+            tree_id: Some("now".to_owned()),
+            tree_git_ids: vec!["old".to_owned()],
+            ..EvidenceFilter::default()
+        };
+        let matches = |digest: &str| {
+            let index = Index {
+                tree_id: "old".to_owned(),
+                digest: digest.to_owned(),
+                kind: "test".to_owned(),
+                result: Outcome::Pass,
+                target: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                artifacts: Vec::new(),
+            };
+            payload_matches(&filter, &index, "key")
+        };
+        assert!(matches(reef_evidence::statement::GIT_TREE));
+        assert!(!matches(reef_evidence::statement::REEF_TREE));
+    }
 }

@@ -1008,6 +1008,80 @@ async fn a_stopped_replica_reads_the_record_before_it_asks_for_the_lock() {
     assert_eq!(replica.hooks().beat().await, "not_owner");
 }
 
+/// When a read of the ownership record started, or a write of it ended.
+#[derive(Clone, Copy)]
+enum Record {
+    Read(Instant),
+    Written(Instant),
+}
+
+/// A bucket that notes what the heartbeat does to the ownership record.
+struct Noted {
+    inner: Arc<dyn Bucket>,
+    record: Mutex<Vec<Record>>,
+}
+
+impl Noted {
+    fn note(&self, key: &Key, what: fn(Instant) -> Record) {
+        if key.as_str().ends_with("meta/owner") {
+            self.record.lock().unwrap().push(what(Instant::now()));
+        }
+    }
+
+    /// From the end of the second write to the next read.
+    fn after_second_write(&self) -> Option<Duration> {
+        let record = self.record.lock().unwrap();
+        let mut writes = 0;
+        let mut written = None;
+        for what in record.iter() {
+            match *what {
+                Record::Written(at) => {
+                    writes += 1;
+                    if writes == 2 {
+                        written = Some(at);
+                    }
+                }
+                Record::Read(at) => {
+                    if let Some(written) = written {
+                        return Some(at - written);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl Bucket for Noted {
+    async fn put(&self, key: &Key, bytes: Bytes, condition: Condition) -> Result<Put, BucketError> {
+        let put = self.inner.put(key, bytes, condition).await?;
+        self.note(key, Record::Written);
+        Ok(put)
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<(Bytes, String)>, BucketError> {
+        self.note(key, Record::Read);
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &Key) -> Result<Option<u64>, BucketError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &Key) -> Result<(), BucketError> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, request: &List<'_>) -> Result<ListPage, BucketError> {
+        self.inner.list(request).await
+    }
+}
+
 /// A record unchanged for 30 s makes every replica connect again, so a slow
 /// PUT must not also push the next beat back.
 #[tokio::test(flavor = "multi_thread")]
@@ -1016,31 +1090,35 @@ async fn the_next_beat_is_counted_from_the_start_of_the_last() {
         return;
     };
     let store = TestStore::start(&services).await;
+    let beat = Duration::from_secs(2);
     let faults = store.faults();
     for _ in 0..10 {
-        faults.fail(RECORD_PUT, FailPoint::Stall(Duration::from_secs(1)));
+        faults.fail(RECORD_PUT, FailPoint::Stall(beat));
     }
+    let bucket = Arc::new(Noted {
+        inner: faults,
+        record: Mutex::default(),
+    });
     let knobs = Knobs {
-        beat: Duration::from_secs(2),
+        beat,
+        // So that only a beat reads the record once the loops are running.
+        poll: Duration::from_hours(1),
         background: true,
         ..BY_HAND
     };
-    let _replica = Store::open_with(&store.config, faults, Arc::new(SystemClock), knobs)
+    let _replica = Store::open_with(&store.config, bucket.clone(), Arc::new(SystemClock), knobs)
         .await
         .unwrap();
-    let advance_past = async |generation: i64| {
-        until("the generation advances", async || {
-            store.generation().await > generation
-        })
-        .await;
-        (store.generation().await, Instant::now())
-    };
-    let (first, at_first) = advance_past(store.generation().await).await;
-    let (second, _) = advance_past(first).await;
-    let (_, at_third) = advance_past(second).await;
+    until("a beat after the second write", async || {
+        bucket.after_second_write().is_some()
+    })
+    .await;
 
-    let two_beats = at_third - at_first;
-    assert!(two_beats < Duration::from_secs(5), "{two_beats:?}");
+    // The write stalled for a whole beat, so the next one is due as it
+    // returns, with nothing in between to wait for. Counted from the end of
+    // the write it would be at least a beat later.
+    let gap = bucket.after_second_write().unwrap();
+    assert!(gap < beat, "{gap:?}");
 }
 
 /// A bucket whose reads panic once `armed`.

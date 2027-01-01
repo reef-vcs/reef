@@ -49,6 +49,7 @@ serde_json.workspace = true      # the `reef.lifecycle` operation attribute (R3.
 sha2.workspace = true            # conflict and conflicted-file ids (R3.25)
 humantime-serde.workspace = true
 tempfile.workspace = true        # jj's checkout, written by GC (issue #94)
+tokio.workspace = true           # the task-local that says a revision was an old git id (R4.03)
 nix.workspace = true             # statvfs: migration's free-space floor (R4.03)
 
 [target.'cfg(target_os = "macos")'.dependencies]

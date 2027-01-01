@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use futures::FutureExt as _;
 use reef_lib::jj::CommitIdHex;
+use reef_lib::jj::git_check::checked_commit;
 use reef_lib::jj::land::{self, VersionDiff};
 use reef_lib::jj::lifecycle::{LifecycleState, TransitionCause};
 use reef_policy::input::{Earlier, Evidence};
@@ -11,6 +12,7 @@ use crate::daemon::AppState;
 use crate::db::{EvidenceFilter, LifecycleRow, TransitionRow};
 use crate::error::status;
 use crate::model::RepoId;
+use crate::old_ids;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Version {
@@ -163,10 +165,11 @@ pub(crate) async fn offer(
     let Some(row) = state.db.lifecycle_row(repo, change).map_err(status)? else {
         return Ok(Vec::new());
     };
-    let transitions = state
+    let mut transitions = state
         .db
         .round_transitions(repo, change, row.round)
         .map_err(status)?;
+    under_checked_names(state, repo, &mut transitions).await?;
     let versions = versions(Some(&row), &transitions, commit, destination);
     if versions.is_empty() {
         return Ok(Vec::new());
@@ -238,6 +241,18 @@ pub(crate) async fn offer(
         offered.push(earlier);
     }
     Ok(offered)
+}
+
+/// `transitions` with each commit recorded under a git id named as it is now, where the
+/// pair is checked. They are history and keep their git ids in the database, while the
+/// sign-off links beside them were rewritten (ADR 0128 decision 16).
+pub(super) async fn under_checked_names(
+    state: &AppState,
+    repo: RepoId,
+    transitions: &mut [TransitionRow],
+) -> Result<(), Status> {
+    let commits = transitions.iter_mut().map(|t| &mut t.commit_id).collect();
+    old_ids::translate(state, repo, checked_commit, commits).await
 }
 
 /// Keeps of an earlier version's `evidence` what it offers, since another

@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures::StreamExt as _;
@@ -31,6 +32,7 @@ use jj_lib::ui_path::RepoPathUiConverter;
 
 use reef_error::id_prefix::{self, IdPrefix};
 
+use super::git_check;
 use super::oplog;
 use super::repo::{ChangeIdHex, CommitIdHex};
 use super::workspace::Resolved;
@@ -46,6 +48,12 @@ pub const DEFAULT_REMOTE: &str = "origin";
 
 /// The remote whose bookmarks are git's own refs.
 pub(crate) const GIT_REMOTE: &str = "git";
+
+tokio::task_local! {
+    /// Set by [`resolve_revision`] when it resolves a git id, for a caller that tells whoever
+    /// asked (the daemon's `reef-resolved-from`). The caller scopes it.
+    pub static RESOLVED_FROM_GIT: Arc<AtomicBool>;
+}
 
 /// How many commit ids [`RevisionError::Ambiguous`] lists at most.
 pub const MAX_LISTED: usize = 10;
@@ -478,7 +486,10 @@ pub enum RevisionError {
         message: String,
     },
     /// A symbol names nothing.
-    #[error("{revision:?}: revision {name:?} does not exist")]
+    #[error(
+        "{revision:?}: revision {name:?} does not exist{}",
+        old.as_ref().map(ToString::to_string).unwrap_or_default()
+    )]
     NotFound {
         /// The text.
         revision: String,
@@ -486,6 +497,8 @@ pub enum RevisionError {
         name: String,
         /// Similar names jj suggests.
         candidates: Vec<String>,
+        /// What `name` may be of an id from before the repository moved to Reef.
+        old: Option<OldId>,
     },
     /// The revision names no commit (an empty revset).
     #[error("{revision:?} names no commit")]
@@ -546,6 +559,36 @@ impl Classify for RevisionError {
             Self::Backend(error) => classify_by_source(error),
             Self::Evaluation(error) => classify_by_source(error),
             Self::Other(error) => classify_by_source(&**error),
+        }
+    }
+}
+
+/// Why a name that does not exist looks like a git commit id from before the repository moved
+/// to Reef (ADR 0128 decision 15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OldId {
+    /// It may be part of one. Only all of an old id resolves.
+    Partial,
+    /// It is one, named inside a larger revset; the commit it is now.
+    Moved(CommitIdHex),
+    /// It is as long as this repository's git ids, and no commit here is paired with it.
+    Unpaired,
+}
+
+impl std::fmt::Display for OldId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Partial => f.write_str(
+                "; it may be an id from before the repository moved to Reef, which resolves only in full",
+            ),
+            Self::Moved(now) => write!(
+                f,
+                "; it is a git commit id from before the repository moved to Reef, and that commit is now {}",
+                now.as_str()
+            ),
+            Self::Unpaired => f.write_str(
+                "; it looks like a git commit id from before the repository moved to Reef, and no commit here is known by it: the change id, which the move did not change, still works",
+            ),
         }
     }
 }
@@ -720,6 +763,7 @@ fn resolution(revision: &str, error: RevsetResolutionError) -> RevisionError {
             revision,
             name,
             candidates,
+            old: None,
         },
         RevsetResolutionError::WorkspaceMissingWorkingCopy { name } => {
             RevisionError::WorkingCopyNotFound {
@@ -812,16 +856,51 @@ fn evaluate_in(
     let resolved = parsed
         .expression
         .resolve_user_expression(repo, &symbols)
-        .map_err(|error| match resolution(&parsed.text, error) {
-            RevisionError::WorkingCopyNotFound { workspace, .. } => {
-                RevisionError::WorkingCopyNotFound {
-                    workspace,
-                    at_operation: repo.op_id().hex(),
-                }
-            }
-            error => error,
-        })?;
+        .map_err(|error| explained(repo, resolution(&parsed.text, error)))?;
     resolved.evaluate().map_err(RevisionError::Evaluation)
+}
+
+/// `error` with what only the repository it was read from can add.
+fn explained(repo: &ReadonlyRepo, error: RevisionError) -> RevisionError {
+    match error {
+        RevisionError::WorkingCopyNotFound { workspace, .. } => {
+            RevisionError::WorkingCopyNotFound {
+                workspace,
+                at_operation: repo.op_id().hex(),
+            }
+        }
+        RevisionError::NotFound {
+            revision,
+            name,
+            candidates,
+            ..
+        } => match old_id(repo, &name) {
+            Ok(old) => RevisionError::NotFound {
+                revision,
+                name,
+                candidates,
+                old,
+            },
+            Err(error) => RevisionError::Backend(error),
+        },
+        error => error,
+    }
+}
+
+/// What `name`, which names nothing, may be of an old id. Only a checked pair says which
+/// commit a whole one is now.
+fn old_id(repo: &ReadonlyRepo, name: &str) -> Result<Option<OldId>, BackendError> {
+    let name = name.to_ascii_lowercase();
+    let Some(git_id) = git_check::git_id_bytes(&name) else {
+        let partial = is_partial_id(&name) && git_check::git_commit_id_len(repo)?.is_some();
+        return Ok(partial.then_some(OldId::Partial));
+    };
+    let now = pollster::block_on(git_check::paired_commit(repo, &git_id))?;
+    if let Some(now) = now {
+        return Ok(Some(OldId::Moved(CommitIdHex::of(&now))));
+    }
+    let unpaired = git_check::git_commit_id_len(repo)? == Some(git_id.len());
+    Ok(unpaired.then_some(OldId::Unpaired))
 }
 
 /// The one commit `parsed` names: none is [`RevisionError::Empty`], several
@@ -876,7 +955,9 @@ pub fn count(repo: &ReadonlyRepo, parsed: &ParsedRevset) -> Result<usize, Revisi
 }
 
 /// [`parse`] then [`resolve_one`], with an empty `text`
-/// [`RevisionError::Required`].
+/// [`RevisionError::Required`]. A `text` that is a full git id, in either case, and names
+/// nothing else resolves to the commit `git_map` pairs it with, and sets
+/// [`RESOLVED_FROM_GIT`].
 pub async fn resolve_revision(
     repo: &ReadonlyRepo,
     text: &str,
@@ -886,7 +967,85 @@ pub async fn resolve_revision(
         return Err(RevisionError::Required);
     }
     let parsed = parse(repo, text, scope)?;
-    resolve_one(repo, &parsed).await
+    match resolve_one(repo, &parsed).await {
+        Err(RevisionError::NotFound {
+            revision,
+            name,
+            candidates,
+            old,
+        }) if name == text.trim() => {
+            if let Some(git_id) = git_check::git_id_bytes(&name.to_ascii_lowercase())
+                && let Some(found) = resolve_git_id(repo, &git_id).await?
+            {
+                return Ok(found);
+            }
+            Err(RevisionError::NotFound {
+                revision,
+                name,
+                candidates,
+                old,
+            })
+        }
+        other => other,
+    }
+}
+
+/// `text` under the id its commit has now, when it is a full git commit id this repository no
+/// longer calls any commit by: for a write that takes commit ids and no other revision. One
+/// that looks like such an id and is paired with no commit is [`RevisionError::NotFound`].
+pub(crate) async fn renamed_commit(
+    repo: &ReadonlyRepo,
+    text: &str,
+) -> Result<Option<CommitIdHex>, RevisionError> {
+    let Some(git_id) = git_check::git_id_bytes(text) else {
+        return Ok(None);
+    };
+    if git_id.len() == repo.store().commit_id_length()
+        && repo
+            .index()
+            .has_id(&CommitId::from_bytes(&git_id))
+            .await
+            .map_err(|error| RevisionError::Other(Box::new(error)))?
+    {
+        return Ok(None);
+    }
+    if let Some(found) = resolve_git_id(repo, &git_id).await? {
+        return Ok(Some(found.commit_id));
+    }
+    if git_check::git_commit_id_len(repo)? == Some(git_id.len()) {
+        return Err(RevisionError::NotFound {
+            revision: text.to_owned(),
+            name: text.to_owned(),
+            candidates: Vec::new(),
+            old: Some(OldId::Unpaired),
+        });
+    }
+    Ok(None)
+}
+
+/// Lowercase hex that could be the start of a git id. A change id written in hex is 32 digits,
+/// and is not one.
+fn is_partial_id(text: &str) -> bool {
+    (4..64).contains(&text.len())
+        && text.len() != 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn resolve_git_id(
+    repo: &ReadonlyRepo,
+    git_id: &[u8],
+) -> Result<Option<Resolved>, RevisionError> {
+    let Some(id) = git_check::paired_commit(repo, git_id).await? else {
+        return Ok(None);
+    };
+    let commit = repo.store().get_commit_async(&id).await?;
+    let _ = RESOLVED_FROM_GIT.try_with(|resolved| resolved.store(true, Ordering::Relaxed));
+    Ok(Some(Resolved {
+        commit_id: CommitIdHex::of(&id),
+        change_id: ChangeIdHex::of(commit.change_id()),
+    }))
 }
 
 impl super::repo::Repo {
