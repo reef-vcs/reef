@@ -1545,10 +1545,13 @@ mod small_volume {
             .unwrap()
             .read_to_string(&mut said)
             .unwrap();
-        // The whole chain, down to why.
-        assert!(!status.success(), "{said}");
+        // The answer, not an error, with the whole chain down to why.
+        assert!(status.success(), "{said}");
+        let report: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
+        let message = report["blockers"][0]["message"].as_str().unwrap();
         assert!(
-            said.contains("No space left") || said.contains("disk is full"),
+            message.contains("No space left") || message.contains("disk is full"),
             "{said}"
         );
         assert!(!root.join(STAGING).exists(), "{said}");

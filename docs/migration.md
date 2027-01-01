@@ -32,13 +32,13 @@ The converter stops at its first refusal, so there may be more behind it.
 
 `unimported_git_refs` lists them. The check imports nothing.
 
-- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on. Registering a repository the first time takes `HEAD` alone, so a first check usually says this.
+- Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on.
 - Another jj workspace's `HEAD`: only `jj` imports it. Run `jj -R <workspace> git import`.
 - A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit and imports it.
 
 ### What is left in git
 
-`fully_checked` is true when the whole repository was converted and nothing git holds was left unread. `losses`, present when it was converted, lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
+`fully_checked` is true when the whole repository was converted, and every branch, tag and `HEAD` git holds was read. It does not cover what `git_only_refs` lists (below), such as a stash. `losses`, present when it was converted, lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
 
 `git_only_refs` lists what jj never imports and the migrated repository would not have: `refs/stash`, refs outside branches and tags such as `refs/pull/`, and a branch whose name is not UTF-8. They stay in the git repository. So do the commits of an operation in progress (`MERGE_HEAD`, `ORIG_HEAD` and the like) and the refs a linked git worktree keeps for itself, which are not listed. Reflogs are not read, so older stashes are not listed either.
 
@@ -51,7 +51,7 @@ The check needs room for the converted copy while it runs. It does not convert w
 ## While it runs
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
-- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So does `reef repo register` when git's `HEAD` moved: it says so and exits 6.
-- `reef repo register` on a registered repository takes the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, register says so and exits 6.
+- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. So do `reef repo register` and `reef init` when git's `HEAD` moved: they say so and exit 6.
+- `reef repo register` and `reef init` take the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, they say so and exit 6.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
 - Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.

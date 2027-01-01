@@ -485,8 +485,11 @@ impl Manager {
         })
         .await??;
         ensure_repo_dir(&self.config.paths.repo_dir(registered.record.id)).await;
+        // A first registration takes git in as well, or the next would report
+        // the branches and tags it left behind as news. It says nothing of it.
+        let taken = self.take_in_git(registered.record.id, caller).await?;
         let imported = if registered.already_registered {
-            self.take_in_git(registered.record.id, caller).await?
+            taken
         } else {
             GitImport::default()
         };

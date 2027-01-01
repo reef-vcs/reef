@@ -125,8 +125,8 @@ pub fn check(
     Ok(report)
 }
 
-/// Lists a refusal of the converter as a blocker; anything else is why the
-/// check failed.
+/// Lists a refusal of the converter as a blocker, and a volume that ran out of
+/// room wherever the check wrote; anything else is why the check failed.
 fn refused(
     error: MigrateCheckError,
     report: &mut v1::MigrationCheck,
@@ -134,6 +134,20 @@ fn refused(
     let MigrateCheckError::Migrate(error) = error else {
         return Err(error);
     };
+    // A volume may report room that it does not have.
+    if out_of_space(&error) {
+        report.blockers.push(blocker(
+            "LOW_DISK_SPACE",
+            format!(
+                "the repository's volume ran out of room during the check ({}): make room, \
+                 a migration may take up to {}",
+                ErrorChain(&error),
+                bytes(report.recommended_bytes)
+            ),
+            None,
+        ));
+        return Ok(());
+    }
     let Some(refusal) = error.refusal() else {
         return Err(error.into());
     };
@@ -240,13 +254,20 @@ async fn inspect(
     Ok(())
 }
 
-/// Whether `error` comes of a volume with no room.
+/// Whether `error` comes of a volume with no room, as the system or SQLite says it.
 fn out_of_space(error: &MigrateError) -> bool {
     let first: &dyn std::error::Error = error;
     std::iter::successors(Some(first), |error| error.source()).any(|error| {
-        error
+        let system = error
             .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull);
+        let sqlite = error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        // gix keeps the system's error only in its message; 28 is `ENOSPC`.
+        system
+            || sqlite == Some(rusqlite::ErrorCode::DiskFull)
+            || error.to_string().contains("(os error 28)")
     })
 }
 
@@ -569,6 +590,14 @@ mod tests {
         let name = filesystem_name(dir.path()).unwrap();
         assert!(!NETWORK_FILESYSTEMS.contains(&name.as_str()), "{name}");
         assert_eq!(misplaced_name(dir.path()), None);
+    }
+
+    #[test]
+    fn a_full_volume_is_known_where_only_the_message_says_so() {
+        // As gix reports a scratch repository it cannot write.
+        let full = MigrateError::Git("could not write: full (os error 28)".into());
+        assert!(out_of_space(&full));
+        assert!(!out_of_space(&MigrateError::Git("a corrupt object".into())));
     }
 
     #[test]
