@@ -31,7 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
-zbus = "5.19.2"     # org.freedesktop.Notifications; already in the graph through single-instance
+zbus = "5.19.3"     # org.freedesktop.Notifications; already in the graph through single-instance
 gtk = "0.18"        # GtkWindowExt::set_startup_id, on the window tauri's gtk_window returns
 
 [target.'cfg(target_os = "macos")'.dependencies]
