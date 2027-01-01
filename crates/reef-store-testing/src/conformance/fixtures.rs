@@ -69,6 +69,15 @@ pub(crate) fn file_entry(name: &str, id: ObjectId, executable: bool, size: u64) 
     }
 }
 
+/// A subdirectory entry.
+pub(crate) fn tree_entry(name: &str, id: ObjectId) -> Entry<'_> {
+    Entry {
+        name,
+        value: EntryValue::Tree(id),
+        git_mode: None,
+    }
+}
+
 /// A commit's encoding and id. `parents` may hold [`ObjectId::ROOT_COMMIT`].
 pub(crate) fn commit(
     parents: Vec<ObjectId>,

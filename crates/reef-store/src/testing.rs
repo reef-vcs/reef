@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 use reef_objects::ObjectId;
@@ -13,12 +12,13 @@ use reef_objects::ObjectId;
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
-use crate::db::{Database, Pooled};
+use crate::db::{Database, DbError, Pooled, objects};
+use crate::metrics::StoreMetrics;
 use crate::owner::Tick;
 use crate::server::Seams;
 pub use crate::server::Timings;
 pub use crate::store::Knobs;
-use crate::store::{ObjectReader, StartError, Store, bucket_client};
+use crate::store::{ObjectReader, Replica, StartError, Store, bucket_client};
 
 /// The machine's clocks, moved forward by a test.
 #[derive(Debug, Default)]
@@ -96,13 +96,73 @@ pub async fn read_objects(
         pool,
         bucket_client(bucket, &mut registry),
         config.bucket.prefix.clone(),
-        Counter::default(),
+        StoreMetrics::register(&mut registry),
     );
     let repository = repository.parse().expect("a repository id");
     let read = reader.read(repository, ids).await.expect("a read");
     read.into_iter()
         .map(|(id, bytes)| (id, bytes.map(|bytes| bytes.to_vec())))
         .collect()
+}
+
+/// The ids one query of a fetch's planning answers when it starts at `ids`,
+/// or why Postgres ended it, which it does after `within`.
+#[allow(
+    clippy::expect_used,
+    reason = "a test's helper: a panic is the failure report"
+)]
+pub async fn ancestors(
+    config: &Config,
+    repository: &str,
+    ids: &[ObjectId],
+    within: Duration,
+) -> Result<Vec<ObjectId>, String> {
+    let database = Database::new(&config.database).expect("a database configuration");
+    let pool = database.pool(1).expect("a pool");
+    let repository = repository.parse().expect("a repository id");
+    pool.read_part(async |client| {
+        let mut found = Vec::new();
+        let whole = objects::ancestors(client, repository, ids, 10_000, within, |id, _| {
+            found.push(id);
+            true
+        })
+        .await?;
+        Ok((found, whole))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The Postgres sessions of one pooled connection's worth of a replica: the one
+/// that ran a planning query whose caller wanted no row past the first, and the
+/// one that ran the read after it.
+#[allow(
+    clippy::expect_used,
+    reason = "a test's helper: a panic is the failure report"
+)]
+pub async fn sessions_around_a_stopped_query(
+    config: &Config,
+    repository: &str,
+    ids: &[ObjectId],
+) -> (i32, i32) {
+    let database = Database::new(&config.database).expect("a database configuration");
+    let pool = database.pool(1).expect("a pool");
+    let repository = repository.parse().expect("a repository id");
+    let session = async |client: &tokio_postgres::Client| -> Result<i32, DbError> {
+        let row = client.query_one("SELECT pg_backend_pid()", &[]).await?;
+        Ok(row.get(0))
+    };
+    let stopped = pool
+        .read_part(async |client| {
+            let stopped = session(client).await?;
+            let within = Duration::from_secs(6);
+            let whole =
+                objects::ancestors(client, repository, ids, 10_000, within, |_, _| false).await?;
+            Ok((stopped, whole))
+        })
+        .await
+        .expect("a query");
+    (stopped, pool.read(session).await.expect("a query"))
 }
 
 /// Every pooled connection of one replica.
@@ -114,6 +174,24 @@ impl TakenPool {
     /// instead, they are closed.
     pub fn give_back(self) {
         self.0.into_iter().for_each(Pooled::answered);
+    }
+}
+
+/// How one replica's fetch streams are framed, for the suite to change.
+pub struct Framing(Arc<Replica>);
+
+impl Framing {
+    /// Limits the whole objects of a frame to `bytes`, or removes the limit.
+    pub fn set_frame_bytes(&self, bytes: Option<usize>) {
+        let bytes = bytes.unwrap_or(0);
+        self.0.frame_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends the fetch streams that follow after `frames` frames, without
+    /// `done`, or lets them run.
+    pub fn cut_after(&self, frames: Option<u32>) {
+        let frames = frames.map_or(usize::MAX, |frames| frames as usize);
+        self.0.cut_after.store(frames, Ordering::Relaxed);
     }
 }
 
@@ -148,6 +226,11 @@ impl Hooks<'_> {
             taken.push(connection);
         }
         TakenPool(taken)
+    }
+
+    /// The framing of this replica's fetch streams.
+    pub fn framing(&self) -> Framing {
+        Framing(self.0.replica.clone())
     }
 
     /// Whether this replica may write now.

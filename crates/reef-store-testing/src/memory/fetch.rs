@@ -2,15 +2,16 @@
 //! driving `reef-store-core`'s `TreeWalker`, `CommitPlanner` and
 //! `ObjectFramer`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use reef_api::store::v1;
 use reef_objects::{Object, ObjectId, decode};
-use reef_store_core::errors::{invalid_resume_token, repository_not_found};
+use reef_store_core::errors::repository_not_found;
 use reef_store_core::fetch::{
-    CommitPlanner, Emit, ObjectFramer, TreeWalker, validate_fetch_commits, validate_fetch_objects,
+    CommitPlanner, Emit, Frame, ObjectFramer, ResumeTokens, TreeWalker, validate_fetch_commits,
+    validate_fetch_objects,
 };
-use reef_store_core::tokens::{Cursor, make};
 use tonic::Status;
 use tonic::codegen::BoxStream;
 use tonic::codegen::tokio_stream;
@@ -25,13 +26,31 @@ struct PlanItem {
     complete: bool,
 }
 
-fn resume_start(resume: Option<u64>, len: usize) -> Result<usize, Status> {
-    let start = resume.unwrap_or(0);
-    let start = usize::try_from(start).unwrap_or(usize::MAX);
-    if start > len {
-        return Err(invalid_resume_token());
+/// Whether the walk reads these bytes to make its plan. Wrong bytes of any
+/// other object are found only as it is sent.
+fn planned_from(encoding: &[u8]) -> bool {
+    matches!(decode(encoding), Ok(Object::Tree(_) | Object::ChunkList(_)))
+}
+
+/// The frames of `items` from `start`. The object of an item in `corrupt` is
+/// listed missing and not sent.
+fn pack(
+    mut packer: ObjectFramer,
+    items: &[PlanItem],
+    start: usize,
+    corrupt: &HashSet<ObjectId>,
+) -> Vec<Frame> {
+    packer.start_at(start);
+    let mut built = Vec::new();
+    for item in items.iter().skip(start) {
+        if corrupt.contains(&item.id) {
+            built.extend(packer.unreadable(item.id));
+        } else {
+            built.extend(packer.push(item.id, Arc::clone(&item.encoding), item.complete));
+        }
     }
-    Ok(start)
+    built.extend(packer.finish());
+    built
 }
 
 /// `FetchObjects` (ADR 0127 decision 8).
@@ -74,33 +93,31 @@ pub(crate) fn fetch_objects(
             let encoding = repo
                 .objects
                 .get(&id)
+                .filter(|stored| !repo.corrupt.contains(&id) || !planned_from(&stored.encoding))
                 .map(|stored| Arc::clone(&stored.encoding));
             walker.feed(id, encoding.as_deref());
         }
     }
-    let start = resume_start(valid.resume, items.len())?;
+    let ids: Vec<ObjectId> = items.iter().map(|item| item.id).collect();
+    let (mut tokens, start) = ResumeTokens::open(valid.fingerprint, &ids, valid.resume)?;
     let mut packer = ObjectFramer::new(shared.frame_budget());
     for id in &missing {
         packer.missing(*id);
     }
-    packer.start_at(start);
-    let mut built = Vec::new();
-    for item in items.iter().skip(start) {
-        built.extend(packer.push(item.id, Arc::clone(&item.encoding), item.complete));
-    }
-    built.extend(packer.finish());
-    let total = items.len();
-    let mut responses: Vec<v1::FetchObjectsResponse> = built
+    let mut responses: Vec<v1::FetchObjectsResponse> = pack(packer, &items, start, &repo.corrupt)
         .into_iter()
         .map(|frame| v1::FetchObjectsResponse {
             objects: frame.objects,
             missing_ids: frame.missing_ids,
-            resume_token: make(valid.fingerprint, &Cursor::Sent(frame.resume_next as u64)),
-            done: frame.resume_next == total,
+            resume_token: tokens.at(frame.resume_next),
+            done: false,
             complete: frame.complete,
             parts: frame.parts,
         })
         .collect();
+    if let Some(last) = responses.last_mut() {
+        last.done = true;
+    }
     if let Some(cut) = shared.cut_after()
         && cut < responses.len()
     {
@@ -147,18 +164,13 @@ pub(crate) fn fetch_commits(
             });
         }
     }
-    let start = resume_start(valid.resume, items.len())?;
+    let ids: Vec<ObjectId> = items.iter().map(|item| item.id).collect();
+    let (mut tokens, start) = ResumeTokens::open(valid.fingerprint, &ids, valid.resume)?;
     let mut packer = ObjectFramer::new(shared.frame_budget());
     for id in &plan.missing {
         packer.missing(*id);
     }
-    packer.start_at(start);
-    let mut built = Vec::new();
-    for item in items.iter().skip(start) {
-        built.extend(packer.push(item.id, Arc::clone(&item.encoding), item.complete));
-    }
-    built.extend(packer.finish());
-    let total = items.len();
+    let built = pack(packer, &items, start, &repo.corrupt);
     let unknown: Vec<Vec<u8>> = plan
         .unknown_haves
         .iter()
@@ -175,12 +187,15 @@ pub(crate) fn fetch_commits(
             } else {
                 Vec::new()
             },
-            resume_token: make(valid.fingerprint, &Cursor::Sent(frame.resume_next as u64)),
-            done: frame.resume_next == total,
+            resume_token: tokens.at(frame.resume_next),
+            done: false,
             complete: frame.complete,
             parts: frame.parts,
         })
         .collect();
+    if let Some(last) = responses.last_mut() {
+        last.done = true;
+    }
     if let Some(cut) = shared.cut_after()
         && cut < responses.len()
     {

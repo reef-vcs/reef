@@ -12,6 +12,7 @@ pub mod closure;
 pub mod errors;
 pub mod fetch;
 pub mod grpc;
+mod interned;
 pub mod limits;
 pub mod log;
 pub mod names;

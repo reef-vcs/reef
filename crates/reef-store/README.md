@@ -4,9 +4,9 @@ The Reef store server (R4.02, ADR 0129): the `reef.store.v1` protocol over
 Postgres and an S3-compatible bucket.
 
 It is built in parts. `serve` answers `RepositoryService` (`GetStoreInfo`,
-`CreateRepository`, `GetRepository`) and `ObjectService`'s uploads
-(`CheckObjects`, `PutObjects`) over TLS. Its download streams and the other
-three services answer `UNIMPLEMENTED`. To run it on a network, read
+`CreateRepository`, `GetRepository`) and `ObjectService`'s uploads and
+downloads (`CheckObjects`, `PutObjects`, `FetchObjects`, `FetchCommits`) over
+TLS. `ConfirmObjects` and the other three services answer `UNIMPLEMENTED`. To run it on a network, read
 [docs/store-server.md](../../docs/store-server.md): the limits on connections,
 addresses and tokens, PROXY protocol, the ops port, what to alert on and how to
 stop it. The crate also holds:
