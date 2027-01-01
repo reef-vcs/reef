@@ -13,10 +13,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
+use futures::TryStreamExt as _;
 use reef_objects::{Kind, ObjectId};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{Expect, Facts, Known, Partial, Verified, edge_ids};
 use tokio_postgres::GenericClient;
+use tokio_postgres::types::ToSql;
 
 use super::DbError;
 use crate::segment::SegmentId;
@@ -196,6 +198,81 @@ pub(crate) async fn stored(
             ))
         })
         .collect()
+}
+
+/// The commits of those of `ids` the repository holds, each with its parents,
+/// and their ancestors; `None` for parents where the object is not a commit.
+/// The ids asked about are answered first, so `limit` is to be at least their
+/// number. No more than `limit` ids are looked up, parents that are not stored
+/// among them, so what one query does is bounded whatever the commits name.
+///
+/// Each row goes to `row` as it arrives, until it answers `false`. Answers
+/// whether the query's rows all arrived. Postgres ends the query after
+/// `within`, so that it does not go on once its caller has given it up. Unless
+/// the answer is `true`, the connection is in the middle of a transaction and
+/// is not one to use again.
+pub(crate) async fn ancestors(
+    client: &impl GenericClient,
+    repo: RepoId,
+    ids: &[ObjectId],
+    limit: usize,
+    within: Duration,
+    mut row: impl FnMut(ObjectId, Option<Vec<ObjectId>>) -> bool,
+) -> Result<bool, DbError> {
+    let (repo, ids) = (repo.as_i64(), bytes_of(ids));
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let commit = i16::from(Kind::Commit.byte());
+    let parameters: [&(dyn ToSql + Sync); 4] = [&repo, &ids, &limit, &commit];
+    let begin = format!(
+        "BEGIN READ ONLY; SET LOCAL statement_timeout = {}",
+        within.as_millis()
+    );
+    client.batch_execute(&begin).await?;
+    // The parents of a commit lead its edges. Only ids go through the
+    // recursion, so that Postgres holds little for it and nothing on disk; the
+    // parents are read again as the rows are answered. Each step looks one id
+    // up at a time: a join would leave the planner, which expects one row of a
+    // repository it has no statistics for, to compare every row with every id.
+    let found = client
+        .query_raw(
+            "WITH RECURSIVE walk (object_id) AS (
+                 SELECT object_id FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
+               UNION
+                 SELECT substring(held.parents FROM nth * 32 + 1 FOR 32)
+                 FROM walk
+                 CROSS JOIN LATERAL (
+                     SELECT substring(edges FROM 1 FOR parent_count * 32) AS parents
+                     FROM objects
+                     WHERE repo_id = $1 AND object_id = walk.object_id AND kind = $4
+                     OFFSET 0
+                 ) AS held
+                 CROSS JOIN LATERAL generate_series(0, length(held.parents) / 32 - 1) AS nth
+             )
+             SELECT found.object_id, found.parents
+             FROM (SELECT object_id FROM walk LIMIT $3) AS named
+             CROSS JOIN LATERAL (
+                 SELECT object_id, CASE WHEN kind = $4 THEN
+                            COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
+                        END AS parents
+                 FROM objects
+                 WHERE repo_id = $1 AND object_id = named.object_id
+                 OFFSET 0
+             ) AS found",
+            parameters,
+        )
+        .await?;
+    let mut found = std::pin::pin!(found);
+    while let Some(next) = found.try_next().await? {
+        let parents = next
+            .get::<_, Option<&[u8]>>(1)
+            .map(|parents| parents.chunks(32).map(object_id).collect())
+            .transpose()?;
+        if !row(object_id(next.get(0))?, parents) {
+            return Ok(false);
+        }
+    }
+    client.batch_execute("COMMIT").await?;
+    Ok(true)
 }
 
 /// The sizes of the caller's partial uploads of those of `ids` it has one of.

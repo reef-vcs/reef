@@ -214,28 +214,28 @@ impl Replica {
             .map(|object| (object.id, object.edges.clone()))
             .collect();
         let mut decoded_bytes = 0_usize;
-        // Of the assembled ones kept above, until they are walked.
-        let mut places = Vec::new();
+        // Taken at the first object this call assembles, and held until what is
+        // kept of them is walked.
+        let mut place = None;
         let mut complete = self.put_wholes(repo, stripe, wholes).await?;
         let mut parts = Vec::with_capacity(valid.parts.len());
         for part in valid.parts {
             let id = part.id;
             let size = usize::try_from(part.size).unwrap_or(usize::MAX);
             let put = self
-                .put_part(repo, &caller.token_id, Arc::new(part))
+                .put_part(repo, &caller.token_id, Arc::new(part), &mut place)
                 .await?;
             if let Some(found) = put.complete {
                 complete.insert(id, found);
             }
             // An assembled object is walked as it was decoded, not read back.
             let mut put = put;
-            if let Some((object, place)) = put.assembled.take()
+            if let Some(object) = put.assembled.take()
                 && put.complete == Some(false)
                 && decoded_bytes.saturating_add(size) <= WALK_BYTES as usize
             {
                 decoded_bytes += size;
                 decoded.insert(id, Arc::unwrap_or_clone(object).edges);
-                places.push(place);
             }
             parts.push((id, put));
         }
@@ -246,7 +246,7 @@ impl Replica {
             .map(|(id, _)| *id)
             .collect();
         let whole = self.complete_closures(repo, &incomplete, decoded).await?;
-        drop(places);
+        drop(place);
         let state = |id: &ObjectId| {
             complete
                 .get(id)
@@ -556,7 +556,7 @@ impl Replica {
         Ok(whole.iter().copied().collect())
     }
 
-    fn unread(&self, error: ReadError) -> Status {
+    pub(super) fn unread(&self, error: ReadError) -> Status {
         match error {
             ReadError::Db(error) => self.failed(error),
             ReadError::Bucket(error) => bucket_failed(&error),

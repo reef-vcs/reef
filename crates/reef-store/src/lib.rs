@@ -31,6 +31,7 @@ mod segment;
 mod server;
 mod service;
 mod store;
+mod streams;
 mod subscribe;
 pub mod telemetry;
 #[cfg(feature = "testing")]

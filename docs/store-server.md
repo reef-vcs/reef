@@ -2,7 +2,7 @@
 
 `reef-store` serves the store protocol ([store-protocol.md](store-protocol.md)) over one TLS port, with Postgres for its metadata and an S3-compatible bucket. The decisions behind it are [ADR 0129](adr/0129-store-server.md).
 
-It is built in parts. Today it answers `GetStoreInfo`, `CreateRepository`, `GetRepository`, `CheckObjects` and `PutObjects`. `FetchObjects`, `FetchCommits` and the other three services of the protocol answer `UNIMPLEMENTED`, so a store takes objects and gives none back yet.
+It is built in parts. Today it answers `GetStoreInfo`, `CreateRepository`, `GetRepository`, `CheckObjects`, `PutObjects`, `FetchObjects` and `FetchCommits`. `ConfirmObjects` and the other three services of the protocol answer `UNIMPLEMENTED`, so a store takes objects and gives them back, and moves no ref yet.
 
 This page is for the person who runs it: how to start it, what it limits, what to watch and how to stop it. The [crate's README](../crates/reef-store/README.md) has every command, every configuration key, what the database role needs, and how to fail over.
 
@@ -140,13 +140,22 @@ Each replica applies these on its own.
 | **16 writes committing at once**, half of `database.max_connections`, 2 s to get a place | Calls that write, from any tokens | Reads go on. A write that waits 2 s is answered `UNAVAILABLE` with `cause` `writes_waiting`, as when a synchronous standby has stopped answering. | A commit is answered |
 | **32 database connections** (`database.max_connections`), 2 s to get one | Calls from any tokens. One token can have as many calls in flight as there are connections. | Calls wait their turn, first come first served. One that waits 2 s is answered `UNAVAILABLE`. | A call ends |
 | **64 bucket requests** | Calls from any tokens | Calls wait their turn | A request ends, within 25 s |
-| **2 large objects assembled at once**, up to about 150 MiB of memory each | Calls that send the last part of an object over 1 MiB | The next one is refused, `limit` `assemblies` | An assembly ends, once its object is committed and walked |
+| **2 calls assembling large objects at once**, up to about 150 MiB of memory each | Calls that send the last part of an object over 1 MiB | The next one is refused, `limit` `assemblies` | A call has committed and walked what it assembled |
 | **2 completeness walks at once**, each reading at most 10,000 objects below those asked about, and 16 MiB | Calls that ask about objects stored before what they reference | Such a call waits 1 s, then answers `PRESENT` without a walk. What a walk does not reach is answered `PRESENT` too. | A walk ends |
-| **30 s per call**, 1,100 streams per connection | | | |
+| **30 s per call**. For a fetch it covers only the call's handler: its first frame can come later; 1,100 streams per connection | | | |
+| **16 fetch streams per token**, 64 per repository | Whoever holds the token; tokens that may read the repository | Other tokens and repositories are not affected until 64 streams are on one repository. The next stream is refused, `limit` `fetch_streams_per_token` or `fetch_streams_per_repository` | A stream ends, or its client cancels it |
+| **320 MiB held by fetch streams**, half of it by one token. A stream counts as 4 MiB, and its plan and a large object it is sending are added. The last 32 MiB is for a token holding at most 5 MiB | Tokens that may read. **Two tokens are enough to fill it**, and a reader that takes one frame a minute keeps its part | Large fetches by others are refused or ended, `limit` `fetch_memory`, for as long as the holders go on. A small fetch still gets through, unless about eight tokens fetch something small at that moment. A fetch that would pass half of it alone is refused for good: a history past about 1.4 million commits cannot be fetched from a store yet, by a clone or a later fetch, with haves or without ([#811](https://github.com/reef-vcs/reef/issues/811)) | A stream ends |
+| **Half the pool's connections for the streams' reads**, half of those for one token | Tokens that may read | One token leaves others half of them, and its own wait their turn; two or more tokens can take them all. A query of a commit plan that runs 6 s is ended, and its call answers `UNAVAILABLE` | A read ends |
+| **2 wide fetch plans at once**, 1 for a token: a plan that reads 1 MiB of segments in one round, or holds 24 MiB. A round reads at most 8 MiB | Tokens that may read. Two tokens can hold both places | Another wide plan waits, 30 s at most, then is refused, `limit` `fetch_wide`; narrow ones go on, with 32 MiB of the 128 MiB for decoding trees that wide ones do not take | A plan is made |
+| **The walk of one fetch**, 67,108,864: a tree entry counts 1, a round of reads 16,384, 16 places looked ahead at 1, and 256 bytes of trees read 1, or 16 bytes read a second time | A fetch of a tree some 4,000 levels deep, of thousands of roots over directories of thousands of entries, or one made to read the same trees over. One call still walks about 2 GiB of trees | The fetch is refused for good, `limit` `fetch_walk` | It does not recur with fewer ids or haves in the call |
+| **1,024 parents and 2,047 trees a commit** | Tokens that may write | A `PutObjects` that carries such a commit is refused whole, `limit` `commit_parents` or `commit_trees`, naming it | Never: it is a limit of the store, not of the repository's format |
+| **60 s for a reader to take a frame** | The reader of a fetch stream | Its stream ends `UNAVAILABLE`, `cause` `reader_stalled`; 5 s later its connection is closed if it has not taken that | |
 
-**Memory.** Size a replica at 2 GiB. The large objects and walks above took about 620 MiB at most, with trees of 16 MiB, which leaves room for the 1 GiB that a collector's mark may take once collection is served. What the calls in flight decode of smaller objects comes on top.
+**Memory.** Size a replica at 2 GiB. Large objects completing, walks of trees of 16 MiB and 64 fetch streams listing 390,000 missing files, all at once, needed about 570 MiB in use. What the process keeps on top depends on the allocator: it was up to 1.66 GB in all on macOS, and is not measured on Linux, which is where replicas run. What the calls in flight decode of smaller objects comes on top. Collection is not served yet, and what its mark may take beside this is to be measured first.
 
-A call refused at a limit is `RESOURCE_EXHAUSTED` with metadata `limit` and `retry_after_ms`.
+A call refused at a limit is `RESOURCE_EXHAUSTED` with metadata `limit` and `retry_after_ms`, except where the same call would be refused however long it waited: then it is `INVALID_ARGUMENT` with `limit`, and clients do not retry it. A fetch stream that has begun can be refused too, and its client resumes from the last `resume_token`.
+
+**Readers.** A client has to read each fetch stream it opens, or cancel it. Streams on one connection share its flow control, so a client that reads one of them to its end before it starts on the next can leave the others without a frame taken for 60 s. The server cannot reset a stream whose reader takes nothing, so it closes the connection, which ends that client's other calls on it too. It does so 5 s after it ends a stream for a stall or for a token that stopped working, and 60 s after any other ending that is not taken. **Give each party a connection of its own:** behind an HTTP/2 proxy that carries several tokens over one, one of them can end the others' calls.
 
 ### Quotas
 
@@ -238,6 +247,10 @@ No label names a repository, a token or an address.
 | `reef_store_objects_stored_total` | objects stored |
 | `reef_store_object_bytes_stored_total` | the bytes of their encodings |
 | `reef_store_bucket_corrupt_total` | reads of an object whose bytes in the bucket are gone or are not its own |
+| `reef_store_stream_frames_total` | frames fetch streams sent |
+| `reef_store_stream_bytes_total` | the bytes of the objects in them |
+| `reef_store_stream_stalls_total` | fetch streams ended because their reader took no frame |
+| `reef_store_stream_connections_closed_total` | connections closed because a stream's ending was not taken |
 | `reef_store_db_transaction_seconds` | how long a write transaction took |
 | `reef_store_db_errors_total` | requests that failed on the database |
 
@@ -249,7 +262,8 @@ No label names a repository, a token or an address.
 | `sum(reef_store_owner_valid) == 0` | no replica may write: check the database, the bucket and the log |
 | a log line `refusing tokens that were revoked`, or `was retired` | the database is older than the bucket: it was restored or rewound |
 | `reef_store_blocked_repositories > 0` | the bucket holds another history of a repository, as after a restore nobody announced |
-| `reef_store_bucket_corrupt_total` rises | the bucket lost or altered stored bytes; the log names the repository and the object |
+| `reef_store_bucket_corrupt_total` rises | the bucket lost or altered stored bytes; the log names the repository and one such object, at most every 10 s |
+| `reef_store_stream_stalls_total` or `reef_store_stream_connections_closed_total` rises | a client opens fetch streams and does not read them, or shares a connection with one that does not |
 | a rate of `reef_store_rpc_requests_total{code="Unavailable"}` or `{code="DeadlineExceeded"}` | the database or the bucket is failing or slow |
 | `reef_store_resource_refusals_total{limit="connections"}` rises | the replica is full: add a replica, or find who holds the connections |
 | `reef_store_resource_refusals_total` rises for another `limit` | one token, repository or address is at its limit |

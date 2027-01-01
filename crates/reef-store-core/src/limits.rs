@@ -12,6 +12,12 @@ pub const MAX_BATCH_ENTRIES: usize = 4096;
 pub const MAX_CHECK_IDS: usize = 10_000;
 /// The most `FetchCommits` wants or haves.
 pub const MAX_COMMIT_IDS: usize = 1024;
+/// The most parents of a commit a store takes. The object format allows more:
+/// the limit is the store's, so that no commit is too heavy to plan with.
+pub const MAX_COMMIT_PARENTS: usize = 1024;
+/// The most tree terms of a commit a store takes, for the same reason. A
+/// commit has an odd count of them.
+pub const MAX_COMMIT_TREES: usize = 2047;
 /// The most `FetchObjects` haves.
 pub const MAX_HAVE_IDS: usize = 16;
 /// The most attestations in one `PutAttestations` call.
