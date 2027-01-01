@@ -4,7 +4,8 @@
 //!
 //! What a ref already reaches is complete, as git takes it to be, so only the
 //! commits the new tips add are walked, and in each only what differs from
-//! its parents.
+//! its parents. A tip that a ref names is not walked at all, and asks for no
+//! object but its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +15,22 @@ use gix::object::Kind;
 /// Checks that each of `tips` is a commit, and that everything it reaches is
 /// in `repo`; `Err` names what is missing or wrong.
 pub(super) fn check(repo: &gix::Repository, tips: &[ObjectId]) -> Result<(), String> {
+    for tip in tips {
+        if kind(repo, *tip)? != Kind::Commit {
+            return Err(format!("{tip} is not a commit"));
+        }
+    }
+    // The usual case when nothing is new, answered from the refs alone.
+    let named: HashSet<ObjectId> = repo
+        .references()
+        .map_err(|error| error.to_string())?
+        .all()
+        .map_err(|error| error.to_string())?
+        .filter_map(|reference| Some(reference.ok()?.try_id()?.detach()))
+        .collect();
+    if tips.iter().all(|tip| named.contains(tip)) {
+        return Ok(());
+    }
     let mut held = HashSet::new();
     let references = repo.references().map_err(|error| error.to_string())?;
     for reference in references.all().map_err(|error| error.to_string())? {
@@ -25,15 +42,11 @@ pub(super) fn check(repo: &gix::Repository, tips: &[ObjectId]) -> Result<(), Str
             held.insert(id.detach());
         }
     }
-    let mut new = Vec::new();
-    for tip in tips {
-        if kind(repo, *tip)? != Kind::Commit {
-            return Err(format!("{tip} is not a commit"));
-        }
-        if !held.contains(tip) {
-            new.push(*tip);
-        }
-    }
+    let new: Vec<ObjectId> = tips
+        .iter()
+        .filter(|tip| !held.contains(*tip))
+        .copied()
+        .collect();
     if new.is_empty() {
         return Ok(());
     }

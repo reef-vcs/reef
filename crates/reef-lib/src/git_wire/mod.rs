@@ -491,6 +491,7 @@ fn fetch<T: Transport>(
         .collect();
     let tips: Vec<ObjectId> = advertised.iter().flatten().copied().collect();
     let mut pack = None;
+    let mut all_here = tips.is_empty();
     if !tips.is_empty() {
         if ref_map.object_hash != incoming.object_hash() {
             return Err(format!(
@@ -510,6 +511,7 @@ fn fetch<T: Transport>(
                     .is_some_and(|id| connected::check(&incoming, &[id.to_owned()]).is_ok())
             })
             .collect();
+        all_here = complete.iter().all(|&here| here);
         let wanted = receive::Wanted {
             incoming: &incoming,
             ref_map: &ref_map,
@@ -528,10 +530,13 @@ fn fetch<T: Transport>(
         // failure.
         let _ = gix::protocol::indicate_end_of_interaction(&mut transport, false);
     }
-    // The pack that has just arrived too.
-    quarantine::list_packs(&incoming);
-    connected::check(&incoming, &tips)
-        .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
+    // Nothing new was asked for when every commit was found complete above.
+    if !all_here {
+        // The pack that has just arrived too.
+        quarantine::list_packs(&incoming);
+        connected::check(&incoming, &tips)
+            .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
+    }
     let keep = match pack {
         // A pack for each small fetch would fill the object store of whoever
         // keeps the repository open, with no git to merge them.
