@@ -198,8 +198,6 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("db/evidence.rs", "list_evidence"),
         ("db/evidence.rs", "git_tree_ids"),
         ("db/store_attestations.rs", "attestation_ids_of"),
-        ("db/store_attestations.rs", "evidence_added_since"),
-        ("db/store_attestations.rs", "evidence_links_since"),
         ("db/evidence.rs", "doom_evidence"),
         ("db/evidence.rs", "delete_doomed_evidence"),
         ("db/artifacts.rs", "plan_artifacts"),
@@ -215,7 +213,8 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("db/comments.rs", "job_usage_on_tree"),
         ("db/jobs.rs", "list_jobs"),
     ]),
-    column("jobs", "commit_id", One(Commit), Keep),
+    column("jobs", "commit_id", One(Commit), Keep)
+        .read_by(&[("db/store_attestations.rs", "job_evidence_since")]),
     column("jobs", "base_tree_id", One(Tree), Keep)
         .read_by(&[("landing/automatic/judge.rs", "lacks")]),
     column("jobs", "base_commit_id", One(Commit), Keep),

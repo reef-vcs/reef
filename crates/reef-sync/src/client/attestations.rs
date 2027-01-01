@@ -233,6 +233,10 @@ impl Repository {
                         Some(&row) => SyncError::AttestationRefused {
                             row,
                             code: refusal.metadata.get("why").cloned().unwrap_or_default(),
+                            witness: refusal
+                                .metadata
+                                .get("witness")
+                                .and_then(|index| index.parse().ok()),
                             why: refusal.message,
                         },
                         None => SyncError::Refused(refusal),

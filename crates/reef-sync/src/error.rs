@@ -162,6 +162,8 @@ pub enum SyncError {
         /// The refusal's `why`: `certificate_held`, `witnesses`, `change_ids`, `signature`
         /// and the others ADR 0127 names. Empty when the store gave none.
         code: String,
+        /// The index of the witness refused, among the row's, when the refusal names one.
+        witness: Option<usize>,
         /// The store's message.
         why: String,
     },

@@ -7,7 +7,7 @@
 //! cleared the cache's marks since before the push's first request (`ClearCount`), in this
 //! daemon or in another.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::FutureExt as _;
@@ -446,9 +446,9 @@ impl Job {
             .await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
-        // Saved before anything is marked: a later walk ends at a mark, and would not find
-        // these commits again.
-        let held = attest::owe_commits(&self.db, &cache, repo, remote, &pushed.commits);
+        // Owed before the view records the push: a push cut between them finds the same
+        // commits again. Failing, it saves no head, and a later push finds them too.
+        let owed = self.step().owe(&self.key, plan.new).await;
         self.count_owed();
         let recorded = self
             .record(&plan)
@@ -459,10 +459,7 @@ impl Job {
         }
         *lock(&self.progress.landed) = Some((plan.new, recorded));
         self.reached(PushPoint::Recorded)?;
-        // Left unmarked, the commits are walked again and owed then.
-        if held.is_ok() {
-            self.mark(&cache, &pushed, *lock(&host.since));
-        }
+        self.mark(&cache, &pushed, *lock(&host.since));
         self.reached(PushPoint::Marked)?;
         tracing::info!(
             store_remote = %remote,
@@ -471,7 +468,7 @@ impl Job {
             agent = %agent,
             "pushed to a store"
         );
-        self.send_attestations(&repository, &cache, held).await;
+        self.send_attestations(&repository, owed).await;
         self.progress.pushed().ok_or(StorePushError::Stopping)
     }
 
@@ -485,25 +482,27 @@ impl Job {
         }
     }
 
+    /// The attestation step of this push.
+    fn step(&self) -> attest::Step<'_> {
+        attest::Step {
+            db: &self.db,
+            repo: self.request.repo,
+            remote: &self.request.remote,
+            handle: &self.handle,
+            sigstore: self.sigstore.clone(),
+            report: &self.progress.attestations,
+        }
+    }
+
     /// Sends what the remote is owed. The push has succeeded, so a failure is only reported.
     async fn send_attestations(
         &self,
         repository: &Repository,
-        cache: &ObjectCache,
-        held: Result<HashSet<ObjectId>, attest::AttestError>,
+        owed: Result<(), attest::AttestError>,
     ) {
-        let (repo, remote) = (self.request.repo, &self.request.remote);
-        let step = attest::Step {
-            db: &self.db,
-            repo,
-            remote,
-            repository,
-            cache,
-            sigstore: self.sigstore.clone(),
-            report: &self.progress.attestations,
-        };
-        let outcome = match held {
-            Ok(held) => step.run(&held).await,
+        let remote = &self.request.remote;
+        let outcome = match owed {
+            Ok(()) => self.step().run(repository).await,
             Err(error) => Err(error),
         };
         self.count_owed();
@@ -658,15 +657,15 @@ impl Job {
             error = %ErrorChain(&source),
             "the store no longer vouches for what it held; clearing every store mark"
         );
+        // What it was given is no longer known: everything it is owed is worked out again.
+        if let Err(error) = self.db.forget_attestations(self.request.repo, &remote) {
+            tracing::warn!(error = %ErrorChain(&error), "cannot forget what was owed");
+        }
         if let Err(error) = cache.clear_on_store() {
             return StorePushError::Marks {
                 store: Box::new(source),
                 source: error,
             };
-        }
-        // The next walk finds every commit again. Kept, it would only be sent again.
-        if let Err(error) = self.db.forget_attestations(self.request.repo, &remote) {
-            tracing::warn!(error = %ErrorChain(&error), "cannot forget what was owed");
         }
         let Doubt::Stop(why) = doubt else {
             return StorePushError::Push { remote, source };
@@ -840,8 +839,6 @@ impl PushHost for Host {
 
     fn clear_marks(&self) -> Result<(), BoxError> {
         *lock(&self.since) = self.cache.clear_on_store()?;
-        // The walk that follows finds every commit again.
-        self.db.forget_attestations(self.repo, &self.remote)?;
         Ok(())
     }
 }

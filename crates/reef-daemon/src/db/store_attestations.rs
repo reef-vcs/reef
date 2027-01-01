@@ -1,8 +1,9 @@
-//! The attestations this daemon still owes each store remote, how far it has looked for new
-//! ones (R4.03), and the rows a push reads to send them. What is remembered lives in `meta`, one
-//! row per owed attestation, so that settling one rewrites nothing else.
+//! What this daemon still owes each store remote of attestations, the commits it has owed them
+//! up to, how far it has looked for rows added since (R4.03), and the rows a push reads to send
+//! them. What is remembered lives in `meta`: one row per owed attestation, so that settling one
+//! rewrites nothing else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ const OWED_PREFIX: &str = "attest_owed:";
 /// The `meta` key of [`SeenRows`] is this, the repository, `:`, the remote's name as a JSON
 /// string and `:`.
 const SEEN_PREFIX: &str = "attest_seen:";
+/// The `meta` key of a remote's heads is this, as [`SEEN_PREFIX`]'s is.
+const HEADS_PREFIX: &str = "attest_heads:";
 
 /// Which table an attestation's row is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,55 +45,56 @@ pub struct OwedAttestation {
     pub kind: AttestationKind,
     /// SHA-256 of its envelope.
     pub id: String,
-    /// The changes to link it to, each of a commit the store holds.
-    pub change_ids: BTreeSet<String>,
+    /// How often it has been owed: settling one read earlier leaves it owed again.
+    pub version: i64,
 }
 
-/// How far the rows added to `evidence`, `evidence_links` and `provenance` were read for one
+/// How a push changes the heads of one remote: the commit this daemon has owed each of its refs
+/// up to, by the ref's name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeadsUpdate {
+    /// What was owed was worked out from heads that were saved, not from none.
+    pub from_saved: bool,
+    /// The heads to save, each by its ref.
+    pub set: BTreeMap<String, String>,
+    /// The refs whose head is dropped.
+    pub remove: Vec<String>,
+}
+
+/// How far the rows added to `evidence_links`, `job_evidence` and `provenance` were read for one
 /// store remote.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenRows {
     /// The newest time among the rows read, never one ahead of the clock.
     pub since: i64,
+    /// The clock at that read: a clock that now says less was set back.
+    pub clock: i64,
     /// The rows queued whose time is near or after `since`, by a key naming the table and the
     /// row, with that time: the next read finds them again.
     pub window: BTreeMap<String, i64>,
 }
 
-/// An `evidence` row as a push looks for new ones.
-pub struct NewEvidence {
-    /// Its id.
+/// A row naming a commit an attestation was made for, as a push looks for new ones.
+pub struct NamedCommit {
+    /// The attestation.
     pub id: String,
-    /// The tree it is about.
-    pub tree_id: String,
-    /// When it was added.
-    pub added_at: i64,
+    /// What tells this row from the attestation's others: the change of a link, the job of a
+    /// job's acceptance.
+    pub row: String,
+    /// The commit.
+    pub commit_id: String,
+    /// When the row was written.
+    pub at: i64,
 }
 
-/// An `evidence_links` row, with the tree of its evidence.
-pub struct NewLink {
-    /// The evidence.
-    pub evidence_id: String,
+/// One `evidence_links` row of a piece of evidence.
+pub struct EvidenceChange {
     /// The change it was added for.
     pub change_id: String,
     /// The commit it was added for.
     pub commit_id: String,
-    /// The tree the evidence is about.
-    pub tree_id: String,
-    /// When the link was made.
-    pub linked_at: i64,
-}
-
-/// A `provenance` row as a push looks for new ones.
-pub struct NewProvenance {
-    /// Its id.
-    pub id: String,
-    /// The commit it is about.
-    pub commit_id: String,
-    /// That commit's change.
-    pub change_id: String,
-    /// When it was recorded.
-    pub recorded_at: i64,
+    /// Written by the add that first stored the evidence (as [`Db::first_add_links`]).
+    pub first_add: bool,
 }
 
 /// What a row holds that is sent.
@@ -119,12 +123,11 @@ fn remote_prefix(table: &str, repo: RepoId, remote: &str) -> String {
     )
 }
 
-fn owed_key(repo: RepoId, remote: &str, owed: &OwedAttestation) -> String {
+fn owed_key(repo: RepoId, remote: &str, kind: AttestationKind, id: &str) -> String {
     format!(
-        "{}{}:{}",
+        "{}{}:{id}",
         remote_prefix(OWED_PREFIX, repo, remote),
-        owed.kind.letter(),
-        owed.id
+        kind.letter()
     )
 }
 
@@ -148,7 +151,7 @@ fn owed_range(repo: RepoId, remote: &str) -> (String, String) {
     (from, to)
 }
 
-/// Drops what is owed to `remote` and how far it was read.
+/// Drops what is owed to `remote`, its heads and how far rows were read.
 pub(super) fn forget_in(conn: &Connection, repo: RepoId, remote: &str) -> rusqlite::Result<()> {
     let (from, to) = owed_range(repo, remote);
     conn.execute(
@@ -156,40 +159,61 @@ pub(super) fn forget_in(conn: &Connection, repo: RepoId, remote: &str) -> rusqli
         params![from, to],
     )?;
     conn.execute(
-        "DELETE FROM meta WHERE key = ?1",
-        [remote_prefix(SEEN_PREFIX, repo, remote)],
+        "DELETE FROM meta WHERE key IN (?1, ?2)",
+        [
+            remote_prefix(SEEN_PREFIX, repo, remote),
+            remote_prefix(HEADS_PREFIX, repo, remote),
+        ],
     )
     .map(drop)
 }
 
 /// The `meta` prefixes of every remote of `repo`, for the removal of the repository.
-pub(super) fn repository_prefixes(repo: RepoId) -> [String; 2] {
-    [OWED_PREFIX, SEEN_PREFIX].map(|table| format!("{table}{}:", repo.as_hex()))
+pub(super) fn repository_prefixes(repo: RepoId) -> [String; 3] {
+    [OWED_PREFIX, SEEN_PREFIX, HEADS_PREFIX].map(|table| format!("{table}{}:", repo.as_hex()))
+}
+
+/// The prefix of every remote's heads, which a restore drops: what is owed is then worked out
+/// from none.
+pub(super) const HEADS: &str = HEADS_PREFIX;
+
+fn heads_in(conn: &Connection, key: &str) -> rusqlite::Result<Option<BTreeMap<String, String>>> {
+    Ok(value_of(conn, key)?.and_then(|value| serde_json::from_str(&value).ok()))
 }
 
 impl Db {
-    /// Adds `owed` to what `remote` is owed, joining the change ids of one already there, and
-    /// saves `seen`, in one transaction: a row is never read past without being owed.
+    /// Adds `owed` to what `remote` is owed, changes its heads by `heads` and saves `seen`, in
+    /// one transaction: no head or saved time is ever ahead of what is owed.
+    ///
+    /// Heads that were dropped after `heads` was worked out from them stay dropped.
     pub fn owe_attestations(
         &self,
         repo: RepoId,
         remote: &str,
-        owed: &[OwedAttestation],
+        owed: &[(AttestationKind, String)],
+        heads: Option<&HeadsUpdate>,
         seen: Option<&SeenRows>,
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
-            for one in owed {
-                let key = owed_key(repo, remote, one);
-                let mut change_ids = one.change_ids.clone();
-                if let Some(held) = value_of(tx, &key)? {
-                    change_ids.extend(
-                        serde_json::from_str::<BTreeSet<String>>(&held).unwrap_or_default(),
-                    );
-                }
+            for (kind, id) in owed {
                 tx.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-                    params![key, json(&change_ids)?],
+                    "INSERT INTO meta(key, value) VALUES (?1, '1')
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+                    [owed_key(repo, remote, *kind, id)],
                 )?;
+            }
+            if let Some(update) = heads {
+                let key = remote_prefix(HEADS_PREFIX, repo, remote);
+                let held = heads_in(tx, &key)?;
+                if held.is_some() || !update.from_saved {
+                    let mut held = held.unwrap_or_default();
+                    held.retain(|name, _| !update.remove.contains(name));
+                    held.extend(update.set.clone());
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                        params![key, json(&held)?],
+                    )?;
+                }
             }
             if let Some(seen) = seen {
                 tx.execute(
@@ -201,6 +225,17 @@ impl Db {
         })
     }
 
+    /// The heads of `remote`, as hex ids by ref name. `None`: nothing was owed to it yet, or
+    /// they were dropped, so everything it is known to have is owed.
+    pub fn attestation_heads(
+        &self,
+        repo: RepoId,
+        remote: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, DbError> {
+        let key = remote_prefix(HEADS_PREFIX, repo, remote);
+        self.with(|conn| heads_in(conn, &key))
+    }
+
     /// Everything `remote` is owed.
     pub fn owed_attestations(
         &self,
@@ -210,15 +245,15 @@ impl Db {
         let (from, to) = owed_range(repo, remote);
         self.with(|conn| {
             let mut statement = conn.prepare(
-                "SELECT substr(key, length(?1) + 1), value FROM meta
+                "SELECT substr(key, length(?1) + 1), CAST(value AS INTEGER) FROM meta
                  WHERE key >= ?1 AND key < ?2 ORDER BY key",
             )?;
             let rows = statement.query_map(params![from, to], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             let mut owed = Vec::new();
             for row in rows {
-                let (key, change_ids) = row?;
+                let (key, version) = row?;
                 let (kind, id) = match key.split_once(':') {
                     Some(("e", id)) => (AttestationKind::Evidence, id),
                     Some(("p", id)) => (AttestationKind::Provenance, id),
@@ -227,15 +262,14 @@ impl Db {
                 owed.push(OwedAttestation {
                     kind,
                     id: id.to_owned(),
-                    change_ids: serde_json::from_str(&change_ids).unwrap_or_default(),
+                    version,
                 });
             }
             Ok(owed)
         })
     }
 
-    /// Removes what was sent or will never be. One that gained change ids since it was read
-    /// stays.
+    /// Removes what was sent or will never be. One owed again since it was read stays.
     pub fn settle_attestations(
         &self,
         repo: RepoId,
@@ -245,8 +279,8 @@ impl Db {
         self.in_transaction(|tx| {
             for one in settled {
                 tx.execute(
-                    "DELETE FROM meta WHERE key = ?1 AND value = ?2",
-                    params![owed_key(repo, remote, one), json(&one.change_ids)?],
+                    "DELETE FROM meta WHERE key = ?1 AND CAST(value AS INTEGER) = ?2",
+                    params![owed_key(repo, remote, one.kind, &one.id), one.version],
                 )?;
             }
             Ok(())
@@ -261,56 +295,36 @@ impl Db {
             .unwrap_or_default())
     }
 
-    /// Drops what is owed to `remote` and how far it was read: its marks were cleared, so the
-    /// next push's walk finds every commit again.
+    /// Drops what is owed to `remote`, its heads and how far rows were read: the store no
+    /// longer vouches for what it held.
     pub fn forget_attestations(&self, repo: RepoId, remote: &str) -> Result<(), DbError> {
         self.in_transaction(|tx| Ok(forget_in(tx, repo, remote)?))
     }
 
-    /// The evidence of `repo` added at or after `from`.
-    pub fn evidence_added_since(
+    /// The links of `repo` made at or after `from`. It reads every link of the repository: no
+    /// index is on their times.
+    pub fn evidence_links_since(
         &self,
         repo: RepoId,
         from: i64,
-    ) -> Result<Vec<NewEvidence>, DbError> {
-        self.with(|conn| {
-            conn.prepare(
-                "SELECT id, CAST(tree_id AS TEXT), CAST(added_at AS INTEGER) FROM evidence
-                 WHERE repo_id = ?1 AND added_at >= ?2",
-            )?
-            .query_map(params![repo, from], |row| {
-                Ok(NewEvidence {
-                    id: row.get(0)?,
-                    tree_id: row.get(1)?,
-                    added_at: row.get(2)?,
-                })
-            })?
-            .collect()
-        })
+    ) -> Result<Vec<NamedCommit>, DbError> {
+        self.named_commits(
+            "SELECT evidence_id, change_id, commit_id, CAST(linked_at AS INTEGER)
+             FROM evidence_links WHERE repo_id = ?1 AND linked_at >= ?2",
+            repo,
+            from,
+        )
     }
 
-    /// The evidence links of `repo` made at or after `from`. It reads every link of the
-    /// repository: no index is on their times.
-    pub fn evidence_links_since(&self, repo: RepoId, from: i64) -> Result<Vec<NewLink>, DbError> {
-        self.with(|conn| {
-            conn.prepare(
-                "SELECT l.evidence_id, l.change_id, l.commit_id, CAST(e.tree_id AS TEXT),
-                        CAST(l.linked_at AS INTEGER)
-                 FROM evidence_links l
-                 JOIN evidence e ON e.repo_id = l.repo_id AND e.id = l.evidence_id
-                 WHERE l.repo_id = ?1 AND l.linked_at >= ?2",
-            )?
-            .query_map(params![repo, from], |row| {
-                Ok(NewLink {
-                    evidence_id: row.get(0)?,
-                    change_id: row.get(1)?,
-                    commit_id: row.get(2)?,
-                    tree_id: row.get(3)?,
-                    linked_at: row.get(4)?,
-                })
-            })?
-            .collect()
-        })
+    /// The evidence jobs of a commit accepted at or after `from`.
+    pub fn job_evidence_since(&self, repo: RepoId, from: i64) -> Result<Vec<NamedCommit>, DbError> {
+        self.named_commits(
+            "SELECT e.evidence_id, e.job_id, j.commit_id, CAST(e.accepted_at AS INTEGER)
+             FROM job_evidence e JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
+             WHERE e.repo_id = ?1 AND e.accepted_at >= ?2 AND j.commit_id IS NOT NULL",
+            repo,
+            from,
+        )
     }
 
     /// The provenance records of `repo` recorded at or after `from`.
@@ -318,21 +332,61 @@ impl Db {
         &self,
         repo: RepoId,
         from: i64,
-    ) -> Result<Vec<NewProvenance>, DbError> {
+    ) -> Result<Vec<NamedCommit>, DbError> {
+        self.named_commits(
+            "SELECT id, '', commit_id, CAST(recorded_at AS INTEGER) FROM provenance
+             WHERE repo_id = ?1 AND recorded_at >= ?2",
+            repo,
+            from,
+        )
+    }
+
+    fn named_commits(
+        &self,
+        sql: &str,
+        repo: RepoId,
+        from: i64,
+    ) -> Result<Vec<NamedCommit>, DbError> {
         self.with(|conn| {
-            conn.prepare(
-                "SELECT id, commit_id, change_id, CAST(recorded_at AS INTEGER) FROM provenance
-                 WHERE repo_id = ?1 AND recorded_at >= ?2",
+            conn.prepare(sql)?
+                .query_map(params![repo, from], |row| {
+                    Ok(NamedCommit {
+                        id: row.get(0)?,
+                        row: row.get(1)?,
+                        commit_id: row.get(2)?,
+                        at: row.get(3)?,
+                    })
+                })?
+                .collect()
+        })
+    }
+
+    /// The links of the evidence `id`, and for one with none nothing.
+    pub fn evidence_changes(&self, repo: RepoId, id: &str) -> Result<Vec<EvidenceChange>, DbError> {
+        self.with(|conn| {
+            conn.prepare_cached(
+                "SELECT l.change_id, l.commit_id, l.linked_at = e.added_at
+                 FROM evidence_links l
+                 JOIN evidence e ON e.repo_id = l.repo_id AND e.id = l.evidence_id
+                 WHERE l.repo_id = ?1 AND l.evidence_id = ?2",
             )?
-            .query_map(params![repo, from], |row| {
-                Ok(NewProvenance {
-                    id: row.get(0)?,
+            .query_map(params![repo, id], |row| {
+                Ok(EvidenceChange {
+                    change_id: row.get(0)?,
                     commit_id: row.get(1)?,
-                    change_id: row.get(2)?,
-                    recorded_at: row.get(3)?,
+                    first_add: row.get(2)?,
                 })
             })?
             .collect()
+        })
+    }
+
+    /// The change the provenance record `id` is filed under.
+    pub fn provenance_change(&self, repo: RepoId, id: &str) -> Result<Option<String>, DbError> {
+        self.with(|conn| {
+            conn.prepare_cached("SELECT change_id FROM provenance WHERE repo_id = ?1 AND id = ?2")?
+                .query_row(params![repo, id], |row| row.get(0))
+                .optional()
         })
     }
 

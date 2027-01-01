@@ -379,7 +379,7 @@ It fails with `REPOSITORY_NOT_FOUND`, and with `FAILED_PRECONDITION`, reason `NO
 ## Open questions
 
 - **Who may add a witness to an attestation that already exists (R4.09, R4.12).** Decision 11 keeps one witness per key id, at most 16, and gives the attestation a new `sequence` for each. Any writer can therefore fill the slots with witnesses under throwaway keys, ahead of a forwarding store's or a pinned authority's, and make every tracker re-list the attestation. Binding a later witness to a caller whose token is linked to the witness key's identity needs R4.09's identities, and R4.12 decides which stores add witnesses when forwarding.
-- **How a store's gate learns a daemon authority's revocation (R4.09, R4.11).** The witness rule is evaluated against current key status, which a daemon holds for its own keys only. A store that counts a pinned daemon's witnesses needs that daemon's revocations, with their backdated `invalid_from`, and no RPC carries them yet.
+- **How a store's gate learns a daemon authority's revocation (R4.09, R4.11).** The witness rule is evaluated against current key status, which a daemon holds for its own keys only. A store that counts a pinned daemon's witnesses needs that daemon's revocations, with their backdated `invalid_from`, and no RPC carries them yet. The same holds for a revoked session key, session or identity: a daemon's push sends what such a key signed, with its certificate and witnesses, and nothing it sends says the key is revoked (R4.03 PR 10c-2).
 
 ## Amendment, 2026-12-29 (R4.03 PR 10a): a lost `UpdateRefs` answer, and answers out of order
 
@@ -445,4 +445,8 @@ Decision 11 gave a `PutAttestations` call one list of change ids, which every at
 
 ## Amendment, 2027-01-01 (R4.03 PR 10c-2): what a daemon's push sends
 
-Decision 11 says a daemon publishing an attestation sends the witnesses it stores for it. It sends at most 16, the store's limit: its own first, its current authority's before the others, then the earliest. A store that holds 16 others refuses the row (`why` `witnesses`), and the daemon sends it again without any, which adds its certificate and change ids. It links an attestation only to the change ids of commits the store holds: a daemon can have linked evidence to a change that was never pushed.
+Decision 11 says a daemon publishing an attestation sends the witnesses it stores for it. It sends at most 16, the store's limit: its own first, its current authority's before the others, then the earliest. A store that holds others refuses the row at the first witness it has no place for (`why` `witnesses`, metadata `witness`), and the daemon sends it again without that one and those after it, so its own go where there is room. A store with no room for a change id refuses the row (`why` `change_ids`), and the daemon sends it again with none, which still adds its certificate and witnesses.
+
+**Change ids.** A provenance record goes with the change it names. Evidence goes only with the change ids of its own links, the ones adds named (0055 decision 5), and only for commits the remote was given. A person's pass goes with the change of the add that first stored it and no other (0112). Evidence with no such link goes with none: having the tree of a pushed commit links it to nothing.
+
+**A store's change id never binds a person's pass.** What binds it is the commit and base it was given on (0112): the daemon holds them for the first add, and they are not sent. So a sign-off cannot be judged on another machine yet, and a reader or a store's gate must not take a link to a change as approval of that change's diff.

@@ -437,11 +437,13 @@ impl Db {
 
     /// Removes every repository's staging ids and sent commits: a restored state directory
     /// must not stage under the ids of the one it was copied from, or move a ref from a
-    /// commit that one sent.
+    /// commit that one sent. The heads attestations were owed up to go too, so that the next
+    /// push owes everything again.
     pub(crate) fn clear_push_records(&self) -> Result<(), DbError> {
         self.with(|conn| {
             delete_prefix(conn, STAGING_PREFIX)?;
-            delete_prefix(conn, SENT_PREFIX)
+            delete_prefix(conn, SENT_PREFIX)?;
+            delete_prefix(conn, store_attestations::HEADS)
         })
     }
 }

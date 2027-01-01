@@ -118,8 +118,6 @@ pub struct Pushed {
     /// before the log was read another writer moved the ref away and the
     /// store collected them.
     pub reached: Vec<ObjectId>,
-    /// The commits among [`Pushed::reached`].
-    pub commits: Vec<ObjectId>,
 }
 
 /// Why a push failed. The ref may have moved all the same, when the answer
@@ -533,11 +531,6 @@ impl Run<'_> {
         Ok(Pushed {
             epoch,
             reached: order.iter().map(|object| object.id).collect(),
-            commits: order
-                .iter()
-                .filter(|object| object.kind == Kind::Commit)
-                .map(|object| object.id)
-                .collect(),
         })
     }
 
