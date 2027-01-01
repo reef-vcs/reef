@@ -34,11 +34,11 @@ The converter stops at its first refusal, so there may be more behind it.
 
 - Branches, tags, and the main workspace's `HEAD`: `reef repo register`, run again, imports them. Unlike `jj`, it does not snapshot the working copy first, so it never hides a commit a workspace's working copy is on or builds on. Registering a repository the first time takes `HEAD` alone, so a first check usually says this.
 - Another jj workspace's `HEAD`: only `jj` imports it. Run `jj -R <workspace> git import`.
-- A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit, which is then imported.
+- A git worktree that is no jj workspace, with a detached `HEAD` that no branch reaches: `next` makes a branch of the commit and imports it.
 
 ### What is left in git
 
-`losses`, present when the whole repository was converted (`fully_checked`), lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
+`fully_checked` is true when the whole repository was converted and nothing git holds was left unread. `losses`, present when it was converted, lists what a migration would not carry over whole: conflicted commits and trees whose old git ids will not resolve, annotated tags' messages and signatures, git notes, Git LFS content, and unknown entries of `.jj/repo`. Each list holds its first 100 entries, beside a count of all of them.
 
 `git_only_refs` lists what jj never imports and the migrated repository would not have: `refs/stash`, refs outside branches and tags such as `refs/pull/`, a worktree's own refs, a branch whose name is not UTF-8, and the commits in files such as `MERGE_HEAD` and `ORIG_HEAD`. They stay in the git repository. Reflogs are not read, so older stashes are not listed.
 

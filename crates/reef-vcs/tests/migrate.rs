@@ -336,7 +336,8 @@ fn a_colocated_repository_is_checked_and_left_as_it_was() {
     // The tag jj has not imported was not read, whatever else was.
     assert_eq!(report["ready"], false, "{report}");
     assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
-    assert_eq!(report["fully_checked"], true, "{report}");
+    // What was converted is still listed, but not everything was.
+    assert_eq!(report["fully_checked"], false, "{report}");
     assert_eq!(report["losses"]["annotated_tags"][0], "refs/tags/v1");
     assert_eq!(report["losses"]["note_refs"][0], "refs/notes/commits");
     let unimported = serde_json::json!(["refs/tags/v1"]);
@@ -692,9 +693,7 @@ fn every_next_step_runs_without_jj() {
     assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
     let message = report["blockers"][0]["message"].as_str().unwrap();
     assert!(message.contains("make a branch"), "{message}");
-    // Its branch is one more to import.
-    let report = env.follow(&root, &report);
-    assert_eq!(reasons(&report), ["GIT_REFS_NOT_IMPORTED"], "{report}");
+    // The one command makes the branch and imports it.
     assert_ready(&env.follow(&root, &report));
 }
 
@@ -1144,6 +1143,13 @@ fn what_another_process_holds_stops_the_check() {
     assert!(created.status.success(), "{}", stderr(&created));
     let report = env.check(&root);
     assert_eq!(reasons(&report), ["UNKNOWN_REEF_WORKSPACE"], "{report}");
+    let message = report["blockers"][0]["message"].as_str().unwrap();
+    assert!(message.contains("install it from"), "{message}");
+    if jj_available() {
+        let (_, command) = message.split_once("or run `").unwrap();
+        env.paste(command.split_once('`').unwrap().0);
+        assert_ready(&env.check(&root));
+    }
 }
 
 #[test]

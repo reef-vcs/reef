@@ -2079,13 +2079,13 @@ pub struct MigrationCheck {
     pub ready: bool,
     /// The whole repository was converted into staging, read back and
     /// removed: nothing was migrated. False when a blocker stopped that or
-    /// kept it from starting.
+    /// kept it from starting, and while git holds history that was not read.
     pub fully_checked: bool,
     /// What would stop a migration. The converter stops at its first
     /// refusal, so there may be more behind it.
     pub blockers: Vec<MigrationBlocker>,
     /// What a migration would convert with a loss; `null` unless
-    /// `fully_checked`.
+    /// the repository was converted.
     pub losses: Option<MigrationLosses>,
     /// Git refs, and `HEAD`s, that jj has not imported: what only they reach
     /// was not checked, and a blocker says what to do.

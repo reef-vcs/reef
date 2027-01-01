@@ -129,7 +129,8 @@ message MigrationCheck {
   repeated MigrationBlocker blockers = 3;
   // The whole repository was converted into staging and read back, and
   // removed: nothing was migrated. False when a blocker stopped that or kept
-  // it from starting; `losses` is then unset.
+  // it from starting, and while git holds history that was not read:
+  // something jj has not imported, or git cannot read.
   bool fully_checked = 4;
   // What a migration would convert with a loss.
   MigrationLosses losses = 5;

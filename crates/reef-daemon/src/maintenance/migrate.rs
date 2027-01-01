@@ -193,7 +193,7 @@ async fn inspect(
     report_survey(&survey, root, report);
     report
         .blockers
-        .extend(unknown_workspaces(state, &survey.reef_workspaces)?);
+        .extend(unknown_workspaces(state, root, &survey.reef_workspaces)?);
 
     if short {
         report.blockers.push(blocker(
@@ -232,8 +232,9 @@ async fn inspect(
         cancel,
     };
     let migrated = migrate::migrate(root, settings, options, progress).await?;
-    report.fully_checked = true;
-    report_worktree_heads(&survey, &migrated, report);
+    report_worktree_heads(&survey, &migrated, root, report);
+    // What jj has not imported, or git cannot read, was not checked.
+    report.fully_checked = report.unimported_git_refs.is_empty() && survey.unreadable.is_empty();
     let left_in_git = survey.left_in_git(&migrated);
     report.losses = Some(losses(migrated, left_in_git));
     Ok(())
@@ -393,10 +394,7 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
                 "jj has not imported {named}, so what only git holds there was not checked: \
                  registering the repository again imports it"
             ),
-            Some(format!(
-                "reef repo register {}",
-                migrate::quoted(&root.to_string_lossy())
-            )),
+            Some(register(root)),
         ));
         report.unimported_git_refs.clone_from(refs);
     }
@@ -444,6 +442,14 @@ fn report_survey(survey: &Survey, root: &Path, report: &mut v1::MigrationCheck) 
     }
 }
 
+/// The command that imports what git has into the repository at `root`.
+fn register(root: &Path) -> String {
+    format!(
+        "reef repo register {}",
+        migrate::quoted(&root.to_string_lossy())
+    )
+}
+
 /// The first [`NAMED`] of `names`, and how many more there are.
 fn listed(names: &[String]) -> String {
     let shown = names[..names.len().min(NAMED)].join(", ");
@@ -454,7 +460,12 @@ fn listed(names: &[String]) -> String {
 }
 
 /// Lists the git worktrees whose detached `HEAD` the run did not convert.
-fn report_worktree_heads(survey: &Survey, migrated: &Migrated, report: &mut v1::MigrationCheck) {
+fn report_worktree_heads(
+    survey: &Survey,
+    migrated: &Migrated,
+    root: &Path,
+    report: &mut v1::MigrationCheck,
+) {
     for head in survey.unheld_heads(migrated) {
         let at = head.worktree.display();
         report
@@ -466,7 +477,8 @@ fn report_worktree_heads(survey: &Survey, migrated: &Migrated, report: &mut v1::
                  and no branch it has reaches: make a branch of it",
                 head.commit.to_string()
             ),
-            Some(head.keep),
+            // The branch is then one to import.
+            Some(format!("{} && {}", head.keep, register(root))),
         ));
     }
 }
@@ -479,6 +491,7 @@ fn not_imported(message: String, next: Option<String>) -> v1::MigrationBlocker {
 /// migration would leave them out, and they may be another daemon's.
 fn unknown_workspaces(
     state: &AppState,
+    root: &Path,
     named: &[String],
 ) -> Result<Option<v1::MigrationBlocker>, DbError> {
     let known: HashSet<String> = state
@@ -497,8 +510,11 @@ fn unknown_workspaces(
             "UNKNOWN_REEF_WORKSPACE",
             format!(
                 "jj's view names Reef workspaces this daemon does not know ({}), which another \
-                 daemon may hold: release them there, or forget them with `jj workspace forget`",
-                unknown.join(", ")
+                 daemon may hold: release them there, or run `{} workspace forget -- {}`. If you \
+                 have no `jj`, install it from {JJ_INSTALL}",
+                unknown.join(", "),
+                migrate::jj_command(root),
+                unknown.join(" ")
             ),
             None,
         )
