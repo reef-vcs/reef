@@ -13,10 +13,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
+use futures::TryStreamExt as _;
 use reef_objects::{Kind, ObjectId};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{Expect, Facts, Known, Partial, Verified, edge_ids};
 use tokio_postgres::GenericClient;
+use tokio_postgres::types::ToSql;
 
 use super::DbError;
 use crate::segment::SegmentId;
@@ -198,21 +200,33 @@ pub(crate) async fn stored(
         .collect()
 }
 
+/// The most parents of a commit a query follows. Those of a commit that names
+/// more are asked for by name, so that the lookups of one query are bounded by
+/// the rows it may answer.
+const FOLLOWED: i32 = 16;
+
 /// The commits of those of `ids` the repository holds, each with its parents,
 /// and their ancestors, as many as `limit` rows; `None` for parents where the
 /// object is not a commit. The ids asked about are answered first, so `limit`
-/// is to be at least their number.
+/// is to be at least their number. Each row goes to `row` as it arrives, and
+/// no more are kept once it answers `false`.
 pub(crate) async fn ancestors(
     client: &impl GenericClient,
     repo: RepoId,
     ids: &[ObjectId],
     limit: usize,
-) -> Result<HashMap<ObjectId, Option<Vec<ObjectId>>>, DbError> {
+    mut row: impl FnMut(ObjectId, Option<Vec<ObjectId>>) -> bool,
+) -> Result<(), DbError> {
     // The parents of a commit lead its edges. The step looks one id up for
     // each: a join would leave the planner, which expects one row of a
     // repository it has no statistics for, to compare every row with every id.
+    let (repo, ids) = (repo.as_i64(), bytes_of(ids));
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let commit = i16::from(Kind::Commit.byte());
+    let followed = FOLLOWED * 32;
+    let parameters: [&(dyn ToSql + Sync); 5] = [&repo, &ids, &limit, &commit, &followed];
     let found = client
-        .query(
+        .query_raw(
             "WITH RECURSIVE walk (object_id, parents) AS (
                  SELECT object_id, CASE WHEN kind = $4 THEN
                             COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
@@ -221,7 +235,8 @@ pub(crate) async fn ancestors(
                UNION
                  SELECT parent.object_id, parent.parents
                  FROM walk
-                 CROSS JOIN LATERAL generate_series(0, length(walk.parents) / 32 - 1) AS nth
+                 CROSS JOIN LATERAL generate_series(0, CASE WHEN length(walk.parents) <= $5
+                            THEN length(walk.parents) / 32 - 1 END) AS nth
                  CROSS JOIN LATERAL (
                      SELECT object_id, CASE WHEN kind = $4 THEN
                                 COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
@@ -233,24 +248,20 @@ pub(crate) async fn ancestors(
                  ) AS parent
              )
              SELECT object_id, parents FROM walk LIMIT $3",
-            &[
-                &repo.as_i64(),
-                &bytes_of(ids),
-                &i64::try_from(limit).unwrap_or(i64::MAX),
-                &i16::from(Kind::Commit.byte()),
-            ],
+            parameters,
         )
         .await?;
-    found
-        .iter()
-        .map(|row| {
-            let parents = row
-                .get::<_, Option<&[u8]>>(1)
-                .map(|parents| parents.chunks(32).map(object_id).collect())
-                .transpose()?;
-            Ok((object_id(row.get(0))?, parents))
-        })
-        .collect()
+    let mut found = std::pin::pin!(found);
+    while let Some(next) = found.try_next().await? {
+        let parents = next
+            .get::<_, Option<&[u8]>>(1)
+            .map(|parents| parents.chunks(32).map(object_id).collect())
+            .transpose()?;
+        if !row(object_id(next.get(0))?, parents) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The sizes of the caller's partial uploads of those of `ids` it has one of.

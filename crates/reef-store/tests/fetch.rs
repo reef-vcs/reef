@@ -788,6 +788,12 @@ async fn a_reader_that_takes_no_frame_loses_its_places() {
         ended.is_some(),
         "a stalled stream ended as if it were whole"
     );
+    let metrics = served.metrics().await;
+    assert!(
+        metrics.contains("reef_store_stream_stalls_total 16\n")
+            && metrics.contains("reef_store_stream_connections_closed_total 1\n"),
+        "{metrics}"
+    );
 }
 
 /// A reader that comes back before its connection is closed is told why.
@@ -1258,4 +1264,223 @@ async fn a_stopping_server_ends_its_streams() {
         .expect("the server stops");
     let (_, ended) = reader.await.unwrap();
     assert!(ended.is_some(), "the stream ended as if it were whole");
+}
+
+/// A query of the planning follows no commit that names many parents: they are
+/// asked for by name, as many at a time as any other ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_follows_no_commit_of_many_parents() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let parents: Vec<Encoded> = (0..17)
+        .map(|at| {
+            commit(
+                &[ObjectId::ROOT_COMMIT],
+                ObjectId::EMPTY_TREE,
+                &at.to_string(),
+            )
+        })
+        .collect();
+    let ids: Vec<ObjectId> = parents.iter().map(|(id, _)| *id).collect();
+    let few = commit(&ids[..16], ObjectId::EMPTY_TREE, "sixteen");
+    let many = commit(&ids, ObjectId::EMPTY_TREE, "seventeen");
+    served.at.put(&parents.iter().collect::<Vec<_>>()).await;
+    served.at.put(&[&few, &many]).await;
+    let asked = async |id| {
+        let found =
+            reef_store::testing::ancestors(&served.store.config, &served.at.repo, &[id]).await;
+        found.len()
+    };
+    assert_eq!(asked(few.0).await, 17);
+    assert_eq!(asked(many.0).await, 1);
+    // And the fetch has them all the same.
+    let request = commits_request(&served.at.repo, &[many.0], &[]);
+    let got = of_commits(&served.at.commits(request).await.unwrap());
+    assert_eq!(got.objects.len(), 18);
+}
+
+/// The parents a commit plan looks up count against the walk, whether the
+/// store holds them or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_s_absent_parents_count_toward_its_walk() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_walk_work: 100_000,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let absent: Vec<ObjectId> = (0..100_001_u32)
+        .map(|at| ObjectId::of(&at.to_le_bytes()))
+        .collect();
+    let wide = commit(&absent, ObjectId::EMPTY_TREE, "wide");
+    served.at.put_large(&wide).await;
+    let request = commits_request(&served.at.repo, &[wide.0], &[]);
+    let status = served.at.commits(request).await.unwrap_err();
+    refused(&status, "fetch_walk");
+}
+
+/// However many streams one token has planning, some of the places for reading
+/// rows are left to others.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_token_leaves_the_others_places_to_read() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    let first = commit(&[ObjectId::ROOT_COMMIT], ObjectId::EMPTY_TREE, "one");
+    served.at.put(&[&first]).await;
+    let holder = served.store.sql().await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE objects IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let watcher = served.store.sql().await;
+    let waiting = async || {
+        let row = watcher
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .unwrap();
+        row.get::<_, i64>(0)
+    };
+    let open = async |token: &str| {
+        let request = commits_request(&served.at.repo, &[first.0], &[]);
+        let request = client::request(request, token);
+        served.at.client().fetch_commits(request).await.unwrap()
+    };
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        streams.push(open(&served.readers[0]).await);
+    }
+    // A pool of 8 leaves streams 4 places, and one token 2 of them.
+    until("the token's reads wait", async || waiting().await >= 2).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(waiting().await, 2);
+    streams.push(open(&served.readers[1]).await);
+    until("another token's read waits beside them", async || {
+        waiting().await == 3
+    })
+    .await;
+    holder.batch_execute("ROLLBACK").await.unwrap();
+}
+
+/// Large fetches cannot take the whole budget: a token that holds nothing
+/// finds room for a small one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_fetch_gets_through_when_large_ones_fill_the_budget() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let timings = Timings {
+        stream_memory: 18 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let ids = many_frames(&served.at).await;
+    let mut held = Vec::new();
+    let mut connections = Vec::new();
+    for token in &served.readers[..2] {
+        let at = narrow(&served, token).await;
+        while let Ok(stream) = open(&at, &ids).await {
+            held.push(stream);
+        }
+        connections.push(at);
+    }
+    let third = narrow(&served, &served.readers[2]).await;
+    let request = objects_request(&third.repo, &ids[..1], EXACT, &[], &[]);
+    let got = of_objects(&third.objects(request).await.expect("a small fetch"));
+    assert_eq!(got.objects.len(), 1);
+}
+
+/// [`ScopeAuthorizer`], but for one token on any repository once it is named.
+struct Denied(std::sync::Mutex<String>);
+
+impl Authorizer for Denied {
+    fn allow(
+        &self,
+        caller: &Caller,
+        resource: Resource<'_>,
+        access: Access,
+        method: &str,
+    ) -> Result<(), AuthError> {
+        if *self.0.lock().unwrap() == caller.token_id && matches!(resource, Resource::Repository(_))
+        {
+            return Err(AuthError::Denied {
+                method: method.to_owned(),
+                access,
+                scope: caller.scope,
+            });
+        }
+        ScopeAuthorizer.allow(caller, resource, access, method)
+    }
+}
+
+/// A connection that takes little of each stream before it is read, and much
+/// of all of them together, so that one stream unread does not stop another.
+async fn roomy(served: &Served, token: &str) -> At {
+    let (address, pin) = (served.server.api_addr(), served.server.pin());
+    let url = RemoteUrl::parse(&format!("https://{address}")).unwrap();
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(16 << 20)
+        .connect_with_connector(service_fn(move |_| {
+            let (url, pin) = (url.clone(), pin.clone());
+            async move {
+                let stream = tls_connect(&url, Some(&pin)).await;
+                stream
+                    .map(TokioIo::new)
+                    .map_err(|_| std::io::Error::other("no connection"))
+            }
+        }))
+        .await
+        .unwrap();
+    At {
+        channel,
+        token: token.to_owned(),
+        repo: served.at.repo.clone(),
+    }
+}
+
+/// An ending that is neither a stall nor a token's gives its reader as long as
+/// a frame gets before it closes the connection, which others may be using.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ending_other_than_a_stall_leaves_the_connection_a_while() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let denied = Arc::new(Denied(std::sync::Mutex::default()));
+    let authorizer = denied.clone();
+    let timings = Timings {
+        stream_grace: Duration::from_secs(1),
+        ..Timings::default()
+    };
+    let served = Served::with(&services, timings, move |seams| {
+        seams.authorizer = authorizer;
+    })
+    .await;
+    let ids = many_frames(&served.at).await;
+    let shared = roomy(&served, &served.readers[0]).await;
+    let other = At {
+        channel: shared.channel.clone(),
+        token: served.readers[1].clone(),
+        repo: shared.repo.clone(),
+    };
+    let _unread = open(&shared, &ids).await.unwrap();
+    let mut read = open(&other, &ids).await.unwrap();
+    let token_id = served.readers[0].split('_').nth(1).unwrap();
+    token_id.clone_into(&mut denied.0.lock().unwrap());
+    let mut frames = Vec::new();
+    while let Some(frame) = read.message().await.expect("the other token's stream") {
+        frames.push(frame);
+        sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(of_objects(&frames).objects.len(), ids.len());
 }

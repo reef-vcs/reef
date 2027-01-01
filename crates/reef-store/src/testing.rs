@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 use reef_objects::ObjectId;
@@ -13,7 +12,8 @@ use reef_objects::ObjectId;
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
-use crate::db::{Database, Pooled};
+use crate::db::{Database, Pooled, objects};
+use crate::metrics::StoreMetrics;
 use crate::owner::Tick;
 use crate::server::Seams;
 pub use crate::server::Timings;
@@ -96,13 +96,35 @@ pub async fn read_objects(
         pool,
         bucket_client(bucket, &mut registry),
         config.bucket.prefix.clone(),
-        Counter::default(),
+        StoreMetrics::register(&mut registry),
     );
     let repository = repository.parse().expect("a repository id");
     let read = reader.read(repository, ids).await.expect("a read");
     read.into_iter()
         .map(|(id, bytes)| (id, bytes.map(|bytes| bytes.to_vec())))
         .collect()
+}
+
+/// The ids one query of a fetch's planning answers when it starts at `ids`.
+#[allow(
+    clippy::expect_used,
+    reason = "a test's helper: a panic is the failure report"
+)]
+pub async fn ancestors(config: &Config, repository: &str, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let database = Database::new(&config.database).expect("a database configuration");
+    let pool = database.pool(1).expect("a pool");
+    let repository = repository.parse().expect("a repository id");
+    pool.read(async |client| {
+        let mut found = Vec::new();
+        objects::ancestors(client, repository, ids, 10_000, |id, _| {
+            found.push(id);
+            true
+        })
+        .await?;
+        Ok(found)
+    })
+    .await
+    .expect("a query")
 }
 
 /// Every pooled connection of one replica.

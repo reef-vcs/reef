@@ -392,12 +392,15 @@ impl Peer {
     }
 
     /// Closes the connection: its reader takes nothing, and nothing else frees
-    /// what waits for it.
-    pub(crate) fn close(&self) {
+    /// what waits for it. Answers whether this was what closed it.
+    pub(crate) fn close(&self) -> bool {
         let state = self.admission.state();
-        if let Some(connection) = state.connections.get(&self.id) {
+        let connection = state.connections.get(&self.id);
+        connection.is_some_and(|connection| {
+            let first = !connection.end.is_cancelled();
             connection.end.cancel();
-        }
+            first
+        })
     }
 
     /// A request's token was refused. In backoff the connection is closed for

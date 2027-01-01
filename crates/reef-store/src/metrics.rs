@@ -19,6 +19,7 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
 use reef_api::store::auth::TokenState;
+use reef_objects::ObjectId;
 use reef_store_core::names::RepoId;
 use tokio::time::Instant;
 use tonic::body::Body;
@@ -101,6 +102,8 @@ pub(crate) struct StoreMetrics {
     pub(crate) bucket_corrupt: Counter,
     pub(crate) stream_frames: Counter,
     pub(crate) stream_bytes: Counter,
+    stream_stalls: Counter,
+    stream_closes: Counter,
     pub(crate) transaction_seconds: Histogram,
     pub(crate) db_errors: Counter,
     resource_refusals: Family<LimitLabels, Counter>,
@@ -116,7 +119,9 @@ impl StoreMetrics {
             db_errors,
             stream_frames,
             stream_bytes,
-        ]: [Counter; 6] = Default::default();
+            stream_stalls,
+            stream_closes,
+        ]: [Counter; 8] = Default::default();
         let transaction_seconds = Histogram::new([
             0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
         ]);
@@ -147,6 +152,16 @@ impl StoreMetrics {
             stream_bytes.clone(),
         );
         r.register(
+            "reef_store_stream_stalls",
+            "Fetch streams ended because their reader took no frame",
+            stream_stalls.clone(),
+        );
+        r.register(
+            "reef_store_stream_connections_closed",
+            "Connections closed because a fetch stream's ending was not taken",
+            stream_closes.clone(),
+        );
+        r.register(
             "reef_store_db_transaction_seconds",
             "How long a write transaction took",
             transaction_seconds.clone(),
@@ -167,10 +182,44 @@ impl StoreMetrics {
             bucket_corrupt,
             stream_frames,
             stream_bytes,
+            stream_stalls,
+            stream_closes,
             transaction_seconds,
             db_errors,
             resource_refusals,
             warnings: Warnings::default(),
+        }
+    }
+
+    /// Counts a fetch stream whose reader took nothing.
+    pub(crate) fn stream_stalled(&self, repository: RepoId) {
+        self.stream_stalls.inc();
+        if self.warnings.due("stream_stall") {
+            tracing::warn!(repository_id = %repository, "a fetch's reader takes no frame");
+        }
+    }
+
+    /// Counts a connection closed to free what a fetch stream held.
+    pub(crate) fn stream_closed_connection(&self, repository: RepoId) {
+        self.stream_closes.inc();
+        if self.warnings.due("stream_close") {
+            tracing::warn!(
+                repository_id = %repository,
+                "closed a connection whose reader takes no ending"
+            );
+        }
+    }
+
+    /// Counts an object whose bytes the bucket lost or altered, and says so
+    /// now and then: any reader can ask for it again.
+    pub(crate) fn corrupt(&self, repository: RepoId, object: ObjectId) {
+        self.bucket_corrupt.inc();
+        if self.warnings.due("bucket_corrupt") {
+            tracing::error!(
+                repository_id = %repository,
+                object_id = %object.hex(),
+                "the bucket holds no bytes of this object, or other bytes"
+            );
         }
     }
 

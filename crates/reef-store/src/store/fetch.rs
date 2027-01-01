@@ -8,7 +8,7 @@
 //! step holds a database connection while it waits for the bucket or for the
 //! reader.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -28,7 +28,7 @@ use tonic::codegen::BoxStream;
 use super::{RETRY_AFTER_MS, Replica};
 use crate::db::objects::{self, Stored};
 use crate::segment::SegmentId;
-use crate::streams::{Decoding, Entry, Opened, Outlet};
+use crate::streams::{Decoding, Entry, Opened, Outlet, Turns};
 
 /// The object bytes of one frame, short of an object that is larger. A stream
 /// has several messages' worth of buffers under way, each as large as its
@@ -45,8 +45,10 @@ const ROWS: usize = 1_000;
 /// The most bytes of trees and chunk lists one round of the planning reads,
 /// at least one object's.
 const ROUND_BYTES: u64 = 8 << 20;
-/// The most commits one query of the planning follows.
+/// The most commits one query of the planning answers.
 const ANCESTORS: usize = 10_000;
+/// How much of a query's answer arrives before it is counted again.
+const COUNTED_EVERY: usize = 256 << 10;
 /// A plan is wide once a round reads this much of trees and chunk lists, or
 /// once it holds [`WIDE_HELD`].
 const WIDE_ROUND: u64 = 1 << 20;
@@ -67,11 +69,17 @@ impl Plan {
     }
 }
 
+/// A commit read for the plan: its parents, or `None` for an object that is
+/// not a commit.
+type Parents = Option<Vec<ObjectId>>;
+
 /// What a stream's task works with.
 struct Fetch {
     replica: Arc<Replica>,
     entry: Arc<Entry>,
     reads: Arc<Semaphore>,
+    /// What the token's streams take turns at, its share of `reads` among it.
+    turns: Arc<Turns>,
     decoding: Decoding,
     wide: Arc<Semaphore>,
     walk_work: u64,
@@ -109,15 +117,15 @@ impl Fetch {
         + Send
         + 'static,
     ) -> Result<T, Status> {
-        let place = self
-            .reads
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable(RETRY_AFTER_MS))?;
+        // The token's place first, so that one waiting for it holds no other.
+        let turn = async |places: &Arc<Semaphore>| {
+            let place = places.clone().acquire_owned().await;
+            place.map_err(|_| unavailable(RETRY_AFTER_MS))
+        };
+        let places = (turn(&self.turns.reads).await?, turn(&self.reads).await?);
         let (replica, entry) = (self.replica.clone(), self.entry.clone());
         tokio::spawn(async move {
-            let _held = (place, entry);
+            let _held = (places, entry);
             read(replica).await
         })
         .await
@@ -137,6 +145,39 @@ impl Fetch {
             Box::pin(async move {
                 let rows = replica.reader.rows(repo, &ids).await;
                 rows.map_err(|error| replica.unread(error))
+            })
+        })
+        .await
+    }
+
+    /// One query's commits from `ids` down, counted as they arrive beside the
+    /// `held` bytes of the plan.
+    async fn ancestors(
+        &self,
+        ids: Vec<ObjectId>,
+        held: usize,
+    ) -> Result<Vec<(ObjectId, Parents)>, Status> {
+        let repo = self.repository();
+        let entry = self.entry.clone();
+        self.read_rows(move |replica| {
+            Box::pin(async move {
+                let read = replica.pool.read(async |client| {
+                    let (mut found, mut received, mut counted) = (Vec::new(), 0, 0);
+                    let mut refused = None;
+                    objects::ancestors(client, repo, &ids, ANCESTORS, |id, parents: Parents| {
+                        let named = parents.as_ref().map_or(0, Vec::len);
+                        received += (named + 2) * size_of::<ObjectId>();
+                        found.push((id, parents));
+                        if received - counted >= COUNTED_EVERY {
+                            counted = received;
+                            refused = entry.holds(held + received).err();
+                        }
+                        refused.is_none()
+                    })
+                    .await?;
+                    Ok(refused.map_or(Ok(found), Err))
+                });
+                read.await.map_err(|error| replica.failed(error))?
             })
         })
         .await
@@ -231,9 +272,10 @@ impl Fetch {
 
     async fn plan_commits(&self, valid: &ValidFetchCommits) -> Result<Plan, Status> {
         let mut planner = CommitPlanner::new(valid);
-        // Commits read and not yet asked for, with their parents; `None` for
-        // an object that is not a commit.
-        let mut graph: HashMap<ObjectId, Option<Vec<ObjectId>>> = HashMap::new();
+        // Commits read and not yet asked for.
+        let mut graph: HashMap<ObjectId, Parents> = HashMap::new();
+        // The ids the plan asked for and the parents it was told of.
+        let mut looked = 0_u64;
         let mut rounds = 0_u32;
         let mut wide = None;
         while let Some(ids) = planner.wants() {
@@ -244,41 +286,43 @@ impl Fetch {
                 .collect();
             if !unread.is_empty() {
                 if graph.len() > 4 * ANCESTORS {
-                    graph.retain(|id, _| ids.contains(id));
+                    let asked: HashSet<&ObjectId> = ids.iter().collect();
+                    graph.retain(|id, _| asked.contains(id));
                 }
                 // A query answers the ids asked about before their ancestors,
                 // so no more of them than it may answer.
                 for some in unread.chunks(ANCESTORS / 2) {
-                    let (repo, some) = (self.repository(), some.to_vec());
-                    let found = self
-                        .read_rows(move |replica| {
-                            Box::pin(async move {
-                                replica
-                                    .pool
-                                    .read(async |client| {
-                                        objects::ancestors(client, repo, &some, ANCESTORS).await
-                                    })
-                                    .await
-                                    .map_err(|error| replica.failed(error))
-                            })
-                        })
-                        .await?;
-                    graph.extend(found);
+                    let held = 2 * planner.held_bytes() + graph_bytes(&graph);
+                    graph.extend(self.ancestors(some.to_vec(), held).await?);
                 }
             }
             for id in ids {
+                looked += 1;
                 match graph.remove(&id) {
-                    Some(Some(parents)) => planner.feed(id, Some((parents, None))),
+                    Some(Some(parents)) => {
+                        looked += parents.len() as u64;
+                        planner.feed(id, Some((parents, None)));
+                    }
                     Some(None) => planner.feed_other(id),
                     None => planner.feed(id, None),
                 }
+                // One commit can name half a million parents.
+                if looked.is_multiple_of(1 << 14) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if looked > self.walk_work {
+                self.replica
+                    .metrics
+                    .refused("fetch_walk", self.repository());
+                return Err(exhausted("fetch_walk", RETRY_AFTER_MS));
             }
             if wide.is_none() && planner.held_bytes() >= WIDE_HELD {
                 wide = Some(self.wide_place().await?);
             }
             // As much again is taken to finish the plan.
             self.entry
-                .holds(2 * planner.held_bytes() + graph.capacity() * 2 * size_of::<ObjectId>())?;
+                .holds(2 * planner.held_bytes() + graph_bytes(&graph))?;
             rounds = rounds.wrapping_add(1);
             if rounds.is_multiple_of(256) {
                 tokio::task::yield_now().await;
@@ -395,6 +439,11 @@ struct Place {
     total: usize,
 }
 
+/// About what the commits read ahead of the plan hold in memory.
+fn graph_bytes(graph: &HashMap<ObjectId, Parents>) -> usize {
+    graph.capacity() * 2 * size_of::<ObjectId>()
+}
+
 /// How many of `ids`, from the first, have their bytes read together: a
 /// frame's worth of objects, and no more than [`GROUP_SPAN`] of their
 /// segments.
@@ -501,6 +550,7 @@ impl Replica {
             replica: self.clone(),
             entry: opened.entry.clone(),
             reads: opened.reads.clone(),
+            turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
             walk_work: opened.walk_work,
@@ -537,6 +587,7 @@ impl Replica {
             replica: self.clone(),
             entry: opened.entry.clone(),
             reads: opened.reads.clone(),
+            turns: opened.turns.clone(),
             decoding: opened.decoding.clone(),
             wide: opened.wide.clone(),
             walk_work: opened.walk_work,

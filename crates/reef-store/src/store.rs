@@ -357,7 +357,7 @@ impl Store {
             pool.clone(),
             bucket.clone(),
             prefix.clone(),
-            metrics.bucket_corrupt.clone(),
+            metrics.clone(),
         );
         let ledger = Ledger::new(
             pool.clone(),

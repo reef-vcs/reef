@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -44,6 +44,11 @@ const STREAM_BYTES: usize = 4 << 20;
 /// What the replica's streams may hold between them: 64 of them, and 64 MiB
 /// of plans. One token may hold half.
 pub(crate) const MEMORY: usize = 320 << 20;
+/// Of that, kept from large fetches: a token that holds no more than a small
+/// one does may still take it, so that theirs gets through.
+const RESERVED: usize = 8 * STREAM_BYTES;
+/// The most a token holds while it counts as fetching something small.
+const SMALL: usize = STREAM_BYTES + (1 << 20);
 /// How many wide plans run at once; the next one waits. Each churns through
 /// buffers that the allocator may keep after they are freed.
 const WIDE_PLANS: usize = 2;
@@ -66,6 +71,7 @@ const JUDGE_EVERY: Duration = Duration::from_secs(1);
 /// The bytes the streams hold, in all and by token.
 struct Budget {
     most: usize,
+    reserved: usize,
     held: Mutex<(usize, HashMap<String, usize>)>,
 }
 
@@ -77,7 +83,12 @@ impl Budget {
         let (all, by_token) = &mut *held;
         let mine = by_token.get(token).copied().unwrap_or(0);
         let (all_after, mine_after) = (*all - before + now, mine - before + now);
-        if now > before && (all_after > self.most || mine_after > self.most / 2) {
+        let open_to_it = if mine_after <= SMALL {
+            self.most
+        } else {
+            self.most - self.reserved
+        };
+        if now > before && (all_after > open_to_it || mine_after > self.most / 2) {
             return false;
         }
         *all = all_after;
@@ -127,6 +138,28 @@ impl Drop for Entry {
     }
 }
 
+/// What one token's streams take turns at.
+pub(crate) struct Turns {
+    /// Its share of the database reads streams have under way.
+    pub(crate) reads: Arc<Semaphore>,
+}
+
+/// Why a stream ends before its last frame.
+struct Ending {
+    status: Status,
+    /// The token stopped working, so its connection is not left long.
+    token_ended: bool,
+}
+
+impl From<Status> for Ending {
+    fn from(status: Status) -> Self {
+        Self {
+            status,
+            token_ended: false,
+        }
+    }
+}
+
 /// Whether a stream may still go on.
 pub(crate) struct Judge {
     /// `None` where the server was given an authenticator of its own.
@@ -137,14 +170,17 @@ pub(crate) struct Judge {
 }
 
 impl Judge {
-    fn judge(&self, caller: &Caller, repository: &str, method: &str) -> Result<(), Status> {
+    fn judge(&self, caller: &Caller, repository: &str, method: &str) -> Result<(), Ending> {
         if let Some(age) = &self.age {
             if age.tokens.older_than(age.clock.boot_now(), age.limit) {
-                return Err(unavailable_cause("tokens_unread", RETRY_AFTER_MS));
+                return Err(unavailable_cause("tokens_unread", RETRY_AFTER_MS).into());
             }
             let now = system_time(age.clock.now_ms());
             if let Some(state) = age.tokens.state_now(&caller.token_id, now) {
-                return Err(AuthError::TokenInvalid { state }.status());
+                return Err(Ending {
+                    status: AuthError::TokenInvalid { state }.status(),
+                    token_ended: true,
+                });
             }
         }
         self.authorizer
@@ -154,20 +190,20 @@ impl Judge {
                 Access::Read,
                 method,
             )
-            .map_err(|error| error.status())
+            .map_err(|error| error.status().into())
     }
 
     /// Answers why the stream has to end, when it has to.
-    async fn watch(&self, caller: &Caller, repository: RepoId, method: &str) -> Status {
+    async fn watch(&self, caller: &Caller, repository: RepoId, method: &str) -> Ending {
         let repository = repository.to_string();
         let mut ticks = interval(JUDGE_EVERY);
         loop {
             tokio::select! {
-                () = self.ended.cancelled() => return unavailable(RETRY_AFTER_MS),
+                () = self.ended.cancelled() => return unavailable(RETRY_AFTER_MS).into(),
                 _ = ticks.tick() => {}
             }
-            if let Err(status) = self.judge(caller, &repository, method) {
-                return status;
+            if let Err(ending) = self.judge(caller, &repository, method) {
+                return ending;
             }
         }
     }
@@ -181,6 +217,10 @@ pub(crate) struct Streams {
     /// The database reads streams have under way, so that they leave the
     /// other calls their part of the pool.
     pub(crate) reads: Arc<Semaphore>,
+    /// How many of `reads` one token's streams may have.
+    own_reads: usize,
+    /// The turns of each token that has a stream.
+    turns: Mutex<HashMap<String, Weak<Turns>>>,
     decoding: Decoding,
     wide: Arc<Semaphore>,
     judge: Arc<Judge>,
@@ -220,6 +260,7 @@ impl Decoding {
 pub(crate) struct Opened {
     pub(crate) entry: Arc<Entry>,
     pub(crate) reads: Arc<Semaphore>,
+    pub(crate) turns: Arc<Turns>,
     pub(crate) decoding: Decoding,
     /// The places of wide plans.
     pub(crate) wide: Arc<Semaphore>,
@@ -239,9 +280,12 @@ impl Streams {
             per_repository: Slots::new(PER_REPOSITORY),
             budget: Arc::new(Budget {
                 most: bounds.memory,
+                reserved: RESERVED.min(bounds.memory / 4),
                 held: Mutex::default(),
             }),
             reads: Arc::new(Semaphore::new(bounds.reads.max(1))),
+            own_reads: (bounds.reads / 2).max(1),
+            turns: Mutex::default(),
             decoding: Decoding(Arc::new(Semaphore::new(DECODING >> 10))),
             wide: Arc::new(Semaphore::new(WIDE_PLANS)),
             judge: Arc::new(judge),
@@ -250,6 +294,19 @@ impl Streams {
             grace: bounds.grace,
             walk_work: bounds.walk_work,
         }
+    }
+
+    fn turns_of(&self, token_id: &str) -> Arc<Turns> {
+        let mut all = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(turns) = all.get(token_id).and_then(Weak::upgrade) {
+            return turns;
+        }
+        all.retain(|_, turns| turns.strong_count() > 0);
+        let turns = Arc::new(Turns {
+            reads: Arc::new(Semaphore::new(self.own_reads)),
+        });
+        all.insert(token_id.to_owned(), Arc::downgrade(&turns));
+        turns
     }
 
     /// A place for one more stream of `caller` on `repository`, asked for on
@@ -284,7 +341,9 @@ impl Streams {
             _places: places,
         };
         entry.holds(0)?;
+        let turns = self.turns_of(&entry.caller.token_id);
         Ok(Opened {
+            turns,
             entry: Arc::new(entry),
             reads: self.reads.clone(),
             decoding: self.decoding.clone(),
@@ -312,22 +371,26 @@ enum Item<T> {
 pub(crate) struct Outlet<T> {
     sender: mpsc::Sender<Item<T>>,
     stall: Duration,
+    /// Set once the reader took no frame in `stall`.
+    stalled: Arc<AtomicBool>,
 }
 
-fn stalled() -> Status {
+fn stall(stalled: &AtomicBool) -> Status {
+    stalled.store(true, Ordering::Relaxed);
     unavailable_cause("reader_stalled", RETRY_AFTER_MS)
 }
 
 /// A place in the channel, which is there once the reader took what was in it.
-async fn place<T>(
-    sender: &mpsc::Sender<Item<T>>,
-    stall: Duration,
-) -> Result<mpsc::Permit<'_, Item<T>>, Status> {
-    match timeout(stall, sender.reserve()).await {
+async fn place<'a, T>(
+    sender: &'a mpsc::Sender<Item<T>>,
+    longest: Duration,
+    stalled: &AtomicBool,
+) -> Result<mpsc::Permit<'a, Item<T>>, Status> {
+    match timeout(longest, sender.reserve()).await {
         Ok(Ok(place)) => Ok(place),
         // The body is gone, and this task is about to be dropped.
         Ok(Err(_)) => Err(unavailable(RETRY_AFTER_MS)),
-        Err(_) => Err(stalled()),
+        Err(_) => Err(stall(stalled)),
     }
 }
 
@@ -335,11 +398,12 @@ impl<T> Outlet<T> {
     /// Waits until the reader took the last frame, so that the next is not
     /// read before there is somewhere for it to go.
     pub(crate) async fn room(&self) -> Result<(), Status> {
-        place(&self.sender, self.stall).await.map(drop)
+        let room = place(&self.sender, self.stall, &self.stalled).await;
+        room.map(drop)
     }
 
     pub(crate) async fn send(&self, frame: T) -> Result<(), Status> {
-        place(&self.sender, self.stall)
+        place(&self.sender, self.stall, &self.stalled)
             .await?
             .send(Item::Frame(frame));
         Ok(())
@@ -370,35 +434,46 @@ impl Opened {
             ended: ended.clone(),
             _entry: entry.clone(),
         };
+        let stalled = Arc::new(AtomicBool::new(false));
         let work = work(Outlet {
             sender: sender.clone(),
             stall,
+            stalled: stalled.clone(),
         });
         tokio::spawn(async move {
             let finish = async {
                 work.await?;
-                place(&sender, stall).await?.send(Item::Done);
+                place(&sender, stall, &stalled).await?.send(Item::Done);
                 // The body is dropped once the reader took that too.
-                timeout(stall, sender.closed()).await.map_err(|_| stalled())
+                let taken = timeout(stall, sender.closed()).await;
+                taken.map_err(|_| self::stall(&stalled))
             };
-            let status = tokio::select! {
+            let Ending {
+                status,
+                token_ended,
+            } = tokio::select! {
                 () = sender.closed() => return,
-                status = judge.watch(&entry.caller, entry.repository, method) => status,
+                ending = judge.watch(&entry.caller, entry.repository, method) => ending,
                 finished = finish => match finished {
                     Ok(()) => return,
-                    Err(status) => status,
+                    Err(status) => status.into(),
                 },
             };
+            let stalled = stalled.load(Ordering::Relaxed);
+            if stalled {
+                entry.metrics.stream_stalled(entry.repository);
+            }
             let _ = ended.set(status);
             let _ = sender.try_send(Item::Ended);
-            if timeout(grace, sender.closed()).await.is_err()
+            // A reader that takes nothing, or whose token stopped working, is
+            // not waited for. Any other may be busy with another stream of its
+            // connection, and gets as long as it has for a frame.
+            let longest = if stalled || token_ended { grace } else { stall };
+            if timeout(longest, sender.closed()).await.is_err()
                 && let Some(peer) = peer
+                && peer.close()
             {
-                tracing::debug!(
-                    repository_id = %entry.repository,
-                    "closing a connection whose reader takes nothing"
-                );
-                peer.close();
+                entry.metrics.stream_closed_connection(entry.repository);
             }
         });
         Box::pin(body)
