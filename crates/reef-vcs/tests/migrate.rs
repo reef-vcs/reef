@@ -1637,9 +1637,9 @@ mod small_volume {
         assert_ready(&report);
         std::fs::remove_file(filler).unwrap();
 
-        // Full while it converts: the check is held while the volume fills. This
-        // much is left for the staging store to run out as it writes objects;
-        // with much less or more, its database is what says so.
+        // Full while it converts: the check is held while the volume fills. With
+        // this much left the staging store most often runs out as it writes
+        // objects; with much less or more, its database is what says so.
         let (mut check, held) = env.start_held_check(&root);
         let filler = volume.fill(256 << 10);
         drop(held);
@@ -1656,7 +1656,10 @@ mod small_volume {
         let report: Value = serde_json::from_str(&said).unwrap();
         assert_eq!(reasons(&report), ["LOW_DISK_SPACE"], "{report}");
         let message = report["blockers"][0]["message"].as_str().unwrap();
-        assert!(message.contains("No space left"), "{said}");
+        assert!(
+            message.contains("No space left") || message.contains("disk is full"),
+            "{said}"
+        );
         assert!(!root.join(STAGING).exists(), "{said}");
         std::fs::remove_file(filler).unwrap();
         assert_unchanged(&before, &root);
