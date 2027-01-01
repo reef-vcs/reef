@@ -44,6 +44,18 @@ pub struct StoredAttestation {
     pub attestation: v1::Attestation,
 }
 
+/// How [`Repository::put_attestations`] sends rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttestationBatches {
+    /// The rows of each call, by index: one list of change ids a call, within the store's
+    /// limits.
+    pub batches: Vec<Vec<usize>>,
+    /// The rows that alone are over the store's bytes a call.
+    pub too_large: Vec<usize>,
+    /// Those bytes.
+    pub max_bytes: usize,
+}
+
 /// Which attestations to list: each filter left empty matches everything.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttestationQuery {
@@ -85,7 +97,50 @@ fn sent_bytes(attestation: &v1::Attestation) -> usize {
             .sum::<usize>()
 }
 
+fn change_ids_of(row: &NewAttestation) -> Vec<&String> {
+    let mut change_ids: Vec<&String> = row.change_ids.iter().collect();
+    change_ids.sort_unstable();
+    change_ids.dedup();
+    change_ids
+}
+
+fn batches(rows: &[NewAttestation], max_bytes: usize) -> AttestationBatches {
+    let mut plan = AttestationBatches {
+        max_bytes,
+        ..AttestationBatches::default()
+    };
+    let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
+    for (row, new) in rows.iter().enumerate() {
+        if sent_bytes(&new.attestation) > max_bytes {
+            plan.too_large.push(row);
+        } else {
+            groups.entry(change_ids_of(new)).or_default().push(row);
+        }
+    }
+    for group in groups.into_values() {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for row in group {
+            let len = sent_bytes(&rows[row].attestation);
+            if !batch.is_empty() && (batch.len() == MAX_ATTESTATIONS || bytes + len > max_bytes) {
+                plan.batches.push(std::mem::take(&mut batch));
+                bytes = 0;
+            }
+            bytes += len;
+            batch.push(row);
+        }
+        plan.batches.push(batch);
+    }
+    plan
+}
+
 impl Repository {
+    /// The calls [`Repository::put_attestations`] makes for `rows`, for a caller that sends
+    /// one call at a time.
+    pub fn attestation_batches(&self, rows: &[NewAttestation]) -> AttestationBatches {
+        batches(rows, self.limits().max_batch_bytes)
+    }
+
     /// Stores `rows` and answers their ids, in the rows' order.
     ///
     /// A store takes one list of change ids per call, so rows are grouped by
@@ -100,7 +155,6 @@ impl Repository {
         rows: &[NewAttestation],
     ) -> Result<Vec<String>, SyncError> {
         let max_bytes = self.limits().max_batch_bytes;
-        let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
         for (row, new) in rows.iter().enumerate() {
             if let Some(bad) = new
                 .change_ids
@@ -125,42 +179,28 @@ impl Repository {
                     "attestation {row}: its envelope is not in canonical form"
                 )));
             }
-            let mut change_ids: Vec<&String> = new.change_ids.iter().collect();
-            change_ids.sort_unstable();
-            change_ids.dedup();
+            let change_ids = change_ids_of(new);
             if change_ids.len() > MAX_CHANGE_IDS {
                 return Err(SyncError::Invalid(format!(
                     "attestation {row} has {} change ids; an attestation holds at most {MAX_CHANGE_IDS}",
                     change_ids.len()
                 )));
             }
-            groups.entry(change_ids).or_default().push(row);
         }
         let mut ids = vec![String::new(); rows.len()];
-        for (change_ids, group) in groups {
-            let mut rest = group.as_slice();
-            while !rest.is_empty() {
-                let mut bytes = 0;
-                let take = rest
+        for batch in batches(rows, max_bytes).batches {
+            let request = v1::PutAttestationsRequest {
+                repository: self.id().to_owned(),
+                attestations: batch
                     .iter()
-                    .take(MAX_ATTESTATIONS)
-                    .take_while(|&&row| {
-                        bytes += sent_bytes(&rows[row].attestation);
-                        bytes <= max_bytes
-                    })
-                    .count();
-                let (batch, later) = rest.split_at(take);
-                rest = later;
-                let request = v1::PutAttestationsRequest {
-                    repository: self.id().to_owned(),
-                    attestations: batch
-                        .iter()
-                        .map(|&row| rows[row].attestation.clone())
-                        .collect(),
-                    change_ids: change_ids.iter().map(|&id| id.clone()).collect(),
-                };
-                self.put_batch(request, batch, &mut ids).await?;
-            }
+                    .map(|&row| rows[row].attestation.clone())
+                    .collect(),
+                change_ids: change_ids_of(&rows[batch[0]])
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            };
+            self.put_batch(request, &batch, &mut ids).await?;
         }
         Ok(ids)
     }
@@ -196,6 +236,7 @@ impl Repository {
                     match row {
                         Some(&row) => SyncError::AttestationRefused {
                             row,
+                            code: refusal.metadata.get("why").cloned().unwrap_or_default(),
                             why: refusal.message,
                         },
                         None => SyncError::Refused(refusal),

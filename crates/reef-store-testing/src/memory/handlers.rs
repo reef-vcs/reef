@@ -15,7 +15,7 @@ use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
 use reef_store_core::errors::{invalid_argument, repository_not_found};
-use reef_store_core::limits::{MAX_BATCH_BYTES, MAX_CHECK_IDS, MAX_OBJECT, MAX_PART};
+use reef_store_core::limits::{MAX_CHECK_IDS, MAX_OBJECT, MAX_PART};
 use reef_store_core::repository::{
     Create, create_operation, decide_create, name_taken, validate_create,
 };
@@ -86,7 +86,7 @@ impl RepositoryService for Store {
             api_revision: reef_api::API_REVISION,
             object_formats: vec![1],
             max_object_bytes: u32::try_from(MAX_OBJECT).unwrap_or(u32::MAX),
-            max_batch_bytes: u32::try_from(MAX_BATCH_BYTES).unwrap_or(u32::MAX),
+            max_batch_bytes: u32::try_from(self.shared.max_batch_bytes).unwrap_or(u32::MAX),
             max_check_ids: u32::try_from(MAX_CHECK_IDS).unwrap_or(u32::MAX),
             version: format!("reef-store-testing {}", env!("CARGO_PKG_VERSION")),
             max_part_bytes: u32::try_from(MAX_PART).unwrap_or(u32::MAX),

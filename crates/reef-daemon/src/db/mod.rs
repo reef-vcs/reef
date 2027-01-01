@@ -57,6 +57,7 @@ mod reclaims;
 mod remote_tokens;
 pub(crate) mod repositories;
 mod reverts;
+mod store_attestations;
 mod store_remotes;
 mod stores;
 mod touches;
@@ -65,6 +66,10 @@ pub(crate) mod webhooks;
 pub(crate) mod workspace_disk;
 mod workspaces;
 
+pub use store_attestations::{
+    AttestationKind, NewEvidence, NewLink, NewProvenance, OwedAttestation, SeenRows, SignedRow,
+    StoredWitness,
+};
 pub use store_remotes::{StoreRemoteRow, StoreStop};
 
 pub use artifacts::{

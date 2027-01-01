@@ -26,7 +26,7 @@ mod log;
 mod objects;
 mod refs;
 
-pub use attestations::{AttestationQuery, NewAttestation, StoredAttestation};
+pub use attestations::{AttestationBatches, AttestationQuery, NewAttestation, StoredAttestation};
 pub use log::{Frame, Subscription};
 pub use objects::{Confirmation, ObjectHold, ObjectState};
 pub use refs::{RefList, RefUpdate, StoreRef, Updated};

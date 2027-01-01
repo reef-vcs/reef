@@ -1347,3 +1347,9 @@ What building `CheckObjects` and `PutObjects` settled or changed.
 **The schema.** Migration `0002_objects.sql` widens `objects.parent_count` to `integer`, since a commit of 16 MiB can name about 524,000 parents. It also leaves `objects_by_segment` with the segment id alone, which finds what the foreign key and the collector ask. With the repository in it, the planner used it for lookups by many object ids, taking one scan of a repository for cheaper than a descent for each id, and for one row of a repository it had no statistics for. Without statistics for a repository, the collector's own lookups by segment now read the repository instead; PR 6 keeps them on the index.
 
 **Not set yet.** `objects.generation` stays `NULL`: the fetch planner computes generations from parents.
+
+## Amendment, 2027-01-01 (R4.03 PR 10c-2): what the attestation chain covers
+
+Decision 8 says the attestation chain is over `(attestation id, witness key ids)`. Since [0127](0127-store-protocol.md)'s amendment for #747, and as `reef_store_core::attest::att_chain` computes it, the chain at a row's `sequence` is over the previous chain, the id, each witness's key id and envelope in stored order, the certificate, the issuer key, and the change ids in byte order.
+
+Two things a listing carries are outside it: `added_at`, and the order the change ids are stored and listed in. Two histories that differ only there have one chain, so the ledger does not tell them apart, and a reader relies on neither as fixed by the chain.

@@ -324,7 +324,7 @@ async fn a_refused_attestation_is_named_by_the_callers_row() {
         .await
         .expect_err("refused");
     assert!(
-        matches!(&error, SyncError::AttestationRefused { row: 1, why } if !why.is_empty()),
+        matches!(&error, SyncError::AttestationRefused { row: 1, code, why } if code == "key_id" && !why.is_empty()),
         "{error:?}"
     );
 }

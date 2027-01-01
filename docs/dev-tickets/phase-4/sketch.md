@@ -405,8 +405,9 @@ src/sync/follow.rs     SubscribeStoreOperations (epoch check) → fetch_commits 
                        reef.store-operation); on STORE_ROLLED_BACK or STORE_RESTORED stops until
                        ResetStorePosition
 src/sync/clone.rs      CloneRepository
-src/sync/push.rs       push_objects, update_refs, then the same import; sends each attestation with
-                       the witnesses stored for it (attestation_witnesses)
+src/sync/push.rs       push_objects, update_refs, then records the one remote bookmark it moved
+src/sync/attest.rs     after the ref: sends the attestations the remote is owed, each with the
+                       witnesses stored for it (attestation_witnesses)
 src/landing/           LandChange's request id: a lock per (caller, request_id), then landing_requests
                        looked up before judging or queueing (0127 decision 14)
 src/evidence/witness.rs  signs this daemon's witness when an attestation row is added (current

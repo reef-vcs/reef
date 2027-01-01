@@ -216,6 +216,8 @@ pub(crate) struct Shared {
     pub(crate) unreferenced_object_quota: Option<usize>,
     /// `MemoryStoreBuilder::max_batch_entries`.
     pub(crate) max_batch_entries: usize,
+    /// `MemoryStoreBuilder::max_batch_bytes`.
+    pub(crate) max_batch_bytes: usize,
     /// The faults armed on unary calls.
     pub(crate) faults: Arc<Mutex<Faults>>,
 }
@@ -396,6 +398,7 @@ pub struct MemoryStoreBuilder {
     trusted_root: Option<String>,
     unreferenced_object_quota: Option<usize>,
     max_batch_entries: Option<usize>,
+    max_batch_bytes: Option<usize>,
     authorizer: Option<Arc<dyn Authorizer>>,
 }
 
@@ -436,6 +439,14 @@ impl MemoryStoreBuilder {
     #[must_use]
     pub fn max_batch_entries(mut self, n: usize) -> Self {
         self.max_batch_entries = Some(n);
+        self
+    }
+
+    /// Advertises `n` as `max_batch_bytes`, which the client keeps to (default: the
+    /// protocol's 3 MiB).
+    #[must_use]
+    pub fn max_batch_bytes(mut self, n: usize) -> Self {
+        self.max_batch_bytes = Some(n);
         self
     }
 
@@ -494,6 +505,7 @@ impl MemoryStoreBuilder {
             cut_after: AtomicUsize::new(usize::MAX),
             unreferenced_object_quota: self.unreferenced_object_quota,
             max_batch_entries: self.max_batch_entries.unwrap_or(MAX_BATCH_ENTRIES),
+            max_batch_bytes: self.max_batch_bytes.unwrap_or(MAX_BATCH_BYTES),
             faults: Arc::default(),
         });
         let (cert_der, key_der, pin) = certificate()?;

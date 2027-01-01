@@ -159,7 +159,10 @@ pub enum SyncError {
     AttestationRefused {
         /// Its index among the caller's rows.
         row: usize,
-        /// The store's reason.
+        /// The refusal's `why`: `certificate_held`, `witnesses`, `change_ids`, `signature`
+        /// and the others ADR 0127 names. Empty when the store gave none.
+        code: String,
+        /// The store's message.
         why: String,
     },
     /// The store is at a newer epoch: it was restored from a backup.

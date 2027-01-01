@@ -1,4 +1,5 @@
-//! A push of one ref of a Reef-backend repository to a store, with its objects.
+//! A push of one ref of a Reef-backend repository to a store, with its objects, and then the
+//! attestations about them (`attest`).
 //!
 //! An object marked `on_store` may later be removed here, so a mark must never say more than
 //! the store holds. Only the objects a successful push reached are marked, only while the
@@ -6,11 +7,12 @@
 //! cleared the cache's marks since before the push's first request (`ClearCount`), in this
 //! daemon or in another.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::FutureExt as _;
 use reef_error::{Classify, ErrorChain, ErrorKind};
+use reef_evidence::sigstore::TrustedRoot;
 use reef_lib::jj::oplog::{OpKind, OpMeta};
 use reef_lib::jj::remote_view::{
     BookmarkPush, change_of, plan_bookmark_push, store_push_description,
@@ -26,6 +28,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use super::attest::{self, SentAttestations};
 use crate::daemon::AppState;
 use crate::db::{Db, DbError, StoreStop};
 use crate::model::{RepoId, Timestamp};
@@ -80,6 +83,8 @@ pub struct StorePushed {
     pub commit: ObjectId,
     /// The operation that recorded the remote bookmark, when it had to move.
     pub recorded: Option<OperationIdHex>,
+    /// What became of the evidence and provenance.
+    pub attestations: SentAttestations,
 }
 
 /// Why a push failed.
@@ -203,7 +208,7 @@ impl Classify for StorePushError {
     allow(unreachable_pub, reason = "public only to tests")
 )]
 pub enum PushPoint {
-    /// The store answered that the ref is at the commit; the view has not recorded it.
+    /// The store answered that the ref is at the commit; nothing is saved of it here.
     Answered,
     /// The view has recorded it; nothing is marked.
     Recorded,
@@ -211,11 +216,42 @@ pub enum PushPoint {
     Checked,
     /// The store went back and every mark is cleared; the remote is not yet stopped.
     Cleared,
+    /// The view and the marks are written; no attestation is sent.
+    Marked,
 }
 
 /// Returns `true` to end the push at that point, as a crash would.
 #[cfg(feature = "testing")]
 type Hook = Arc<dyn Fn(PushPoint) -> bool + Send + Sync>;
+
+/// How far a push got, for a shutdown to answer with.
+#[derive(Default)]
+struct Progress {
+    /// The commit and the operation, once the store has the ref and this repository has
+    /// recorded it: from then on the push has succeeded.
+    landed: Mutex<Option<(ObjectId, Option<OperationIdHex>)>>,
+    attestations: Mutex<SentAttestations>,
+}
+
+impl Progress {
+    /// What the push did so far, if the ref has landed.
+    fn pushed(&self) -> Option<StorePushed> {
+        let (commit, recorded) = lock(&self.landed).clone()?;
+        Some(StorePushed {
+            commit,
+            recorded,
+            attestations: lock(&self.attestations).clone(),
+        })
+    }
+
+    /// The answer of a push the daemon's shutdown cuts off.
+    fn stopping(&self) -> Result<StorePushed, StorePushError> {
+        let mut pushed = self.pushed().ok_or(StorePushError::Stopping)?;
+        let problem = &mut pushed.attestations.problem;
+        problem.get_or_insert_with(|| "the daemon is shutting down".to_owned());
+        Ok(pushed)
+    }
+}
 
 /// One per ref of a remote, made on first use.
 type Turns = Mutex<BTreeMap<(RepoId, String, RefKey), Arc<tokio::sync::Mutex<()>>>>;
@@ -248,10 +284,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Pushes one ref of a Reef-backend repository to a store remote, with every object it
-/// reaches that the store may lack.
+/// reaches that the store may lack, and then the evidence and provenance the remote is owed.
+/// A failure to send those does not fail the push: [`StorePushed::attestations`] says what
+/// became of them.
 ///
 /// It runs on a thread of its own: the walk of a large history takes seconds. When the daemon
-/// shuts down this returns at once and the thread is left to end with the process.
+/// shuts down this returns at once and the thread is left to end with the process: a push whose
+/// ref had landed answers with what it had sent, and the next one goes on from there.
 ///
 /// # Errors
 ///
@@ -297,6 +336,8 @@ pub async fn push(
         db: Arc::clone(&state.db),
         handle,
         create_lock: state.manager.repo_lock(request.repo),
+        sigstore: state.identity.keyless_root(),
+        progress: Arc::default(),
         #[cfg(feature = "testing")]
         hook: lock(&pushes.hook).clone(),
         key,
@@ -305,6 +346,7 @@ pub async fn push(
     let (done, outcome) = oneshot::channel();
     let span = tracing::info_span!("store_push", repo = %job.request.repo);
     let stop = shutdown.clone();
+    let progress = Arc::clone(&job.progress);
     std::thread::Builder::new()
         .name(format!("reef-push-{}", job.request.repo))
         .spawn(move || {
@@ -317,7 +359,7 @@ pub async fn push(
     tokio::select! {
         biased;
         outcome = outcome => outcome.unwrap_or(Err(StorePushError::Panicked)),
-        () = shutdown.cancelled() => Err(StorePushError::Stopping),
+        () = shutdown.cancelled() => progress.stopping(),
     }
 }
 
@@ -334,7 +376,7 @@ fn run_on_runtime(
         async {
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => Err(StorePushError::Stopping),
+                () = shutdown.cancelled() => job.progress.stopping(),
                 outcome = job.run() => outcome,
             }
         }
@@ -347,6 +389,8 @@ struct Job {
     db: Arc<Db>,
     handle: RepoHandle,
     create_lock: Arc<tokio::sync::RwLock<()>>,
+    sigstore: Option<Arc<TrustedRoot>>,
+    progress: Arc<Progress>,
     #[cfg(feature = "testing")]
     hook: Option<Hook>,
     key: RefKey,
@@ -397,11 +441,15 @@ impl Job {
             cache: Arc::clone(&cache),
             since: Mutex::new(since),
         };
-        let pushed = self
+        let (pushed, repository) = self
             .send(&row.store_repository_id, &cache, &host, &plan)
             .await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
+        // Saved before anything is marked: a later walk ends at a mark, and would not find
+        // these commits again.
+        let held = attest::owe_commits(&self.db, &cache, repo, remote, &pushed.commits);
+        self.count_owed();
         let recorded = self
             .record(&plan)
             .await
@@ -409,8 +457,13 @@ impl Job {
         if let Err(error) = self.db.forget_sent_commits(repo, remote, &self.key) {
             tracing::warn!(error = %ErrorChain(&error), "cannot forget the commits sent");
         }
+        *lock(&self.progress.landed) = Some((plan.new, recorded));
         self.reached(PushPoint::Recorded)?;
-        self.mark(&cache, &pushed, *lock(&host.since));
+        // Left unmarked, the commits are walked again and owed then.
+        if held.is_ok() {
+            self.mark(&cache, &pushed, *lock(&host.since));
+        }
+        self.reached(PushPoint::Marked)?;
         tracing::info!(
             store_remote = %remote,
             r#ref = %self.key.label(),
@@ -418,10 +471,52 @@ impl Job {
             agent = %agent,
             "pushed to a store"
         );
-        Ok(StorePushed {
-            commit: plan.new,
-            recorded,
-        })
+        self.send_attestations(&repository, &cache, held).await;
+        self.progress.pushed().ok_or(StorePushError::Stopping)
+    }
+
+    /// Puts what the remote is owed now in the answer, which a shutdown may cut short.
+    fn count_owed(&self) {
+        let owed = self
+            .db
+            .owed_attestations(self.request.repo, &self.request.remote);
+        if let Ok(owed) = owed {
+            lock(&self.progress.attestations).owed = owed.len();
+        }
+    }
+
+    /// Sends what the remote is owed. The push has succeeded, so a failure is only reported.
+    async fn send_attestations(
+        &self,
+        repository: &Repository,
+        cache: &ObjectCache,
+        held: Result<HashSet<ObjectId>, attest::AttestError>,
+    ) {
+        let (repo, remote) = (self.request.repo, &self.request.remote);
+        let step = attest::Step {
+            db: &self.db,
+            repo,
+            remote,
+            repository,
+            cache,
+            sigstore: self.sigstore.clone(),
+            report: &self.progress.attestations,
+        };
+        let outcome = match held {
+            Ok(held) => step.run(&held).await,
+            Err(error) => Err(error),
+        };
+        self.count_owed();
+        if let Err(error) = outcome {
+            let mut report = lock(&self.progress.attestations);
+            tracing::warn!(
+                store_remote = %remote,
+                error = %ErrorChain(&error),
+                owed = report.owed,
+                "the push succeeded, but not every attestation was sent"
+            );
+            report.problem = Some(ErrorChain(&error).to_string());
+        }
     }
 
     /// What to push, read from the repository as it is now, and the cache to read it from.
@@ -474,7 +569,7 @@ impl Job {
         cache: &ObjectCache,
         host: &Host,
         plan: &BookmarkPush,
-    ) -> Result<Pushed, StorePushError> {
+    ) -> Result<(Pushed, Repository), StorePushError> {
         let repo = self.request.repo;
         let remote = &self.request.remote;
         let repository = self
@@ -515,7 +610,8 @@ impl Job {
                 }
             }
         }
-        outcome.map_err(|error| self.failed(cache, error))
+        let pushed = outcome.map_err(|error| self.failed(cache, error))?;
+        Ok((pushed, repository))
     }
 
     async fn connect(&self, store_repository_id: &str) -> Result<Repository, SyncError> {
@@ -567,6 +663,10 @@ impl Job {
                 store: Box::new(source),
                 source: error,
             };
+        }
+        // The next walk finds every commit again. Kept, it would only be sent again.
+        if let Err(error) = self.db.forget_attestations(self.request.repo, &remote) {
+            tracing::warn!(error = %ErrorChain(&error), "cannot forget what was owed");
         }
         let Doubt::Stop(why) = doubt else {
             return StorePushError::Push { remote, source };
@@ -740,6 +840,8 @@ impl PushHost for Host {
 
     fn clear_marks(&self) -> Result<(), BoxError> {
         *lock(&self.since) = self.cache.clear_on_store()?;
+        // The walk that follows finds every commit again.
+        self.db.forget_attestations(self.repo, &self.remote)?;
         Ok(())
     }
 }

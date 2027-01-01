@@ -9,7 +9,7 @@ use reef_sync::{Position, PushId, RefKey, StoreRemote};
 use rusqlite::{OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Db, DbError};
+use super::{Db, DbError, store_attestations};
 use crate::model::{RepoId, Timestamp};
 
 /// The `meta` key of a staging id is this, the repository, `:` and the id's 16 hex digits.
@@ -144,7 +144,11 @@ pub(super) fn delete_store_meta_of(
 ) -> rusqlite::Result<()> {
     delete_prefix(conn, &repo_prefix(repo))?;
     delete_prefix(conn, &sent_prefix(repo))?;
-    delete_prefix(conn, &endpoint_prefix(repo))
+    delete_prefix(conn, &endpoint_prefix(repo))?;
+    for prefix in store_attestations::repository_prefixes(repo) {
+        delete_prefix(conn, &prefix)?;
+    }
+    Ok(())
 }
 
 /// The ids saved for `label` of `remote` in `repo`, with when each was made, oldest first.
@@ -209,6 +213,8 @@ impl Db {
         });
         cache.clear_on_store()?;
         self.in_transaction(|tx| {
+            // What was owed under an earlier row of this name was owed to another store.
+            store_attestations::forget_in(tx, repo, name)?;
             tx.execute(
                 "INSERT INTO store_remotes(repo_id, name, store_repository_id, epoch,
                    seen_sequence, applied_sequence, attestation_sequence)

@@ -1,6 +1,7 @@
-//! A Reef-backend repository's pushes to a store (R4.03 PR 10c-1), against `MemoryStore`. An
-//! object marked `on_store` may later be removed here, so most of these are about when a mark
-//! is not set, or is cleared.
+//! A Reef-backend repository's pushes to a store (R4.03 PR 10c), against `MemoryStore`. An
+//! object marked `on_store` may later be removed here, so most of those about objects are about
+//! when a mark is not set, or is cleared. The rest, at the end, are about the evidence and
+//! provenance a push sends after the ref.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,6 +11,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,21 +26,33 @@ use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::ref_name::{RefName, RemoteName};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPathBuf;
-use reef_api::store::auth::Scope;
-use reef_api::v1::IfNotJj;
+use reef_api::store::auth::{AuthError, Authorizer, Caller, Resource, Scope, ScopeAuthorizer};
+use reef_api::store::v1 as store_v1;
+use reef_api::v1::{
+    Access, AddEvidenceRequest, CreateWorkspaceRequest, GetChangeRequest, IfNotJj,
+    IssueSessionKeyRequest,
+};
 use reef_client::remote::{RemoteUrl, Token};
-use reef_daemon::db::{Db, DbError, StoreStop};
+use reef_daemon::db::{AttestationKind, Db, DbError, OwedAttestation, SeenRows, StoreStop};
 use reef_daemon::maintenance::restore::{RestoreOptions, restore};
 use reef_daemon::model::{RepoId, Timestamp};
-use reef_daemon::sync::{PushPoint, StorePush, StorePushError, StorePushTarget, StorePushed, push};
+use reef_daemon::sync::{
+    OmittedPart, Part, PushPoint, SentAttestations, StorePush, StorePushError, StorePushTarget,
+    StorePushed, push,
+};
 use reef_error::{Classify as _, ErrorKind};
+use reef_evidence::session::{
+    Actor, Authority, IssuerKind, ProofFor, certify, check_certificate, sign_proof,
+};
+use reef_evidence::witness::{WitnessKind, WitnessStatement, sign_witness};
+use reef_evidence::{Claim, KeyId, Outcome, SigningKey, TreeDigest};
 use reef_objects::ObjectId;
 use reef_pack::ObjectCache;
 use reef_store_testing::conformance::{Control as _, Snapshot};
 use reef_store_testing::{MemoryStore, MemoryStoreBuilder};
 use reef_sync::{
-    Credential, MemoryPositions, Position, PushError, PushId, RefKey, RefUpdate, Repository, Store,
-    StoreRemote, SyncError,
+    AttestationQuery, Credential, MemoryPositions, NewAttestation, Position, PushError, PushId,
+    RefKey, RefUpdate, Repository, Store, StoreRemote, StoredAttestation, SyncError,
 };
 use tokio::sync::oneshot;
 
@@ -97,6 +111,15 @@ impl FakeStore {
         self.connect()
             .await
             .repository(&self.id, Arc::new(MemoryPositions::default()))
+            .await
+            .unwrap()
+    }
+
+    /// Every attestation the store holds, in the order it took them.
+    async fn attestations(&self) -> Vec<StoredAttestation> {
+        self.writer()
+            .await
+            .list_attestations(AttestationQuery::default())
             .await
             .unwrap()
     }
@@ -1007,6 +1030,15 @@ async fn a_restored_state_directory_shares_no_staging_id() {
     let fixture = Fixture::new(&store).await;
     fixture.save_staging_id("main", 1, 0);
     fixture.save_sent("main", ObjectId::of(b"sent"));
+    let owed = OwedAttestation {
+        kind: AttestationKind::Evidence,
+        id: "a".repeat(64),
+        change_ids: BTreeSet::new(),
+    };
+    fixture
+        .db()
+        .owe_attestations(fixture.repo, "origin", std::slice::from_ref(&owed), None)
+        .unwrap();
     let backup = fixture.daemon.tmp.path().join("backup");
     let mut stream = fixture.daemon.client.backup(&backup, "").await.unwrap();
     while stream.message().await.unwrap().is_some() {}
@@ -1031,6 +1063,8 @@ async fn a_restored_state_directory_shares_no_staging_id() {
     let key = RefKey::Bookmark("main".to_owned());
     assert_eq!(db.staging_ids(repo, "origin", &key).unwrap(), []);
     assert_eq!(db.sent_commits(repo, "origin", &key, None).unwrap(), []);
+    // Older than the store's, so the worst it does is send again.
+    assert_eq!(db.owed_attestations(repo, "origin").unwrap(), [owed]);
     let row = db.store_remote(repo, "origin").unwrap().unwrap();
     assert!(row.endpoint.is_some(), "the remote itself stays");
 }
@@ -1618,4 +1652,1020 @@ async fn a_restore_clears_the_marks_of_the_repositories_it_leaves() {
     assert!(warnings.contains(&broken.1.to_string()), "{warnings}");
     assert!(!warnings.contains(&second.1.to_string()), "{warnings}");
     assert!(!warnings.contains(&git.to_string()), "{warnings}");
+}
+
+/// A passing claim about `tree`, signed by the key of `seed`: its envelope and that key.
+fn signed_claim(tree: &str, seed: u8) -> (Vec<u8>, Vec<u8>) {
+    claim_of(tree, seed, serde_json::Map::new())
+}
+
+fn claim_of(
+    tree: &str,
+    seed: u8,
+    annotations: serde_json::Map<String, serde_json::Value>,
+) -> (Vec<u8>, Vec<u8>) {
+    let key = SigningKey::from_seed(&[seed; 32]).unwrap();
+    let at = std::time::UNIX_EPOCH + Duration::from_hours(498_298);
+    let claim = Claim {
+        kind: "test".to_owned(),
+        result: Outcome::Pass,
+        target: Some(format!("unit-{seed}")),
+        started_on: at,
+        finished_on: at,
+        artifacts: Vec::new(),
+        annotations,
+    };
+    let envelope = claim.sign(&TreeDigest::reef(tree).unwrap(), &key).unwrap();
+    (envelope.to_bytes(), key.public_key().spki().to_vec())
+}
+
+/// The change id and root tree of `commit`, as hex.
+fn change_and_tree(root: &Path, commit: ObjectId) -> (String, String) {
+    let repo = load(root);
+    let id = CommitId::new(commit.as_bytes().to_vec());
+    let commit = pollster::block_on(repo.store().get_commit_async(&id)).unwrap();
+    (
+        commit.change_id().hex(),
+        commit.tree_ids().as_resolved().unwrap().hex(),
+    )
+}
+
+impl Fixture {
+    async fn change_and_tree(&self, commit: ObjectId) -> (String, String) {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || change_and_tree(&root, commit))
+            .await
+            .unwrap()
+    }
+
+    /// Adds evidence about `tree` through `AddEvidence`, linked to `revision` unless it is
+    /// empty; the evidence's id.
+    async fn add_evidence(&self, tree: &str, seed: u8, revision: &str) -> String {
+        let (envelope, public_key) = signed_claim(tree, seed);
+        let added = self
+            .daemon
+            .client
+            .add_evidence(AddEvidenceRequest {
+                repo: self.repo.as_hex(),
+                envelope,
+                public_key,
+                revision: revision.to_owned(),
+                ..AddEvidenceRequest::default()
+            })
+            .await
+            .unwrap();
+        added.evidence.unwrap().evidence_id
+    }
+
+    /// Evidence about `commit`'s tree, added for that revision.
+    async fn evidence_for(&self, commit: ObjectId, seed: u8) -> String {
+        let (_, tree) = self.change_and_tree(commit).await;
+        self.add_evidence(&tree, seed, &commit.hex()).await
+    }
+
+    /// A commit the daemon records from a workspace, so that it has a provenance record.
+    async fn recorded_commit(&self, path: &str) -> ObjectId {
+        let client = &self.daemon.client;
+        let workspace = client
+            .create_workspace(CreateWorkspaceRequest {
+                repo: self.repo.as_hex(),
+                owner: "a-test".to_owned(),
+                ..CreateWorkspaceRequest::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        std::fs::write(Path::new(&workspace.path).join(path), "recorded").unwrap();
+        client
+            .snapshot_workspace("", &workspace.id, "")
+            .await
+            .unwrap();
+        let change = client
+            .get_change(GetChangeRequest {
+                workspace: workspace.id.clone(),
+                revision: "@".to_owned(),
+                skip_snapshot: true,
+                ..GetChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap();
+        let id = CommitId::try_from_hex(&change.commit_id).unwrap();
+        ObjectId::from_bytes(id.as_bytes()).unwrap()
+    }
+
+    /// The ids of the provenance records of `commit`.
+    fn provenance_of(&self, commit: ObjectId) -> Vec<String> {
+        self.db()
+            .provenance_by_commit(self.repo, &commit.hex())
+            .unwrap()
+            .into_iter()
+            .map(|stored| stored.row.id)
+            .collect()
+    }
+
+    /// The key id of the daemon's current authority, which signs its witnesses.
+    fn authority(&self) -> String {
+        let authorities = self.db().authorities().unwrap();
+        let current = authorities.iter().find(|row| row.retired_at.is_none());
+        current.unwrap().id.clone()
+    }
+}
+
+fn ids_of(attestations: &[StoredAttestation]) -> Vec<&str> {
+    let mut ids: Vec<&str> = attestations.iter().map(|a| a.id.as_str()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn sorted(mut ids: Vec<&str>) -> Vec<&str> {
+    ids.sort_unstable();
+    ids
+}
+
+/// The key ids a stored attestation's witnesses are signed by.
+fn witnesses_of(stored: &StoredAttestation) -> Vec<String> {
+    stored
+        .attestation
+        .witnesses
+        .iter()
+        .map(|witness| {
+            let key = reef_evidence::PublicKey::from_spki(&witness.public_key).unwrap();
+            key.id().to_string()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_sends_witnesses() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let recorded = fixture.recorded_commit("a").await;
+    let tip = fixture
+        .commit("main", Some(recorded), &[("b", "two")])
+        .await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    let provenance = fixture.provenance_of(recorded);
+    assert_eq!(provenance.len(), 1);
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(
+        pushed.attestations,
+        SentAttestations {
+            sent: 2,
+            ..SentAttestations::default()
+        }
+    );
+    // After the ref, and one call for each change that has some.
+    let calls = store.memory.calls();
+    let moved = calls.iter().rposition(|call| call == "UpdateRefs").unwrap();
+    let put = calls
+        .iter()
+        .position(|call| call == "PutAttestations")
+        .unwrap();
+    assert!(moved < put, "{calls:?}");
+    assert_eq!(calls_of(&store, "PutAttestations"), 2);
+    let stored = store.attestations().await;
+    assert_eq!(ids_of(&stored), sorted(vec![&evidence, &provenance[0]]));
+    let (change, _) = fixture.change_and_tree(tip).await;
+    let (first, _) = fixture.change_and_tree(recorded).await;
+    for attestation in &stored {
+        assert_eq!(witnesses_of(attestation), [fixture.authority()]);
+        let linked = if attestation.id == evidence {
+            &change
+        } else {
+            &first
+        };
+        assert_eq!(&attestation.change_ids, std::slice::from_ref(linked));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_refused_attestation_does_not_block_the_rest() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let refused = fixture.evidence_for(tip, 1).await;
+    let kept = fixture.evidence_for(tip, 2).await;
+    // Another writer has filled the first one's change ids, so one more is refused.
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    let (envelope, public_key) = signed_claim(&tree, 1);
+    let full = NewAttestation {
+        attestation: store_v1::Attestation {
+            envelope,
+            public_key,
+            ..store_v1::Attestation::default()
+        },
+        change_ids: (0..64).map(|n| format!("{n:032x}")).collect(),
+    };
+    store
+        .writer()
+        .await
+        .put_attestations(&[full])
+        .await
+        .unwrap();
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.commit, tip);
+    let sent = pushed.attestations;
+    assert_eq!((sent.sent, sent.owed), (1, 0), "{sent:?}");
+    assert_eq!(sent.refused.len(), 1);
+    assert_eq!(sent.refused[0].id, refused);
+    assert!(sent.refused[0].why.starts_with("change_ids: "), "{sent:?}");
+    assert_eq!(sent.problem, None);
+    assert_eq!(fixture.owed(), []);
+    let stored = store.attestations().await;
+    assert_eq!(ids_of(&stored), sorted(vec![&refused, &kept]));
+    let (change, _) = fixture.change_and_tree(tip).await;
+    let linked = stored.iter().find(|a| a.id == kept).unwrap();
+    assert_eq!(linked.change_ids, [change]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_cut_before_its_attestations_sends_them_later() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let first = fixture.commit("main", None, &[("a", "one")]).await;
+    let sent = fixture.evidence_for(first, 1).await;
+    fixture.push(&store, "main").await.unwrap();
+    // Tested an hour before its push, so the read of new rows does not find it.
+    let tip = fixture.commit("main", Some(first), &[("b", "two")]).await;
+    let old = fixture.evidence_for(tip, 2).await;
+    fixture.set_added_at(&old, fixture.seen().since - DAY_MILLIS / 24);
+    // The marks are written, so no later walk finds the commit either: only the owed list does.
+    fixture.at(PushPoint::Marked, || true);
+    fixture.push(&store, "main").await.unwrap_err();
+    assert_eq!(store.bookmarks().await, [("main".to_owned(), tip)]);
+    assert_eq!(ids_of(&store.attestations().await), [sent.as_str()]);
+    assert_eq!(fixture.unmarked(tip), []);
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.sent, 1, "{:?}", pushed.attestations);
+    assert_eq!(
+        ids_of(&store.attestations().await),
+        sorted(vec![&sent, &old])
+    );
+}
+
+fn signing_key() -> SigningKey {
+    let (pem, _) = SigningKey::generate().unwrap();
+    SigningKey::from_pkcs8_pem(&pem).unwrap()
+}
+
+/// A witness of the attestation `id` under `key`, claiming `millis`.
+fn witness(id: &str, key: &SigningKey, millis: i64) -> store_v1::Witness {
+    let statement = WitnessStatement {
+        attestation: id.to_owned(),
+        witnessed_on: reef_evidence::witness::Timestamp::from_millis(millis),
+        kind: WitnessKind::ReefDaemon,
+    };
+    store_v1::Witness {
+        envelope: sign_witness(&statement, key).unwrap().to_bytes(),
+        public_key: key.public_key().spki().to_vec(),
+    }
+}
+
+/// Evidence signed by a key the daemon certified.
+struct Certified {
+    id: String,
+    key_id: String,
+    envelope: Vec<u8>,
+    public_key: Vec<u8>,
+}
+
+/// The certificate of `added`'s key as `authority` would issue it, for another agent, and the
+/// authority's public key.
+fn certificate_by(
+    certificate: &[u8],
+    ours: &Authority,
+    authority: &SigningKey,
+) -> (Vec<u8>, Vec<u8>) {
+    let lookup = |id: &KeyId| (id == ours.key.id()).then(|| ours.clone());
+    let mut binding = check_certificate(certificate, &lookup).unwrap().binding;
+    binding.issuer.key_id = authority.public_key().id().clone();
+    binding.agent = Some("another".to_owned());
+    (
+        certify(authority, &binding).unwrap().to_bytes(),
+        authority.public_key().spki().to_vec(),
+    )
+}
+
+/// `signed_claim` with about `padding` more bytes.
+fn padded_claim(tree: &str, seed: u8, padding: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("note".to_owned(), "x".repeat(padding).into());
+    claim_of(tree, seed, annotations)
+}
+
+impl Fixture {
+    /// Evidence about `tree`, signed by a session key certified for `session`.
+    async fn certified_evidence(&self, tree: &str, commit: ObjectId, target: &str) -> Certified {
+        let key = signing_key();
+        let authority = KeyId::parse(&self.authority()).unwrap();
+        let proof = sign_proof(
+            &key,
+            &ProofFor {
+                authority: &authority,
+                identity: "",
+                actor: Actor::Agent,
+                session: "",
+            },
+        );
+        self.daemon
+            .client
+            .issue_session_key_request(IssueSessionKeyRequest {
+                public_key: key.public_key().spki().to_vec(),
+                proof,
+                actor: reef_daemon::client::session_actor(Actor::Agent).into(),
+                ..IssueSessionKeyRequest::default()
+            })
+            .await
+            .unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(Timestamp::now().0.unsigned_abs());
+        let claim = Claim {
+            kind: "test".to_owned(),
+            result: Outcome::Pass,
+            target: Some(target.to_owned()),
+            started_on: at,
+            finished_on: at,
+            artifacts: Vec::new(),
+            annotations: serde_json::Map::new(),
+        };
+        let envelope = claim
+            .sign(&TreeDigest::reef(tree).unwrap(), &key)
+            .unwrap()
+            .to_bytes();
+        let public_key = key.public_key().spki().to_vec();
+        let added = self
+            .daemon
+            .client
+            .add_evidence(AddEvidenceRequest {
+                repo: self.repo.as_hex(),
+                envelope: envelope.clone(),
+                public_key: public_key.clone(),
+                revision: commit.hex(),
+                ..AddEvidenceRequest::default()
+            })
+            .await
+            .unwrap();
+        Certified {
+            id: added.evidence.unwrap().evidence_id,
+            key_id: key.public_key().id().to_string(),
+            envelope,
+            public_key,
+        }
+    }
+
+    /// `added`'s certificate issued again by `authority`.
+    fn reissued(&self, added: &Certified, authority: &SigningKey) -> (Vec<u8>, Vec<u8>) {
+        let row = self.db().session_keys_by_id(&[&added.key_id]).unwrap();
+        let current = self.authority();
+        let authorities = self.db().authorities().unwrap();
+        let ours = authorities.iter().find(|row| row.id == current).unwrap();
+        let ours = Authority {
+            key: reef_evidence::PublicKey::from_spki(&ours.public_key).unwrap(),
+            kind: IssuerKind::ReefDaemon,
+            revocation: None,
+        };
+        certificate_by(&row[0].certificate, &ours, authority)
+    }
+
+    /// Evidence about `tree` whose envelope is a little over `padding` bytes.
+    async fn add_padded_evidence(&self, tree: &str, seed: u8, padding: usize) -> String {
+        let (envelope, public_key) = padded_claim(tree, seed, padding);
+        let added = self
+            .daemon
+            .client
+            .add_evidence(AddEvidenceRequest {
+                repo: self.repo.as_hex(),
+                envelope,
+                public_key,
+                ..AddEvidenceRequest::default()
+            })
+            .await
+            .unwrap();
+        added.evidence.unwrap().evidence_id
+    }
+
+    /// Stores a witness of `id` as an import would; its key's id.
+    fn add_witness(&self, id: &str, key: &SigningKey, millis: i64) -> String {
+        let witness = witness(id, key, millis);
+        let key_id = key.public_key().id().to_string();
+        let conn = rusqlite::Connection::open(self.database()).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        conn.execute(
+            "INSERT INTO attestation_witnesses(repo_id, attestation_id, key_id, witnessed_on,
+                                               envelope, public_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                self.repo.as_hex(),
+                id,
+                key_id,
+                millis,
+                witness.envelope,
+                witness.public_key
+            ],
+        )
+        .unwrap();
+        key_id
+    }
+
+    fn owed(&self) -> Vec<OwedAttestation> {
+        self.db().owed_attestations(self.repo, "origin").unwrap()
+    }
+
+    fn seen(&self) -> SeenRows {
+        self.db().attestations_seen(self.repo, "origin").unwrap()
+    }
+
+    /// How many `meta` rows are about attestations.
+    fn attestation_meta(&self) -> i64 {
+        let conn = rusqlite::Connection::open(self.database()).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM meta WHERE key LIKE 'attest\\_%' ESCAPE '\\'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn set_added_at(&self, evidence: &str, millis: i64) {
+        self.sql(&format!(
+            "UPDATE evidence SET added_at = {millis} WHERE id = '{evidence}';
+             UPDATE evidence_links SET linked_at = {millis} WHERE evidence_id = '{evidence}';"
+        ));
+    }
+}
+
+/// How many calls of `method` the store has seen.
+fn calls_of(store: &FakeStore, method: &str) -> usize {
+    let calls = store.memory.calls();
+    calls.iter().filter(|call| *call == method).count()
+}
+
+/// Refuses `PutAttestations` while set, with an answer no client retries.
+#[derive(Default)]
+struct Closed(Arc<AtomicBool>);
+
+impl Authorizer for Closed {
+    fn allow(
+        &self,
+        caller: &Caller,
+        resource: Resource<'_>,
+        access: Access,
+        method: &str,
+    ) -> Result<(), AuthError> {
+        if self.0.load(Ordering::SeqCst) && method.ends_with("/PutAttestations") {
+            return Err(AuthError::Denied {
+                method: method.to_owned(),
+                access,
+                scope: Scope::Read,
+            });
+        }
+        ScopeAuthorizer.allow(caller, resource, access, method)
+    }
+}
+
+/// A store and the switch that closes it to attestations.
+async fn closable_store() -> (FakeStore, Arc<AtomicBool>) {
+    let closed = Closed::default();
+    let switch = Arc::clone(&closed.0);
+    let store = FakeStore::start(MemoryStore::builder().authorizer(Arc::new(closed))).await;
+    (store, switch)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_to_send_leaves_the_push_successful() {
+    let (store, closed) = closable_store().await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    closed.store(true, Ordering::SeqCst);
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.commit, tip);
+    assert_eq!(store.bookmarks().await, [("main".to_owned(), tip)]);
+    assert_eq!(fixture.tracked("main").await, Some(tip));
+    assert_eq!(fixture.unmarked(tip), []);
+    assert_eq!(pushed.attestations.sent, 0);
+    assert_eq!(pushed.attestations.owed, 1);
+    let problem = pushed.attestations.problem.expect("why it stopped");
+    assert!(!problem.contains(TOKEN), "{problem}");
+
+    closed.store(false, Ordering::SeqCst);
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.sent, 1);
+    assert_eq!(pushed.attestations.owed, 0);
+    assert_eq!(pushed.attestations.problem, None);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_cut_before_the_owed_list_is_saved_sends_them_later() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    fixture.at(PushPoint::Answered, || true);
+    fixture.push(&store, "main").await.unwrap_err();
+    // Harmless only because nothing is marked yet: the next walk finds the commit.
+    assert_eq!(fixture.marked(), 0);
+    assert_eq!(fixture.owed(), []);
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.sent, 1);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_added_after_a_push_goes_with_the_next_and_then_nothing_is_asked() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let recorded = fixture.recorded_commit("a").await;
+    let tip = fixture
+        .commit("main", Some(recorded), &[("b", "two")])
+        .await;
+    let first = fixture.push(&store, "main").await.unwrap();
+    assert_eq!(first.attestations.sent, 1, "{:?}", first.attestations);
+
+    // Evidence for an old commit, and evidence that names only its tree.
+    let linked = fixture.evidence_for(recorded, 1).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    let tree_only = fixture.add_evidence(&tree, 2, "").await;
+    let second = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(second.attestations.sent, 2, "{:?}", second.attestations);
+    let stored = store.attestations().await;
+    let of = |id: &str| stored.iter().find(|a| a.id == id).unwrap();
+    let (change, _) = fixture.change_and_tree(recorded).await;
+    assert_eq!(of(&linked).change_ids, [change]);
+    assert_eq!(of(&tree_only).change_ids, Vec::<String>::new());
+
+    let before = store.memory.calls().len();
+    let third = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(third.attestations, SentAttestations::default());
+    assert_eq!(calls_of(&store, "PutAttestations"), 3);
+    let calls = store.memory.calls().split_off(before);
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call == "CheckObjects" || call == "PutAttestations"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_change_id_of_an_unpushed_change_is_not_sent() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    // An empty change on top has the same tree.
+    let unpushed = fixture.commit("wip", Some(tip), &[]).await;
+    let (pushed_change, tree) = fixture.change_and_tree(tip).await;
+    let (private_change, same_tree) = fixture.change_and_tree(unpushed).await;
+    assert_eq!(tree, same_tree);
+    let before = fixture.add_evidence(&tree, 1, &unpushed.hex()).await;
+
+    fixture.push(&store, "main").await.unwrap();
+    let after = fixture.add_evidence(&tree, 2, &unpushed.hex()).await;
+    fixture.push(&store, "main").await.unwrap();
+
+    let stored = store.attestations().await;
+    assert_eq!(ids_of(&stored), sorted(vec![&before, &after]));
+    for attestation in &stored {
+        assert!(
+            !attestation.change_ids.contains(&private_change),
+            "{:?}",
+            attestation.change_ids
+        );
+    }
+    let first = stored.iter().find(|a| a.id == before).unwrap();
+    assert_eq!(first.change_ids, [pushed_change]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_remote_is_sent_nothing_about_what_it_does_not_hold() {
+    let first = FakeStore::start(MemoryStore::builder()).await;
+    let second = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&first).await;
+    let cache = ObjectCache::open(&fixture.reef_dir()).unwrap();
+    let position = Position {
+        epoch: 1,
+        sequence: 0,
+    };
+    fixture
+        .db()
+        .insert_store_remote(
+            &cache,
+            fixture.repo,
+            "other",
+            &second.remote(),
+            &second.id,
+            position,
+        )
+        .unwrap();
+    drop(cache);
+    let private = fixture.commit("main", None, &[("a", "one")]).await;
+    let public = fixture.commit("public", None, &[("b", "two")]).await;
+    let secret = fixture.evidence_for(private, 1).await;
+    let shared = fixture.evidence_for(public, 2).await;
+    fixture.push(&first, "main").await.unwrap();
+
+    let mut request = fixture.request(&second, bookmark_target("public"));
+    request.remote = "other".to_owned();
+    push(fixture.daemon.handle.state(), request).await.unwrap();
+
+    assert_eq!(ids_of(&first.attestations().await), [secret.as_str()]);
+    assert_eq!(ids_of(&second.attestations().await), [shared.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_certificate_is_kept_and_ours_left_off() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    // Two rows of one change, each signed by a key this daemon certified.
+    let foreign = fixture.certified_evidence(&tree, tip, "foreign").await;
+    let trusted = fixture.certified_evidence(&tree, tip, "trusted").await;
+    // Another writer sent each first, with another certificate for the same key.
+    let stranger = signing_key();
+    let ours = std::fs::read_to_string(
+        fixture
+            .daemon
+            .config
+            .paths
+            .state_dir
+            .join("identity/authority.pem"),
+    )
+    .unwrap();
+    let ours = SigningKey::from_pkcs8_pem(&ours).unwrap();
+    let mut held = Vec::new();
+    for (added, authority) in [(&foreign, &stranger), (&trusted, &ours)] {
+        let (certificate, issuer_public_key) = fixture.reissued(added, authority);
+        held.push((added.id.clone(), certificate.clone()));
+        let row = NewAttestation {
+            attestation: store_v1::Attestation {
+                envelope: added.envelope.clone(),
+                public_key: added.public_key.clone(),
+                certificate,
+                issuer_public_key,
+                witnesses: Vec::new(),
+            },
+            change_ids: Vec::new(),
+        };
+        store.writer().await.put_attestations(&[row]).await.unwrap();
+    }
+    let before = store.memory.calls().len();
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    let sent = pushed.attestations;
+    assert_eq!((sent.sent, sent.owed), (2, 0), "{sent:?}");
+    assert_eq!(sent.refused, []);
+    assert_eq!(sent.problem, None);
+    let mut omitted = sent.omitted;
+    omitted.sort_by_key(|left| left.id != foreign.id);
+    assert_eq!(
+        omitted,
+        [
+            OmittedPart {
+                id: foreign.id.clone(),
+                part: Part::HeldCertificate { trusted: false }
+            },
+            OmittedPart {
+                id: trusted.id.clone(),
+                part: Part::HeldCertificate { trusted: true }
+            },
+        ]
+    );
+    // Three calls for the batch, not one for each row.
+    let calls: Vec<String> = store.memory.calls().split_off(before);
+    let calls: Vec<&str> = calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| call.ends_with("Attestations"))
+        .collect();
+    assert_eq!(
+        calls,
+        ["PutAttestations", "ListAttestations", "PutAttestations"]
+    );
+    let (change, _) = fixture.change_and_tree(tip).await;
+    for (id, certificate) in held {
+        let stored = store.attestations().await;
+        let stored = stored.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(stored.attestation.certificate, certificate);
+        assert_eq!(stored.change_ids, std::slice::from_ref(&change));
+        assert_eq!(witnesses_of(stored), [fixture.authority()]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_go_in_calls_by_change_and_within_the_stores_limits() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    for seed in 1..=51 {
+        fixture.add_evidence(&tree, seed, &tip.hex()).await;
+    }
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.sent, 51);
+    assert_eq!(calls_of(&store, "PutAttestations"), 2, "50 rows a call");
+    assert_eq!(store.attestations().await.len(), 51);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_over_the_stores_bytes_a_call_is_left_out_and_reported() {
+    let store = FakeStore::start(MemoryStore::builder().max_batch_bytes(4096)).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    let large = fixture.add_padded_evidence(&tree, 1, 4000).await;
+    // Two that each fit a call and do not fit one together.
+    let first = fixture.add_padded_evidence(&tree, 2, 1500).await;
+    let second = fixture.add_padded_evidence(&tree, 3, 1500).await;
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    let sent = pushed.attestations;
+    assert_eq!((sent.sent, sent.owed), (2, 0), "{sent:?}");
+    assert_eq!(sent.refused.len(), 1);
+    assert_eq!(sent.refused[0].id, large);
+    assert!(sent.refused[0].why.contains("4096"), "{sent:?}");
+    assert_eq!(calls_of(&store, "PutAttestations"), 2);
+    assert_eq!(
+        ids_of(&store.attestations().await),
+        sorted(vec![&first, &second])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sixteen_witnesses_go_this_daemons_own_among_them() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let id = fixture.evidence_for(tip, 1).await;
+    // 17 others, each older than this daemon's own.
+    let others: Vec<String> = (0..17)
+        .map(|n| fixture.add_witness(&id, &signing_key(), 1_000 + n))
+        .collect();
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.sent, 1);
+    assert_eq!(
+        pushed.attestations.omitted,
+        [OmittedPart {
+            id: id.clone(),
+            part: Part::Witnesses { count: 2 }
+        }]
+    );
+    // A listing answers at most 4 witnesses, the ones asked for first.
+    let held = async |keys: Vec<String>| {
+        let query = AttestationQuery {
+            witness_key_ids: keys.clone(),
+            ..AttestationQuery::default()
+        };
+        let stored = store.writer().await.list_attestations(query).await.unwrap();
+        let answered = witnesses_of(&stored[0]);
+        keys.iter().filter(|key| answered.contains(key)).count()
+    };
+    assert_eq!(held(vec![fixture.authority()]).await, 1);
+    assert_eq!(held(others[11..15].to_vec()).await, 4);
+    assert_eq!(held(others[15..].to_vec()).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_witness_list_takes_the_rest_of_the_row() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (change, tree) = fixture.change_and_tree(tip).await;
+    let id = fixture.evidence_for(tip, 1).await;
+    let (envelope, public_key) = signed_claim(&tree, 1);
+    let witnesses = (0..16)
+        .map(|n| witness(&id, &signing_key(), 1_000 + n))
+        .collect();
+    let row = NewAttestation {
+        attestation: store_v1::Attestation {
+            envelope,
+            public_key,
+            witnesses,
+            ..store_v1::Attestation::default()
+        },
+        change_ids: Vec::new(),
+    };
+    store.writer().await.put_attestations(&[row]).await.unwrap();
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    let sent = pushed.attestations;
+    assert_eq!((sent.sent, sent.owed), (1, 0), "{sent:?}");
+    assert_eq!(sent.refused, []);
+    assert_eq!(
+        sent.omitted,
+        [OmittedPart {
+            id,
+            part: Part::Witnesses { count: 1 }
+        }]
+    );
+    assert_eq!(store.attestations().await[0].change_ids, [change]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_for_a_commit_whose_files_are_not_here_is_sent() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.push(&store, "main").await.unwrap();
+    // The same tree under a new commit: the walk stops at the marked tree, and the evidence is
+    // found by the tree's id.
+    let amended = fixture.write("main", Change::Rewrite(tip), &[]).await;
+    let (_, tree) = fixture.change_and_tree(amended).await;
+    let evidence = fixture.add_evidence(&tree, 1, &amended.hex()).await;
+    let conn = rusqlite::Connection::open(fixture.reef_dir().join("index.sqlite3")).unwrap();
+    let removed = conn
+        .execute("DELETE FROM objects WHERE kind = 1", [])
+        .unwrap();
+    assert!(removed > 0);
+    drop(conn);
+
+    let pushed = fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(pushed.attestations.problem, None);
+    assert_eq!(pushed.attestations.sent, 1);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_during_the_attestations_leaves_the_push_successful() {
+    let store = Arc::new(FakeStore::start(MemoryStore::builder()).await);
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(tip, 1).await;
+    // Held at the first call after the marks: the PutAttestations.
+    let held = Arc::new(std::sync::Mutex::new(None));
+    let (arm, memory) = (Arc::clone(&held), Arc::clone(&store));
+    fixture.at(PushPoint::Marked, move || {
+        *arm.lock().unwrap() = Some(memory.memory.hold_call(1));
+        false
+    });
+    let push = fixture.start_push(&store, "main");
+    let (reached, release) = loop {
+        if let Some(held) = held.lock().unwrap().take() {
+            break held;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    reached.await.unwrap();
+
+    // No lock of the repository or the database is held across the call: a collection takes
+    // the repository's lock alone, and writes to the database.
+    let id = fixture.repo.to_string();
+    let collect = fixture.daemon.client.collect_garbage(&id, false);
+    tokio::time::timeout(Duration::from_secs(30), collect)
+        .await
+        .expect("a collection beside a held call")
+        .unwrap();
+    fixture.db().set_meta("a-test", "written").unwrap();
+    let state = Arc::clone(fixture.daemon.handle.state());
+
+    state.shutdown.cancel();
+    let pushed = tokio::time::timeout(Duration::from_secs(10), push)
+        .await
+        .expect("shutdown does not wait for the call")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(pushed.commit, tip);
+    assert_eq!((pushed.attestations.sent, pushed.attestations.owed), (0, 1));
+    assert_eq!(
+        pushed.attestations.problem.as_deref(),
+        Some("the daemon is shutting down")
+    );
+    drop(release);
+    drop(state);
+    let fixture = fixture.restart().await;
+    let pushed = fixture.push(&store, "main").await.unwrap();
+    assert_eq!(pushed.attestations.sent, 1);
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleared_marks_and_a_removed_repository_drop_what_was_owed() {
+    let (store, closed) = closable_store().await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.evidence_for(tip, 1).await;
+    closed.store(true, Ordering::SeqCst);
+    fixture.push(&store, "main").await.unwrap();
+    assert_eq!(fixture.owed().len(), 1);
+    assert_ne!(fixture.attestation_meta(), 0);
+
+    // The store loses the repository: the marks are cleared, and with them what was owed.
+    let with_repository = store.memory.snapshot();
+    store.memory.simulate_restore(store.empty.clone());
+    fixture.push(&store, "main").await.unwrap_err();
+    assert_eq!(fixture.marked(), 0);
+    assert_eq!(fixture.attestation_meta(), 0);
+
+    // A new remote row of one name starts with nothing owed, and a removed repository takes
+    // what is owed with it.
+    store.memory.simulate_restore(with_repository);
+    let owe = || {
+        let owed = OwedAttestation {
+            kind: AttestationKind::Evidence,
+            id: "a".repeat(64),
+            change_ids: BTreeSet::new(),
+        };
+        let seen = SeenRows::default();
+        fixture
+            .db()
+            .owe_attestations(fixture.repo, "origin", &[owed], Some(&seen))
+            .unwrap();
+    };
+    owe();
+    assert_eq!(fixture.attestation_meta(), 2);
+    fixture.sql("DELETE FROM store_remotes; DELETE FROM meta WHERE key LIKE 'store_endpoint:%'");
+    fixture.add_remote(&store, 0).unwrap();
+    assert_eq!(fixture.attestation_meta(), 0);
+    owe();
+    fixture
+        .daemon
+        .client
+        .forget_repository(&fixture.repo.to_string())
+        .await
+        .unwrap();
+    assert_eq!(fixture.attestation_meta(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_committed_late_or_under_a_clock_set_back_is_still_sent() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    fixture.add_evidence(&tree, 1, "").await;
+    assert_eq!(
+        fixture
+            .push(&store, "main")
+            .await
+            .unwrap()
+            .attestations
+            .sent,
+        1
+    );
+    let since = fixture.seen().since;
+
+    // Stamped a minute before the newest row read, and committed after that read.
+    let late = fixture.add_evidence(&tree, 2, "").await;
+    fixture.set_added_at(&late, since - 60_000);
+    let pushed = fixture.push(&store, "main").await.unwrap();
+    assert_eq!(pushed.attestations.sent, 1, "{:?}", pushed.attestations);
+
+    // The clock was a day ahead at the last read, and has since been set right.
+    let mut seen = fixture.seen();
+    seen.since += DAY_MILLIS;
+    fixture
+        .db()
+        .owe_attestations(fixture.repo, "origin", &[], Some(&seen))
+        .unwrap();
+    let hidden = fixture.add_evidence(&tree, 3, "").await;
+    let pushed = fixture.push(&store, "main").await.unwrap();
+    assert_eq!(pushed.attestations.sent, 1, "{:?}", pushed.attestations);
+    assert!(fixture.seen().since <= Timestamp::now().0);
+
+    // A row ahead of the clock makes one full read, and is sent once.
+    let ahead = fixture.add_evidence(&tree, 4, "").await;
+    fixture.set_added_at(&ahead, Timestamp::now().0 + DAY_MILLIS);
+    assert_eq!(
+        fixture
+            .push(&store, "main")
+            .await
+            .unwrap()
+            .attestations
+            .sent,
+        1
+    );
+    let before = calls_of(&store, "PutAttestations");
+    assert_eq!(
+        fixture.push(&store, "main").await.unwrap().attestations,
+        SentAttestations::default()
+    );
+    assert_eq!(calls_of(&store, "PutAttestations"), before);
+    let ids = ids_of(&store.attestations().await).len();
+    assert_eq!(ids, 4, "{late} {hidden} {ahead}");
 }

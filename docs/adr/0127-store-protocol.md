@@ -429,3 +429,6 @@ Keeping the first silently would let any writer keep out the signer's own certif
 
 **Decision 8: a have skips files.** `FetchObjects` skips a file or symlink, as it does a subtree, whose id equals the have's at the same path. That is safe only for a client that still holds the have's whole closure, as `closure` says, under the `path_prefixes` it asks for. It sends no other root as a have, since it would not be told about the files it lacks.
 
+## Amendment, 2027-01-01 (R4.03 PR 10c-2): what a daemon's push sends
+
+Decision 11 says a daemon publishing an attestation sends the witnesses it stores for it. It sends at most 16, the store's limit: its own first, its current authority's before the others, then the earliest. A store that holds 16 others refuses the row (`why` `witnesses`), and the daemon sends it again without any, which adds its certificate and change ids. It links an attestation only to the change ids of commits the store holds: a daemon can have linked evidence to a change that was never pushed.

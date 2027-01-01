@@ -197,6 +197,9 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("landing/automatic/mod.rs", "key"),
         ("db/evidence.rs", "list_evidence"),
         ("db/evidence.rs", "git_tree_ids"),
+        ("db/store_attestations.rs", "attestation_ids_of"),
+        ("db/store_attestations.rs", "evidence_added_since"),
+        ("db/store_attestations.rs", "evidence_links_since"),
         ("db/evidence.rs", "doom_evidence"),
         ("db/evidence.rs", "delete_doomed_evidence"),
         ("db/artifacts.rs", "plan_artifacts"),
@@ -295,6 +298,8 @@ const ID_COLUMNS: &[IdColumn] = &[
     column("provenance", "commit_id", One(Commit), Keep).read_by(&[
         ("db/provenance.rs", "provenance_by_commit"),
         ("db/provenance.rs", "provenance_to_compact"),
+        ("db/store_attestations.rs", "attestation_ids_of"),
+        ("db/store_attestations.rs", "provenance_recorded_since"),
         READ_PROVENANCE,
     ]),
     column("provenance", "tree_id", One(Tree), Keep).read_by(&[READ_PROVENANCE]),
