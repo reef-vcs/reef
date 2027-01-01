@@ -249,9 +249,8 @@ impl ObjectService for Store {
             &request.repository,
             FETCH_OBJECTS,
         )?;
-        let place = crate::memory::fetch::open(&self.shared, &caller)?;
         let stream = crate::memory::fetch::fetch_objects(&self.shared, &granted, request)?;
-        Ok(Response::new(crate::memory::fetch::held(stream, place)))
+        Ok(Response::new(stream))
     }
 
     type FetchCommitsStream = BoxStream<v1::FetchCommitsResponse>;
@@ -268,9 +267,8 @@ impl ObjectService for Store {
             &request.repository,
             FETCH_COMMITS,
         )?;
-        let place = crate::memory::fetch::open(&self.shared, &caller)?;
         let stream = crate::memory::fetch::fetch_commits(&self.shared, &granted, request)?;
-        Ok(Response::new(crate::memory::fetch::held(stream, place)))
+        Ok(Response::new(stream))
     }
 }
 
