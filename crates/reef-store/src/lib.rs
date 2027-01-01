@@ -27,6 +27,7 @@ mod ops;
 mod owner;
 mod proxy;
 mod secrets;
+mod segment;
 mod server;
 mod service;
 mod store;

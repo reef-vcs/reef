@@ -7,7 +7,7 @@ use reef_api::v1::Access;
 use reef_store_core::errors::{check_reference, repository_not_found};
 use tonic::Status;
 
-use super::{Replica, database};
+use super::Replica;
 use crate::db::repos::{self, Repository};
 
 /// A repository the authorizer let this caller use.
@@ -50,7 +50,7 @@ impl Replica {
     /// The repository `reference` names, for a call of `method`. One the
     /// caller may not know of answers as one that does not exist, after the
     /// same read of the database.
-    pub(super) async fn repository(
+    pub(crate) async fn repository(
         &self,
         caller: &Caller,
         reference: &str,
@@ -61,7 +61,7 @@ impl Replica {
             .pool
             .read(async |client| repos::named(client, reference).await)
             .await
-            .map_err(database)?
+            .map_err(|error| self.failed(error))?
             .ok_or_else(|| repository_not_found(reference))?;
         self.grant(found, caller, declared(method), method)
             .map_err(|error| match error {

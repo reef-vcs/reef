@@ -271,14 +271,14 @@ async fn two_replicas_migrate_once() {
         reef_store::migrate(&store.config, &SystemClock),
     );
 
-    assert_eq!(first.unwrap() + second.unwrap(), 1);
+    assert_eq!(first.unwrap() + second.unwrap(), 2);
     let applied = store
         .sql()
         .await
         .query_one("SELECT count(*) FROM schema_migrations", &[])
         .await
         .unwrap();
-    assert_eq!(applied.get::<_, i64>(0), 1);
+    assert_eq!(applied.get::<_, i64>(0), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -6,8 +6,10 @@ use std::net::SocketAddr;
 use hyper_util::rt::TokioIo;
 use reef_api::store::auth::Scope;
 use reef_api::store::v1;
+use reef_api::store::v1::object_service_client::ObjectServiceClient;
 use reef_api::store::v1::repository_service_client::RepositoryServiceClient;
 use reef_client::remote::{RemoteUrl, tls_connect};
+use reef_objects::ObjectId;
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
 use tonic::transport::{Channel, Endpoint};
@@ -103,4 +105,53 @@ pub(crate) async fn call(channel: &Channel, token: &str, path: &str) -> Result<(
         .unary::<(), (), _>(request((), token), path, tonic_prost::ProstCodec::default())
         .await
         .map(drop)
+}
+
+pub(crate) async fn check(
+    channel: &Channel,
+    token: &str,
+    repository: &str,
+    ids: &[ObjectId],
+) -> Result<v1::CheckObjectsResponse, Status> {
+    let message = v1::CheckObjectsRequest {
+        repository: repository.to_owned(),
+        ids: ids.iter().map(|id| id.as_bytes().to_vec()).collect(),
+    };
+    ObjectServiceClient::new(channel.clone())
+        .check_objects(request(message, token))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+pub(crate) async fn confirm(
+    channel: &Channel,
+    token: &str,
+    repository: &str,
+) -> Result<v1::ConfirmObjectsResponse, Status> {
+    let message = v1::ConfirmObjectsRequest {
+        repository: repository.to_owned(),
+        ids: Vec::new(),
+    };
+    ObjectServiceClient::new(channel.clone())
+        .confirm_objects(request(message, token))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+pub(crate) async fn put(
+    channel: &Channel,
+    token: &str,
+    repository: &str,
+    objects: Vec<Vec<u8>>,
+    parts: Vec<v1::ObjectPart>,
+) -> Result<v1::PutObjectsResponse, Status> {
+    let message = v1::PutObjectsRequest {
+        repository: repository.to_owned(),
+        objects,
+        parts,
+    };
+    ObjectServiceClient::new(channel.clone())
+        .put_objects(request(message, token))
+        .await
+        .map(tonic::Response::into_inner)
 }

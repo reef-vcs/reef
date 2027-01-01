@@ -74,8 +74,9 @@ Twelve foundation pull requests, numbered as in the design record so the arena r
 | R4.02 PR 2b | R4.02 | Migration `0001_store.sql` whole, the signing key, the ownership fence and the ledger, `CreateRepository`'s rules in the core; `migrate`, `init` and `key` | R4.02 PR 2a |
 | R4.02 PR 2c-1 | R4.02 | `serve` on a loopback address: tokens, TLS, the listener, the feed's notices and `RepositoryService` | R4.02 PR 2b |
 | R4.02 PR 2c-2 | R4.02 | PROXY protocol, the listener's limits and backoff, and the ops port, which lift the loopback rule | R4.02 PR 2c-1 |
-| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c-2 |
-| R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3 |
+| R4.02 PR 3a | R4.02 | `CheckObjects` and `PutObjects`: segments, parts, completeness, usage counters and quotas | R4.02 PR 2c-2 |
+| R4.02 PR 3b | R4.02 | `FetchObjects` and `FetchCommits`, their bounds and the receive buffer of accepted sockets | R4.02 PR 3a |
+| R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3b |
 | R4.02 PR 5 | R4.02 | Attestations | R4.02 PR 4 |
 | R4.02 PR 6 | R4.02 | Collection and retention; conformance 13 of 13; the differential test against `MemoryStore` | R4.02 PR 5 |
 | R4.02 PR 7 | R4.02 | The image, the release and the reference deployment | R4.02 PR 6 |

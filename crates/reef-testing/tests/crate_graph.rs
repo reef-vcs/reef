@@ -297,6 +297,7 @@ fn store_edges(metadata: &Value, shipped: &[&str]) {
             "reef-client",
             "reef-error",
             "reef-evidence",
+            "reef-objects",
             "reef-store-core"
         ]
     );

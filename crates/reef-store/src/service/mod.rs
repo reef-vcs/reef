@@ -1,10 +1,11 @@
 //! The gRPC router (ADR 0129 decision 13): the metrics outermost, so that they
 //! count every answer, then the age of the tokens, the bounds a token is held
-//! to, authentication, the bounds on a call, and the services. The other four
+//! to, authentication, the bounds on a call, and the services. The other three
 //! services of the protocol are not registered yet, so they answer
 //! `UNIMPLEMENTED`.
 
 mod guard;
+mod objects;
 mod repository;
 
 use std::future::Future;
@@ -14,12 +15,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use reef_api::store::auth::{AuthLayer, Authenticator, Authorizer};
+use reef_api::store::v1::object_service_server::ObjectServiceServer;
 use reef_api::store::v1::repository_service_server::RepositoryServiceServer;
 use reef_api::v1::ErrorKind;
 use reef_store_core::errors::{failure, unavailable, unavailable_cause};
 use reef_store_core::grpc::NotImplementedLayer;
 use tokio_util::sync::CancellationToken;
 use tonic::body::Body;
+use tonic::codec::CompressionEncoding;
 use tonic::codegen::{Service, http};
 use tonic::transport::server::{Router, Server};
 use tower::layer::util::{Identity, Stack};
@@ -61,7 +64,12 @@ pub(crate) fn router(
         .layer(AuthLayer::new(authenticator, authorizer))
         .layer(bounds)
         .layer(NotImplementedLayer)
-        .add_service(RepositoryServiceServer::new(served))
+        .add_service(RepositoryServiceServer::new(served.clone()))
+        .add_service(
+            ObjectServiceServer::new(served)
+                .accept_compressed(CompressionEncoding::Zstd)
+                .send_compressed(CompressionEncoding::Zstd),
+        )
 }
 
 /// Refuses every call while the tokens held are too old to judge one by (ADR

@@ -583,9 +583,8 @@ async fn every_foreign_key_has_an_index() {
         return;
     };
     let store = TestStore::start(&services).await;
-    let unindexed: Vec<String> = store
-        .sql()
-        .await
+    let sql = store.sql().await;
+    let unindexed: Vec<String> = sql
         .query(
             "SELECT c.conrelid::regclass::text || '.' || c.conname
              FROM pg_constraint c
@@ -601,5 +600,17 @@ async fn every_foreign_key_has_an_index() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(unindexed, Vec::<String>::new());
+    // One exception. A segment id is 128 random bits, so an index on it alone
+    // finds what names a segment. With the repository beside it, lookups by
+    // object id were planned through that index and read whole repositories.
+    assert_eq!(unindexed, ["objects.objects_repo_id_segment_id_fkey"]);
+    let by_segment: String = sql
+        .query_one(
+            "SELECT pg_get_indexdef('objects_by_segment'::regclass)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(by_segment.ends_with("(segment_id)"), "{by_segment}");
 }
