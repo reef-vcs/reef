@@ -182,12 +182,14 @@ impl Drop for Entry {
 //    made.
 // 3. A database read (half of them a token), for one query.
 // 4. A round's part of the decoding memory, from before its bytes are read
-//    until they are walked: the token's share (`DECODING` less
+//    until they are decoded: the token's share (`DECODING` less
 //    `NARROW_DECODING`), then the wide plans' part of it, then the replica's.
 //    A wide plan holds the wide plans' part while it waits for the replica's,
 //    where the other wide plan would wait in the same line behind it.
 // 5. A place to walk in (half of `walk_places` a token, at least one), for one
-//    turn of `TURN` work. Its holder waits for nothing.
+//    turn of `TURN` work. Its holder waits for nothing. A stream waits for one
+//    with no part of the decoding memory: what it decoded is counted as its
+//    own memory by then.
 //
 // A bucket request waits for one of the client's 64 with a part in hand, and
 // their holders wait for the bucket alone.
