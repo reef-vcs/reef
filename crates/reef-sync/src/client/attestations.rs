@@ -1,7 +1,5 @@
 //! `PutAttestations` and `ListAttestations` (ADR 0127 decision 11).
 
-use std::collections::BTreeMap;
-
 use reef_api::store::v1;
 use reef_api::store::v1::attestation_service_client::AttestationServiceClient;
 use reef_evidence::witness::MAX_WITNESS_ENVELOPE;
@@ -47,8 +45,7 @@ pub struct StoredAttestation {
 /// How [`Repository::put_attestations`] sends rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttestationBatches {
-    /// The rows of each call, by index: one list of change ids a call, within the store's
-    /// limits.
+    /// The rows of each call, by index, in the rows' order, within the store's limits.
     pub batches: Vec<Vec<usize>>,
     /// The rows that alone are over the store's bytes a call.
     pub too_large: Vec<usize>,
@@ -109,26 +106,22 @@ fn batches(rows: &[NewAttestation], max_bytes: usize) -> AttestationBatches {
         max_bytes,
         ..AttestationBatches::default()
     };
-    let mut groups: BTreeMap<Vec<&String>, Vec<usize>> = BTreeMap::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
     for (row, new) in rows.iter().enumerate() {
-        if sent_bytes(&new.attestation) > max_bytes {
+        let len = sent_bytes(&new.attestation);
+        if len > max_bytes {
             plan.too_large.push(row);
-        } else {
-            groups.entry(change_ids_of(new)).or_default().push(row);
+            continue;
         }
+        if !batch.is_empty() && (batch.len() == MAX_ATTESTATIONS || bytes + len > max_bytes) {
+            plan.batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes += len;
+        batch.push(row);
     }
-    for group in groups.into_values() {
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        for row in group {
-            let len = sent_bytes(&rows[row].attestation);
-            if !batch.is_empty() && (batch.len() == MAX_ATTESTATIONS || bytes + len > max_bytes) {
-                plan.batches.push(std::mem::take(&mut batch));
-                bytes = 0;
-            }
-            bytes += len;
-            batch.push(row);
-        }
+    if !batch.is_empty() {
         plan.batches.push(batch);
     }
     plan
@@ -143,8 +136,8 @@ impl Repository {
 
     /// Stores `rows` and answers their ids, in the rows' order.
     ///
-    /// A store takes one list of change ids per call, so rows are grouped by
-    /// theirs and sent in batches within the store's limits. A refused row
+    /// Rows are sent in batches within the store's limits, each with its own
+    /// change ids, so one call holds rows of different changes. A refused row
     /// fails its batch: [`SyncError::AttestationRefused`] names it, batches
     /// already sent stay stored, and sending a row again is harmless. A row
     /// with a change id that is not one, with more than the 64 an
@@ -195,9 +188,12 @@ impl Repository {
                     .iter()
                     .map(|&row| rows[row].attestation.clone())
                     .collect(),
-                change_ids: change_ids_of(&rows[batch[0]])
-                    .into_iter()
-                    .cloned()
+                change_ids: Vec::new(),
+                attestation_change_ids: batch
+                    .iter()
+                    .map(|&row| v1::ChangeIdList {
+                        change_ids: change_ids_of(&rows[row]).into_iter().cloned().collect(),
+                    })
                     .collect(),
             };
             self.put_batch(request, &batch, &mut ids).await?;

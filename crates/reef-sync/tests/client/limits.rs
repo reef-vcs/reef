@@ -132,11 +132,12 @@ fn row(signer: &SigningKey, tree: u32, change: &str) -> NewAttestation {
 }
 
 #[tokio::test(start_paused = true)]
-async fn attestations_are_grouped_by_change_and_batched() {
+async fn attestations_of_different_changes_share_calls() {
     let fixture = fixture().await;
     let signer = SigningKey::from_seed(&[3; 32]).expect("a key");
     let (first, second) = ("a".repeat(32), "b".repeat(32));
-    // More than one call holds, with another change's rows among them.
+    // More than one call holds, with another change's rows among them: two calls, not one for
+    // each change.
     let rows: Vec<_> = (0..63)
         .map(|n| row(&signer, n, if n % 20 == 0 { &second } else { &first }))
         .collect();
@@ -145,6 +146,12 @@ async fn attestations_are_grouped_by_change_and_batched() {
         .put_attestations(&rows)
         .await
         .expect("stored");
+    let calls = fixture.memory.calls();
+    let puts = calls
+        .iter()
+        .filter(|call| *call == "PutAttestations")
+        .count();
+    assert_eq!(puts, 2, "{calls:?}");
     for (change, rows) in [(&first, 59), (&second, 4)] {
         let listed = fixture
             .repository

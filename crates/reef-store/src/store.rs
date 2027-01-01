@@ -4,6 +4,7 @@
 
 mod access;
 mod error;
+mod fetch;
 mod objects;
 mod parts;
 mod reader;
@@ -11,6 +12,7 @@ mod write;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prometheus_client::registry::Registry;
@@ -54,8 +56,9 @@ pub(crate) use reader::ObjectReader;
 /// widest, a tree of 16 MiB.
 const ASSEMBLIES: usize = 2;
 /// How many completeness walks a replica runs at once; the next one waits.
-/// With [`ASSEMBLIES`], the most measured was about 620 MiB, which a replica
-/// of 2 GiB holds beside a collector's mark of 1 GiB.
+/// With [`ASSEMBLIES`] and fetches beside them, about 570 MiB were in use at
+/// most. What the process keeps on top depends on the allocator, and is not
+/// measured on Linux (ADR 0129's amendment of PR 3b).
 const WALKS: usize = 2;
 
 /// What a refused caller waits before it tries again.
@@ -224,6 +227,10 @@ pub(crate) struct Replica {
     quota: QuotaConfig,
     assemblies: Arc<Semaphore>,
     walks: Arc<Semaphore>,
+    /// A test's frame bound for fetch streams, 0 for none, and the frames
+    /// after which it cuts them, `usize::MAX` for never.
+    pub(crate) frame_bytes: AtomicUsize,
+    pub(crate) cut_after: AtomicUsize,
     pub(crate) metrics: StoreMetrics,
     /// The bucket's notes, and the ids of the tokens it held them of at
     /// start.
@@ -351,7 +358,7 @@ impl Store {
             pool.clone(),
             bucket.clone(),
             prefix.clone(),
-            metrics.bucket_corrupt.clone(),
+            metrics.clone(),
         );
         let ledger = Ledger::new(
             pool.clone(),
@@ -394,6 +401,8 @@ impl Store {
                 quota: config.quota,
                 assemblies: Arc::new(Semaphore::new(ASSEMBLIES)),
                 walks: Arc::new(Semaphore::new(WALKS)),
+                frame_bytes: AtomicUsize::new(0),
+                cut_after: AtomicUsize::new(usize::MAX),
                 metrics,
                 kept,
                 noted,

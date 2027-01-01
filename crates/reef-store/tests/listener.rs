@@ -137,6 +137,8 @@ const INFO: &str = "/reef.store.v1.RepositoryService/GetStoreInfo";
 const CHECK: &str = "/reef.store.v1.ObjectService/CheckObjects";
 const PUT: &str = "/reef.store.v1.ObjectService/PutObjects";
 const CONFIRM: &str = "/reef.store.v1.ObjectService/ConfirmObjects";
+const FETCH_OBJECTS: &str = "/reef.store.v1.ObjectService/FetchObjects";
+const FETCH_COMMITS: &str = "/reef.store.v1.ObjectService/FetchCommits";
 
 fn same<T: std::fmt::Debug>(got: Result<T, tonic::Status>, wanted: &tonic::Status) {
     let got = got.expect_err(wanted.message());
@@ -149,6 +151,10 @@ fn same<T: std::fmt::Debug>(got: Result<T, tonic::Status>, wanted: &tonic::Statu
 /// Every call the server answers asks about what it names. A call that is
 /// registered and not listed here fails this test.
 #[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "every served call, one after another, under each refusal"
+)]
 async fn every_served_call_asks_about_the_repository_it_names() {
     let Some(services) = TestServices::from_env() else {
         return;
@@ -171,7 +177,19 @@ async fn every_served_call_asks_about_the_repository_it_names() {
             answered.push(path);
         }
     }
-    assert_eq!(answered, [CHECK, CONFIRM, PUT, CREATE, GET, INFO]);
+    assert_eq!(
+        answered,
+        [
+            CHECK,
+            CONFIRM,
+            FETCH_COMMITS,
+            FETCH_OBJECTS,
+            PUT,
+            CREATE,
+            GET,
+            INFO
+        ]
+    );
 
     client::create(&channel, &admin, "kept").await.unwrap();
     let refused = client::create(&channel, &admin, "refused").await.unwrap();
@@ -212,6 +230,19 @@ async fn every_served_call_asks_about_the_repository_it_names() {
             asked(PUT, &[Resource::Unread, Resource::Repository(&id)]);
             same(client::confirm(&channel, &admin, reference).await, &wanted);
             asked(CONFIRM, &[Resource::Unread, Resource::Repository(&id)]);
+            same(client::fetch(&channel, &admin, reference).await, &wanted);
+            asked(
+                FETCH_OBJECTS,
+                &[Resource::Unread, Resource::Repository(&id)],
+            );
+            same(
+                client::fetch_commits(&channel, &admin, reference).await,
+                &wanted,
+            );
+            asked(
+                FETCH_COMMITS,
+                &[Resource::Unread, Resource::Repository(&id)],
+            );
         }
         same(
             client::get(&channel, &admin, "absent").await,
@@ -1034,6 +1065,8 @@ async fn an_unauthenticated_connection_is_closed_after_30_s() {
     let clock = Arc::new(ManualClock::default());
     let control = ServerControl {
         clock: clock.clone(),
+        framing: None,
+        store: None,
     };
     let mut seams = Seams::default().with_timings(Timings {
         // Past the clock's jump: this is not about the tokens' age.
@@ -1075,6 +1108,8 @@ async fn a_connection_that_showed_no_token_is_read_no_further_than_its_share() {
     let clock = Arc::new(ManualClock::default());
     let control = ServerControl {
         clock: clock.clone(),
+        framing: None,
+        store: None,
     };
     let mut seams = Seams::default();
     seams.clock = clock;

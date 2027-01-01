@@ -128,6 +128,8 @@ pub(crate) struct Repo {
     pub(crate) att_chain: [u8; 32],
     pub(crate) refs: BTreeMap<RefKey, RefEntry>,
     pub(crate) objects: HashMap<ObjectId, StoredObject>,
+    /// Objects `Control::corrupt_object` says fetches cannot read.
+    pub(crate) corrupt: HashSet<ObjectId>,
     /// Keyed by the token whose upload it is and the object id.
     pub(crate) partials: HashMap<(String, ObjectId), Partial>,
     pub(crate) attestations: Vec<StoredAtt>,
@@ -152,6 +154,7 @@ impl Clone for Repo {
             att_chain: self.att_chain,
             refs: self.refs.clone(),
             objects: self.objects.clone(),
+            corrupt: self.corrupt.clone(),
             partials: self.partials.clone(),
             attestations: self.attestations.clone(),
             protected_bookmarks: self.protected_bookmarks.clone(),
@@ -730,6 +733,13 @@ impl Control for MemoryStore {
         .seed_operations(repository, count)
     }
 
+    fn corrupt_object(&self, repository: &str, id: ObjectId) -> bool {
+        StoreControl {
+            shared: Arc::clone(&self.inner.shared),
+        }
+        .corrupt_object(repository, id)
+    }
+
     fn protect_bookmark(&self, repository: &str, bookmark: &str) -> bool {
         StoreControl {
             shared: Arc::clone(&self.inner.shared),
@@ -794,6 +804,16 @@ impl Control for StoreControl {
             Ordering::Relaxed,
         );
         true
+    }
+
+    fn corrupt_object(&self, repository: &str, id: ObjectId) -> bool {
+        let mut data = self.shared.lock();
+        let Some(repo) = data.repo_id(repository) else {
+            return false;
+        };
+        data.repos
+            .get_mut(&repo)
+            .is_some_and(|repo| repo.corrupt.insert(id))
     }
 
     fn seed_operations(&self, repository: &str, count: u32) -> bool {
@@ -1049,6 +1069,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![att.clone()],
                     change_ids: Vec::new(),
@@ -1090,6 +1111,7 @@ mod tests {
                 .put_attestations(
                     ADMIN,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository: repo.id.clone(),
                         attestations: vec![again],
                         change_ids: Vec::new(),
@@ -1107,6 +1129,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![bad],
                     change_ids: Vec::new(),
@@ -1144,6 +1167,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![mismatched],
                     change_ids: Vec::new(),
@@ -1174,6 +1198,7 @@ mod tests {
             .put_attestations(
                 ADMIN,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id,
                     attestations: vec![foreign_att],
                     change_ids: Vec::new(),
@@ -1452,6 +1477,7 @@ mod tests {
                         ..Default::default()
                     }],
                     change_ids: Vec::new(),
+                    attestation_change_ids: Vec::new(),
                 },
             )
             .await

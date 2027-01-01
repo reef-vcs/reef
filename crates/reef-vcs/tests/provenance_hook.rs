@@ -87,27 +87,35 @@ fn reef(state: &Path, dir: &Path, session: Option<&str>) -> Command {
     command
 }
 
-async fn run(mut command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) -> Output {
+async fn run(command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) -> Output {
+    timed(command, args, stdin).await.0
+}
+
+/// [`run`], and how long the `reef` process took.
+async fn timed(
+    mut command: Command,
+    args: &[&str],
+    stdin: impl Into<Vec<u8>>,
+) -> (Output, Duration) {
     command.args(args).write_stdin(stdin.into());
-    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
-        .await
-        .unwrap();
+    let (output, took) = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let output = command.output().unwrap();
+        (output, started.elapsed())
+    })
+    .await
+    .unwrap();
     common::schema::check(args, &output);
-    output
+    (output, took)
 }
 
 /// A hook run: exits 0 and prints nothing, within the deadline.
 async fn hook(command: Command, args: &[&str], stdin: impl Into<Vec<u8>>) {
-    let started = Instant::now();
-    let output = run(command, args, stdin).await;
+    let (output, took) = timed(command, args, stdin).await;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{args:?}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{args:?} took {:?}",
-        started.elapsed()
-    );
+    assert!(took < Duration::from_secs(3), "{args:?} took {took:?}");
 }
 
 /// A `UserPromptSubmit` event in Claude Code's documented shape.

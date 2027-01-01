@@ -1,9 +1,12 @@
 //! An `UpdateRefs` with no usable answer is settled from the store's log.
 
+use std::time::Duration;
+
 use reef_api::store::v1;
 use reef_objects::ObjectId;
 use reef_store_testing::MemoryStore;
 use reef_sync::{RefKey, RefUpdate, Repository, SyncError};
+use tokio::sync::oneshot;
 
 use crate::support::{Fixture, apply, bookmark, bookmarks, connect, fixture, upload};
 
@@ -11,6 +14,22 @@ use crate::support::{Fixture, apply, bookmark, bookmarks, connect, fixture, uplo
 // and after an unclear answer GetRepository and ListStoreOperations.
 const UPDATE: usize = 2;
 const READ_LOG: usize = 4;
+
+/// How long [`faulted_then`] may take. A limit against hanging, counted by a
+/// thread: the paused clock runs ahead of a socket.
+const HANG: Duration = Duration::from_mins(1);
+
+/// `wait`, or a panic that names it once `limit` is over.
+async fn before<T>(
+    limit: &mut oneshot::Receiver<()>,
+    what: &str,
+    wait: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        done = wait => done,
+        _ = limit => panic!("waited {HANG:?} for {what}"),
+    }
+}
 
 /// What happens to the first `UpdateRefs`.
 #[derive(Clone, Copy)]
@@ -35,17 +54,25 @@ async fn faulted_then(
         Fault::NotSent => fixture.memory.refuse_call(UPDATE),
     }
     let (held, release) = fixture.memory.hold_call(UPDATE + 1);
+    let (expired, mut limit) = oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(HANG);
+        let _ = expired.send(());
+    });
     let first = update.to_vec();
     let repository = fixture.repository.clone();
     let call = tokio::spawn(async move { repository.update_refs(&first, "", "").await });
-    held.await.expect("the call after the faulted one");
+    before(&mut limit, "the call after the faulted one", held)
+        .await
+        .expect("held");
     // The other client's calls cross a socket, which a paused clock outruns.
     tokio::time::resume();
     if !after.is_empty() {
         apply(&other, after).await;
     }
     release.send(()).ok();
-    call.await
+    before(&mut limit, "the update to end", call)
+        .await
         .expect("joined")
         .map(|updated| updated.operation.map(|operation| operation.sequence))
 }

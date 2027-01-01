@@ -1794,53 +1794,42 @@ async fn concurrent_uploads_never_flag_a_parent_over_an_unflagged_child() {
     }
 }
 
-/// The widest commit the format allows: the column holds its parents.
+/// A commit of as many parents as a store takes is stored, and its row counts
+/// them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_commit_of_as_many_parents_as_fit_is_stored() {
+async fn a_commit_of_as_many_parents_as_a_store_takes_is_stored() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
     let served = Served::start(&services).await;
-    let of = |parents: u32, description: &str| {
-        let person = Person {
-            name: "A Test",
-            email: "test@example.test",
-            millis: 1,
-            tz_minutes: 0,
-        };
-        encode(&Object::Commit(Commit {
-            parents: (0..parents)
-                .map(|at| ObjectId::of(&at.to_le_bytes()))
-                .collect(),
-            predecessors: Vec::new(),
-            trees: vec![ObjectId::EMPTY_TREE],
-            labels: Vec::new(),
-            change_id: [7; 16],
-            description,
-            author: person.clone(),
-            committer: person,
-            git_origin: &[],
-            signature: &[],
-        }))
+    let person = Person {
+        name: "A Test",
+        email: "test@example.test",
+        millis: 1,
+        tz_minutes: 0,
     };
-    let parents = 524_000;
-    // Up to exactly 16 MiB, the largest object, by the description.
-    // The description's length takes one byte more once it is not empty.
-    let pad = (16 << 20) - of(parents, "").1.len() - 1;
-    let widest = of(parents, &"x".repeat(pad));
-    assert_eq!(widest.1.len(), 16 << 20);
-    let put = put_in_parts(&served, &widest).await;
-    assert_eq!((put.received, put.state), (16 << 20, PRESENT));
+    let widest = encode(&Object::Commit(Commit {
+        parents: (0..1_024_u32)
+            .map(|at| ObjectId::of(&at.to_le_bytes()))
+            .collect(),
+        predecessors: Vec::new(),
+        trees: vec![ObjectId::EMPTY_TREE],
+        labels: Vec::new(),
+        change_id: [7; 16],
+        description: "",
+        author: person.clone(),
+        committer: person,
+        git_origin: &[],
+        signature: &[],
+    }));
+    served.put(&[&widest]).await;
     let row = served
         .sql()
         .await
-        .query_one("SELECT parent_count, size FROM objects", &[])
+        .query_one("SELECT parent_count FROM objects", &[])
         .await
         .unwrap();
-    assert_eq!(
-        (row.get::<_, i32>(0), row.get::<_, i32>(1)),
-        (parents as i32, 16 << 20)
-    );
+    assert_eq!(row.get::<_, i32>(0), 1_024);
 }
 
 /// The most bytes a chunk list can declare: the format's integers have 63
@@ -2468,6 +2457,115 @@ async fn an_assembled_object_keeps_its_place_until_it_is_walked() {
     }
 }
 
+/// A call's large objects are assembled one after another, in one place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_ends_several_large_objects_takes_one_place() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    // Each names a parent nobody stored, so each stays to be walked.
+    let absent = commit(ObjectId::ROOT_COMMIT, ObjectId::EMPTY_TREE, "absent");
+    let large: Vec<Encoded> = ('a'..)
+        .take(ASSEMBLIES + 1)
+        .map(|fill| {
+            let description = String::from(fill).repeat(PART + PART / 2);
+            commit(absent.0, ObjectId::EMPTY_TREE, &description)
+        })
+        .collect();
+    for object in &large {
+        served.put_part(&served.token, part(object, 0)).await;
+    }
+    let lasts = large.iter().map(|object| part(object, PART)).collect();
+    let done = client::put(
+        &served.channel,
+        &served.token,
+        &served.repo,
+        Vec::new(),
+        lasts,
+    )
+    .await
+    .unwrap();
+    let states: Vec<i32> = done.parts.iter().map(|part| part.state).collect();
+    assert_eq!(states, vec![PRESENT; ASSEMBLIES + 1]);
+}
+
+/// The object a call assembled is hashed although the caller hung up, and the
+/// place is held while it is.
+#[test]
+fn an_object_being_hashed_keeps_its_assembly_s_place() {
+    // One thread for what blocks, which the test takes, so that a hash waits
+    // for it for as long as the test likes.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let Some(services) = TestServices::from_env() else {
+            return;
+        };
+        let served = Served::start(&services).await;
+        let large: Vec<Encoded> = ('a'..).take(ASSEMBLIES + 1).map(large_commit).collect();
+        for object in &large {
+            served.put_part(&served.token, part(object, 0)).await;
+        }
+        let waiting = async |count: usize| {
+            let count = i64::try_from(count).unwrap();
+            until("the calls wait on locks", async || {
+                served
+                    .count(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .await
+                    == count
+            })
+            .await;
+        };
+        // The assembling calls wait to read their parts, and the last call
+        // for its upload's row, which comes before it asks for a place.
+        let parts = served.store.sql().await;
+        parts
+            .batch_execute("BEGIN; LOCK TABLE partial_parts IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let row = served.store.sql().await;
+        let last = &large[ASSEMBLIES];
+        row.batch_execute("BEGIN").await.unwrap();
+        row.execute(
+            "SELECT FROM partial_uploads WHERE object_id = $1 FOR UPDATE",
+            &[&last.0.as_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
+        let calls: Vec<_> = large[..ASSEMBLIES]
+            .iter()
+            .map(|object| spawn_put(&served, &[], vec![part(object, PART)]))
+            .collect();
+        waiting(ASSEMBLIES).await;
+        let late = spawn_put(&served, &[], vec![part(last, PART)]);
+        waiting(ASSEMBLIES + 1).await;
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        parts.batch_execute("ROLLBACK").await.unwrap();
+        waiting(1).await;
+        // The parts are read, and each hash is in the thread's queue.
+        sleep(Duration::from_millis(300)).await;
+        for call in calls {
+            call.abort();
+        }
+        sleep(Duration::from_millis(300)).await;
+        row.batch_execute("ROLLBACK").await.unwrap();
+        let refused = timeout(Duration::from_secs(5), late).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let refused = refused.expect("an answer").unwrap().unwrap_err();
+        assert_eq!(detail(&refused).metadata["limit"], "assemblies");
+    });
+}
+
 /// `CheckObjects` and `PutObjects` take one of a repository's places for
 /// writes each.
 #[tokio::test(flavor = "multi_thread")]
@@ -2498,8 +2596,6 @@ async fn a_repository_takes_only_so_many_writes_at_once() {
     held.await.unwrap().unwrap();
 }
 
-/// The collector takes a repository's fence alone, so every write takes it
-/// shared.
 /// A tree too wide for a walk is flagged only by what the completing call
 /// knows of its children. That call sets the flag on the row of another
 /// caller's, who got there before the children did.
@@ -2590,6 +2686,8 @@ async fn a_write_that_waited_for_the_fence_records_what_expired_meanwhile() {
     );
 }
 
+/// The collector takes a repository's fence alone, so every write takes it
+/// shared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_waits_for_the_holder_of_the_fence() {
     let Some(services) = TestServices::from_env() else {

@@ -1819,7 +1819,7 @@ async fn a_push_sends_witnesses() {
             ..SentAttestations::default()
         }
     );
-    // After the ref, and one call for each change that has some.
+    // After the ref, and one call for both changes' rows.
     let calls = store.memory.calls();
     let moved = calls.iter().rposition(|call| call == "UpdateRefs").unwrap();
     let put = calls
@@ -1827,7 +1827,7 @@ async fn a_push_sends_witnesses() {
         .position(|call| call == "PutAttestations")
         .unwrap();
     assert!(moved < put, "{calls:?}");
-    assert_eq!(calls_of(&store, "PutAttestations"), 2);
+    assert_eq!(calls_of(&store, "PutAttestations"), 1);
     let stored = store.attestations().await;
     assert_eq!(ids_of(&stored), sorted(vec![&evidence, &provenance[0]]));
     let (change, _) = fixture.change_and_tree(tip).await;
@@ -2214,7 +2214,7 @@ async fn what_is_added_after_a_push_goes_with_the_next_and_then_nothing_is_asked
     let third = fixture.push(&store, "main").await.unwrap();
 
     assert_eq!(third.attestations, SentAttestations::default());
-    assert_eq!(calls_of(&store, "PutAttestations"), 3);
+    assert_eq!(calls_of(&store, "PutAttestations"), 2);
     let calls = store.memory.calls().split_off(before);
     assert!(
         !calls

@@ -12,11 +12,14 @@ use tonic::{Request, Response, Status};
 use crate::limits::{Permit, Slots};
 use crate::metrics::Metrics;
 use crate::store::{RETRY_AFTER_MS, Store};
+use crate::streams::Streams;
 
 /// What the services answer from.
 #[derive(Clone)]
 pub(crate) struct Served {
     pub(crate) store: Arc<Store>,
+    /// The fetch streams open.
+    pub(crate) streams: Arc<Streams>,
     /// The write calls each repository has in flight, by the name or id the
     /// call gives it.
     pub(crate) writes: Arc<Slots>,

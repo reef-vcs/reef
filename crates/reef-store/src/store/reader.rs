@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::body::Bytes;
-use prometheus_client::metrics::counter::Counter;
 use reef_objects::ObjectId;
 use reef_store_core::names::RepoId;
 
 use crate::bucket::{BucketError, Client};
 use crate::db::objects::{self, Stored};
 use crate::db::{DbError, Pool};
+use crate::metrics::StoreMetrics;
 use crate::segment::{SegmentId, segment_key};
 
 /// Objects of one segment closer than this are read by one ranged GET.
-const MERGE_GAP: u64 = 64 << 10;
+pub(super) const MERGE_GAP: u64 = 64 << 10;
 /// Ranged GETs of one read in flight; the client bounds the replica's.
 const IN_FLIGHT: usize = 16;
 
@@ -38,7 +38,7 @@ pub(crate) struct ObjectReader {
     pool: Pool,
     bucket: Arc<Client>,
     prefix: String,
-    corrupt: Counter,
+    metrics: StoreMetrics,
 }
 
 /// One ranged GET and the objects it answers.
@@ -96,12 +96,17 @@ fn verified(read: Vec<(Range, Bytes)>) -> (HashMap<ObjectId, Arc<[u8]>>, Vec<Obj
 }
 
 impl ObjectReader {
-    pub(crate) fn new(pool: Pool, bucket: Arc<Client>, prefix: String, corrupt: Counter) -> Self {
+    pub(crate) fn new(
+        pool: Pool,
+        bucket: Arc<Client>,
+        prefix: String,
+        metrics: StoreMetrics,
+    ) -> Self {
         Self {
             pool,
             bucket,
             prefix,
-            corrupt,
+            metrics,
         }
     }
 
@@ -138,12 +143,7 @@ impl ObjectReader {
         // Hashing takes as long as the bytes are, so it is not done here.
         let (found, wrong) = tokio::task::spawn_blocking(move || verified(read)).await?;
         for id in wrong {
-            self.corrupt.inc();
-            tracing::error!(
-                repository_id = %repo,
-                object_id = %id.hex(),
-                "the bucket holds no bytes of this object, or other bytes"
-            );
+            self.metrics.corrupt(repo, id);
         }
         Ok(found)
     }

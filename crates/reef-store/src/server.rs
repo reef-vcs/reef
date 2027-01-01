@@ -29,6 +29,7 @@ use crate::metrics::{Measure, Metrics};
 use crate::ops::{self, Health, Ops};
 use crate::service::{self, Age, Bounds, DEADLINE, Guard, Recent, Served};
 use crate::store::{Knobs, LoopEnded, Replica, StartError, Store, system_time};
+use crate::streams::{self, Judge, Streams};
 use crate::subscribe::feed::{self, Notices, Reload};
 use crate::tls::{self, Certificate};
 
@@ -84,6 +85,19 @@ pub struct Timings {
     pub calls_per_token: usize,
     /// The most write calls one repository has in flight.
     pub writes_per_repository: usize,
+    /// How long a fetch stream's reader may leave a frame.
+    pub stream_stall: Duration,
+    /// How long a stream's ending may wait to be taken before its connection
+    /// is closed.
+    pub stream_grace: Duration,
+    /// What the fetch streams may hold between them.
+    pub stream_memory: usize,
+    /// The most tree entries one fetch's walk looks at.
+    pub stream_walk_work: u64,
+    /// How long a wide fetch plan waits for its place.
+    pub stream_wide_wait: Duration,
+    /// What one round of a plan reads before the plan counts as wide.
+    pub stream_wide_round: u64,
 }
 
 impl Default for Timings {
@@ -100,6 +114,12 @@ impl Default for Timings {
             proxy_header: PROXY_HEADER_TIMEOUT,
             calls_per_token: 32,
             writes_per_repository: 32,
+            stream_stall: streams::STALL,
+            stream_grace: streams::GRACE,
+            stream_memory: streams::MEMORY,
+            stream_walk_work: streams::WALK_WORK,
+            stream_wide_wait: streams::WIDE_WAIT,
+            stream_wide_round: streams::WIDE_ROUND,
         }
     }
 }
@@ -156,13 +176,14 @@ impl Server {
         let tokens = read_tokens(&replica, &*clock).await?;
         // Only the store's own tokens are judged by what was last read.
         let own = authenticator.is_none().then(|| tokens.clone());
-        let recent = Recent(own.clone().map(|tokens| {
+        let age = own.clone().map(|tokens| {
             Arc::new(Age {
                 tokens,
                 clock: clock.clone(),
                 limit: timings.token_age_limit,
             })
-        }));
+        });
+        let recent = Recent(age.clone());
         let authenticator = authenticator
             .unwrap_or_else(|| Arc::new(TokenAuthenticator::new(tokens.clone(), clock.clone())));
 
@@ -241,7 +262,25 @@ impl Server {
             calls: Slots::new(timings.calls_per_token),
             metrics: metrics.clone(),
         };
+        let streams = Streams::new(
+            Judge {
+                age,
+                authorizer: authorizer.clone(),
+                ended: calls.clone(),
+            },
+            store.replica.metrics.clone(),
+            streams::Bounds {
+                memory: timings.stream_memory,
+                stall: timings.stream_stall,
+                grace: timings.stream_grace,
+                walk_work: timings.stream_walk_work,
+                wide_wait: timings.stream_wide_wait,
+                wide_round: timings.stream_wide_round,
+                reads: config.database.max_connections / 2,
+            },
+        );
         let served_by = Served {
+            streams: Arc::new(streams),
             store: store.clone(),
             writes: Slots::new(timings.writes_per_repository),
             metrics: metrics.clone(),
