@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
 
 use crate::bucket::Bucket;
@@ -54,7 +55,9 @@ impl Store {
         clock: Arc<dyn Clock>,
         knobs: Knobs,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, Arc::new(ScopeAuthorizer), knobs).await
+        let authorizer = Arc::new(ScopeAuthorizer);
+        let mut registry = Registry::default();
+        Self::start(config, bucket, clock, authorizer, knobs, &mut registry).await
     }
 
     /// The hooks into this replica.

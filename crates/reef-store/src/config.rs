@@ -18,7 +18,15 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
-    ("listen", &["address"]),
+    (
+        "listen",
+        &[
+            "address",
+            "trusted_proxies",
+            "max_connections",
+            "max_connections_per_address",
+        ],
+    ),
     ("tls", &["cert_file", "key_file", "generated_names"]),
     (
         "database",
@@ -74,19 +82,28 @@ pub struct Config {
     pub shutdown: ShutdownConfig,
 }
 
-/// `[listen]`: the API listener. Until it has PROXY protocol, backoff and a
-/// limit on connections with no token, it serves a loopback address only.
+/// `[listen]`: the API listener, and what bounds its connections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ListenConfig {
     /// `host:port`.
     pub address: String,
+    /// The load balancers that send a PROXY protocol v2 header, by exact
+    /// address. Any of them can claim any client address.
+    pub trusted_proxies: Vec<IpAddr>,
+    /// The most connections a replica holds.
+    pub max_connections: usize,
+    /// The most of them one client address holds; IPv6 counts by /64.
+    pub max_connections_per_address: usize,
 }
 
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {
             address: "0.0.0.0:7470".to_owned(),
+            trusted_proxies: Vec::new(),
+            max_connections: 4096,
+            max_connections_per_address: 256,
         }
     }
 }
@@ -360,6 +377,29 @@ impl Config {
         let port = self.listen.address.rsplit_once(':').map(|(_, port)| port);
         if port.is_none_or(|port| port.parse::<u16>().is_err()) {
             return Err(invalid("listen.address", "needs the form host:port"));
+        }
+        for (key, limit) in [
+            ("listen.max_connections", self.listen.max_connections),
+            (
+                "listen.max_connections_per_address",
+                self.listen.max_connections_per_address,
+            ),
+        ] {
+            if limit == 0 {
+                return Err(invalid(key, "is at least 1"));
+            }
+        }
+        // Peers are matched by exact address, and none has this one.
+        if self
+            .listen
+            .trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical().is_unspecified())
+        {
+            return Err(invalid(
+                "listen.trusted_proxies",
+                "names each balancer by the address it connects from; 0.0.0.0 and :: match none",
+            ));
         }
         self.tls.validate()?;
         self.database.validate()?;
@@ -832,6 +872,15 @@ mod tests {
         );
         for block in &blocks[1..] {
             Config::parse(block).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_names_no_peer_is_refused() {
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            let mut config = valid();
+            config.listen.trusted_proxies = vec![unspecified.parse().unwrap()];
+            assert_eq!(refused(&config), "listen.trusted_proxies", "{unspecified}");
         }
     }
 

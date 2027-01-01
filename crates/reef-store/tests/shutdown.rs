@@ -80,6 +80,40 @@ async fn sigterm_drains_then_exits_zero() {
     assert_eq!(server.exit_code().await, Some(0));
 }
 
+/// A load balancer learns from readiness to stop sending, while the server
+/// still takes what it sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_turns_readiness_off_then_drains() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let mut store = TestStore::start(&services).await;
+    store.config.shutdown.drain = Duration::from_secs(3);
+    let token = client::token(&store.config, Scope::Read).await;
+    let mut server = Served::start(&store).await;
+    let mut asked = store.config.clone();
+    asked.ops.address = server.ops;
+    let ready = async || reef_store::health(&asked).await.map(|(ready, _)| ready);
+    until("the server is ready", async || {
+        ready().await.unwrap_or(false)
+    })
+    .await;
+
+    server.terminate();
+
+    until("readiness is off", async || {
+        !ready().await.expect("answered")
+    })
+    .await;
+    let during = server.connect().await.expect("still accepting");
+    client::store_info(&during, &token).await.unwrap();
+    until("it stops accepting", async || {
+        server.connect().await.is_err()
+    })
+    .await;
+    assert_eq!(server.exit_code().await, Some(0));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_still_in_flight_after_the_grace_is_ended() {
     let Some(services) = TestServices::from_env() else {

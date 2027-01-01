@@ -7,7 +7,11 @@
 //! last good read is old refuses every call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use prometheus_client::metrics::counter::Counter;
+use ring::rand::{SecureRandom as _, SystemRandom};
 
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -21,9 +25,11 @@ use crate::owner::{Held, LEASE, Owner, STEP_LIMIT};
 
 /// The channel every notice is sent on.
 const CHANNEL: &str = "reef_store";
-/// Between two tries at the `LISTEN` connection, doubling.
+/// Between two tries at the `LISTEN` connection, doubling. Readiness waits for
+/// the connection, so the last is short: a replica whose database is back has
+/// to be back within seconds.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
-const LAST_RETRY: Duration = Duration::from_secs(30);
+const LAST_RETRY: Duration = Duration::from_secs(1);
 /// How often the reading looks at the clock, which is also how soon it tries
 /// again after a read that failed.
 const TICK: Duration = Duration::from_secs(1);
@@ -31,21 +37,45 @@ const TICK: Duration = Duration::from_secs(1);
 /// takes a pooled one.
 const OWN_CONNECTION_WAIT: Duration = Duration::from_secs(2);
 
-/// What has to be read again. A notice already waiting covers the next one.
+/// What has to be read again, and whether it can be. A notice already waiting
+/// covers the next one.
 #[derive(Default)]
 pub(crate) struct Notices {
     tokens: Notify,
     key: Notify,
+    listening: AtomicBool,
+    key_unusable: AtomicBool,
+}
+
+impl Notices {
+    /// Whether the connection that listens is up.
+    pub(crate) fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    /// Whether the signing key could be opened when it was last read.
+    pub(crate) fn key_usable(&self) -> bool {
+        !self.key_unusable.load(Ordering::Relaxed)
+    }
 }
 
 /// Listens for notices for as long as it runs. `ping` is how often an idle
 /// connection is asked whether it still answers.
-pub(crate) async fn listen(database: Database, notices: Arc<Notices>, ping: Duration) {
+pub(crate) async fn listen(
+    database: Database,
+    notices: Arc<Notices>,
+    ping: Duration,
+    connections: Counter,
+) {
     let mut wait = FIRST_RETRY;
+    let mut failing = false;
     loop {
         match database.listen(CHANNEL).await {
             Ok((session, mut payloads)) => {
                 wait = FIRST_RETRY;
+                failing = false;
+                connections.inc();
+                notices.listening.store(true, Ordering::Relaxed);
                 // Whatever was sent while nothing listened.
                 notices.tokens.notify_one();
                 notices.key.notify_one();
@@ -65,15 +95,30 @@ pub(crate) async fn listen(database: Database, notices: Arc<Notices>, ping: Dura
                         }
                     }
                 }
+                notices.listening.store(false, Ordering::Relaxed);
                 tracing::warn!("the connection that listens for notices ended");
+            }
+            // Said once: the tries come a second apart.
+            Err(error) if std::mem::replace(&mut failing, true) => {
+                tracing::debug!(error = %error, "still cannot listen for notices");
             }
             Err(error) => {
                 tracing::warn!(error = %error, "cannot listen for notices");
             }
         }
-        sleep(wait).await;
+        sleep(jittered(wait)).await;
         wait = (wait * 2).min(LAST_RETRY);
     }
+}
+
+/// From half of `wait` to all of it, so that replicas which lost the database
+/// together do not come back to it together.
+fn jittered(wait: Duration) -> Duration {
+    let mut random = [0_u8; 2];
+    // Where there is none to be had, the whole wait does as well.
+    let _ = SystemRandom::new().fill(&mut random);
+    let part = f64::from(u16::from_ne_bytes(random)) / f64::from(u16::MAX);
+    wait.mul_f64(1.0 - part / 2.0)
 }
 
 /// What the last look at the signing key found.
@@ -243,6 +288,11 @@ pub(crate) async fn reload(from: Reload) {
                     }
                 }
             };
+            // One that could not be read says nothing about the key.
+            if !matches!(found, Key::Unread(_)) {
+                let unusable = matches!(found, Key::Unusable(_));
+                from.notices.key_unusable.store(unusable, Ordering::Relaxed);
+            }
             if std::mem::discriminant(&found) != std::mem::discriminant(&key) {
                 found.say();
                 key = found;

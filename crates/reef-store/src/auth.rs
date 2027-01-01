@@ -94,6 +94,13 @@ impl Tokens {
         Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner).0)
     }
 
+    /// Whether the token `id` was, when last read, one that works at `now`.
+    pub(crate) fn live(&self, id: &str, now: SystemTime) -> bool {
+        self.read()
+            .get(id)
+            .is_some_and(|row| state_of(row, now).is_none())
+    }
+
     /// When the read that gave these began.
     pub(crate) fn began(&self) -> Duration {
         self.0.read().unwrap_or_else(PoisonError::into_inner).1

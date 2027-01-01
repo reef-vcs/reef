@@ -18,7 +18,7 @@ use reef_api::store::auth::{Scope, ScopeAuthorizer};
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::bucket::{Bucket, ProbeError};
 use reef_store::clock::SystemClock;
-use reef_store::config::{Config, ListenConfig, OpsConfig};
+use reef_store::config::Config;
 use reef_store::testing::Timings;
 use reef_store::{Seams, Server, StartError, Store, TlsError};
 use tokio::time::{sleep, timeout};
@@ -774,7 +774,7 @@ async fn serve_refuses_a_store_with_no_signing_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn serve_refuses_plaintext_ops_off_loopback_and_a_listener_off_it() {
+async fn serve_refuses_plaintext_ops_off_loopback() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -784,16 +784,6 @@ async fn serve_refuses_plaintext_ops_off_loopback_and_a_listener_off_it() {
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     assert!(
         stderr(&refused).contains("ops.address"),
-        "{}",
-        stderr(&refused)
-    );
-
-    store.config.ops = OpsConfig::default();
-    store.config.listen = ListenConfig::default();
-    let refused = reef_store(&store, &["serve"]);
-    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
-    assert!(
-        stderr(&refused).contains("not a loopback address"),
         "{}",
         stderr(&refused)
     );

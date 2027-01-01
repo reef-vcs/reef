@@ -14,7 +14,7 @@ use reef_store::bucket::S3Bucket;
 use reef_store::clock::SystemClock;
 use reef_store::config::Config;
 use reef_store::{
-    Seams, Server, StartError, TokenInfo, create_token, init, list_tokens, migrate, pin,
+    Seams, Server, StartError, TokenInfo, create_token, health, init, list_tokens, migrate, pin,
     revoke_token, rewrap_keys, rotate_key,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -50,6 +50,8 @@ enum Command {
     Token(TokenCommand),
     /// Print the SPKI pin clients compare.
     Pin,
+    /// Ask the server on this machine whether it is ready, over its ops port.
+    Health,
 }
 
 #[derive(Subcommand)]
@@ -195,6 +197,15 @@ async fn run(command: Command, config: &Config) -> Result<ExitCode, StartError> 
                 .to_owned()
         }
         Command::Pin => pin(config).await?,
+        // 1 for no answer too: a supervisor reads it as unhealthy.
+        Command::Health => {
+            let (ready, body) = health(config).await.unwrap_or_else(|error| {
+                tracing::error!(error = %error, "the server is not healthy");
+                (false, String::new())
+            });
+            println!("{}", body.trim_end());
+            return Ok(ExitCode::from(u8::from(!ready)));
+        }
         Command::Migrate => {
             let applied = migrate(config, &SystemClock).await?;
             format!("applied {applied} migrations")
