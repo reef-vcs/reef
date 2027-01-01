@@ -142,7 +142,9 @@ impl Repository {
     /// already sent stay stored, and sending a row again is harmless. A row
     /// with a change id that is not one, with more than the 64 an
     /// attestation holds, or with an envelope that is valid but not in
-    /// canonical form, is [`SyncError::Invalid`] and nothing is sent.
+    /// canonical form, is [`SyncError::Invalid`] and nothing is sent. A store
+    /// that answers without the change ids of a row is
+    /// [`SyncError::StoreTooOld`].
     pub async fn put_attestations(
         &self,
         rows: &[NewAttestation],
@@ -212,6 +214,7 @@ impl Repository {
             .iter()
             .map(|attestation| hash_hex(&attestation.envelope))
             .collect();
+        let linked = request.attestation_change_ids.clone();
         let answer = self
             .connection()
             .unary(request, |channel, request| async move {
@@ -249,6 +252,14 @@ impl Repository {
             return Err(SyncError::Protocol(
                 "PutAttestations did not answer for the attestations sent".to_owned(),
             ));
+        }
+        // A store before revision 4 ignores the lists and answers success.
+        if linked.iter().zip(&answer.stored).any(|(list, stored)| {
+            list.change_ids
+                .iter()
+                .any(|id| !stored.change_ids.contains(id))
+        }) {
+            return Err(SyncError::StoreTooOld);
         }
         for (&row, id) in batch.iter().zip(sent) {
             ids[row] = id;

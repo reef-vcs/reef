@@ -167,6 +167,13 @@ pub enum SyncError {
         /// The store's message.
         why: String,
     },
+    /// The store took attestations and left out change ids sent with them: it
+    /// is older than store revision 4, which reads them. What it stored stays;
+    /// sending the same rows to a newer store adds the links.
+    #[error(
+        "the store is too old: it left out the change ids of attestations, which takes store revision 4"
+    )]
+    StoreTooOld,
     /// The store is at a newer epoch: it was restored from a backup.
     #[error("the store was restored from a backup (it is at epoch {epoch})")]
     StoreRestored {
@@ -321,6 +328,7 @@ impl Classify for SyncError {
             | SyncError::UnanchoredQuota { .. }
             | SyncError::OutcomeUnknown { .. }
             | SyncError::NoProgress(_) => ErrorKind::Unavailable,
+            SyncError::StoreTooOld => ErrorKind::Unsupported,
             SyncError::Refused(refusal) => match refusal.code {
                 Code::NotFound => ErrorKind::NotFound,
                 Code::AlreadyExists => ErrorKind::AlreadyExists,
