@@ -3,7 +3,9 @@
 //! [`STAGING_DIR`], which no run reuses; the swap, the locks that keep the repository still
 //! across it, and the import of git's refs before it are the caller's.
 
+mod caller;
 mod convert;
+mod held;
 mod operations;
 mod plan;
 mod source;
@@ -11,7 +13,10 @@ mod staging;
 mod verify;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fs::Metadata;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,15 +27,17 @@ use jj_lib::op_store::OpStoreError;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace_store::{WorkspaceStore as _, WorkspaceStoreError};
 use reef_objects::git::hex;
-use reef_pack::{CacheError, MigrationRecord};
+use reef_pack::{CacheError, MigrationRecord, ObjectCache};
 
 use self::plan::Plan;
 use self::source::{Layout, Source};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
-use super::reef_backend::ReefBackend;
+use super::reef_backend::{ReefBackend, write_git_hash};
 use super::repo::{CommitIdHex, OperationIdHex};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 
+pub use caller::{MigrationLock, Refusal, WorkingCopies, discard, hold, lock};
+pub use held::{Survey, UnheldHead, Unreadable, survey};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use staging::SYNCED;
@@ -80,8 +87,12 @@ pub struct SizeEstimate {
     pub git_raw: u64,
     /// How many objects git has.
     pub git_count: u64,
-    /// The bytes jj's operation store takes.
+    /// The bytes jj's operation store has allocated: two small files for each operation, and
+    /// each takes a whole block.
     pub op_store: u64,
+    /// The bytes jj's table of git extras has allocated, which a run copies while it
+    /// converts.
+    pub git_extras: u64,
     /// The free space on the repository's volume.
     pub free: u64,
 }
@@ -102,14 +113,16 @@ impl SizeEstimate {
     }
 
     /// The free space to warn below: every git object uncompressed and half as much again,
-    /// 1,000 bytes for each, the operation store and the floor. The half is for tree entries,
-    /// which hold a longer id than git's. It is under the typical figure where git's objects
-    /// barely compress.
+    /// 1,000 bytes for each, the operation store and half as much again, git's extras and the
+    /// floor. The halves are for tree entries and views, which hold longer ids than git's. It
+    /// is under the typical figure where git's objects barely compress.
     pub fn upper_free(&self, floor: u64) -> u64 {
         self.git_raw
             .saturating_add(self.git_raw / 2)
             .saturating_add(self.git_count.saturating_mul(PER_OBJECT))
             .saturating_add(self.op_store)
+            .saturating_add(self.op_store / 2)
+            .saturating_add(self.git_extras)
             .saturating_add(floor)
     }
 }
@@ -141,6 +154,8 @@ pub struct Migrated {
     pub reef_workspaces: Vec<String>,
     /// Entries of `.jj/repo` that the staging repository does not carry.
     pub not_carried: Vec<String>,
+    /// The git ids of the commits converted.
+    commits: HashSet<gix::ObjectId>,
 }
 
 /// Why a repository was not migrated. The source is as it was in every case.
@@ -207,17 +222,37 @@ pub enum MigrateError {
     },
     /// A workspace's working copy cannot be found or read.
     #[error(
-        "workspace `{name}` {reason}: restore its directory, or run \
-         `{jj} workspace forget {}`; then migrate again",
-        quoted(name)
+        "workspace `{name}` {reason}: restore its directory, or run `{forget}`; then migrate \
+         again"
     )]
     Workspace {
         /// The workspace's name.
         name: String,
         /// What is wrong with it.
         reason: String,
-        /// `jj` naming the repository.
-        jj: String,
+        /// The command that forgets it and touches nothing in the directory.
+        forget: String,
+    },
+    /// Another run holds the repository's [`MigrationLock`].
+    #[error(
+        "another migration check holds {}: try again when it finishes",
+        path.display()
+    )]
+    InProgress {
+        /// The `.jj` directory.
+        path: PathBuf,
+    },
+    /// A `jj` command holds a user's workspace.
+    #[error(
+        "workspace `{name}` at {} is locked by a `jj` command: wait for it to finish, then \
+         check again",
+        path.display()
+    )]
+    Busy {
+        /// The workspace's name.
+        name: String,
+        /// Its directory.
+        path: PathBuf,
     },
     /// The staging repository does not say what the source says.
     #[error("the converted repository differs from its source: {0}")]
@@ -234,12 +269,14 @@ pub enum MigrateError {
     #[error("migration cancelled")]
     Cancelled,
     /// A staging directory, an earlier run's or this failed run's own, is still there.
-    #[error("{} could not be removed ({why}): remove it, then migrate again", path.display())]
+    #[error("{}", leftover(path, why, *only_copy))]
     Leftover {
         /// The staging directory.
         path: PathBuf,
         /// Why it is still there.
         why: String,
+        /// `.jj/repo` is missing, so the directory must not be removed.
+        only_copy: bool,
         /// The failure of the run that was removing it, if a run had one.
         #[source]
         run: Option<Box<MigrateError>>,
@@ -305,7 +342,9 @@ impl Classify for MigrateError {
             | Self::Unrepresentable { .. }
             | Self::Workspace { .. }
             | Self::Cancelled => ErrorKind::Conflict,
-            Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
+            Self::LowDiskSpace { .. } | Self::InProgress { .. } | Self::Busy { .. } => {
+                ErrorKind::Unavailable
+            }
             Self::Corrupt { .. } | Self::Differs(_) => ErrorKind::Internal,
             Self::Leftover { run, .. } => {
                 run.as_ref().map_or(ErrorKind::Conflict, |run| run.kind())
@@ -324,8 +363,17 @@ impl Classify for MigrateError {
 
 type Result<T, E = MigrateError> = std::result::Result<T, E>;
 
+fn leftover(path: &Path, why: &str, only_copy: bool) -> String {
+    let path = path.display();
+    if only_copy {
+        format!("{path} is kept ({why}): keep it, put `.jj/repo` back, then migrate again")
+    } else {
+        format!("{path} could not be removed ({why}): remove it, then migrate again")
+    }
+}
+
 /// `word` as a shell reads it back, quoted only when it must be.
-fn quoted(word: &str) -> Cow<'_, str> {
+pub fn quoted(word: &str) -> Cow<'_, str> {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
     if !word.is_empty() && word.bytes().all(plain) {
         return Cow::Borrowed(word);
@@ -338,8 +386,9 @@ fn git_command(git_dir: &Path) -> String {
     format!("git --git-dir={}", quoted(&git_dir.to_string_lossy()))
 }
 
-/// `jj` on the repository whose main workspace is at `workspace_root`, likewise.
-fn jj_command(workspace_root: &Path) -> String {
+/// `jj` naming the repository whose main workspace is at `workspace_root`, quoted, to start
+/// a command to print.
+pub fn jj_command(workspace_root: &Path) -> String {
     let root = std::path::absolute(workspace_root).unwrap_or_else(|_| workspace_root.to_owned());
     format!("jj -R {}", quoted(&root.to_string_lossy()))
 }
@@ -434,8 +483,13 @@ fn free_bytes(path: &Path) -> Result<u64> {
     Ok(u64::from(stat.blocks_available()).saturating_mul(u64::from(stat.fragment_size())))
 }
 
-/// The bytes of every file under `dir`, or 0 when there is no such directory.
-fn files_size(dir: &Path) -> Result<u64> {
+/// The bytes the file has allocated.
+fn allocated(metadata: &Metadata) -> u64 {
+    metadata.blocks().saturating_mul(512)
+}
+
+/// `measure` of every file under `dir`, added up, or 0 when there is no such directory.
+fn files_size(dir: &Path, measure: fn(&Metadata) -> u64) -> Result<u64> {
     let mut size = 0;
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -450,7 +504,7 @@ fn files_size(dir: &Path) -> Result<u64> {
             if metadata.is_dir() {
                 dirs.push(entry.path());
             } else {
-                size += metadata.len();
+                size += measure(&metadata);
             }
         }
     }
@@ -472,7 +526,7 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
         if seen.contains(&dir) {
             continue;
         }
-        git_objects += files_size(&dir)?;
+        git_objects += files_size(&dir, Metadata::len)?;
         let alternates = dir.join("info/alternates");
         match std::fs::read_to_string(&alternates) {
             Ok(lines) => dirs.extend(
@@ -501,15 +555,19 @@ pub fn estimate(workspace_root: &Path) -> Result<SizeEstimate> {
             }
             Err(error) => return Err(MigrateError::git(error)),
         };
-        let header = layout.git.find_header(id).map_err(MigrateError::git)?;
-        git_raw += header.size();
-        git_count += 1;
+        // A size to plan by: an object that cannot be read is left out, and the run names
+        // it if the history needs it.
+        if let Ok(header) = layout.git.find_header(id) {
+            git_raw += header.size();
+            git_count += 1;
+        }
     }
     Ok(SizeEstimate {
         git_objects,
         git_raw,
         git_count,
-        op_store: files_size(&layout.repo_path.join("op_store"))?,
+        op_store: files_size(&layout.repo_path.join("op_store"), allocated)?,
+        git_extras: files_size(&layout.repo_path.join("store/extra"), allocated)?,
         free: free_bytes(&layout.repo_path)?,
     })
 }
@@ -555,14 +613,18 @@ pub async fn migrate(
         Ok(migrated) => Ok(migrated),
         Err(error) => Err(match staging::remove(workspace_root) {
             Ok(()) => error,
-            Err(kept) => MigrateError::Leftover {
-                path: staging,
-                why: match kept {
-                    MigrateError::Leftover { why, .. } => why,
-                    other => other.to_string(),
-                },
-                run: Some(Box::new(error)),
-            },
+            Err(kept) => {
+                let (why, only_copy) = match kept {
+                    MigrateError::Leftover { why, only_copy, .. } => (why, only_copy),
+                    other => (other.to_string(), false),
+                };
+                MigrateError::Leftover {
+                    path: staging,
+                    why,
+                    only_copy,
+                    run: Some(Box::new(error)),
+                }
+            }
         }),
     }
 }
@@ -616,13 +678,14 @@ async fn run(
     }
 
     let store = staging.join("store/reef");
+    let cache = ObjectCache::init_unshared(&store)?;
+    // The store records the git hash of the repository it is made from (R4.16).
     let git_hash = convert::git_hash(source.layout.git.object_hash());
-    let backend =
-        ReefBackend::init(&staging.join("store"), None, git_hash).map_err(MigrateError::load)?;
+    write_git_hash(&store, git_hash).map_err(io_at(&store))?;
     let record = MigrationRecord::open(&store)?;
-    let objects = convert::convert(&source, &plan, backend.cache(), record, &mut watch).await?;
+    let objects = convert::convert(&source, &plan, &cache, record, &mut watch).await?;
     // The read-back reads what is on disk, through a cache of its own.
-    drop(backend);
+    drop(cache);
 
     let commit = |id: &_| objects.commit(id);
     let rewritten = operations::rewrite(&source, &plan, &commit, staging, &mut watch).await?;
@@ -641,6 +704,7 @@ async fn run(
     let (annotated_tags, note_refs) = source::kept_in_git(&source.layout.git)?;
 
     let migrated = Migrated {
+        commits: plan.commits.iter().map(|(id, _)| *id).collect(),
         op_heads: source.op_heads.iter().map(OperationIdHex::of).collect(),
         conflicted_commits: objects.conflicted.len(),
         unresolved_commits: unresolved
@@ -674,15 +738,22 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
     for entry in std::fs::read_dir(&submodules).map_err(io_at(&submodules))? {
         let entry = entry.map_err(io_at(&submodules))?;
         let to = staging.join("submodule_store").join(entry.file_name());
-        std::fs::copy(entry.path(), &to).map_err(io_at(&to))?;
+        source::copy_contents(&entry.path(), &to)?;
     }
     let mut not_carried = Vec::new();
     for entry in std::fs::read_dir(repo_path).map_err(io_at(repo_path))? {
         let entry = entry.map_err(io_at(repo_path))?;
         let (from, to) = (entry.path(), staging.join(entry.file_name()));
         match entry.file_name().to_str() {
+            // A lock of jj's, there while something syncs with git.
             Some(
-                "store" | "op_store" | "op_heads" | "index" | "workspace_store" | "submodule_store",
+                "store"
+                | "op_store"
+                | "op_heads"
+                | "index"
+                | "workspace_store"
+                | "submodule_store"
+                | "git_import_export.lock",
             ) => {}
             Some(name) if SETTINGS.contains(&name) => {
                 let link = entry.file_type().map_err(io_at(&from))?.is_symlink();
@@ -690,7 +761,7 @@ fn copy_repo_files(repo_path: &Path, staging: &Path) -> Result<Vec<String>> {
                     let target = std::fs::read_link(&from).map_err(io_at(&from))?;
                     std::os::unix::fs::symlink(target, &to).map_err(io_at(&to))?;
                 } else {
-                    std::fs::copy(&from, &to).map_err(io_at(&to))?;
+                    source::copy_contents(&from, &to)?;
                 }
             }
             _ => not_carried.push(entry.file_name().to_string_lossy().into_owned()),

@@ -205,6 +205,7 @@ pub(crate) async fn invoke(
                 .put_attestations(
                     token,
                     v1::PutAttestationsRequest {
+                        attestation_change_ids: Vec::new(),
                         repository,
                         attestations: vec![att],
                         change_ids: Vec::new(),
@@ -482,6 +483,7 @@ pub(crate) async fn every_reason_is_reachable(suite: &Suite) -> Result<(), CaseE
             .put_attestations(
                 write,
                 v1::PutAttestationsRequest {
+                    attestation_change_ids: Vec::new(),
                     repository: repo.id.clone(),
                     attestations: vec![v1::Attestation {
                         envelope: vec![0xff],
@@ -986,6 +988,7 @@ pub(crate) async fn writes_retry(suite: &Suite) -> Result<(), CaseError> {
     let (att_id, att) =
         fixtures::evidence_attestation(&signer, tree_hex_from(&tree_id).as_str(), "retry");
     let put = v1::PutAttestationsRequest {
+        attestation_change_ids: Vec::new(),
         repository: repo.id.clone(),
         attestations: vec![att],
         change_ids: vec!["ab".repeat(16)],

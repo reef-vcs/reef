@@ -17,6 +17,7 @@ use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
 use jj_lib::simple_op_store::SimpleOpStore;
 
 use super::{MigrateError, Result, git_command, io_at, jj_command, quoted};
+use crate::jj::git_tip::reftable;
 
 /// Where the source keeps its parts, after checking that it is one migration can read.
 pub(super) struct Layout {
@@ -31,16 +32,20 @@ impl Layout {
             path: workspace_root.to_owned(),
             reason,
         };
-        if !std::fs::symlink_metadata(&repo_path).is_ok_and(|found| found.is_dir()) {
-            return Err(unsupported(
-                "`.jj/repo` is not a directory of its own: run this in the main workspace, and \
-                 replace a symlinked `.jj/repo` with the directory it names"
-                    .to_owned(),
-            ));
-        }
         // The swap renames the git repository there.
         let kept = workspace_root.join(".jj/repo.git-backend");
-        if std::fs::symlink_metadata(&kept).is_ok() {
+        let kept = std::fs::symlink_metadata(&kept).is_ok();
+        if !std::fs::symlink_metadata(&repo_path).is_ok_and(|found| found.is_dir()) {
+            let reason = if kept && std::fs::symlink_metadata(&repo_path).is_err() {
+                "`.jj/repo` is missing and `.jj/repo.git-backend` holds the git-backed \
+                 repository: rename it back to `.jj/repo`"
+            } else {
+                "`.jj/repo` is not a directory of its own: run this in the main workspace, and \
+                 replace a symlinked `.jj/repo` with the directory it names"
+            };
+            return Err(unsupported(reason.to_owned()));
+        }
+        if kept {
             return Err(unsupported(
                 "`.jj/repo.git-backend` is left from a restore or an unfinished migration: \
                  move it away"
@@ -67,6 +72,15 @@ impl Layout {
         let git_dir = git_dir.canonicalize().map_err(io_at(&git_dir))?;
         let options = gix::open::Options::default().open_path_as_is(true);
         let git = gix::open_opts(&git_dir, options).map_err(MigrateError::git)?;
+        if reftable(&git) {
+            // No command is offered: what jj has written beside such refs stops
+            // `git refs migrate`.
+            return Err(unsupported(
+                "its git repository keeps refs as reftable, which Reef cannot read: keep \
+                 it on git"
+                    .to_owned(),
+            ));
+        }
         if git.is_shallow().map_err(MigrateError::git)? {
             return Err(MigrateError::Shallow {
                 git: git_command(git.git_dir()),
@@ -303,10 +317,7 @@ fn missing_remedy(repo: &gix::Repository, git: &str, jj: &str) -> String {
         let filtered = section.value("partialclonefilter").is_some();
         if let Some(name) = name.filter(|_| filtered) {
             let name = quoted(&name.to_string()).into_owned();
-            fetch.push(format!(
-                "`{git} config --unset remote.{name}.partialclonefilter`, then \
-                 `{git} fetch --refetch {name}`"
-            ));
+            fetch.push(format!("`{git} fetch --refetch --no-filter -- {name}`"));
         }
     }
     let fetch = if fetch.is_empty() {
@@ -329,7 +340,10 @@ pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<Str
         .prefixed("refs/tags/")
         .map_err(MigrateError::git)?
     {
-        let reference = reference.map_err(MigrateError::git)?;
+        // One that does not read is the survey's to report.
+        let Ok(reference) = reference else {
+            continue;
+        };
         let annotated = reference.target().try_id().is_some_and(|id| {
             let header = git.try_find_header(id.to_owned());
             header
@@ -346,10 +360,23 @@ pub(super) fn kept_in_git(git: &gix::Repository) -> Result<(Vec<String>, Vec<Str
         .prefixed("refs/notes/")
         .map_err(MigrateError::git)?
     {
-        let reference = reference.map_err(MigrateError::git)?;
+        // One that does not read holds no note.
+        let Ok(reference) = reference else {
+            continue;
+        };
         notes.push(reference.name().as_bstr().to_string());
     }
     Ok((tags, notes))
+}
+
+/// Copies the bytes of the file `from` into the new file `to`, and nothing else of it:
+/// `std::fs::copy` takes macOS file flags along, and a copy made immutable could not be
+/// removed again.
+pub(super) fn copy_contents(from: &Path, to: &Path) -> Result<()> {
+    let mut source = std::fs::File::open(from).map_err(io_at(from))?;
+    let mut copy = std::fs::File::create(to).map_err(io_at(to))?;
+    std::io::copy(&mut source, &mut copy).map_err(io_at(to))?;
+    Ok(())
 }
 
 /// Copies the files directly in `from` to `to`, leaving lock files behind.
@@ -358,7 +385,7 @@ fn copy_files(from: &Path, to: &Path) -> Result<()> {
         let entry = entry.map_err(io_at(from))?;
         let path = entry.path();
         if path.is_file() && path.extension().is_none_or(|extension| extension != "lock") {
-            std::fs::copy(&path, to.join(entry.file_name())).map_err(io_at(&path))?;
+            copy_contents(&path, &to.join(entry.file_name()))?;
         }
     }
     Ok(())

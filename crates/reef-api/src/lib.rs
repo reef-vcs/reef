@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, or to what a call answers beside it (response
 /// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 85;
+pub const API_REVISION: u32 = 86;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -330,8 +330,13 @@ pub const API_DIGESTS: &[&str] = &[
     // R4.03 PR 9d-1: the `reef-resolved-from` response metadata, which is no
     // part of the descriptors.
     "be580ce817cbc340c498e7b53101286c3349f86c38b0dc8966311043ed23a044",
+    // R4.03 PR 9e-2: `MaintenanceService.MigrateRepository`, its messages,
+    // `MigrateAction`, and `MigrateStep`; `RegisterRepositoryResponse`'s
+    // `imported_branches`, `imported_tags`, `imported_head`,
+    // `abandoned_commits` and `unreadable_refs`.
+    "32fbdac46f4abb2ca014f06bb5d0fd1b4eec5dfb1b84f5d46441ee0e5d548521",
     // R4.16 PR 1: `LANDING_REASON_NOT_EXPORTABLE`.
-    "1a6dd9b80c967a7dc4d7b7c1f88a8ad7499c9f7dcfdb4d6417d4025a7ff459b6",
+    "63390344b50a1a9d4bd5871b34b586d1378e079f64aacd4897233b88da198f70",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -346,7 +351,7 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 /// decision 2). It starts at 1 and increases by one with every change to the
 /// package. Separate from [`API_REVISION`], which moves with changes that
 /// mean nothing to a store. `GetStoreInfo` reports it.
-pub const STORE_REVISION: u32 = 3;
+pub const STORE_REVISION: u32 = 4;
 
 /// blake3 of the `reef.store.v1` descriptors without comments, one per
 /// revision, oldest first: entry `n - 1` is revision `n`'s (ADR 0127 decision
@@ -358,6 +363,8 @@ pub const STORE_DIGESTS: &[&str] = &[
     "708b36e14578164f8a515833f3f7745327bda921572de6828375e978ed83e566",
     // R4.04: `ObjectService.ConfirmObjects`, its messages and `ObjectHold`.
     "a9469883f9c2f030b41d7c7d2681695d8a053a5571ea6729925cb99d6d4a2cdd",
+    // R4.03: `PutAttestationsRequest.attestation_change_ids` and `ChangeIdList`.
+    "c8f95faef9361e488d81276ccc9e33e344a7c8a6f7bef7c56c1a68b8ed3b2acb",
 ];
 
 /// The `reef.store.v1` files and their imports, with comments, as an encoded
@@ -467,6 +474,8 @@ pub mod error {
     /// A declared RPC this daemon does not implement yet. Metadata:
     /// `method`.
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
+    /// Another migration check holds the repository.
+    pub const MIGRATION_IN_PROGRESS: &str = "MIGRATION_IN_PROGRESS";
     /// A method this daemon does not know: the client is newer. Metadata:
     /// `method`, `daemon_version`, `api_revision`.
     pub const UNKNOWN_METHOD: &str = "UNKNOWN_METHOD";

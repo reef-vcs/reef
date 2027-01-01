@@ -328,7 +328,7 @@ async fn load_object(
 
 /// Writes `git_hash` to the store directory `dir`, unless it records it already. It is
 /// written once: another hash there is an error.
-fn write_git_hash(dir: &Path, git_hash: GitHash) -> io::Result<()> {
+pub(super) fn write_git_hash(dir: &Path, git_hash: GitHash) -> io::Result<()> {
     let path = dir.join(GIT_HASH);
     match read_git_hash(dir) {
         Ok(found) if found == git_hash => return Ok(()),
@@ -405,6 +405,15 @@ impl ReefBackend {
         let cache = ObjectCache::open(&dir).map_err(BackendLoadError::new)?;
         let git_hash = read_git_hash(&dir).map_err(BackendLoadError::new)?;
         Ok(Self::with_cache(Arc::new(cache), source, git_hash))
+    }
+
+    /// [`ReefBackend::load`] of a store no other process has open, whose index is then not
+    /// mapped: migration's staging store.
+    pub(crate) fn load_unshared(store_path: &Path) -> Result<Self, BackendLoadError> {
+        let dir = store_path.join("reef");
+        let cache = ObjectCache::open_unshared(&dir).map_err(BackendLoadError::new)?;
+        let git_hash = read_git_hash(&dir).map_err(BackendLoadError::new)?;
+        Ok(Self::with_cache(Arc::new(cache), None, git_hash))
     }
 
     fn with_cache(

@@ -692,6 +692,10 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "/reef.api.v1.MaintenanceService/Backup",
         "ADMIN; Backup.dest is a way out of a sandbox (S-07)",
     ),
+    (
+        "/reef.api.v1.MaintenanceService/MigrateRepository",
+        "ADMIN; a person decides a repository's format (`reef repo migrate`)",
+    ),
     ("/reef.api.v1.MaintenanceService/Quiesce", "ADMIN"),
     ("/reef.api.v1.MaintenanceService/Resume", "ADMIN"),
     (

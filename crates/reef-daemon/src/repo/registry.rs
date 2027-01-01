@@ -231,6 +231,23 @@ pub struct Registered {
     pub already_registered: bool,
     /// This call created its `.jj` alongside git (R1.25).
     pub initialized_jj: bool,
+    /// What the call took in from git, for a repository registered before.
+    pub imported: GitImport,
+}
+
+/// What registering a registered repository again takes in from git.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitImport {
+    /// Branches, the remotes' included.
+    pub branches: usize,
+    /// Tags.
+    pub tags: usize,
+    /// A `HEAD` git had moved.
+    pub head: bool,
+    /// Commits git no longer reaches, which the import hid.
+    pub abandoned: usize,
+    /// Refs and `HEAD`s left as they were: git cannot read their commits.
+    pub unreadable: Vec<String>,
 }
 
 impl RepoRegistry {
@@ -271,6 +288,7 @@ impl RepoRegistry {
             record,
             already_registered,
             initialized_jj,
+            imported: GitImport::default(),
         };
         let canonical = |path: &Path| {
             std::fs::canonicalize(path).map_err(|source| RegisterError::Resolve {

@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use reef_api::v1::IfNotJj;
-use reef_client::json::Repository;
+use reef_client::json::{Registration, Repository};
 use reef_error::Advice;
 use reef_error::ErrorKind;
 use serde::Serialize;
@@ -378,20 +378,18 @@ async fn register(global: &Global, out: &Out, path: &Path) -> Result<Repository,
                 .register_repository(path, IfNotJj::InitAlongsideGit),
         )
         .await?;
-    let repo = response
-        .repository
-        .as_ref()
-        .map(Repository::from)
-        .ok_or_else(|| repo::missing("repository"))?;
+    let done = Registration::of(&response).ok_or_else(|| repo::missing("repository"))?;
     if response.initialized_jj {
         out.note(&format!(
             "reef: registered {} and initialized jj alongside git",
-            repo.root
+            done.repository.root
         ));
     } else if !response.already_registered {
-        out.note(&format!("reef: registered {}", repo.root));
+        out.note(&format!("reef: registered {}", done.repository.root));
+    } else if let Some(taken_in) = done.taken_in().filter(|_| done.changed()) {
+        out.note(&format!("reef: {taken_in}"));
     }
-    Ok(repo)
+    Ok(done.repository)
 }
 
 /// The nearest directory from `path` up with `.jj` or `.git`, else `path`.

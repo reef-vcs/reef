@@ -6,7 +6,7 @@
 //! protocol rather than against itself.
 
 /// The store protocol revision this suite speaks: `STORE_REVISION`.
-pub(crate) const STORE_REVISION: u32 = 3;
+pub(crate) const STORE_REVISION: u32 = 4;
 /// The object format every store accepts.
 pub(crate) const OBJECT_FORMAT: u32 = 1;
 /// tonic's default message limit, which neither side changes: 4 MiB.
