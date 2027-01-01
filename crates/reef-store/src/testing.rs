@@ -5,17 +5,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::registry::Registry;
 use reef_api::store::auth::ScopeAuthorizer;
+use reef_objects::ObjectId;
 
 use crate::bucket::Bucket;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
-use crate::db::Pooled;
+use crate::db::{Database, Pooled};
 use crate::owner::Tick;
 use crate::server::Seams;
 pub use crate::server::Timings;
 pub use crate::store::Knobs;
-use crate::store::{StartError, Store};
+use crate::store::{ObjectReader, StartError, Store, bucket_client};
 
 /// The machine's clocks, moved forward by a test.
 #[derive(Debug, Default)]
@@ -54,7 +57,9 @@ impl Store {
         clock: Arc<dyn Clock>,
         knobs: Knobs,
     ) -> Result<Self, StartError> {
-        Self::start(config, bucket, clock, Arc::new(ScopeAuthorizer), knobs).await
+        let authorizer = Arc::new(ScopeAuthorizer);
+        let mut registry = Registry::default();
+        Self::start(config, bucket, clock, authorizer, knobs, &mut registry).await
     }
 
     /// The hooks into this replica.
@@ -70,6 +75,34 @@ impl Seams {
         self.timings = timings;
         self
     }
+}
+
+/// Reads objects as a tool that has only the database and the bucket does:
+/// no lease and no replica. `repository` is its 16-hex id.
+#[allow(
+    clippy::expect_used,
+    reason = "a test's helper: a panic is the failure report"
+)]
+pub async fn read_objects(
+    config: &Config,
+    bucket: Arc<dyn Bucket>,
+    repository: &str,
+    ids: &[ObjectId],
+) -> Vec<(ObjectId, Option<Vec<u8>>)> {
+    let database = Database::new(&config.database).expect("a database configuration");
+    let pool = database.pool(2).expect("a pool");
+    let mut registry = Registry::default();
+    let reader = ObjectReader::new(
+        pool,
+        bucket_client(bucket, &mut registry),
+        config.bucket.prefix.clone(),
+        Counter::default(),
+    );
+    let repository = repository.parse().expect("a repository id");
+    let read = reader.read(repository, ids).await.expect("a read");
+    read.into_iter()
+        .map(|(id, bytes)| (id, bytes.map(|bytes| bytes.to_vec())))
+        .collect()
 }
 
 /// Every pooled connection of one replica.

@@ -107,6 +107,13 @@ impl FaultBucket {
         }
     }
 
+    /// Forgets every planned fault, the ones that stay among them.
+    pub fn clear(&self) {
+        let mut plan = self.plan();
+        plan.queued.clear();
+        plan.ignore_conditions.clear();
+    }
+
     fn plan(&self) -> MutexGuard<'_, Plan> {
         self.plan.lock().unwrap_or_else(PoisonError::into_inner)
     }

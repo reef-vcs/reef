@@ -336,8 +336,9 @@ fn access_name(access: v1::Access) -> &'static str {
     }
 }
 
-/// The `Bearer` credential in an `authorization` header value.
-fn bearer_of(value: &str) -> Option<&str> {
+/// The `Bearer` credential in an `authorization` header value, as
+/// [`AuthLayer`] reads it.
+pub fn bearer_of(value: &str) -> Option<&str> {
     let (scheme, credential) = value.split_once(' ')?;
     let credential = credential.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)

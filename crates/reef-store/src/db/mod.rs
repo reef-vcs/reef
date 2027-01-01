@@ -5,10 +5,12 @@ pub(crate) mod keys;
 pub(crate) mod ledger;
 pub(crate) mod meta;
 pub(crate) mod migrate;
+pub(crate) mod objects;
 mod pgtls;
 pub(crate) mod repos;
 pub(crate) mod tls;
 pub(crate) mod tokens;
+pub(crate) mod usage;
 
 use std::future::poll_fn;
 use std::ops::{Deref, DerefMut};
@@ -351,6 +353,13 @@ where
     }
 }
 
+/// The pool's connections.
+pub(crate) struct PoolCounts {
+    pub(crate) in_use: usize,
+    pub(crate) idle: usize,
+    pub(crate) waiting: usize,
+}
+
 /// The pool of request connections.
 #[derive(Clone)]
 pub(crate) struct Pool(deadpool_postgres::Pool);
@@ -359,6 +368,16 @@ impl Pool {
     /// A connection, which goes back only through [`Pooled::answered`].
     pub(crate) async fn get(&self) -> Result<Pooled, DbError> {
         Ok(Pooled(Some(self.0.get().await?)))
+    }
+
+    /// Its connections now, and who waits for one.
+    pub(crate) fn counts(&self) -> PoolCounts {
+        let status = self.0.status();
+        PoolCounts {
+            in_use: status.size.saturating_sub(status.available),
+            idle: status.available,
+            waiting: status.waiting,
+        }
     }
 
     /// Closes the pool: idle connections now, the others as they come back.

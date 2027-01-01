@@ -1,7 +1,7 @@
 //! `config.toml` (ADR 0129 decision 15). Every section refuses keys it does
 //! not know, and secrets are only ever paths to files.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::time::Duration;
@@ -18,7 +18,15 @@ use crate::bucket::is_rewritable;
 /// Every key `config.toml` accepts, by section. A test keeps this in step
 /// with [`Config`].
 pub const KEYS: &[(&str, &[&str])] = &[
-    ("listen", &["address"]),
+    (
+        "listen",
+        &[
+            "address",
+            "trusted_proxies",
+            "max_connections",
+            "max_connections_per_address",
+        ],
+    ),
     ("tls", &["cert_file", "key_file", "generated_names"]),
     (
         "database",
@@ -39,6 +47,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
             "region",
             "name",
             "prefix",
+            "instance",
             "path_style",
             "access_key_id_file",
             "secret_access_key_file",
@@ -50,6 +59,15 @@ pub const KEYS: &[(&str, &[&str])] = &[
     ("signing", &["kek_files"]),
     ("ownership", &["instance", "system_identifier"]),
     ("shutdown", &["drain", "grace"]),
+    (
+        "quota",
+        &[
+            "unanchored_objects",
+            "unanchored_bytes",
+            "unanchored_edge_bytes",
+            "partial_bytes",
+        ],
+    ),
 ];
 
 /// The whole file.
@@ -72,21 +90,59 @@ pub struct Config {
     pub ownership: OwnershipConfig,
     /// `[shutdown]`.
     pub shutdown: ShutdownConfig,
+    /// `[quota]`.
+    pub quota: QuotaConfig,
 }
 
-/// `[listen]`: the API listener. Until it has PROXY protocol, backoff and a
-/// limit on connections with no token, it serves a loopback address only.
+/// `[quota]`: what a repository may hold that no ref reaches (ADR 0129
+/// decision 10). A repository's own `quota_*` columns stand in for the first
+/// three. `PutObjects` is refused while a repository is at or over any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuotaConfig {
+    /// Objects no ref reaches.
+    pub unanchored_objects: u64,
+    /// The bytes of their encodings.
+    pub unanchored_bytes: u64,
+    /// The bytes of the ids they name, 32 each.
+    pub unanchored_edge_bytes: u64,
+    /// Bytes of partial uploads.
+    pub partial_bytes: u64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            unanchored_objects: 4_000_000,
+            unanchored_bytes: 16 << 30,
+            unanchored_edge_bytes: 256 << 20,
+            partial_bytes: 1 << 30,
+        }
+    }
+}
+
+/// `[listen]`: the API listener, and what bounds its connections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ListenConfig {
     /// `host:port`.
     pub address: String,
+    /// The load balancers that send a PROXY protocol v2 header, by exact
+    /// address. Any of them can claim any client address.
+    pub trusted_proxies: Vec<IpAddr>,
+    /// The most connections a replica holds.
+    pub max_connections: usize,
+    /// The most of them one client address holds; IPv6 counts by /64.
+    pub max_connections_per_address: usize,
 }
 
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {
             address: "0.0.0.0:7470".to_owned(),
+            trusted_proxies: Vec::new(),
+            max_connections: 4096,
+            max_connections_per_address: 256,
         }
     }
 }
@@ -206,6 +262,11 @@ pub struct BucketConfig {
     pub name: String,
     /// Prepended to every key, so one bucket can hold several stores.
     pub prefix: String,
+    /// What the ownership record calls the bucket's address, in place of the
+    /// endpoint's `host:port`. Set it where replicas reach one bucket by
+    /// different addresses. `name` and `prefix` are recorded beside it either
+    /// way.
+    pub instance: Option<String>,
     /// `endpoint/name/key` when true, `name.endpoint/key` when false.
     pub path_style: bool,
     /// A file holding the access key id.
@@ -225,6 +286,7 @@ impl Default for BucketConfig {
             region: "us-east-1".to_owned(),
             name: String::new(),
             prefix: String::new(),
+            instance: None,
             path_style: true,
             access_key_id_file: PathBuf::new(),
             secret_access_key_file: PathBuf::new(),
@@ -361,6 +423,29 @@ impl Config {
         if port.is_none_or(|port| port.parse::<u16>().is_err()) {
             return Err(invalid("listen.address", "needs the form host:port"));
         }
+        for (key, limit) in [
+            ("listen.max_connections", self.listen.max_connections),
+            (
+                "listen.max_connections_per_address",
+                self.listen.max_connections_per_address,
+            ),
+        ] {
+            if limit == 0 {
+                return Err(invalid(key, "is at least 1"));
+            }
+        }
+        // Peers are matched by exact address, and none has this one.
+        if self
+            .listen
+            .trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical().is_unspecified())
+        {
+            return Err(invalid(
+                "listen.trusted_proxies",
+                "names each balancer by the address it connects from; 0.0.0.0 and :: match none",
+            ));
+        }
         self.tls.validate()?;
         self.database.validate()?;
         self.bucket.validate()?;
@@ -459,6 +544,34 @@ impl Endpoint {
 }
 
 impl BucketConfig {
+    /// What the ownership record calls the bucket and prefix this
+    /// configuration names, by which a copy of the store's files is told from
+    /// them: `{address}/{name}/{prefix}`, the address being
+    /// `bucket.instance` or else the endpoint's. Every store keeps it in its
+    /// bucket, so its form does not change.
+    pub(crate) fn home(&self) -> String {
+        let address = self.instance.clone().unwrap_or_else(|| self.address());
+        format!("{address}/{}/{}", self.name, self.prefix)
+    }
+
+    /// The endpoint's `host:port`: a name in lowercase, an IPv6 address in its
+    /// shortest form, and the scheme's port where the endpoint names none.
+    fn address(&self) -> String {
+        let uri = Uri::from_str(&self.endpoint).ok();
+        let Some((uri, host)) = uri.as_ref().and_then(|uri| Some((uri, uri.host()?))) else {
+            return self.endpoint.clone();
+        };
+        let port = uri.port_u16().unwrap_or(match uri.scheme() {
+            Some(scheme) if *scheme == Scheme::HTTP => 80,
+            _ => 443,
+        });
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        match bare.parse::<Ipv6Addr>() {
+            Ok(address) => format!("[{address}]:{port}"),
+            Err(_) => format!("{}:{port}", host.to_ascii_lowercase()),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<Endpoint, ConfigError> {
         let uri = Uri::from_str(&self.endpoint)
             .map_err(|error| invalid("bucket.endpoint", error.to_string()))?;
@@ -501,6 +614,14 @@ impl BucketConfig {
                 "bucket.endpoint",
                 "http:// to another host needs bucket.plaintext_ok = true; with path_style = \
                  false the host is the bucket's name followed by the endpoint's",
+            ));
+        }
+        if let Some(instance) = &self.instance
+            && (instance.is_empty() || instance.contains('/'))
+        {
+            return Err(invalid(
+                "bucket.instance",
+                "names the bucket's address, with no `/`, or is left out",
             ));
         }
         if is_rewritable(&self.prefix) {
@@ -549,6 +670,7 @@ mod tests {
             signing: SigningConfig::default(),
             ownership: OwnershipConfig::default(),
             shutdown: ShutdownConfig::default(),
+            quota: QuotaConfig::default(),
         }
     }
 
@@ -560,10 +682,54 @@ mod tests {
         }
     }
 
+    /// The name is kept in every store's bucket, so these strings are fixed.
+    #[test]
+    fn the_name_a_record_holds_for_its_bucket() {
+        let home = |endpoint: &str, prefix: &str| {
+            let mut bucket = valid().bucket;
+            endpoint.clone_into(&mut bucket.endpoint);
+            prefix.clone_into(&mut bucket.prefix);
+            bucket.home()
+        };
+        for (endpoint, prefix, name) in [
+            ("https://s3.internal", "", "s3.internal:443/reef/"),
+            ("https://s3.internal:443/", "", "s3.internal:443/reef/"),
+            ("https://S3.Internal", "", "s3.internal:443/reef/"),
+            ("http://s3.internal", "", "s3.internal:80/reef/"),
+            ("http://127.0.0.1:7070", "", "127.0.0.1:7070/reef/"),
+            ("http://[::1]:7070", "", "[::1]:7070/reef/"),
+            ("https://[FD00:0:0:0:0:0:0:1]", "", "[fd00::1]:443/reef/"),
+            // Two prefixes, as their keys are.
+            ("https://s3.internal", "a", "s3.internal:443/reef/a"),
+            ("https://s3.internal", "a/", "s3.internal:443/reef/a/"),
+        ] {
+            assert_eq!(home(endpoint, prefix), name, "{endpoint} {prefix:?}");
+        }
+        let mut bucket = valid().bucket;
+        bucket.instance = Some("Store-Files".to_owned());
+        bucket.prefix = "a/".to_owned();
+        assert_eq!(bucket.home(), "Store-Files/reef/a/");
+        bucket.path_style = false;
+        bucket.instance = None;
+        assert_eq!(bucket.home(), "s3.example.com:443/reef/a/");
+    }
+
+    #[test]
+    fn a_bucket_instance_is_a_name_for_an_address() {
+        let mut config = valid();
+        for instance in ["", "files/reef", "http://s3.internal"] {
+            config.bucket.instance = Some(instance.to_owned());
+            assert_eq!(refused(&config), "bucket.instance", "{instance:?}");
+        }
+        config.bucket.instance = Some("s3.internal:443".to_owned());
+        config.validate().unwrap();
+    }
+
     #[test]
     fn keys_match_the_struct() {
         let mut full = valid();
         full.bucket.ca_file = Some("/ca.pem".into());
+        full.bucket.instance = Some("production".to_owned());
         full.database.ca_file = Some("/ca.pem".into());
         full.database.password_file = Some("/run/secrets/pg".into());
         full.tls.cert_file = Some("/cert.pem".into());
@@ -832,6 +998,15 @@ mod tests {
         );
         for block in &blocks[1..] {
             Config::parse(block).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_names_no_peer_is_refused() {
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            let mut config = valid();
+            config.listen.trusted_proxies = vec![unspecified.parse().unwrap()];
+            assert_eq!(refused(&config), "listen.trusted_proxies", "{unspecified}");
         }
     }
 

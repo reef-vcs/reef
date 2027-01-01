@@ -39,6 +39,8 @@ pub mod fields {
     pub const ADDRESS: &str = "address";
     /// The SPKI pin of a listener's certificate.
     pub const PIN: &str = "pin";
+    /// A bound that refused, by its name in `reef_store_resource_refusals_total`.
+    pub const LIMIT: &str = "limit";
 
     /// Every name above.
     pub const ALL: &[&str] = &[
@@ -58,6 +60,7 @@ pub mod fields {
         SYSTEM_IDENTIFIER,
         ADDRESS,
         PIN,
+        LIMIT,
     ];
 }
 
@@ -160,6 +163,41 @@ mod tests {
             unchecked.extend(source.match_indices(call).map(|_| call.to_owned()));
         }
         (names, unchecked)
+    }
+
+    /// `docs/store-server.md` tells operators to alert on these and to act on
+    /// them, so each is there as it is logged.
+    #[test]
+    fn the_log_texts_the_documents_name_are_logged() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let document = fs::read_to_string(manifest.join("../../docs/store-server.md")).unwrap();
+        let mut files = Vec::new();
+        rust_files(&manifest.join("src"), &mut files);
+        // A literal that runs over lines is one text.
+        let sources: String = files
+            .iter()
+            // This file holds every text below.
+            .filter(|file| !file.ends_with("telemetry.rs"))
+            .map(|file| fs::read_to_string(file).unwrap())
+            .map(|source| source.split("\\\n").map(str::trim_start).collect::<String>())
+            .collect();
+        for text in [
+            "an address is in backoff",
+            "every revocation made before",
+            "has its note",
+            "refusing at a bound",
+            "refusing tokens that were revoked",
+            "refusing tokens that were revoked and that the database holds as live",
+            "revocations in the database have no note in the bucket yet",
+            "revocations still have no note",
+            "the bucket could not be used",
+            "this database does not own the bucket",
+            "was retired",
+        ] {
+            let named = format!("`{text}`");
+            assert!(document.contains(&named), "the document lacks {named}");
+            assert!(sources.contains(text), "no source logs {named}");
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ R4.01 (store protocol) and R4.03 (Reef object backend) are the foundation: every
 
 R4.02 (store server) is the first row built on the foundation: the server for R4.01's protocol, over R4.03's object format. Its design is [ADR 0129](../../adr/0129-store-server.md), accepted on 2026-12-27, and its brief is [R4.02-store-server.md](R4.02-store-server.md).
 
+R4.18 (store backup and restore) is designed in ADR 0129's decision 8 and its amendment of 2026-12-31, and its brief is [R4.18-store-backup-and-restore.md](R4.18-store-backup-and-restore.md). Its first pull request needs only the parts of R4.02 that are merged.
+
 ## What Phase 3 left behind and what every Phase 4 brief builds on
 
 Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b3b`, on jj-lib 0.47.0. Every Phase 4 brief builds on:
@@ -46,7 +48,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | R4.15 | not yet briefed (Deterministic change IDs on import) | S | R1.25 | none listed |
 | R4.16 | not yet briefed (Clean export of landed history) | L | R4.14, R3.16 | none listed |
 | R4.17 | not yet briefed (Signing and release engineering) | M | R1.28, R2.05, R3.39 | R6.01 |
-| R4.18 | not yet briefed (Store backup and restore) | M | R4.02 | none listed |
+| R4.18 | [R4.18-store-backup-and-restore.md](R4.18-store-backup-and-restore.md) (five pull requests) | M | R4.02 | none listed |
 | R4.19 | not yet briefed (Store load test) | M | R4.11, R2.22 | none listed |
 
 ## The order the foundation lands in
@@ -72,8 +74,9 @@ Twelve foundation pull requests, numbered as in the design record so the arena r
 | R4.02 PR 2b | R4.02 | Migration `0001_store.sql` whole, the signing key, the ownership fence and the ledger, `CreateRepository`'s rules in the core; `migrate`, `init` and `key` | R4.02 PR 2a |
 | R4.02 PR 2c-1 | R4.02 | `serve` on a loopback address: tokens, TLS, the listener, the feed's notices and `RepositoryService` | R4.02 PR 2b |
 | R4.02 PR 2c-2 | R4.02 | PROXY protocol, the listener's limits and backoff, and the ops port, which lift the loopback rule | R4.02 PR 2c-1 |
-| R4.02 PR 3 | R4.02 | `ObjectService`, usage counters and quotas | R4.02 PR 2c-2 |
-| R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3 |
+| R4.02 PR 3a | R4.02 | `CheckObjects` and `PutObjects`: segments, parts, completeness, usage counters and quotas | R4.02 PR 2c-2 |
+| R4.02 PR 3b | R4.02 | `FetchObjects` and `FetchCommits`, their bounds and the receive buffer of accepted sockets | R4.02 PR 3a |
+| R4.02 PR 4 | R4.02 | Refs, the log, the chained ledger, `restore-finish`, subscriptions | R4.02 PR 3b |
 | R4.02 PR 5 | R4.02 | Attestations | R4.02 PR 4 |
 | R4.02 PR 6 | R4.02 | Collection and retention; conformance 13 of 13; the differential test against `MemoryStore` | R4.02 PR 5 |
 | R4.02 PR 7 | R4.02 | The image, the release and the reference deployment | R4.02 PR 6 |
@@ -95,6 +98,7 @@ These were decided while writing the R4.02 brief (2026-12-27), from ADR 0129, ac
 
 - **R4.02 builds the server on a protocol core shared with `MemoryStore`, and keeps no state outside Postgres and one bucket.** "Rust service, Postgres metadata, S3-compatible blob storage" is a stateless `reef-store` binary over a new publishable crate, `reef-store-core`, which holds every storage-free rule of the protocol and which `MemoryStore` drives too; a differential test compares the two (ADR 0129 decision 1). Postgres holds every row, and the bucket holds verified object encodings in segments, a ledger of every position the store has shown, and an ownership fence (decisions 4, 5 and 8). The store's epoch becomes per repository, and a store-wide raise happens at `restore-finish --takeover`; this amends ADR 0127 decision 13 (see "Amended records"). "Health and readiness endpoints and operational metrics in Prometheus format" are on a loopback ops port outside the auth layer, and "Docker image" is a distroless image of the release's musl binary (decisions 14 and 16). R4.02 also issues the store's tokens and seals its signing key, which R4.09 and R4.11 build on (decisions 11 and 12).
 - **R4.18 inherits four restore rules from R4.02.** It never rolls back the bucket's `meta/`, `l/` or `trash/` keys; restores Postgres only to a point within the retention window, less `gc.skew_margin`, when `restore-finish` runs; ends every restore with `restore-finish --takeover`, which raises the epochs unless `--same-history` proves nothing shown was lost; and, when both layers are restored, puts the bucket's restore point at or after the database's and before the database's plus the window (ADR 0129 decision 8). design.md's "an object storage backup taken before the database backup" holds only for a bucket kept live; R4.02's PR 2c corrects `docs/design.md`.
+- **R4.18 leaves the bucket alone** (2026-12-31, ADR 0129's amendment). This replaces three of the four rules above: the database alone is put back, a restore is proven by finding every segment it names, and nothing is deleted for a window after it. `dev-phases.md`'s R4.18 row and `docs/design.md` were edited to match.
 
 These were decided while writing the R4.04 brief (2026-12-30). `dev-phases.md`'s R4.04, R4.06 and R4.08 rows were edited to match in the same change.
 
