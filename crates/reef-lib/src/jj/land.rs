@@ -31,6 +31,7 @@ use jj_lib::rewrite::{
 };
 use jj_lib::transaction::TransactionCommitError;
 
+use super::files::RESERVED;
 use super::git_export::{self, ExportError, NameFault, NotExportable, PersonFault, Who};
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
@@ -365,12 +366,9 @@ async fn from_identity(
 /// `[identity]` is at fault.
 fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
     let in_workspace = |command: &str| format!("`reef ws run --change {commit} -- {command}`");
-    let submodule = |path: &str| {
-        format!(
-            "a workspace leaves a submodule as it is, so no `reef` command removes it: delete \
-             {path:?} from commit {commit} with the `edit_files` tool"
-        )
-    };
+    let drop = format!(
+        "`reef proposal withdraw {commit}`, then `reef abandon {commit}`, drops the change"
+    );
     match why {
         NotExportable::Conflicted => "resolve them".to_owned(),
         NotExportable::OriginDiffers { .. } | NotExportable::OtherHash { .. } => format!(
@@ -388,24 +386,39 @@ fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
         NotExportable::NulInMessage => {
             format!("`reef describe {commit} -m <text>` replaces the description")
         }
+        // First, since for these the ways below are refused.
         NotExportable::SubmoduleHash { path }
         | NotExportable::Name {
             path,
             submodule: true,
             ..
-        } => submodule(path),
+        } if has_part(path, &RESERVED) => {
+            format!("nothing in Reef takes a submodule at that path out of a change; {drop}")
+        }
         NotExportable::Name {
             path,
-            why: NameFault::DotGit,
+            submodule: false,
             ..
-        } if path
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".git")) =>
-        {
+        } if has_part(path, &NEVER_CHECKED_OUT) => {
             format!(
-                "no `reef` command can rename it, since no workspace can check that name out; \
-                 `reef proposal withdraw {commit}`, then `reef abandon {commit}`, drops the change"
+                "no `reef` command can rename it, since no workspace checks that name out; {drop}"
             )
+        }
+        NotExportable::SubmoduleHash { path }
+        | NotExportable::Name {
+            path,
+            submodule: true,
+            ..
+        } => format!(
+            "a workspace leaves a submodule as it is, so no `reef` command removes it: delete \
+             {path:?} from commit {commit} with the `edit_files` tool, which `reef mcp` serves \
+             and the API has as `EditFiles`, or {drop}"
+        ),
+        // A path goes into a command as it is, and this one would reach the terminal.
+        NotExportable::Name { path, .. } if path.chars().any(char::is_control) => {
+            "its path has a control character, so no command is printed for it: rename or remove \
+             it in a workspace of the change"
+                .to_owned()
         }
         NotExportable::Name {
             path,
@@ -421,6 +434,15 @@ fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
         ),
         NotExportable::Git(_) => "Reef knows no way around this".to_owned(),
     }
+}
+
+/// The names jj checks out in no workspace, in any case.
+const NEVER_CHECKED_OUT: [&str; 2] = [".git", ".jj"];
+
+/// Whether a component of `path` is one of `names`, in any case.
+fn has_part(path: &str, names: &[&str]) -> bool {
+    path.split('/')
+        .any(|part| names.iter().any(|name| part.eq_ignore_ascii_case(name)))
 }
 
 /// `path` as one word of a POSIX shell.

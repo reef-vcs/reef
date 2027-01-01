@@ -7,8 +7,9 @@
 //! ever: a change to them gives every commit Reef wrote a new id on every git host.
 //!
 //! `git_exports`, where [`Exporter`] remembers ids, is a cache. Deleting it changes no id.
-//! The landing gate neither reads nor writes it: what the gate works out it keeps in
-//! memory, for the life of the process.
+//! The landing gate neither reads nor writes it: what the gate works out it keeps in memory
+//! while the store is open. A restart empties it, and so does a garbage collection, which
+//! opens the store again.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -42,9 +43,10 @@ const MAX_ZONE_MINUTES: u32 = 99 * 60 + 59;
 /// both stay under 55 MB for a repository.
 const MAX_REMEMBERED: usize = 250_000;
 
-/// What the landing gate worked out from objects' own bytes, kept on the backend for the
-/// life of the process. An object never changes under its id, so no entry goes stale, and
-/// none is read from disk.
+/// What the landing gate worked out from objects' own bytes, kept on the backend while the
+/// store is open: a restart empties it, and so does a garbage collection, which opens the
+/// store again. An object never changes under its id, so no entry goes stale, and none is
+/// read from disk.
 #[derive(Debug, Default)]
 pub(super) struct GateMemory {
     /// git's ids of trees and commits.

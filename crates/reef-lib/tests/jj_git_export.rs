@@ -1396,6 +1396,63 @@ async fn recognize_gives_the_paired_commit_first() {
     assert!(!found.contains(&lie));
 }
 
+/// Neither a workspace nor `edit_files` takes a submodule at a reserved name out of a
+/// change, so the refusal gives only how to drop it. Another submodule is `edit_files`' to
+/// remove.
+#[tokio::test]
+async fn a_submodule_is_told_only_what_works_for_its_name() {
+    let mut reef = Reef::new().await;
+    let base = reef.base.id().clone();
+    let head = reef.repo.readonly();
+    let to = |byte| TreeValue::GitSubmodule(CommitId::new(vec![byte; 20]));
+    for (name, target, removable) in [
+        (".git", to(7), false),
+        ("git~1", to(7), false),
+        ("GIT~1", to(0), false),
+        (".jj", to(0), false),
+        ("sub", to(0), true),
+        (".gitmodules", to(7), true),
+    ] {
+        let tree = write_tree(&head, vec![(name, target)]).await;
+        let commit = reef.commit(&base, with_tree(tree)).await;
+        let said = reef.land(&[&commit]).await.unwrap_err().to_string();
+        let id = commit.id().hex();
+        let drop = format!("`reef proposal withdraw {id}`, then `reef abandon {id}`");
+        assert!(said.contains(&drop), "{name}: {said}");
+        let tool = "the `edit_files` tool, which `reef mcp` serves";
+        assert_eq!(said.contains(tool), removable, "{name}: {said}");
+        assert_eq!(said.contains("edit_files"), removable, "{name}: {said}");
+    }
+}
+
+/// A path with a control character goes into no command: it would reach the terminal as it
+/// is.
+#[tokio::test]
+async fn a_path_with_a_control_character_is_in_no_command() {
+    let mut reef = Reef::new().await;
+    let base = reef.base.id().clone();
+    let head = reef.repo.readonly();
+    let file = write_file(&head, b"x\n").await;
+    let link = backend(&head)
+        .write_symlink(RepoPath::root(), "x")
+        .await
+        .unwrap();
+    // One that would be renamed and one that would be removed.
+    for (name, value) in [
+        ("git~1", plain_file(file, false)),
+        (".gitmodules", TreeValue::Symlink(link)),
+    ] {
+        let below = write_tree(&head, vec![(name, value)]).await;
+        let directory = "a\u{1b}[2J\nb";
+        let tree = write_tree(&head, vec![(directory, TreeValue::Tree(below))]).await;
+        let commit = reef.commit(&base, with_tree(tree)).await;
+        let said = reef.land(&[&commit]).await.unwrap_err().to_string();
+        assert!(said.contains("control character"), "{said}");
+        assert!(!said.contains("`reef "), "{said}");
+        assert!(!said.contains(char::is_control), "{said:?}");
+    }
+}
+
 /// A pair in `git_map` says nothing about a tree's names: the migrator pairs trees without
 /// asking, so a paired tree is still checked when a commit brings it in.
 #[tokio::test]

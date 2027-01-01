@@ -5964,6 +5964,21 @@ mod not_exportable {
             );
             from_git(at, "nul", None, now, "a\0b\n");
             from_git(at, "dot", Some(("d/.GIT", None)), now, "a .git\n");
+            let some = || TreeValue::GitSubmodule(CommitId::new(vec![7; 20]));
+            from_git(
+                at,
+                "dot-module",
+                Some((".git", Some(some()))),
+                now,
+                "a .git submodule\n",
+            );
+            from_git(
+                at,
+                "short-module",
+                Some(("git~1", Some(some()))),
+                now,
+                "a git~1 one\n",
+            );
         })
         .await;
         for bookmark in ["old", "nul"] {
@@ -5993,10 +6008,14 @@ mod not_exportable {
         daemon.client.edit_files(edit).await.unwrap();
         lands(&daemon, &root, "module").await;
 
-        // Nothing checks out a `.git`: the refusal says so, and how to drop the change.
-        json(&run(reef_at(&daemon, &root), &["propose", "dot"]).await);
-        let said = refused(&daemon, &root, "dot").await;
-        typed(&daemon, &root, &said, "reef proposal withdraw", "").await;
-        typed(&daemon, &root, &said, "reef abandon", "").await;
+        // Nothing checks out a `.git`, and nothing takes a submodule named as one out: the
+        // refusal says how to drop the change.
+        for bookmark in ["dot", "dot-module", "short-module"] {
+            json(&run(reef_at(&daemon, &root), &["propose", bookmark]).await);
+            let said = refused(&daemon, &root, bookmark).await;
+            assert!(!said.contains("edit_files"), "{said}");
+            typed(&daemon, &root, &said, "reef proposal withdraw", "").await;
+            typed(&daemon, &root, &said, "reef abandon", "").await;
+        }
     }
 }

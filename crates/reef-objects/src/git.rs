@@ -17,7 +17,7 @@ use sha2::Digest as _;
 use crate::object::{FormatError, octal_value};
 
 /// A git hash kind: SHA-1 (20-byte ids, collision-detecting) or SHA-256 (32-byte ids).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitHash {
     /// Git's original SHA-1, through `sha1dc`.
     Sha1,
