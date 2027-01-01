@@ -5752,6 +5752,7 @@ mod not_exportable {
     use jj_lib::ref_name::RefName;
     use jj_lib::repo::Repo as _;
     use jj_lib::repo_path::RepoPathBuf;
+    use reef_api::v1::{EditFilesRequest, FileDelete, FileEdit, edit_files_request, file_edit};
     use reef_daemon::testing::init_synthetic_repo;
 
     use super::*;
@@ -5902,11 +5903,12 @@ mod not_exportable {
     }
 
     /// A commit on `main` made with jj before the migration, under the bookmark `name`: it
-    /// adds a file `<name>.txt`, and `entry` if it names one.
+    /// adds a file `<name>.txt`, and `entry` if it names a path, as that file where it gives
+    /// no value.
     fn from_git(
         root: &Path,
         name: &str,
-        entry: Option<(&str, TreeValue)>,
+        entry: Option<(&str, Option<TreeValue>)>,
         millis: i64,
         description: &str,
     ) {
@@ -5927,7 +5929,7 @@ mod not_exportable {
         builder.set_or_remove(file, Some(plain.clone()));
         if let Some((path, value)) = entry {
             let path = RepoPathBuf::from_internal_string(path).unwrap();
-            builder.set_or_remove(path, Some(value));
+            builder.set_or_remove(path, Some(value.unwrap_or(plain)));
         }
         let tree = pollster::block_on(builder.write_tree()).unwrap();
         let mut author = parent.author().clone();
@@ -5946,26 +5948,55 @@ mod not_exportable {
     }
 
     /// What git can carry here and a git host refuses: each imported commit is refused, and
-    /// lands once what its refusal says is typed.
+    /// lands once what its refusal says is done.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_imported_commit_is_written_again() {
         let now = 1_700_000_000_000;
         let (daemon, root) = reef_repository_with("Me", move |at| {
             from_git(at, "old", None, -1_000, "before 1970\n");
             let none = TreeValue::GitSubmodule(CommitId::new(vec![0; 20]));
-            from_git(at, "module", Some(("sub", none)), now, "a submodule\n");
+            from_git(
+                at,
+                "module",
+                Some(("sub", Some(none))),
+                now,
+                "a submodule\n",
+            );
             from_git(at, "nul", None, now, "a\0b\n");
+            from_git(at, "dot", Some(("d/.GIT", None)), now, "a .git\n");
         })
         .await;
-        for (bookmark, start) in [
-            ("old", "reef describe"),
-            ("module", "reef ws run"),
-            ("nul", "reef describe"),
-        ] {
+        for bookmark in ["old", "nul"] {
             json(&run(reef_at(&daemon, &root), &["propose", bookmark]).await);
             let said = refused(&daemon, &root, bookmark).await;
-            typed(&daemon, &root, &said, start, "again").await;
+            typed(&daemon, &root, &said, "reef describe", "again").await;
             lands(&daemon, &root, bookmark).await;
         }
+
+        // No command removes a submodule: the refusal names the tool that does.
+        json(&run(reef_at(&daemon, &root), &["propose", "module"]).await);
+        let said = refused(&daemon, &root, "module").await;
+        assert!(said.contains("with the `edit_files` tool"), "{said}");
+        let listed = json(&run(reef_at(&daemon, &root), &["-o", "json", "repo", "list"]).await);
+        let listed = listed.get("repositories").unwrap_or(&listed);
+        let delete = FileEdit {
+            path: "sub".into(),
+            action: Some(file_edit::Action::Delete(FileDelete {})),
+            ..FileEdit::default()
+        };
+        let edit = EditFilesRequest {
+            repo: listed[0]["id"].as_str().unwrap().to_owned(),
+            target: Some(edit_files_request::Target::Revision("module".into())),
+            edits: vec![delete],
+            ..EditFilesRequest::default()
+        };
+        daemon.client.edit_files(edit).await.unwrap();
+        lands(&daemon, &root, "module").await;
+
+        // Nothing checks out a `.git`: the refusal says so, and how to drop the change.
+        json(&run(reef_at(&daemon, &root), &["propose", "dot"]).await);
+        let said = refused(&daemon, &root, "dot").await;
+        typed(&daemon, &root, &said, "reef proposal withdraw", "").await;
+        typed(&daemon, &root, &said, "reef abandon", "").await;
     }
 }

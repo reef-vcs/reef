@@ -395,6 +395,27 @@ impl<'a> Exporter<'a> {
             }
         }
 
+        // The candidates on that tree and those parents. Most new commits have none, and
+        // then no id is worked out.
+        let mut seen = HashSet::new();
+        let mut likely = Vec::new();
+        for id in candidates {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(bytes) = self.backend.cache().get(&id)? else {
+                continue;
+            };
+            if let Ok(Object::Commit(commit)) = decode(&bytes)
+                && commit.trees == [tree]
+                && without_root(&commit.parents) == parents
+            {
+                likely.push((id, bytes));
+            }
+        }
+        if likely.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut parent_ids = Vec::with_capacity(parents.len());
         for parent in &parents {
             match self.commit(*parent).await {
@@ -405,21 +426,9 @@ impl<'a> Exporter<'a> {
         }
         let tree_id = self.tree(tree).await?;
 
-        let mut seen = HashSet::new();
         let mut found = Vec::new();
-        for id in candidates {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(bytes) = self.backend.cache().get(&id)? else {
-                continue;
-            };
-            let Ok(Object::Commit(commit)) = decode(&bytes) else {
-                continue;
-            };
-            if commit.trees != [tree] || without_root(&commit.parents) != parents {
-                continue;
-            }
+        for (id, bytes) in likely {
+            let commit = as_commit(id, &bytes)?;
             // From the candidate itself, whatever a row says of it.
             if commit_body(self.hash, &commit, &parent_ids, &tree_id).is_ok_and(|own| *own == *body)
             {

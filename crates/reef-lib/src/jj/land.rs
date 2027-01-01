@@ -404,7 +404,7 @@ fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
         {
             format!(
                 "no `reef` command can rename it, since no workspace can check that name out; \
-                 `reef abandon {commit}` drops the change"
+                 `reef proposal withdraw {commit}`, then `reef abandon {commit}`, drops the change"
             )
         }
         NotExportable::Name {

@@ -712,13 +712,8 @@ fn each_field_an_origin_differs_in_is_named() {
     assert_eq!(of(&said(unreadable.leak())), Some(OriginField::Headers));
     // A SHA-1 origin is no commit of a SHA-256 repository.
     let refused = commit_body(GitHash::Sha256, &said(bytes), &[], &tree);
-    assert!(matches!(
-        refused,
-        Err(NotExportable::OriginDiffers {
-            field: OriginField::Tree,
-            ..
-        })
-    ));
+    let repository = GitHash::Sha256;
+    assert_eq!(refused, Err(NotExportable::OtherHash { repository }));
 }
 
 // ---------------------------------------------------------------- a Reef-backend repository
@@ -1906,6 +1901,8 @@ async fn every_machine_gives_one_id() {
         .unwrap()
         .backup_to(&restored.join("store/reef"))
         .unwrap();
+    // The daemon's backup copies the git hash beside the cache.
+    std::fs::copy(store.join("git-hash"), restored.join("store/reef/git-hash")).unwrap();
     assert_eq!(ids_of(&restored, &all).await, first, "a restored backup");
 
     for suffix in ["", "-wal", "-shm"] {
