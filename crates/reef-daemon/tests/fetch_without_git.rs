@@ -2159,3 +2159,146 @@ async fn a_broken_ref_ends_the_fetch() {
         assert!(fx.server.reads() <= 2, "{engine:?}: {}", fx.server.reads());
     }
 }
+
+/// A served `main` two commits ahead, `parent` then `child`, each with a file
+/// of its own.
+fn two_ahead(fx: &Fixture) -> (String, String) {
+    (fx.advance(), {
+        let blob = git_with(
+            &fx.remote,
+            &["hash-object", "-w", "--stdin"],
+            Some("later\n"),
+        );
+        let tree = git_with(
+            &fx.remote,
+            &["mktree"],
+            Some(&format!("100644 blob {blob}\tlater\n")),
+        );
+        let parent = fx.head("main");
+        fx.commit("main", &tree, &[&parent], "later")
+    })
+}
+
+fn loose(store: &Path, id: &str) -> PathBuf {
+    store.join("objects").join(&id[..2]).join(&id[2..])
+}
+
+/// Puts `objects` of the served repository into the fetching one as a pack.
+fn place_pack(fx: &Fixture, objects: &[String]) {
+    let pack = pack_of(&fx.remote, &[], &format!("{}\n", objects.join("\n")));
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(&fx.store)
+        .args(["index-pack", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&pack).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+// A commit can be there without its history: a fetch that was ended, a power
+// cut or another tool left it. git fetches what is missing, and so must Reef.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_history_is_missing_is_fetched_again() {
+    if !has_git() {
+        return;
+    }
+    // The tip without its parent, loose and in a pack, and without its file.
+    for lacks in ["parent", "parent, packed", "file, packed"] {
+        for engine in ENGINES {
+            let fx = Fixture::new(engine).await;
+            // A second remote of the same commits, as a fetch beside one that
+            // has written only some of them.
+            let served = fx.daemon.tmp.path().join("served/remote.git");
+            let other = fx.daemon.tmp.path().join("served/other.git");
+            let (parent, child) = two_ahead(&fx);
+            let args = ["clone", "--quiet", "--bare", served.to_str().unwrap()];
+            git(&fx.store, &[&args[..], &[other.to_str().unwrap()]].concat());
+            let url = fx.server.url("other.git");
+            git(&fx.store, &["remote", "add", "other", &url]);
+            let tree = fx.head(&format!("{child}^{{tree}}"));
+            let blob = fx.head(&format!("{child}:later"));
+            match lacks {
+                "parent" => {
+                    // No ref names what this leaves.
+                    let from = fx.remote.to_str().unwrap();
+                    git(&fx.store, &["fetch", "--quiet", "--no-tags", from, "main"]);
+                    std::fs::remove_file(loose(&fx.store, &parent)).unwrap();
+                }
+                "parent, packed" => place_pack(&fx, &[child.clone(), tree, blob]),
+                _ => {
+                    let parents = fx.head(&format!("{parent}^{{tree}}"));
+                    let file = fx.head(&format!("{parent}:more"));
+                    place_pack(&fx, &[child.clone(), tree, blob, parent.clone(), parents]);
+                    assert!(!loose(&fx.store, &file).exists());
+                }
+            }
+            let at = format!("{engine:?} lacks the {lacks}");
+            for remote in ["origin", "other"] {
+                let fetched = fx
+                    .daemon
+                    .client
+                    .fetch_git_remote(FetchGitRemoteRequest {
+                        repo: fx.repo.clone(),
+                        git_remote: remote.to_owned(),
+                        branches: vec!["main".to_owned()],
+                        ..FetchGitRemoteRequest::default()
+                    })
+                    .await;
+                let fetched = fetched.unwrap_or_else(|e| panic!("{at}, {remote}: {e:?}"));
+                let branch = &fetched.fetched.unwrap().branches[0];
+                assert_eq!(branch.commit_id, child, "{at}, {remote}");
+            }
+            git(&fx.store, &["fsck", "--connectivity-only"]);
+        }
+    }
+}
+
+// A fetch that cannot write one of its commits, as on a full disk or when it
+// is ended there, must leave none that rests on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_ended_between_two_commits_leaves_the_next_one_working() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    let parent = fx.advance();
+    // A child whose id sorts before its parent's, so that the order of ids
+    // would write it first.
+    let blob = git_with(
+        &fx.remote,
+        &["hash-object", "-w", "--stdin"],
+        Some("later\n"),
+    );
+    let tree = git_with(
+        &fx.remote,
+        &["mktree"],
+        Some(&format!("100644 blob {blob}\tlater\n")),
+    );
+    let mut messages = (0..).map(|n| format!("later {n}"));
+    let child = loop {
+        let message = messages.next().unwrap();
+        let child = fx.commit("main", &tree, &[&parent], &message);
+        if child[..2] < parent[..2] {
+            break child;
+        }
+    };
+    // A file where the parent's directory would be. Nothing else of this
+    // fetch or the repository is there.
+    let blocked = fx.store.join("objects").join(&parent[..2]);
+    assert!(!blocked.exists(), "{parent}");
+    std::fs::write(&blocked, "").unwrap();
+
+    assert_eq!(fx.refused().await.0, "GIT_FETCH_FAILED");
+    assert!(
+        !loose(&fx.store, &child).exists(),
+        "a commit without its parent"
+    );
+
+    std::fs::remove_file(&blocked).unwrap();
+    let fetched = fx.fetch().await.unwrap();
+    assert_eq!(fetched.branches[0].commit_id, child);
+    git(&fx.store, &["fsck", "--connectivity-only"]);
+}
