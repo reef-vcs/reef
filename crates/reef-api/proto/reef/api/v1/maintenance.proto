@@ -53,6 +53,149 @@ service MaintenanceService {
   rpc Resume(ResumeRequest) returns (ResumeResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
   }
+  // Moving a git-backed repository into Reef's own format (ADR 0128
+  // decision 14). Experimental until Reef can publish and fetch a migrated
+  // repository with git (R4.16). This revision only checks
+  // (MIGRATE_ACTION_CHECK): it converts into a staging directory beside the
+  // repository, reads that back, removes it, and changes nothing else; no
+  // call migrates a repository yet. Every other action is UNIMPLEMENTED,
+  // reason NOT_IMPLEMENTED. Progress as it goes; the last message has the
+  // result. Ending the stream cancels the check. UNAVAILABLE while another
+  // maintenance task runs, or while another check holds the repository
+  // (reason MIGRATION_IN_PROGRESS).
+  rpc MigrateRepository(MigrateRepositoryRequest) returns (stream MigrateRepositoryResponse) {
+    option (reef.api.v1.access) = ACCESS_ADMIN;
+  }
+}
+
+// What to do with a repository's format.
+enum MigrateAction {
+  // Not set; refused.
+  MIGRATE_ACTION_UNSPECIFIED = 0;
+  // Say whether the repository can migrate, and change nothing.
+  MIGRATE_ACTION_CHECK = 1;
+}
+
+// Migrate a repository, or check that it can.
+message MigrateRepositoryRequest {
+  // The repository.
+  string repo = 1;
+  // What to do.
+  MigrateAction action = 2;
+}
+
+// Progress of a migration, then its result.
+message MigrateRepositoryResponse {
+  // Exactly one is set.
+  oneof event {
+    // A step under way.
+    MigrateProgress progress = 1;
+    // The result of a check: the last message.
+    MigrationCheck check = 2;
+  }
+}
+
+// A part of a migration.
+enum MigrateStep {
+  // Not set.
+  MIGRATE_STEP_UNSPECIFIED = 0;
+  // Converting files, symlinks, trees, and commits.
+  MIGRATE_STEP_OBJECTS = 1;
+  // Rewriting operations and views.
+  MIGRATE_STEP_OPERATIONS = 2;
+  // Comparing the converted repository with the source.
+  MIGRATE_STEP_READ_BACK = 3;
+}
+
+// How far a step has got: sent when it starts, every 1,000 objects or
+// operations, and when it ends.
+message MigrateProgress {
+  // The step.
+  MigrateStep step = 1;
+  // What the step has done. MIGRATE_STEP_READ_BACK may pass `total`.
+  uint64 done = 2;
+  // What the step has to do.
+  uint64 total = 3;
+}
+
+// What a check found.
+message MigrationCheck {
+  // The repository.
+  string repo_id = 1;
+  // Nothing was found that would stop a migration.
+  bool ready = 2;
+  // What would stop one. The converter stops at its first refusal, so
+  // there may be more behind it.
+  repeated MigrationBlocker blockers = 3;
+  // The whole repository was converted into staging and read back, and
+  // removed: nothing was migrated. False when a blocker stopped that or kept
+  // it from starting, and while git holds history that was not read:
+  // something jj has not imported, or git cannot read.
+  bool fully_checked = 4;
+  // What a migration would convert with a loss.
+  MigrationLosses losses = 5;
+  // Git refs, by full name, and `HEAD`s that jj has not imported. The check
+  // imports nothing, so what only they reach was not checked, and each is
+  // behind a GIT_REFS_NOT_IMPORTED blocker.
+  repeated string unimported_git_refs = 6;
+  // What to know that stops nothing.
+  repeated string warnings = 7;
+  // The free space on the repository's volume.
+  uint64 free_bytes = 8;
+  // A check does not convert with less free space than this.
+  uint64 required_bytes = 9;
+  // A check warns with less free space than this.
+  uint64 recommended_bytes = 10;
+}
+
+// One thing that would stop a migration.
+message MigrationBlocker {
+  // A stable code: WORKSPACES_ACTIVE, MIGRATION_BUSY, GIT_REMOTES (a
+  // migration will need force), LOW_DISK_SPACE, UNKNOWN_REEF_WORKSPACE,
+  // NETWORK_VOLUME, OTHER_VOLUME, WORKSPACE_UNREADABLE, WORKSPACE_BUSY,
+  // STAGING_LEFTOVER, or the converter's refusal of the source:
+  // MIGRATION_SOURCE_UNSUPPORTED, _SHALLOW, _REPLACED, _INCOMPLETE,
+  // _CORRUPT, or _UNREPRESENTABLE, or GIT_REFS_NOT_IMPORTED.
+  string reason = 1;
+  // What stands in the way, and the way out.
+  string message = 2;
+  // A `reef` or `git` command that is the next step, where there is one.
+  string next = 3;
+}
+
+// What a migration would convert with a loss. Each list holds at most its
+// first 100 entries; its count has them all.
+message MigrationLosses {
+  // Commits with a conflict, whose old git ids will not resolve.
+  uint64 conflicted_commits = 1;
+  // Commits whose old git id will not resolve, conflicted ones included:
+  // Reef cannot rebuild them exactly as git has them, and an export of
+  // history that includes them to a new git host, which Reef cannot do yet,
+  // would refuse them.
+  uint64 unresolved_commit_count = 2;
+  // Those commits' git ids.
+  repeated string unresolved_commits = 3;
+  // Trees whose old git id will not resolve.
+  uint64 unresolved_tree_count = 4;
+  // Those trees' git ids.
+  repeated string unresolved_trees = 5;
+  // Annotated tags, whose message, tagger, and signature are not converted.
+  uint64 annotated_tag_count = 6;
+  // Their git refs.
+  repeated string annotated_tags = 7;
+  // Note refs, which are not converted.
+  uint64 note_ref_count = 8;
+  // Their git refs.
+  repeated string note_refs = 9;
+  // Git LFS pointers: the content they stand for is not stored.
+  uint64 lfs_pointers = 10;
+  // Entries of `.jj/repo` the converted repository would not have.
+  repeated string not_carried = 11;
+  // Git refs that jj never imports, such as `refs/stash` or a `refs/pull/`
+  // ref, whose commit the converted repository would not have.
+  uint64 git_only_ref_count = 12;
+  // Their names. They stay in the git repository.
+  repeated string git_only_refs = 13;
 }
 
 // Collect garbage.

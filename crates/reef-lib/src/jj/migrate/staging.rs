@@ -14,11 +14,13 @@ use super::{MigrateError, Result, STAGING_DIR, io_at};
 /// renames leaves that, and staging may then be the only copy.
 pub(super) fn remove(workspace_root: &Path) -> Result<()> {
     let staging = workspace_root.join(STAGING_DIR);
-    let kept = |why: String| MigrateError::Leftover {
+    let leftover = |why: String, only_copy| MigrateError::Leftover {
         path: staging.clone(),
         why,
+        only_copy,
         run: None,
     };
+    let kept = |why: String| leftover(why, false);
     let unsupported = |path: PathBuf, reason: &str| MigrateError::Unsupported {
         path,
         reason: reason.to_owned(),
@@ -33,8 +35,9 @@ pub(super) fn remove(workspace_root: &Path) -> Result<()> {
     }
     let repo = workspace_root.join(".jj/repo");
     if !std::fs::symlink_metadata(&repo).is_ok_and(|found| found.is_dir()) {
-        return Err(kept(
+        return Err(leftover(
             "`.jj/repo` is missing, so it may be the only copy".to_owned(),
+            true,
         ));
     }
     // `remove_dir_all` empties whatever is mounted inside, so look before it removes.

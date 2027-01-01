@@ -12,9 +12,10 @@ use reef_client::json::{self, Proposal, ProposalHistory, Transitioned};
 use reef_client::json::{
     Abandoned, Artifact, ArtifactUploaded, BuiltStore, ChangeSummary, Created, CreatedRemoteToken,
     Described, Diff, Evidence, EvidenceAdded, EvidenceKey, Fetched, FileEntry, FileRead, GcReport,
-    History, Inspected, LogEntry, Moved, Operation, Presence, PresenceEvent, Published, Rebased,
-    Released, RemoteListener, RemoteToken, RepoStatus, Repository, Restored, Reverted, Snapshotted,
-    Status, Store, SymbolOccurrence, SymbolStatus, SymbolUpload, Undone, WebSession, Workspace,
+    History, Inspected, LogEntry, MigrationCheck, Moved, Operation, Presence, PresenceEvent,
+    Published, Rebased, Registration, Released, RemoteListener, RemoteToken, RepoStatus,
+    Repository, Restored, Reverted, Snapshotted, Status, Store, SymbolOccurrence, SymbolStatus,
+    SymbolUpload, Undone, WebSession, Workspace,
 };
 use reef_client::json::{Authority, AuthorityRotated, Identity, SessionKey, SessionKeyIssued};
 use reef_client::json::{Job, JobSubmitted, ProvenanceDeclared, ProvenanceRecord};
@@ -757,9 +758,20 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
         ..row(&["init"], init)
     },
     none(&["mcp"], "the MCP protocol (JSON-RPC over stdio)"),
-    row(&["repo", "register"], object::<Repository>),
+    OutputRow {
+        note: Some(
+            "a repository registered already answers too, with `already_registered` and exit 0",
+        ),
+        ..row(&["repo", "register"], object::<Registration>)
+    },
     row(&["repo", "list"], list::<Repository>),
     row(&["repo", "forget"], object::<Repository>),
+    OutputRow {
+        note: Some(
+            "experimental until R4.16; progress goes to stderr; exits 0 whether or not the repository is ready, and `ready` says which",
+        ),
+        ..row(&["repo", "migrate"], object::<MigrationCheck>)
+    },
     OutputRow {
         note: Some(
             "the build's own output goes to stderr with -o json or -o brief; a failed build prints its result and exits with the build's code",

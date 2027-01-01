@@ -501,7 +501,7 @@ impl Repo {
     /// Moves this workspace's working-copy commit onto a new empty change
     /// on git's HEAD and records HEAD's tree as the working-copy state, as
     /// `jj git init --colocate` does. Nothing is written for an unborn HEAD.
-    async fn check_out_git_head(
+    pub(super) async fn check_out_git_head(
         &mut self,
         meta: &OpMeta,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
