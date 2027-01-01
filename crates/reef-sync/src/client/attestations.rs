@@ -247,7 +247,7 @@ impl Repository {
                 }
                 error => error,
             })?;
-        // The answer acknowledges: its ids are all that is read from it.
+        // The answer acknowledges: only its ids and change ids are read.
         if answer.stored.iter().map(|stored| &stored.id).ne(&sent) {
             return Err(SyncError::Protocol(
                 "PutAttestations did not answer for the attestations sent".to_owned(),

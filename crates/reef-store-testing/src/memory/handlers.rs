@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use reef_api::store::auth::{AuthError, Caller, Resource};
 use reef_api::store::v1;
@@ -352,7 +353,10 @@ impl AttestationService for Store {
         request: Request<v1::PutAttestationsRequest>,
     ) -> Result<Response<v1::PutAttestationsResponse>, Status> {
         let caller = caller_of(&request)?;
-        let request = request.into_inner();
+        let mut request = request.into_inner();
+        if self.shared.ignores_change_id_lists.load(Ordering::Relaxed) {
+            request.attestation_change_ids.clear();
+        }
         let granted = self.shared.repository(
             &self.shared.lock(),
             &caller,

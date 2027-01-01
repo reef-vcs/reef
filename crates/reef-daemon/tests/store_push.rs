@@ -3288,6 +3288,30 @@ async fn a_call_refused_for_itself_is_held_back_and_the_rest_go() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_store_too_old_for_change_ids_stays_owed_the_rows() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.add_many(tip, 3).await;
+    store.memory.ignore_change_id_lists(true);
+
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert_eq!((sent.sent, sent.owed), (0, 3), "{sent:?}");
+    let problem = sent.problem.unwrap_or_default();
+    assert!(problem.contains("too old"), "{problem}");
+    assert_eq!(store.bookmarks().await, [("main".to_owned(), tip)]);
+    // A store that reads them gets the links.
+    store.memory.ignore_change_id_lists(false);
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!((sent.sent, sent.owed), (3, 0), "{sent:?}");
+    let (change, _) = fixture.change_and_tree(tip).await;
+    for stored in store.attestations().await {
+        assert_eq!(stored.change_ids, std::slice::from_ref(&change));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removed_repository_stops_its_sender() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;

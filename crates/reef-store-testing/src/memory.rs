@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -221,6 +221,8 @@ pub(crate) struct Shared {
     pub(crate) max_batch_entries: usize,
     /// `MemoryStoreBuilder::max_batch_bytes`.
     pub(crate) max_batch_bytes: usize,
+    /// `MemoryStore::ignore_change_id_lists`.
+    pub(crate) ignores_change_id_lists: AtomicBool,
     /// The faults armed on unary calls.
     pub(crate) faults: Arc<Mutex<Faults>>,
 }
@@ -333,6 +335,15 @@ impl MemoryStore {
         let (go, release) = oneshot::channel();
         self.arm(nth, Fault::Hold { reached, release });
         (held, go)
+    }
+
+    /// Whether puts ignore `attestation_change_ids` from now on, as a store before
+    /// revision 4 does.
+    pub fn ignore_change_id_lists(&self, ignore: bool) {
+        self.inner
+            .shared
+            .ignores_change_id_lists
+            .store(ignore, Ordering::Relaxed);
     }
 
     /// Whether every call of `method`, as [`MemoryStore::calls`] names it, is refused as
@@ -536,6 +547,7 @@ impl MemoryStoreBuilder {
             unreferenced_object_quota: self.unreferenced_object_quota,
             max_batch_entries: self.max_batch_entries.unwrap_or(MAX_BATCH_ENTRIES),
             max_batch_bytes: self.max_batch_bytes.unwrap_or(MAX_BATCH_BYTES),
+            ignores_change_id_lists: AtomicBool::new(false),
             faults: Arc::default(),
         });
         let (cert_der, key_der, pin) = certificate()?;
