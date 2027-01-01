@@ -2380,6 +2380,94 @@ async fn a_caller_that_hangs_up_keeps_its_assembly_s_place() {
     assert_eq!(detail(&refused).metadata["limit"], "assemblies");
 }
 
+/// What a call assembled it holds until it has walked it, so the place is not
+/// free while that walk waits on the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assembled_object_keeps_its_place_until_it_is_walked() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let served = Served::start(&services).await;
+    // Each commit names a tree stored before its blob, which a walk reads.
+    let mut large = Vec::new();
+    for at in 0..=ASSEMBLIES {
+        let dir = tree(&[(blob(&at.to_le_bytes()).0, 8)]);
+        served.put(&[&dir]).await;
+        large.push(commit(
+            ObjectId::ROOT_COMMIT,
+            dir.0,
+            &"x".repeat(PART + PART / 2),
+        ));
+    }
+    for object in &large {
+        served.put_part(&served.token, part(object, 0)).await;
+    }
+    for _ in 0..ASSEMBLIES {
+        served.faults.fail(
+            KeyMatch::LargerThan(PART as u64),
+            FailPoint::Stall(Duration::from_secs(1)),
+        );
+    }
+    let calls: Vec<_> = large[..ASSEMBLIES]
+        .iter()
+        .map(|object| spawn_put(&served, &[], vec![part(object, PART)]))
+        .collect();
+    until("every place is taken", async || {
+        served
+            .count("SELECT count(*) FROM segments WHERE state = 0")
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    // The commits wait, so that the segments are written before a walk reads.
+    let holder = served.store.sql().await;
+    let last = &large[ASSEMBLIES].0;
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .execute(
+            "SELECT FROM partial_uploads WHERE object_id <> $1 FOR UPDATE",
+            &[&last.as_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
+    until("every commit waits", async || {
+        served
+            .count(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    for _ in 0..ASSEMBLIES {
+        served
+            .faults
+            .fail(KeyMatch::Segments, FailPoint::Stall(Duration::from_secs(5)));
+    }
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    until("the commits", async || {
+        served
+            .count("SELECT count(*) FROM objects WHERE size > 1048576")
+            .await
+            == ASSEMBLIES as i64
+    })
+    .await;
+    let refused = client::put(
+        &served.channel,
+        &served.token,
+        &served.repo,
+        Vec::new(),
+        vec![part(&large[ASSEMBLIES], PART)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(detail(&refused).metadata["limit"], "assemblies");
+    for call in calls {
+        assert_eq!(call.await.unwrap().unwrap().parts[0].state, PRESENT);
+    }
+}
+
 /// `CheckObjects` and `PutObjects` take one of a repository's places for
 /// writes each.
 #[tokio::test(flavor = "multi_thread")]
