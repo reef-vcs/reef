@@ -6,13 +6,14 @@
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use reef_api::v1::IfNotJj;
 use reef_lib::error::{Classify, ErrorKind, classify_by_source};
 use reef_lib::jj::{InitError, OpenError, Repo, UserSettings};
 
 use super::exclude::{exclude_path, write_jj_exclude};
+use super::thread::RepoThread;
 use super::{RegistryError, RepoRegistry};
 use crate::db::{Db, DbError};
 use crate::error::{Advice, Advise};
@@ -231,7 +232,8 @@ pub struct Registered {
     pub already_registered: bool,
     /// This call created its `.jj` alongside git (R1.25).
     pub initialized_jj: bool,
-    /// What the call took in from git, for a repository registered before.
+    /// What the call took in from git, for a repository registered before,
+    /// when asked to.
     pub imported: GitImport,
 }
 
@@ -252,8 +254,8 @@ pub struct GitImport {
 
 impl RepoRegistry {
     /// Registers the jj repository containing `path` (absolute): opens it
-    /// to find its root, records it in `repositories` (root and `.jj/repo`
-    /// canonical), and starts its thread. A repository registered already
+    /// to find its root, starts its thread, and records it in `repositories`
+    /// (root and `.jj/repo` canonical). A repository registered already
     /// only has its thread (re)started if needed.
     ///
     /// With [`IfNotJj::InitAlongsideGit`], a path in no jj repository is
@@ -278,6 +280,8 @@ impl RepoRegistry {
         if !path.is_absolute() {
             return Err(RegisterError::NotAbsolute(path.to_owned()));
         }
+        #[cfg(feature = "testing")]
+        crate::testing::registration_at(crate::testing::RegisterHold::Arriving);
         let _turn = self
             .register_turn
             .lock()
@@ -311,33 +315,7 @@ impl RepoRegistry {
             tracked_files: None,
         };
         drop(repo);
-        match db.insert_repository(&record) {
-            Ok(()) => {}
-            // Another register of the same root won the race.
-            Err(DbError::AlreadyExists { .. }) => {
-                if let Some(existing) = registered_at(db, &record.root)? {
-                    self.open(&existing, settings.clone())?;
-                    return Ok(registered(existing, true));
-                }
-                return Err(DbError::AlreadyExists {
-                    what: "repository",
-                    id: record.id.as_hex(),
-                }
-                .into());
-            }
-            Err(error) => return Err(error.into()),
-        }
-        if let Err(error) = self.open(&record, settings.clone()) {
-            // Leave no row behind for a repository the daemon cannot serve.
-            if let Err(cleanup) = db.delete_repository(record.id) {
-                tracing::error!(
-                    repo = %record.id,
-                    error = %reef_lib::error::ErrorChain(&cleanup),
-                    "cannot remove the row of a repository that failed to open"
-                );
-            }
-            return Err(error.into());
-        }
+        self.open_then_record(db, &record, settings.clone())?;
         tracing::info!(
             repo = %record.id,
             root = %record.root.display(),
@@ -352,6 +330,38 @@ impl RepoRegistry {
             );
         }
         Ok(registered(record, false))
+    }
+
+    /// Starts the thread of a repository that has no row yet, then writes
+    /// the row, so that whoever finds the row finds the repository open
+    /// (#812). A repository that fails to open, or a daemon killed on the
+    /// way, leaves no row.
+    fn open_then_record(
+        &self,
+        db: &Db,
+        record: &RepositoryRecord,
+        settings: UserSettings,
+    ) -> Result<(), RegisterError> {
+        let thread = RepoThread::spawn(record, settings, self.events.clone())?;
+        let tip = Arc::clone(&thread.tip);
+        self.threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(record.id, thread);
+        #[cfg(feature = "testing")]
+        crate::testing::registration_at(crate::testing::RegisterHold::BeforeRow);
+        // Subscribers learn of it once the row is there to be listed, and
+        // nobody reads the row before they have.
+        let written = db.insert_repository_then(record, || {
+            if let Some(events) = &self.events {
+                events.added(record.id, tip);
+            }
+        });
+        if let Err(error) = written {
+            self.close(record.id);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// The jj repository containing `path`, created alongside git first if

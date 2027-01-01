@@ -1,6 +1,6 @@
-//! What registering a registered repository takes in from git, for `reef repo register`
-//! and `reef init`: a `HEAD` git moved, then its branches and tags, as `jj` does before a
-//! command in a colocated repository. Every other import is
+//! What registering a registered repository takes in from git, for `reef repo register`:
+//! a `HEAD` git moved, then its branches and tags, as `jj` does before a command in a
+//! colocated repository. Every other import is
 //! [`Repo::import_git_refs`](super::repo::Repo::import_git_refs).
 //!
 //! It runs under jj's lock on syncing with git, `.jj/repo/git_import_export.lock`: a `jj`

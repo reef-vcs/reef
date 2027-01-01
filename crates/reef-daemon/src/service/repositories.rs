@@ -68,7 +68,12 @@ impl RepositoryService for RepositoriesService {
         let registered = self
             .state
             .manager
-            .register_repository(PathBuf::from(request.path), if_not_jj, agent)
+            .register_repository(
+                PathBuf::from(request.path),
+                if_not_jj,
+                request.take_in_git,
+                agent,
+            )
             .await
             .map_err(status)?;
         let record = &registered.record;

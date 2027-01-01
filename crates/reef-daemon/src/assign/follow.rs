@@ -83,7 +83,9 @@ fn until_deadline(state: &AppState) -> Duration {
 /// Looks at every open repository once.
 async fn pass(state: &Arc<AppState>) {
     state.assignments.clear_deadline();
-    for repo in state.repos.ids() {
+    // The hub's list, not the registry's: a first registration opens its
+    // thread before it writes the row, and the hub learns of it after.
+    for repo in state.events.repos() {
         if let Err(error) = super::look_loaded(state, repo).await {
             tracing::warn!(%repo, error = %ErrorChain(&error), "cannot bring conflict assignments up to date");
         }
