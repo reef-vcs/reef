@@ -83,6 +83,8 @@ struct State {
     pack: Option<Vec<u8>>,
     /// Every request's head, once [`SmartHttp::record`] asked for them.
     seen: Option<String>,
+    /// See [`SmartHttp::moved`].
+    moved: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -131,6 +133,12 @@ impl SmartHttp {
     /// Answers every fetch with `pack`, whatever was wanted.
     pub fn send_pack(&self, pack: Vec<u8>) {
         self.state.lock().unwrap().pack = Some(pack);
+    }
+
+    /// Answers a request whose path starts with `from` with a redirect to
+    /// the same path under `to`.
+    pub fn moved(&self, from: &str, to: &str) {
+        self.state.lock().unwrap().moved = Some((from.to_owned(), to.to_owned()));
     }
 
     /// Keeps each request's head from now on.
@@ -195,7 +203,7 @@ impl SmartHttp {
         let fetching = request.method == "POST"
             && request.path.ends_with("/git-upload-pack")
             && request.body.windows(13).any(|w| w == b"command=fetch");
-        let (mode, stale, keep_alive, pack) = {
+        let (mode, stale, keep_alive, pack, moved) = {
             let mut state = self.state.lock().unwrap();
             if let Some(seen) = &mut state.seen {
                 seen.push_str(&request.head);
@@ -212,7 +220,8 @@ impl SmartHttp {
                 };
             }
             let pack = state.pack.clone();
-            (mode, state.stale.clone(), state.keep_alive, pack)
+            let moved = state.moved.clone();
+            (mode, state.stale.clone(), state.keep_alive, pack, moved)
         };
         let mut out = stream.try_clone().unwrap();
         // Ends the connection, though the reader still holds it.
@@ -220,6 +229,16 @@ impl SmartHttp {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             false
         };
+        if let Some((from, to)) = moved
+            && let Some(rest) = request.path.strip_prefix(&from)
+        {
+            let query = &request.query;
+            let _ = write!(
+                out,
+                "HTTP/1.1 301 Moved\r\nLocation: {to}{rest}?{query}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return close(stream);
+        }
         match &mode {
             Mode::Down => return close(stream),
             Mode::DropReads(left) if advertise_read && *left > 0 => return close(stream),

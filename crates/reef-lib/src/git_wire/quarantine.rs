@@ -131,3 +131,45 @@ pub(crate) fn sweep(objects: &Path) {
         let _ = remove_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sweep;
+
+    // A fetch ended between moving its pack in and moving the refs would
+    // otherwise leave a `.keep` that holds that pack for good.
+    #[test]
+    fn a_sweep_removes_what_an_ended_fetch_held_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let packs = tmp.path().join("objects/pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        let kept = |fetch: &str, pack: &str| {
+            let dir = tmp.path().join("reef-incoming").join(fetch);
+            std::fs::create_dir_all(dir.join("pack")).unwrap();
+            let keep = dir.join("pack").join(pack);
+            std::fs::write(&keep, "").unwrap();
+            std::fs::hard_link(&keep, packs.join(pack)).unwrap();
+            dir
+        };
+        let ended = kept("1-0", "pack-ended.keep");
+        let running = kept("2-0", "pack-running.keep");
+        std::fs::write(packs.join("pack-another.keep"), "").unwrap();
+        let held = std::fs::File::open(&running).unwrap();
+        held.lock().unwrap();
+
+        sweep(&tmp.path().join("objects"));
+
+        assert!(!ended.exists());
+        assert!(running.exists());
+        assert!(!packs.join("pack-ended.keep").exists());
+        assert!(packs.join("pack-running.keep").exists());
+        assert!(packs.join("pack-another.keep").exists());
+
+        drop(held);
+        sweep(&tmp.path().join("objects"));
+
+        assert!(!tmp.path().join("reef-incoming").exists());
+        assert!(!packs.join("pack-running.keep").exists());
+        assert!(packs.join("pack-another.keep").exists());
+    }
+}

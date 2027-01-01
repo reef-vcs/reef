@@ -1358,18 +1358,23 @@ async fn askpass_stops_only_a_fetch_that_needs_a_password() {
     if !has_git() {
         return;
     }
-    for (variable, configured, named) in [
-        (Some("/nowhere/askpass"), None, Some("GIT_ASKPASS")),
-        (Some(""), None, None),
-        (None, Some("/nowhere/askpass"), Some("core.askPass")),
-        (None, Some(""), None),
+    for (variable, configured, ssh, named) in [
+        (Some("/nowhere/askpass"), None, None, Some("GIT_ASKPASS")),
+        (Some(""), None, None, None),
+        (None, Some("/nowhere/askpass"), None, Some("core.askPass")),
+        (None, Some(""), None, None),
         // An empty variable hides the setting from git too.
-        (Some(""), Some("/nowhere/askpass"), None),
+        (Some(""), Some("/nowhere/askpass"), None, None),
+        // git takes `SSH_ASKPASS` when neither of the others is set.
+        (None, None, Some("/nowhere/askpass"), Some("SSH_ASKPASS")),
+        (None, None, Some(""), None),
+        (None, Some(""), Some("/nowhere/askpass"), None),
+        (Some(""), None, Some("/nowhere/askpass"), None),
     ] {
         for engine in ENGINES {
-            let env = variable
-                .map(|value| ("GIT_ASKPASS".to_owned(), value.to_owned()))
+            let env = [("GIT_ASKPASS", variable), ("SSH_ASKPASS", ssh)]
                 .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
                 .collect();
             let fx = Fixture::with(
                 engine,
@@ -1383,7 +1388,7 @@ async fn askpass_stops_only_a_fetch_that_needs_a_password() {
                 fx.config("core.askPass", value);
             }
             let upstream = fx.advance();
-            let at = format!("{engine:?} {variable:?} {configured:?}");
+            let at = format!("{engine:?} {variable:?} {configured:?} {ssh:?}");
             let fetched = fx.fetch().await.unwrap_or_else(|e| panic!("{at}: {e:?}"));
             assert_eq!(fetched.branches[0].commit_id, upstream, "{at}");
             fx.server.set(Mode::Basic("never".to_owned()));
@@ -1565,6 +1570,483 @@ async fn a_repository_that_borrows_objects_fetches() {
         let fetched = fx.fetch().await;
         let fetched = fetched.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
         assert_eq!(fetched.branches[0].commit_id, upstream, "{engine:?}");
+        git(&fx.store, &["fsck", "--connectivity-only"]);
+    }
+}
+
+/// One commit on the served `step<n>` for each of `files`, each on the one
+/// before it, from `main`, adding that many files.
+fn steps(remote: &Path, files: &[usize]) -> Vec<String> {
+    use std::fmt::Write as _;
+    let mut stream = String::new();
+    let mut from = "refs/heads/main^0".to_owned();
+    for (step, &count) in files.iter().enumerate() {
+        let _ = write!(
+            stream,
+            "commit refs/heads/step{step}\ncommitter Robin <robin@example.com> 1700000000 +0000\n\
+             data 4\nstep\nfrom {from}\n"
+        );
+        for file in 0..count {
+            let content = format!("{step} {file}\n");
+            let _ = write!(
+                stream,
+                "M 100644 inline s{step}/{file}\ndata {}\n{content}",
+                content.len()
+            );
+        }
+        from = format!("refs/heads/step{step}");
+    }
+    git_with(remote, &["fast-import", "--quiet"], Some(&stream));
+    (0..files.len())
+        .map(|step| git(remote, &["rev-parse", &format!("step{step}")]))
+        .collect()
+}
+
+/// The names in the pack directory that end in `.kind`.
+fn packed(fx: &Fixture, kind: &str) -> usize {
+    fx.packs()
+        .iter()
+        .filter(|(name, _)| name.ends_with(kind))
+        .count()
+}
+
+impl Fixture {
+    /// The text of `path` in `commit`, as the daemon reads it.
+    async fn read(&self, commit: &str, path: &str) -> String {
+        let read = self
+            .daemon
+            .client
+            .read_file_to_end(v1::ReadFileRequest {
+                repo: self.repo.clone(),
+                revision: commit.to_owned(),
+                path: path.to_owned(),
+                skip_snapshot: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("read {path} at {commit}: {error:?}"));
+        String::from_utf8(read.content).unwrap()
+    }
+
+    /// A workspace, which the daemon snapshots with the store it then has.
+    async fn snapshot_a_workspace(&self) {
+        let workspace = self
+            .daemon
+            .client
+            .create_workspace(v1::CreateWorkspaceRequest {
+                repo: self.repo.clone(),
+                owner: "agent".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .workspace
+            .unwrap();
+        std::fs::write(Path::new(&workspace.path).join("written"), "written\n").unwrap();
+        self.daemon
+            .client
+            .snapshot_workspace(&self.repo, &workspace.id, "")
+            .await
+            .unwrap();
+    }
+}
+
+// Reef's own git code has nothing to collect for it, so what it adds must
+// not fill the daemon's object store, which holds 32 packs as it opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_keeps_reading_after_many_fetches() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    // A workspace opened on the daemon's first store.
+    fx.snapshot_a_workspace().await;
+    // 3 or so objects each, then over the 100 git keeps as a pack.
+    let files: Vec<usize> = (0..140).map(|n| if n < 100 { 1 } else { 120 }).collect();
+    let commits = steps(&fx.remote, &files);
+    for (step, commit) in commits.iter().enumerate() {
+        git(&fx.remote, &["update-ref", "refs/heads/main", commit]);
+        let fetched = fx.fetch().await;
+        let fetched = fetched.unwrap_or_else(|error| panic!("fetch {}: {error:?}", step + 1));
+        assert_eq!(&fetched.branches[0].commit_id, commit);
+        let read = fx.read(commit, &format!("s{step}/0")).await;
+        assert_eq!(read, format!("{step} 0\n"));
+    }
+    for (step, commit) in commits.iter().enumerate() {
+        let read = fx.read(commit, &format!("s{step}/0")).await;
+        assert_eq!(read, format!("{step} 0\n"));
+    }
+    assert_eq!((packed(&fx, ".pack"), packed(&fx, ".keep")), (40, 0));
+    fx.snapshot_a_workspace().await;
+    git(&fx.store, &["fsck", "--connectivity-only"]);
+}
+
+// The daemon did not add these, and must see past them all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn packs_added_by_anyone_do_not_stop_the_daemon() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    fx.snapshot_a_workspace().await;
+    let tree = git(&fx.store, &["rev-parse", "HEAD^{tree}"]);
+    let mut head = git(&fx.store, &["rev-parse", "HEAD"]);
+    for n in 0..40 {
+        let message = format!("local {n}");
+        head = git(
+            &fx.store,
+            &["commit-tree", &tree, "-p", &head, "-m", &message],
+        );
+        git(&fx.store, &["update-ref", "refs/heads/main", &head]);
+        // Without `-a`: each takes only what is loose.
+        git(&fx.store, &["repack", "--quiet", "-d"]);
+    }
+    assert_eq!(packed(&fx, ".pack"), 40);
+    let upstream = fx.advance();
+    let fetched = fx.fetch().await.unwrap();
+    assert_eq!(fetched.branches[0].commit_id, upstream);
+    fx.change_id(&head).await;
+    fx.snapshot_a_workspace().await;
+}
+
+const FETCH: &str = "fetch.unpackLimit";
+const TRANSFER: &str = "transfer.unpackLimit";
+
+/// How `engine` wrote a fetch of three objects under `settings`: the packs
+/// it added and the mode of the loose commit, if there is one.
+async fn written(engine: Engine, settings: &[(&str, &str)]) -> (usize, Option<u32>) {
+    let fx = Fixture::new(engine).await;
+    for (key, value) in settings {
+        fx.config(key, value);
+    }
+    let upstream = fx.advance();
+    let before = packed(&fx, ".pack");
+    let fetched = fx.fetch().await.unwrap();
+    assert_eq!(fetched.branches[0].commit_id, upstream);
+    git(&fx.store, &["fsck", "--connectivity-only"]);
+    let loose = fx
+        .store
+        .join("objects")
+        .join(&upstream[..2])
+        .join(&upstream[2..]);
+    let mode = loose
+        .metadata()
+        .ok()
+        .map(|meta| meta.permissions().mode() & 0o777);
+    (packed(&fx, ".pack") - before, mode)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_unpacked_where_git_unpacks_it() {
+    if !has_git() {
+        return;
+    }
+    let cases: [&[(&str, &str)]; 9] = [
+        &[],
+        &[(FETCH, "3")],
+        &[(FETCH, "4")],
+        &[(TRANSFER, "1")],
+        &[(FETCH, "1000"), (TRANSFER, "1")],
+        &[(FETCH, "-1"), (TRANSFER, "1")],
+        &[(FETCH, "0")],
+        &[(TRANSFER, "0")],
+        &[(FETCH, "1k")],
+    ];
+    for settings in cases {
+        let git = written(Engine::Git, settings).await;
+        let own = written(Engine::Own, settings).await;
+        assert_eq!(own, git, "{settings:?}");
+    }
+    for value in ["abc", ""] {
+        for engine in ENGINES {
+            let fx = Fixture::new(engine).await;
+            fx.config(FETCH, value);
+            fx.advance();
+            let (reason, metadata) = fx.refused().await;
+            assert_eq!(reason, "GIT_FETCH_FAILED", "{engine:?} {value:?}");
+            assert!(
+                metadata["git_stderr"].contains("bad numeric config value"),
+                "{engine:?} {value:?}: {metadata:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_that_hangs_delays_no_other() {
+    if !has_git() {
+        return;
+    }
+    let setup = Setup {
+        config: "[fetch]\ntimeout = \"20s\"\n".to_owned(),
+        ..Setup::default()
+    };
+    for engine in ENGINES {
+        let fx = Fixture::with(engine, &setup).await;
+        fx.config("transfer.unpackLimit", "1");
+        let upstream = fx.advance();
+        // Another server, which stops after it has sent its pack.
+        let served = fx.daemon.tmp.path().join("served");
+        let slow = SmartHttp::start(&served);
+        slow.send_pack(whole_pack(&fx));
+        slow.set(Mode::StallAfterPack);
+        slow.record();
+        git(
+            &fx.store,
+            &["remote", "add", "slow", &slow.url("remote.git")],
+        );
+        let stalled = fx.daemon.client.fetch_git_remote(FetchGitRemoteRequest {
+            repo: fx.repo.clone(),
+            git_remote: "slow".to_owned(),
+            branches: vec!["main".to_owned()],
+            ..FetchGitRemoteRequest::default()
+        });
+        let quick = async {
+            while !slow.seen().contains("git-upload-pack HTTP") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Past the slow server's answer, so that its pack is being taken.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let started = Instant::now();
+            let fetched = fx.fetch().await;
+            // The other's pack stays where it is while it runs.
+            let held = std::fs::read_dir(fx.store.join("reef-incoming")).map_or(0, Iterator::count);
+            (fetched, started.elapsed(), held)
+        };
+        let (stalled, (fetched, took, held)) = tokio::join!(stalled, quick);
+        let fetched = fetched.unwrap_or_else(|error| panic!("{engine:?}: {error:?}"));
+        assert_eq!(fetched.branches[0].commit_id, upstream, "{engine:?}");
+        assert!(took < Duration::from_secs(10), "{engine:?}: {took:?}");
+        assert_eq!(reason(stalled.unwrap_err()), "FETCH_TIMEOUT", "{engine:?}");
+        if engine == Engine::Own {
+            assert_eq!(held, 1);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fx.store.join("reef-incoming").exists() {
+                assert!(Instant::now() < deadline, "left behind");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+/// The `Authorization` of each request in `heads`, empty when it has none.
+fn authorizations(heads: &str) -> Vec<String> {
+    heads
+        .split("\r\n\r\n")
+        .filter(|head| !head.is_empty())
+        .map(|head| {
+            head.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn basic(pair: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(pair)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_in_the_url_is_sent_only_when_asked() {
+    if !has_git() {
+        return;
+    }
+    let server_takes = base64::engine::general_purpose::STANDARD.encode("pat:pw");
+    for engine in ENGINES {
+        // Nobody asks: nobody gets it.
+        let fx = Fixture::new(engine).await;
+        fx.advance();
+        let port = fx.server.port();
+        fx.remote_url(&format!("http://pat:pw@127.0.0.1:{port}/remote.git"));
+        fx.server.record();
+        fx.fetch().await.unwrap();
+        let sent = authorizations(&fx.server.seen());
+        assert!(sent.iter().all(String::is_empty), "{engine:?}: {sent:?}");
+
+        // Asked: sent from the second request on, with no helper asked, and
+        // given to the helpers to keep. Kept across a redirect that leaves
+        // the scheme, host and port.
+        for (from, to) in [
+            ("", None),
+            ("/old", Some(String::new())),
+            ("/old", Some(format!("http://127.0.0.1:{port}"))),
+        ] {
+            let at = format!("{engine:?} {to:?}");
+            let fx = Fixture::new(engine).await;
+            let upstream = fx.advance();
+            let port = fx.server.port();
+            let to = to.map(|to| to.replace("{port}", &port.to_string()));
+            if let Some(to) = &to {
+                // `Location` names this server's own port, known only now.
+                let to = if to.is_empty() {
+                    "/".to_owned()
+                } else {
+                    format!("http://127.0.0.1:{port}/")
+                };
+                fx.server.moved("/old/", &to);
+            }
+            fx.server.set(Mode::Basic(server_takes.clone()));
+            fx.remote_url(&format!("http://pat:pw@127.0.0.1:{port}{from}/remote.git"));
+            let asked = fx.noting_helper();
+            fx.server.record();
+            let fetched = fx.fetch().await.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(fetched.branches[0].commit_id, upstream, "{at}");
+            let sent = authorizations(&fx.server.seen());
+            assert!(sent[0].is_empty(), "{at}: {sent:?}");
+            assert_eq!(sent.last(), Some(&basic("pat:pw")), "{at}");
+            let asked = std::fs::read_to_string(asked).unwrap();
+            assert!(asked.lines().all(|line| line == "store"), "{at}: {asked:?}");
+
+            // Refused: erased, and no helper is asked for another.
+            fx.server.moved("/nowhere/", "/");
+            if to.is_some() {
+                fx.server.moved("/old/", "/");
+            }
+            fx.remote_url(&format!("http://pat:bad@127.0.0.1:{port}{from}/remote.git"));
+            std::fs::remove_file(fx.daemon.tmp.path().join("asked")).unwrap();
+            fx.advance();
+            assert_eq!(fx.refused().await.0, "GIT_AUTH_FAILED", "{at}");
+            let asked = std::fs::read_to_string(fx.daemon.tmp.path().join("asked")).unwrap();
+            assert_eq!(asked, "erase\n", "{at}");
+        }
+
+        // Before a redirect to `https` on the same host: not over `http`,
+        // and not after it either.
+        let fx = Fixture::new(engine).await;
+        fx.advance();
+        let (pem, tls) = tls_front(fx.server.port());
+        let ca = fx.daemon.tmp.path().join("ca.pem");
+        std::fs::write(&ca, pem).unwrap();
+        fx.config("http.sslCAInfo", ca.to_str().unwrap());
+        let (port, first) = redirecting(format!("https://localhost:{tls}"));
+        fx.remote_url(&format!("http://pat:urlpw@localhost:{port}/remote.git"));
+        fx.server.record();
+        fx.fetch().await.unwrap();
+        for heads in [first.lock().unwrap().clone(), fx.server.seen()] {
+            let sent = authorizations(&heads);
+            assert!(sent.iter().all(String::is_empty), "{engine:?}: {sent:?}");
+        }
+    }
+}
+
+// A user name in the URL goes with a relative redirect, as git keeps it,
+// and not with an absolute one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_name_follows_a_relative_redirect() {
+    if !has_git() {
+        return;
+    }
+    for relative in [true, false] {
+        for engine in ENGINES {
+            let fx = Fixture::new(engine).await;
+            let upstream = fx.advance();
+            let port = fx.server.port();
+            let to = if relative {
+                "/".to_owned()
+            } else {
+                format!("http://127.0.0.1:{port}/")
+            };
+            fx.server.moved("/old/", &to);
+            fx.server.set(Mode::Basic(
+                base64::engine::general_purpose::STANDARD.encode("pat:pw"),
+            ));
+            fx.remote_url(&format!("http://pat@127.0.0.1:{port}/old/remote.git"));
+            let asked = fx.daemon.tmp.path().join("asked");
+            fx.config(
+                "credential.helper",
+                &format!(
+                    "!f() {{ [ $1 != get ] || {{ cat >>{}; echo username=pat; echo password=pw; }}; }}; f",
+                    asked.display()
+                ),
+            );
+            let fetched = fx.fetch().await;
+            let at = format!("{engine:?} relative {relative}");
+            let fetched = fetched.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(fetched.branches[0].commit_id, upstream, "{at}");
+            let asked = std::fs::read_to_string(asked).unwrap();
+            assert_eq!(
+                asked.lines().any(|line| line == "username=pat"),
+                relative,
+                "{at}: {asked:?}"
+            );
+        }
+    }
+}
+
+// git stops where a setting disallows the protocol a redirect leads to;
+// `user` disallows it there, because the person did not name that URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protocol_a_redirect_may_not_use_is_refused() {
+    if !has_git() {
+        return;
+    }
+    for (variable, settings) in [
+        (None, vec![("protocol.https.allow", "never")]),
+        (None, vec![("protocol.https.allow", "user")]),
+        (None, vec![("protocol.allow", "user")]),
+        (Some("http"), vec![]),
+    ] {
+        for engine in ENGINES {
+            let env = variable
+                .map(|value| ("GIT_ALLOW_PROTOCOL".to_owned(), value.to_owned()))
+                .into_iter()
+                .collect();
+            let fx = Fixture::with(
+                engine,
+                &Setup {
+                    env,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            fx.advance();
+            let (pem, tls) = tls_front(fx.server.port());
+            let ca = fx.daemon.tmp.path().join("ca.pem");
+            std::fs::write(&ca, pem).unwrap();
+            fx.config("http.sslCAInfo", ca.to_str().unwrap());
+            for (key, value) in &settings {
+                fx.config(key, value);
+            }
+            let (port, _) = redirecting(format!("https://localhost:{tls}"));
+            fx.remote_url(&format!("http://localhost:{port}/remote.git"));
+            let at = format!("{engine:?} {variable:?} {settings:?}");
+            let (_, metadata) = fx.refused().await;
+            assert!(
+                metadata["git_stderr"].contains("Protocol \"https\" disabled (in redirect)"),
+                "{at}: {metadata:?}"
+            );
+            assert_eq!(fx.server.reads(), 0, "{at}");
+        }
+    }
+}
+
+// `objects/pack` may be a link to somewhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_whose_packs_are_elsewhere_fetches() {
+    if !has_git() {
+        return;
+    }
+    for engine in ENGINES {
+        let fx = Fixture::new(engine).await;
+        fx.config("transfer.unpackLimit", "1");
+        let elsewhere = fx.daemon.tmp.path().join("disk/packs");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(fx.store.join("objects/pack")).unwrap();
+        std::fs::rename(fx.store.join("objects/pack"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fx.store.join("objects/pack")).unwrap();
+        for _ in 0..2 {
+            let upstream = fx.advance();
+            let fetched = fx.fetch().await;
+            let fetched = fetched.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
+            assert_eq!(fetched.branches[0].commit_id, upstream, "{engine:?}");
+        }
         git(&fx.store, &["fsck", "--connectivity-only"]);
     }
 }
