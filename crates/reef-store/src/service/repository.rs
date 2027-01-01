@@ -5,11 +5,22 @@ use std::sync::Arc;
 use reef_api::store::auth::Caller;
 use reef_api::store::v1;
 use reef_api::store::v1::repository_service_server::RepositoryService;
+use reef_store_core::errors::exhausted;
+use reef_store_core::names::MAX_REPOSITORY_NAME_BYTES;
 use tonic::{Request, Response, Status};
 
-use crate::store::Store;
+use crate::limits::Slots;
+use crate::metrics::Metrics;
+use crate::store::{RETRY_AFTER_MS, Store};
 
-pub(super) struct Repositories(pub(super) Arc<Store>);
+/// What `RepositoryService` answers from.
+pub(crate) struct Served {
+    pub(crate) store: Arc<Store>,
+    /// The write calls each repository has in flight, by the name or id the
+    /// call gives it.
+    pub(crate) writes: Arc<Slots>,
+    pub(crate) metrics: Arc<Metrics>,
+}
 
 /// The caller the auth layer put in the request.
 fn caller<T>(request: &Request<T>) -> Result<Caller, Status> {
@@ -21,13 +32,13 @@ fn caller<T>(request: &Request<T>) -> Result<Caller, Status> {
 }
 
 #[tonic::async_trait]
-impl RepositoryService for Repositories {
+impl RepositoryService for Served {
     async fn get_store_info(
         &self,
         request: Request<v1::GetStoreInfoRequest>,
     ) -> Result<Response<v1::GetStoreInfoResponse>, Status> {
         let caller = caller(&request)?;
-        self.0.store_info(&caller).await.map(Response::new)
+        self.store.store_info(&caller).await.map(Response::new)
     }
 
     async fn create_repository(
@@ -35,7 +46,18 @@ impl RepositoryService for Repositories {
         request: Request<v1::CreateRepositoryRequest>,
     ) -> Result<Response<v1::CreateRepositoryResponse>, Status> {
         let caller = caller(&request)?;
-        self.0
+        let name = &request.get_ref().name;
+        // A longer one names no repository, and is refused for that below.
+        let _write = if name.len() <= MAX_REPOSITORY_NAME_BYTES {
+            let Some(permit) = self.writes.take(name) else {
+                self.metrics.refused("writes_per_repository", None);
+                return Err(exhausted("writes_per_repository", RETRY_AFTER_MS));
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        self.store
             .create_repository(&caller, request.into_inner())
             .await
             .map(Response::new)
@@ -46,7 +68,7 @@ impl RepositoryService for Repositories {
         request: Request<v1::GetRepositoryRequest>,
     ) -> Result<Response<v1::GetRepositoryResponse>, Status> {
         let caller = caller(&request)?;
-        self.0
+        self.store
             .get_repository(&caller, request.into_inner())
             .await
             .map(Response::new)

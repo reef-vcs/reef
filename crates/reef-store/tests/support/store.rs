@@ -150,6 +150,7 @@ impl TestStore {
         config.database.max_connections = 8;
         config.signing.kek_files = vec![dir.path().join("kek")];
         "127.0.0.1:0".clone_into(&mut config.listen.address);
+        config.ops.address = "127.0.0.1:0".parse().unwrap();
         config.shutdown.drain = Duration::from_millis(100);
         config.shutdown.grace = Duration::from_secs(5);
         let s3 = Arc::new(S3Bucket::new(&config.bucket).unwrap());

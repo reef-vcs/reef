@@ -14,6 +14,8 @@ use super::store::{TestStore, until};
 pub(crate) struct Served {
     child: Child,
     address: SocketAddr,
+    /// Where health and metrics are.
+    pub(crate) ops: SocketAddr,
     pin: String,
     /// Every event logged so far.
     log: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -28,12 +30,17 @@ impl Drop for Served {
 
 impl Served {
     pub(crate) async fn start(store: &TestStore) -> Self {
+        Self::start_logging(store, "info").await
+    }
+
+    /// [`Self::start`], logging what `filter` lets through.
+    pub(crate) async fn start_logging(store: &TestStore, filter: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_reef-store"))
             .arg("--config")
             .arg(store.config_file())
             .arg("serve")
             .env_remove("RUST_LOG")
-            .env_remove("REEF_LOG")
+            .env("REEF_LOG", filter)
             .env_remove("REEF_LOG_FORMAT")
             .stderr(Stdio::piped())
             .spawn()
@@ -52,6 +59,7 @@ impl Served {
         let mut served = Self {
             child,
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ops: SocketAddr::from(([127, 0, 0, 1], 0)),
             pin: String::new(),
             log,
         };
@@ -60,6 +68,12 @@ impl Served {
             .await;
         served.address = said["address"].as_str().unwrap().parse().unwrap();
         said["pin"].as_str().unwrap().clone_into(&mut served.pin);
+        let ops = served
+            .logs("serving health", |event| {
+                event["message"] == "serving health and metrics"
+            })
+            .await;
+        served.ops = ops["address"].as_str().unwrap().parse().unwrap();
         served
     }
 
@@ -85,6 +99,11 @@ impl Served {
     ) -> Vec<serde_json::Value> {
         let log = self.log.lock().unwrap();
         log.iter().filter(|event| wanted(event)).cloned().collect()
+    }
+
+    /// Where the API listens.
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub(crate) async fn connect(&self) -> Result<Channel, tonic::transport::Error> {
