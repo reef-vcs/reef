@@ -289,12 +289,15 @@ impl Server {
 /// The tokens as the database holds them now.
 async fn read_tokens(replica: &Replica, clock: &dyn Clock) -> Result<Arc<Tokens>, StartError> {
     let tokens = Arc::new(Tokens::default());
+    tokens.remember(replica.noted.iter().cloned());
     let began = clock.boot_now();
     let rows = replica
         .pool
         .read(async |client| db::tokens::all(client).await)
         .await?;
     tokens.replace(rows, began);
+    // Now, since a database restored in place fails every later read.
+    feed::say_forgotten(&tokens, clock, &mut Vec::new());
     Ok(tokens)
 }
 
@@ -320,6 +323,7 @@ fn keep_current(
         pool: replica.pool.clone(),
         owner: replica.owner.clone(),
         keks: replica.keks.clone(),
+        kept: replica.kept.clone(),
         tokens,
         notices,
         clock: clock.clone(),

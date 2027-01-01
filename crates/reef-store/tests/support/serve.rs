@@ -2,9 +2,11 @@
 
 use std::io::{BufRead as _, BufReader};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use reef_store::config::Config;
 use tonic::transport::Channel;
 
 use super::client;
@@ -35,9 +37,21 @@ impl Served {
 
     /// [`Self::start`], logging what `filter` lets through.
     pub(crate) async fn start_logging(store: &TestStore, filter: &str) -> Self {
+        Self::from_file(&store.config_file(), filter).await
+    }
+
+    /// [`Self::start`], on a configuration of the test's own.
+    pub(crate) async fn on(config: &Config) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, toml::to_string(config).unwrap()).unwrap();
+        Self::from_file(&file, "info").await
+    }
+
+    async fn from_file(config: &Path, filter: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_reef-store"))
             .arg("--config")
-            .arg(store.config_file())
+            .arg(config)
             .arg("serve")
             .env_remove("RUST_LOG")
             .env("REEF_LOG", filter)
