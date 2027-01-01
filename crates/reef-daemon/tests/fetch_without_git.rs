@@ -2354,3 +2354,49 @@ async fn a_repository_whose_packs_are_on_another_disk_fetches() {
         );
     }
 }
+
+// What is fetched is what git would leave: an empty tree and an empty file
+// among it, which a lenient reader answers for without a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_leaves_a_repository_git_finds_whole() {
+    if !has_git() {
+        return;
+    }
+    for engine in ENGINES {
+        let fx = Fixture::new(engine).await;
+        let empty = git_with(&fx.remote, &["mktree"], Some(""));
+        let main = fx.head("main");
+        let bare = fx.commit("main", &empty, &[&main], "nothing in it");
+        let blob = git_with(&fx.remote, &["hash-object", "-w", "--stdin"], Some(""));
+        let tree = git_with(
+            &fx.remote,
+            &["mktree"],
+            Some(&format!("100644 blob {blob}\tempty\n")),
+        );
+        let upstream = fx.commit("main", &tree, &[&bare], "an empty file");
+        let fetched = fx.fetch().await;
+        let fetched = fetched.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
+        assert_eq!(fetched.branches[0].commit_id, upstream, "{engine:?}");
+        git(&fx.store, &["fsck", "--full"]);
+    }
+}
+
+// A power cut can leave a file with nothing in it, here before a ref named
+// the commit that has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_a_power_cut_emptied_is_written_again() {
+    if !has_git() {
+        return;
+    }
+    let fx = Fixture::new(Engine::Own).await;
+    let (_, child) = two_ahead(&fx);
+    let blob = fx.head(&format!("{child}:later"));
+    let from = fx.remote.to_str().unwrap();
+    git(&fx.store, &["fetch", "--quiet", "--no-tags", from, "main"]);
+    let file = loose(&fx.store, &blob);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let fetched = fx.fetch().await.unwrap();
+    assert_eq!(fetched.branches[0].commit_id, child);
+    git(&fx.store, &["fsck", "--full"]);
+}

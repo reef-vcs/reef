@@ -62,7 +62,8 @@ impl Quarantine {
         Ok(quarantine)
     }
 
-    /// `repo`, writing new objects here and reading its own too.
+    /// `repo`, writing new objects here and reading its own too, with the
+    /// packs there now [listed](list_packs).
     pub(super) fn repository(&self, repo: &gix::Repository) -> io::Result<gix::Repository> {
         let mut objects = gix::odb::at_opts(
             self.dir.clone(),
@@ -77,6 +78,7 @@ impl Quarantine {
             .set_pack_cache(|| Box::<gix::odb::pack::cache::lru::StaticLinkedList<64>>::default());
         let mut incoming = repo.clone();
         incoming.objects = objects.into();
+        list_packs(&incoming);
         Ok(incoming)
     }
 
@@ -125,9 +127,12 @@ impl Quarantine {
         let mode = self.mode().map_err(chain)?;
         let loose = gix::odb::loose::Store::at(&self.dir, repo.object_hash());
         let named_first = named_first(&naming);
+        // gitoxide answers for the empty tree whether or not it is here, and
+        // `git fsck` wants its file.
+        let empty_tree = ObjectId::empty_tree(repo.object_hash());
         for id in blobs.into_iter().chain(trees).chain(named_first) {
             // A file cut short is there and cannot be read: written again.
-            if matches!(repo.try_find_header(id), Ok(Some(_))) {
+            if id != empty_tree && matches!(repo.try_find_header(id), Ok(Some(_))) {
                 continue;
             }
             let object = incoming.find_object(id).map_err(chain)?;
@@ -238,6 +243,13 @@ impl Drop for Quarantine {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Has `repo` list the packs it can read. gitoxide tries loose files before
+/// the packs it has not listed yet, so a file a power cut emptied would fail a
+/// read that a pack answers; asking for an object there is none of lists them.
+pub(super) fn list_packs(repo: &gix::Repository) {
+    let _ = repo.has_object(ObjectId::null(repo.object_hash()));
 }
 
 /// Where the fetches' directories are, so that a move from one into `objects`

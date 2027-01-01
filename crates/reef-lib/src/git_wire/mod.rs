@@ -528,6 +528,8 @@ fn fetch<T: Transport>(
         // failure.
         let _ = gix::protocol::indicate_end_of_interaction(&mut transport, false);
     }
+    // The pack that has just arrived too.
+    quarantine::list_packs(&incoming);
     connected::check(&incoming, &tips)
         .map_err(|why| format!("the remote did not send all necessary objects: {why}"))?;
     let keep = match pack {

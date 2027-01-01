@@ -45,12 +45,13 @@ Through the remote listener a rebase never fetches (the note says so), and `reef
 
 Where git is installed, Reef uses it, and nothing below applies. Where the daemon finds no `git` on its `PATH`, it fetches with its own code, over HTTPS (and plain HTTP) and SSH, and `reef here` says so. macOS's `/usr/bin/git` counts only once the developer tools behind it are installed. A git named in `[gc] git_executable` is never replaced: when it is missing, the fetch fails with `GIT_NOT_FOUND`. Publishing and landing pushes still need git.
 
-It moves the same refs to the same commits, under the same guard, limits, reasons and texts. No ref moves unless every object it reaches is here: a pack is taken into a directory of the fetch's own (`reef-incoming-…`, beside `objects`) and moved in once it is checked, and what an ended fetch left is removed by the next. SSH goes through your `ssh` program, as git's does, so its configuration, agents, keys and jump hosts keep working; without one, the fetch fails with `SSH_NOT_FOUND`.
+It moves the same refs to the same commits, under the same guard, limits, reasons and texts. No ref moves unless every object it reaches is here, counting what a ref already reaches as complete, as git does. A pack is taken into a directory of the fetch's own (`reef-incoming-…`, beside `objects`) and moved in once it is checked, and what an ended fetch left there is removed by the next. A small fetch that is ended while it writes can leave loose objects that no ref names; the next fetch asks for whatever is missing under them. A pack and its index are synced to disk before a ref names them. SSH goes through your `ssh` program, as git's does, so its configuration, agents, keys and jump hosts keep working; without one, the fetch fails with `SSH_NOT_FOUND`.
 
 It follows these, from the system's, your and the repository's git configuration and the daemon's environment:
 
 - `remote.<name>.url`, `url.<base>.insteadOf`, `protocol.allow`, `protocol.<name>.allow`, `protocol.version`, `GIT_ALLOW_PROTOCOL`, also for where a redirect leads
 - `fetch.unpackLimit`, `transfer.unpackLimit`
+- `core.fsync` and `core.fsyncObjectFiles`, for loose objects; a pack and its index are always synced, and refs never are
 - `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.sslCAInfo`, also scoped to a URL (`http.<url>.*`), and `GIT_SSL_CAINFO`, `GIT_HTTP_USER_AGENT`
 - `credential.helper`, `credential.username`, `credential.useHttpPath`, also scoped to a URL; every matching entry counts, in the order written
 - `core.sshCommand`, `ssh.variant`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`
