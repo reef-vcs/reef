@@ -12,8 +12,10 @@
 //! A chunk that finds stored bytes and no partial upload takes the lock, so
 //! it waits for the commit's row. Each call runs in a task of its own, so
 //! one that is reset still does what it began before its lock is free.
-//! Shutdown does not wait for a reset call's task, so a removal slower than
-//! a restart and the next upload can delete what that upload stored.
+//! Shutdown does not wait for a reset call's task, but the binary keeps the
+//! instance lock until the blocking pool's work has ended
+//! ([`crate::run_then_free_lock`]), so no next daemon can store anything
+//! while a removal is still running.
 //! Nothing here records an operation.
 //!
 //! A read streams from the blocking pool through a channel of a few

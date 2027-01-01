@@ -1011,7 +1011,7 @@ pub(crate) async fn connect_with(
     let client = match Client::connect(socket).await {
         Ok(client) => client,
         Err(ClientError::Connect { .. }) if !global.no_autostart => {
-            let started = autostart::start(global, &config).await?;
+            let started = autostart::start(global, out, &config).await?;
             if started.spawned {
                 out.note(&format!("reef: started daemon (pid {})", started.pid));
             }

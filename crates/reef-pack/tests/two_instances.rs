@@ -11,6 +11,8 @@ mod common;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{ChildProcess, blob, pack_rows, pseudo_random};
 use reef_pack::ObjectCache;
@@ -274,4 +276,96 @@ fn child_pack_creation_steps() {
     cache.flush().unwrap();
     println!("REEF:DONE");
     std::io::stdout().flush().unwrap();
+}
+
+/// R4.03 PR 10c: one instance marks an object it has not flushed yet, another clears every mark,
+/// and the first flushes. A mark held in a buffer would come back and claim the store holds what
+/// it may not.
+#[test]
+fn a_mark_never_outlives_a_clear_through_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let marking = ObjectCache::init(dir.path()).unwrap();
+    let (id, encoding) = blob(b"only copy");
+    marking.insert_local(&encoding, false).unwrap();
+    let since = marking.clear_count().unwrap();
+    assert!(marking.mark_on_store(&[id], since).unwrap());
+
+    let clearing = ObjectCache::open(dir.path()).unwrap();
+    clearing.clear_on_store().unwrap();
+    marking.flush().unwrap();
+
+    for cache in [&marking, &clearing] {
+        assert!(!cache.stat(&id).unwrap().unwrap().on_store);
+    }
+}
+
+/// A large mark runs in batches. A clear between two of them takes back the earlier ones and
+/// stops the rest.
+#[test]
+fn a_clear_between_batches_stops_the_marking() {
+    let dir = tempfile::tempdir().unwrap();
+    let marking = ObjectCache::init(dir.path()).unwrap();
+    let ids: Vec<_> = (0..25_000_u32)
+        .map(|n| marking.insert(&blob(&n.to_le_bytes()).1, false).unwrap())
+        .collect();
+    let since = marking.clear_count().unwrap();
+    let clearing = ObjectCache::open(dir.path()).unwrap();
+    let marked = Arc::new(AtomicUsize::new(0));
+    let batches = Arc::clone(&marked);
+    testing::set_handler(Some(Box::new(move |point| {
+        if point == HookPoint::MarkBatchCommitted && batches.fetch_add(1, Ordering::SeqCst) == 0 {
+            clearing.clear_on_store().unwrap();
+        }
+    })));
+
+    let all = marking.mark_on_store(&ids, since).unwrap();
+
+    testing::set_handler(None);
+    assert!(!all);
+    assert_eq!(marked.load(Ordering::SeqCst), 1, "no batch after the clear");
+    assert_eq!(marking.local_only(&ids).unwrap().len(), ids.len());
+}
+
+/// The count of clears is in the index: it holds for every instance, and for one opened later.
+#[test]
+fn a_clear_through_one_instance_refuses_marks_read_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let marking = ObjectCache::init(dir.path()).unwrap();
+    let (id, encoding) = blob(b"only copy");
+    marking.insert_local(&encoding, false).unwrap();
+    // Each clear counts, not only the first.
+    marking.clear_on_store().unwrap();
+    let before = marking.clear_count().unwrap();
+
+    let after = ObjectCache::open(dir.path())
+        .unwrap()
+        .clear_on_store()
+        .unwrap();
+
+    assert!(!marking.mark_on_store(&[id], before).unwrap());
+    assert!(!marking.stat(&id).unwrap().unwrap().on_store);
+    assert!(marking.mark_on_store(&[id], after).unwrap());
+    assert!(marking.stat(&id).unwrap().unwrap().on_store);
+}
+
+/// An index made before the count was kept gets it when it is opened.
+#[test]
+fn an_index_without_the_clear_count_gets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, encoding) = blob(b"older");
+    {
+        let cache = ObjectCache::init(dir.path()).unwrap();
+        cache.insert(&encoding, false).unwrap();
+        cache.flush().unwrap();
+    }
+    rusqlite::Connection::open(dir.path().join("index.sqlite3"))
+        .unwrap()
+        .execute_batch("DROP TABLE mark_clears")
+        .unwrap();
+
+    let cache = ObjectCache::open(dir.path()).unwrap();
+
+    let since = cache.clear_count().unwrap();
+    assert!(cache.mark_on_store(&[id], since).unwrap());
+    assert_ne!(cache.clear_on_store().unwrap(), since);
 }

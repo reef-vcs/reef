@@ -133,6 +133,8 @@ jobs:
       - uses: extractions/setup-just@v4
         with:
           just-version: "1"
+      # Before `just deny`, which rewrites a stale Cargo.lock.
+      - run: just lock-check
       - run: just deny
       - run: just deny-advisories
         continue-on-error: true
@@ -706,7 +708,7 @@ jobs:
           just-version: "1"
       - name: Sync
         working-directory: sdk/python
-        run: uv sync --frozen --python ${{ matrix.python }}
+        run: uv sync --locked --python ${{ matrix.python }}
       - name: Check
         run: just python-check
       - name: Build the daemon

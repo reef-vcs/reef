@@ -18,7 +18,7 @@ use reef_api::store::auth::{Scope, ScopeAuthorizer};
 use reef_store::bucket::fault::{FailPoint, KeyMatch};
 use reef_store::bucket::{Bucket, ProbeError};
 use reef_store::clock::SystemClock;
-use reef_store::config::{Config, ListenConfig, OpsConfig};
+use reef_store::config::Config;
 use reef_store::testing::Timings;
 use reef_store::{Seams, Server, StartError, Store, TlsError};
 use tokio::time::{sleep, timeout};
@@ -318,7 +318,7 @@ async fn a_database_dump_holds_no_plaintext_key() {
         return;
     };
     let store = TestStore::start(&services).await;
-    reef_store::rotate_key(&store.config, &SystemClock, false)
+    reef_store::rotate_key(&store.config, None, &SystemClock, false)
         .await
         .unwrap();
     // Which writes the TLS identity.
@@ -632,7 +632,7 @@ async fn a_rotated_key_is_sealed_under_the_kek_that_opened_the_last() {
     // Partway through replacing a KEK: this host lists the new one first, and
     // the replicas do not hold it yet.
     store.config.signing.kek_files = vec![new, old[0].clone()];
-    reef_store::rotate_key(&store.config, &SystemClock, false)
+    reef_store::rotate_key(&store.config, None, &SystemClock, false)
         .await
         .unwrap();
 
@@ -664,12 +664,12 @@ async fn a_rewrap_waits_for_the_rotation_ahead_of_it() {
     let held = store.hold("SELECT 1 FROM signing_keys FOR UPDATE").await;
     let rotate = tokio::spawn({
         let config = store.config.clone();
-        async move { reef_store::rotate_key(&config, &SystemClock, false).await }
+        async move { reef_store::rotate_key(&config, None, &SystemClock, false).await }
     });
     store.until_blocked(1).await;
     let rewrap = tokio::spawn({
         let config = store.config.clone();
-        async move { reef_store::rewrap_keys(&config).await }
+        async move { reef_store::rewrap_keys(&config, None).await }
     });
     store.until_blocked(2).await;
 
@@ -774,7 +774,7 @@ async fn serve_refuses_a_store_with_no_signing_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn serve_refuses_plaintext_ops_off_loopback_and_a_listener_off_it() {
+async fn serve_refuses_plaintext_ops_off_loopback() {
     let Some(services) = TestServices::from_env() else {
         return;
     };
@@ -784,16 +784,6 @@ async fn serve_refuses_plaintext_ops_off_loopback_and_a_listener_off_it() {
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     assert!(
         stderr(&refused).contains("ops.address"),
-        "{}",
-        stderr(&refused)
-    );
-
-    store.config.ops = OpsConfig::default();
-    store.config.listen = ListenConfig::default();
-    let refused = reef_store(&store, &["serve"]);
-    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
-    assert!(
-        stderr(&refused).contains("not a loopback address"),
         "{}",
         stderr(&refused)
     );
@@ -1019,7 +1009,7 @@ async fn a_damaged_tls_identity_is_not_a_lost_kek() {
     let said = refused.to_string();
     assert!(said.contains("DELETE FROM tls_identity"), "{said}");
     assert!(said.contains("tls.cert_file"), "{said}");
-    let rotated = reef_store::rotate_key(&store.config, &SystemClock, true)
+    let rotated = reef_store::rotate_key(&store.config, None, &SystemClock, true)
         .await
         .unwrap();
     assert_eq!(rotated.dropped_pin, None);
@@ -1128,7 +1118,7 @@ async fn an_identity_under_an_unlisted_kek_id_is_replaced() {
         "{refused}"
     );
 
-    let rotated = reef_store::rotate_key(&store.config, &SystemClock, true)
+    let rotated = reef_store::rotate_key(&store.config, None, &SystemClock, true)
         .await
         .unwrap();
 
@@ -1172,7 +1162,7 @@ async fn serve_says_what_is_wrong_with_the_signing_key_and_when_it_is_over() {
     let dir = tempfile::tempdir().unwrap();
     let mut elsewhere = store.config.clone();
     elsewhere.signing.kek_files = vec![another_kek(dir.path(), "new", 9)];
-    reef_store::rotate_key(&elsewhere, &SystemClock, true)
+    reef_store::rotate_key(&elsewhere, None, &SystemClock, true)
         .await
         .unwrap();
     server

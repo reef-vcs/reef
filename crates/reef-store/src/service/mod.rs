@@ -1,7 +1,10 @@
-//! The gRPC router (ADR 0129 decision 13): the age of the tokens outermost,
-//! then authentication, then the bounds on a call, then the services. The other four services of the
-//! protocol are not registered yet, so they answer `UNIMPLEMENTED`.
+//! The gRPC router (ADR 0129 decision 13): the metrics outermost, so that they
+//! count every answer, then the age of the tokens, the bounds a token is held
+//! to, authentication, the bounds on a call, and the services. The other four
+//! services of the protocol are not registered yet, so they answer
+//! `UNIMPLEMENTED`.
 
+mod guard;
 mod repository;
 
 use std::future::Future;
@@ -23,7 +26,10 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::Tokens;
 use crate::clock::Clock;
-use crate::store::{RETRY_AFTER_MS, Store};
+use crate::metrics::Measure;
+use crate::store::RETRY_AFTER_MS;
+pub(crate) use guard::Guard;
+pub(crate) use repository::Served;
 
 /// How long a call may take until it answers.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
@@ -32,26 +38,30 @@ const MAX_CONCURRENT_STREAMS: u32 = 1100;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-type Layers = Stack<NotImplementedLayer, Stack<Bounds, Stack<AuthLayer, Stack<Recent, Identity>>>>;
+type Layers = Stack<
+    NotImplementedLayer,
+    Stack<Bounds, Stack<AuthLayer, Stack<Guard, Stack<Recent, Stack<Measure, Identity>>>>>,
+>;
 
 pub(crate) fn router(
+    measure: Measure,
     recent: Recent,
-    authenticator: Arc<dyn Authenticator>,
-    authorizer: Arc<dyn Authorizer>,
-    store: Arc<Store>,
+    guard: Guard,
+    (authenticator, authorizer): (Arc<dyn Authenticator>, Arc<dyn Authorizer>),
     bounds: Bounds,
+    served: Served,
 ) -> Router<Layers> {
     Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .max_concurrent_streams(Some(MAX_CONCURRENT_STREAMS))
+        .layer(measure)
         .layer(recent)
+        .layer(guard)
         .layer(AuthLayer::new(authenticator, authorizer))
         .layer(bounds)
         .layer(NotImplementedLayer)
-        .add_service(RepositoryServiceServer::new(repository::Repositories(
-            store,
-        )))
+        .add_service(RepositoryServiceServer::new(served))
 }
 
 /// Refuses every call while the tokens held are too old to judge one by (ADR

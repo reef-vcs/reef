@@ -361,3 +361,15 @@ A rebuild copies `git_map` from the old index where it can read it, and computes
 This replaces decision 13's rule that only a row with `on_store` 1 may be evicted. It takes effect with R4.04's PR 4, and until then nothing is evicted.
 
 A mark is true when it is set, and nobody tells the daemon when it stops being true. So what allows removal is not the mark but the store's answer at the time: what was downloaded is kept in packs of its own, removed whole, and only after [`ConfirmObjects`](0127-store-protocol.md) has answered `ANCHORED` for every object in them. What was written on this machine is never removed to make room. There is no `accessed` table. See [R4.04's brief](../dev-tickets/phase-4/R4.04-lazy-fetch-cache.md).
+
+## Amendment, 2026-12-30 (R4.03 PR 10c-1): only an accepted ref marks `on_store`
+
+Decision 13 also marked every object `CheckObjects` or `PutObjects` reports `COMPLETE`. That is withdrawn. Until a ref reaches such an object, the store holds it only until its `retained_until`, so a mark from that answer can outlive the object. A push resumed after the store collected would skip it, and a partial GC could remove the only copy.
+
+A push marks only what the commit of an accepted `UpdateRefs` reaches, never for a bookmark under `reef/push/`, and only while the saved epoch is still that answer's and the remote is not stopped.
+
+A mark must also not outlive a clear that its answer predates, whoever cleared: another push, a reset, or a second daemon on the same repository. So the index counts its clears, in one row of a table `mark_clears`, raised in the transaction that clears. A push reads the count before its first request, and `mark_on_store` takes it and marks nothing once it moved. It marks in batches of 10,000, each in a transaction that checks the count, so a large first push does not hold the index for seconds. The table is added when an index is opened and `user_version` stays 1: a build without it ignores it and pushes nothing.
+
+Every mark is cleared when the store no longer vouches for what it held (restored, rolled back, another repository, or no such repository), when a `store_remotes` row is made, and, for every repository of the database, when the daemon's state is restored.
+
+Decision 12's `store_remotes` has no column for the URL and pin a remote was made for. The daemon keeps them in `meta` when it makes the row, and a push sends nothing anywhere else, since `remote.toml` is in the repository and two stores can hand out one repository id.

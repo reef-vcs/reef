@@ -2,13 +2,24 @@
 //! for what the shared server cannot be set to do: a standby, or commits that
 //! wait for one.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// They name socket files in the servers' own directory: nothing listens on
 /// TCP.
 pub(crate) const OLD: u16 = 5401;
 pub(crate) const NEW: u16 = 5402;
+
+/// Settings added to `data`'s own, the later of two winning.
+fn configure(data: &Path, settings: &str) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(data.join("postgresql.auto.conf"))
+        .unwrap();
+    file.write_all(settings.as_bytes()).unwrap();
+}
 
 /// A primary, and maybe its standby, stopped and removed on drop.
 pub(crate) struct Servers {
@@ -142,6 +153,94 @@ impl Servers {
             .status()
             .unwrap();
         assert!(started.success(), "{} did not start", data.display());
+    }
+
+    /// Restarts the primary archiving its log, and takes a base backup: what a
+    /// later [`Servers::recover_to`] starts from.
+    pub(crate) fn back_up(&self) {
+        let archive = self.dir().join("archive");
+        std::fs::create_dir(&archive).unwrap();
+        let primary = self.dir().join("primary");
+        configure(
+            &primary,
+            &format!(
+                "archive_mode = on\narchive_command = 'cp %p {}/%f'\n",
+                archive.display()
+            ),
+        );
+        self.stop(&primary);
+        self.start(&primary, OLD);
+        self.run(
+            "pg_basebackup",
+            &[
+                "-h",
+                self.dir().to_str().unwrap(),
+                "-p",
+                &OLD.to_string(),
+                "-U",
+                "postgres",
+                "-c",
+                "fast",
+                "-D",
+            ],
+            &self.dir().join("base"),
+        );
+    }
+
+    /// Puts the primary back to the restore point `name`: the base backup,
+    /// replayed from the archive up to there, at the address it had.
+    pub(crate) fn recover_to(&self, name: &str) {
+        let primary = self.dir().join("primary");
+        // Closes the log's last file, which the server archives as it stops.
+        let switched = self
+            .command("psql", OLD)
+            .args(["-XAtc", "SELECT pg_switch_wal()"])
+            .output()
+            .unwrap();
+        assert!(switched.status.success(), "{switched:?}");
+        self.stop(&primary);
+        std::fs::rename(&primary, self.dir().join("lost")).unwrap();
+        let copied = Command::new("cp")
+            .arg("-Rp")
+            .arg(self.dir().join("base"))
+            .arg(&primary)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        configure(
+            &primary,
+            &format!(
+                "archive_mode = off\nrestore_command = 'cp {}/%f %p'\n\
+                 recovery_target_name = '{name}'\nrecovery_target_action = 'promote'\n",
+                self.dir().join("archive").display()
+            ),
+        );
+        std::fs::write(primary.join("recovery.signal"), "").unwrap();
+        self.start(&primary, OLD);
+        // It takes connections while it still replays.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let asked = self
+                .command("psql", OLD)
+                .args(["-XAtc", "SELECT pg_is_in_recovery()"])
+                .output()
+                .unwrap();
+            if asked.stdout.trim_ascii() == b"f" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "still in recovery: {asked:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn stop(&self, data: &Path) {
+        let stopped = Command::new(self.bin.join("pg_ctl"))
+            .args(["-m", "fast", "-w", "stop", "-D"])
+            .arg(data)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(stopped.success(), "{} did not stop", data.display());
     }
 
     pub(crate) fn socket(&self, port: u16) -> PathBuf {

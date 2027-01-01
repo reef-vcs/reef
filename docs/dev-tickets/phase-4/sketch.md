@@ -152,8 +152,10 @@ impl ObjectCache {
     pub fn file_size(&self, id: &ObjectId) -> Result<Option<u64>, CacheError>;
     pub fn set_file_size(&self, id: &ObjectId, size: u64) -> Result<(), CacheError>;  // from content
     pub fn flush(&self) -> Result<(), CacheError>;
-    pub fn mark_on_store(&self, ids: &[ObjectId]) -> Result<(), CacheError>;
-    pub fn clear_on_store(&self) -> Result<(), CacheError>;    // on detecting STORE_RESTORED or STORE_ROLLED_BACK
+    pub fn clear_count(&self) -> Result<ClearCount, CacheError>;   // read before asking a store anything
+    /// In batches; `false` and nothing left marked when the count is no longer `since`.
+    pub fn mark_on_store(&self, ids: &[ObjectId], since: ClearCount) -> Result<bool, CacheError>;
+    pub fn clear_on_store(&self) -> Result<ClearCount, CacheError>; // raises the count in the same transaction
     /// Ids reachable from `roots` by references, present here, with on_store = 0. Push's candidate set.
     pub fn local_only(&self, roots: &[ObjectId]) -> Result<Vec<ObjectId>, CacheError>;
     pub fn gc(&self, heads: &[ObjectId], keep_newer_ms: i64) -> Result<GcStats, CacheError>;
@@ -319,8 +321,9 @@ pub struct Pushed { pub epoch: u64, pub reached: Vec<ObjectId> }
 pub trait PushHost: Send + Sync {
     fn staging_ids(&self) -> Result<Vec<PushId>, BoxError>;
     fn save_staging_id(&self, id: PushId) -> Result<(), BoxError>;    // before its bookmark exists
+    fn staging_under(&self, id: PushId) -> Result<(), BoxError>;      // before each later create or move
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError>;
-    fn clear_marks(&self) -> Result<(), BoxError>;                    // under the caller's marking lock
+    fn clear_marks(&self) -> Result<(), BoxError>;                    // and keep the new count
     fn new_staging_id(&self) -> PushId;                               // random
 }
 impl Repository {
@@ -342,7 +345,7 @@ impl Repository {
 impl ObjectSource for StoreSource { /* one FetchObjects per call; R4.04 replaces the policy */ }
 ```
 
-**Marking `on_store`** (PR 10c). A `COMPLETE` answer is promised only until `retained_until`, so it marks nothing. Only an `UpdateRefs` answer for a real ref, never a staging bookmark, marks, since it carries the epoch. One lock per repository covers both "check the epoch and `stopped`, then mark" and "clear, then stop"; a stop clears first and saves `stopped` second. PR 11's fetch inserts with `false` and marks under the same lock, so no buffered mark outlives a clear.
+**Marking `on_store`** (PR 10c). A `COMPLETE` answer is promised only until `retained_until`, so it marks nothing. Only an `UpdateRefs` answer for a real ref, never a staging bookmark, marks, since it carries the epoch. The index counts the clears (`mark_clears`): a push reads the count before its first request and again from its own clear, and `mark_on_store` marks nothing once the count moved, whichever daemon or command cleared. A stop clears first and saves `stopped` second. PR 11's fetch inserts with `false` and marks with a count read before its first request.
 
 `ResetStorePosition` (PR 11) calls `ListRefs`, takes `applied_sequence` from its `head_sequence`, sets `attestation_sequence` to 0, pushes again what the store lost, and saves the new baseline.
 
@@ -439,7 +442,7 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Store credentials | `reef repo clone`, `migrate` | `<state>/store-tokens.toml` | `Sync` |
 | How far the store's log is applied, its epoch and sequence | `sync::follow` | `reef.sqlite3` `store_remotes` | `PositionBook`, status reads |
 | Operation log, local bookmarks, working copies | jj, on the repository thread ([0012](../../adr/0012-daemon-process-model-and-threading.md)); migration rewrites them once | `.jj/repo/op_store`, `op_heads`, `<ws>/.jj/working_copy` | unchanged |
-| The store's bookmarks as last seen | `jj::import_remote_refs` only | the jj view's remote bookmarks for the remote | revsets, `ListChanges` |
+| The store's bookmarks as last seen | `jj::import_remote_refs`, and `Repo::record_remote_bookmark` for the one a push moved | the jj view's remote bookmarks for the remote | revsets, `ListChanges` |
 | Commit index | jj's default index, derived | `.jj/repo/index` | unchanged |
 | Migration progress | `jj::migrate`, then the daemon's step 5 | `.jj/reef-migration.json` (deleted when done), naming the state directory that owns it; `reef.sqlite3` `meta` row `reef-migration/<repo id>` | `resume_migration`, before the repository opens at start |
 | The values step 5 replaced | the daemon's step 5 and undo | `reef.sqlite3` `migration_undo`, until `--finish` | `--undo` |
@@ -452,7 +455,7 @@ The migration's DDL is 0128 decision 12's (`store_remotes`, `evidence.digest`, `
 | Eviction state | R4.04 | columns of `packs` and a table of whole closures in `index.sqlite3` | not in R4.03 |
 | Landing request ids, 24 hours | the landing service, under a lock per (caller, request id) | `reef.sqlite3` `landing_requests` | `LandChange` |
 
-Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response the position check refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; R4.04 evicts only what `ConfirmObjects` answers `ANCHORED`, never what was written on the machine; after a partial walk only `on_store` rows are collected, and from R4.03's PR 11 nothing is. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
+Rules that follow: only a checked pairing resolves an old id or aliases evidence, and a claim never shadows one; nothing but `ObjectCache::insert` writes a pack, and nobody scans, truncates or compacts a pack whose lock another instance holds; nothing but `import_remote_refs` and `record_remote_bookmark` writes a remote bookmark for a store; the daemon never writes a store ref except through `UpdateRefs`, and imports nothing from a response the position check refuses or a ref `import_remote_refs` cannot walk; `Backend::gc` never calls the network; R4.04 evicts only what `ConfirmObjects` answers `ANCHORED`, never what was written on the machine; after a partial walk only `on_store` rows are collected, and from R4.03's PR 11 nothing is. The store's own state and its owners are in [R4.02's table](#who-owns-each-piece-of-state).
 
 ## R4.02 store server
 

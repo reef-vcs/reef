@@ -28,6 +28,9 @@ use crate::error::{BoxError, SyncError};
 const STAGING_PREFIX: &str = "reef/push/";
 /// How many names a new staging bookmark tries before the push gives up.
 const NAME_ATTEMPTS: usize = 8;
+/// The most staging bookmarks remembered below one commit. A head whose are
+/// all taken by other heads starts another.
+const NEAREST: usize = 16;
 
 /// The id of one staging bookmark, `reef/push/<16 hex digits>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,22 +54,28 @@ impl PushId {
 pub trait PushHost: Send + Sync {
     /// The ids saved by pushes of this ref and not forgotten since.
     ///
-    /// One can stay saved after a push succeeded: no run that could forget it
-    /// saw a bookmark under it, so its create may still be on its way. A
-    /// later push deletes the bookmark if it landed, and stages under the id
-    /// before it makes another.
+    /// One can stay saved after a push succeeded: its create may still be on
+    /// its way, because no run has seen a bookmark under it, or because a run
+    /// that found none staged under it again. A later push deletes the
+    /// bookmark if it landed, and stages under the id before it makes
+    /// another.
     fn staging_ids(&self) -> Result<Vec<PushId>, BoxError>;
 
     /// Saves `id`, durably: the bookmark it names is created next, and a
     /// crash must leave no bookmark that nothing names.
     fn save_staging_id(&self, id: PushId) -> Result<(), BoxError>;
 
+    /// A bookmark is about to be created or moved under `id`, which is saved
+    /// already: what ages ids by when they were saved starts `id`'s age again,
+    /// since the store ages the bookmark by when it last moved.
+    fn staging_under(&self, id: PushId) -> Result<(), BoxError>;
+
     /// The store has no bookmark of this push's under these ids any more.
     fn forget_staging_ids(&self, ids: &[PushId]) -> Result<(), BoxError>;
 
-    /// Clears the cache's `on_store` marks, under the lock that covers the
-    /// caller's marking: the store lacks an object a mark said it held. The
-    /// objects are walked again, marks ignored, only after this returns.
+    /// Clears the cache's `on_store` marks: the store lacks an object a mark
+    /// said it held. The objects are walked again, marks ignored, only after
+    /// this returns.
     fn clear_marks(&self) -> Result<(), BoxError>;
 
     /// An id for a new staging bookmark.
@@ -102,8 +111,8 @@ pub struct Pushed {
     pub epoch: u64,
     /// The objects the ref reaches that no mark covered, each after what it
     /// references. The store holds them all, as of that answer: the caller
-    /// may mark them `on_store`, if it is still at `epoch`, under the lock
-    /// that covers its clearing.
+    /// may mark them `on_store`, if it is still at `epoch` and nothing else
+    /// has cleared the marks since before this push.
     ///
     /// One narrow case lists objects that are gone: the answer was lost, and
     /// before the log was read another writer moved the ref away and the
@@ -144,6 +153,20 @@ pub enum PushError {
         .new.hex()
     )]
     NotFastForward {
+        /// Where the ref is.
+        expected: ObjectId,
+        /// Where it was to go.
+        new: ObjectId,
+    },
+    /// The ref is at a commit the cache does not hold, and the move is no
+    /// fast-forward through what it does hold, so whether it rewrites the
+    /// same change cannot be told.
+    #[error(
+        "the ref is at {}, which is not held here, so whether moving it to {} rewrites the same change cannot be told; fetch it, or force the push",
+        .expected.hex(),
+        .new.hex()
+    )]
+    ExpectedNotHeld {
         /// Where the ref is.
         expected: ObjectId,
         /// Where it was to go.
@@ -207,6 +230,7 @@ impl Classify for PushError {
             }
             PushError::StagingMoved { .. }
             | PushError::NotFastForward { .. }
+            | PushError::ExpectedNotHeld { .. }
             | PushError::ObjectsMissing { .. }
             | PushError::NoStagingName => ErrorKind::Conflict,
             PushError::Quota { .. } => ErrorKind::Unavailable,
@@ -261,9 +285,10 @@ fn may_move(
     if expected == new || expected == ObjectId::ROOT_COMMIT {
         return Ok(());
     }
-    if let Some(old) = cache.get(&expected)? {
+    let old = cache.get(&expected)?;
+    if let Some(old) = &old {
         let tip = read(cache, new, None)?;
-        if commit(expected, &old)?.change_id == commit(new, &tip)?.change_id {
+        if commit(expected, old)?.change_id == commit(new, &tip)?.change_id {
             return Ok(());
         }
     }
@@ -280,7 +305,10 @@ fn may_move(
         let parents = commit(id, &encoding)?.parents;
         queue.extend(parents.into_iter().map(|parent| (parent, Some(id))));
     }
-    Err(PushError::NotFastForward { expected, new })
+    Err(match old {
+        Some(_) => PushError::NotFastForward { expected, new },
+        None => PushError::ExpectedNotHeld { expected, new },
+    })
 }
 
 /// The commits on the store that this run has not staged.
@@ -321,9 +349,9 @@ impl Pending {
             .collect()
     }
 
-    /// For each of `heads`, those of `lines` that it descends from through
-    /// pending commits, nearest first: moving a bookmark from one of them to
-    /// the head is a fast-forward. Nearest is by the number of steps, then by
+    /// For each of `heads`, the nearest [`NEAREST`] of `lines` that it
+    /// descends from through pending commits, nearest first: moving a
+    /// bookmark from one of them to the head is a fast-forward. Nearest is by the number of steps, then by
     /// the order of the parents on the way. One pass, however many the heads.
     fn below(&self, heads: &[ObjectId], lines: &HashSet<ObjectId>) -> Vec<Vec<ObjectId>> {
         // Each commit's list, and what to add to its distances: a commit whose
@@ -350,6 +378,8 @@ impl Pending {
                     all.sort_by_key(|&(steps, _)| steps);
                     let mut listed = HashSet::new();
                     all.retain(|&(_, line)| listed.insert(line));
+                    // Else the lists take lines times merges of memory.
+                    all.truncate(NEAREST);
                     (Rc::new(all), 0)
                 }
             };
@@ -424,6 +454,10 @@ struct Run<'a> {
     /// Ids a bookmark has been under. Only these are forgotten when the push
     /// ends: the create of any other may still be on its way.
     seen: HashSet<PushId>,
+    /// Saved ids with no bookmark when this run first looked. They are not
+    /// forgotten even when the run stages under one: the bookmark it then
+    /// sees is its own, and the earlier create may still land.
+    unproven: HashSet<PushId>,
     /// Bookmarks created again since the last upload.
     recreated: HashSet<PushId>,
 }
@@ -621,6 +655,7 @@ impl Run<'_> {
         from: Option<ObjectId>,
         to: ObjectId,
     ) -> Result<(), PushError> {
+        self.host.staging_under(id).map_err(PushError::Host)?;
         self.update(&[id.update(from, Some(to))])
             .await
             .map_err(of_staging)?;
@@ -632,6 +667,7 @@ impl Run<'_> {
     async fn new_line(&mut self, head: ObjectId) -> Result<(), PushError> {
         for _ in 0..NAME_ATTEMPTS {
             let (id, saved_before) = if let Some(id) = self.spare.pop() {
+                self.host.staging_under(id).map_err(PushError::Host)?;
                 (id, true)
             } else {
                 let id = self.host.new_staging_id();
@@ -685,7 +721,7 @@ impl Run<'_> {
                     for more in rest.chunks(MAX_REF_UPDATES) {
                         self.update(more).await.map_err(of_staging)?;
                     }
-                    let ids: Vec<PushId> = self.seen.iter().copied().collect();
+                    let ids: Vec<PushId> = self.seen.difference(&self.unproven).copied().collect();
                     self.host
                         .forget_staging_ids(&ids)
                         .map_err(PushError::Host)?;
@@ -757,9 +793,11 @@ impl Repository {
             lines: BTreeMap::new(),
             spare: host.staging_ids().map_err(PushError::Host)?,
             seen: HashSet::new(),
+            unproven: HashSet::new(),
             recreated: HashSet::new(),
         };
         run.read_refs().await?;
+        run.unproven = run.spare.iter().copied().collect();
         if !run.holds && !push.force {
             may_move(cache, push.expected, push.new)?;
         }
