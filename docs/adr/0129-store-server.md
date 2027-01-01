@@ -1364,6 +1364,8 @@ What building `FetchObjects` and `FetchCommits` settled or changed.
 
 **A stalled reader costs its connection.** `hyper` does not poll the body of a reader that has closed its window, so no ending reaches it and its body, its places and up to 2 frames stay. Where an ending is not taken within 5 s the connection is closed, which ends its other calls too.
 
+**One assembly place a call.** PR 3a kept a place for each object a call assembled, so a call that ended three incomplete large objects was refused with nothing else running. A call now takes one place for all its parts, which run one after another, and keeps it until it has walked what it kept of them, still at most 16 MiB of encodings.
+
 **Reads.** Any replica serves them, owner or not, since an id names one object; a blocked repository refuses them. An object is read by its repository's rows and segments, so one that only another repository has is missing, as one nobody has.
 
 **`complete` is the stored flag.** A frame reports the row's `complete`, and runs no walk: an object stored before what it names, and not asked about since, is reported without it, where `MemoryStore` reports it complete.
