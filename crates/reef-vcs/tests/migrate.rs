@@ -841,6 +841,38 @@ fn a_branch_git_cannot_read_blocks_the_check_and_is_left_by_an_import() {
     assert_eq!(done["abandoned_commits"], 0, "{done}");
 }
 
+// gix cannot read reftable.
+#[test]
+fn a_reftable_repository_is_refused() {
+    let env = Env::start();
+    let root = env.dir().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let init = env
+        .prepare(Command::new("git"))
+        .current_dir(&root)
+        .args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+        .output()
+        .unwrap();
+    if !init.status.success() {
+        return; // A git before 2.45.
+    }
+    std::fs::write(root.join("first"), "one\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "first"]);
+    let output = env.register_output(&root);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let report = env.check(&root);
+
+    assert_eq!(
+        reasons(&report),
+        ["MIGRATION_SOURCE_UNSUPPORTED"],
+        "{report}"
+    );
+    let message = report["blockers"][0]["message"].as_str().unwrap();
+    assert!(message.contains("reftable"), "{message}");
+}
+
 // An object that does not read is the converter's to report, if the history needs it.
 #[test]
 fn a_damaged_object_does_not_end_the_check_unexplained() {

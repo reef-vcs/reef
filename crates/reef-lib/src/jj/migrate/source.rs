@@ -71,6 +71,16 @@ impl Layout {
         let git_dir = git_dir.canonicalize().map_err(io_at(&git_dir))?;
         let options = gix::open::Options::default().open_path_as_is(true);
         let git = gix::open_opts(&git_dir, options).map_err(MigrateError::git)?;
+        let refs = git.config_snapshot().string("extensions.refStorage");
+        if refs.is_some_and(|refs| refs.eq_ignore_ascii_case(b"reftable")) {
+            // No command is offered: what jj has written beside such refs stops
+            // `git refs migrate`.
+            return Err(unsupported(
+                "its git repository keeps refs as reftable, which Reef cannot read: keep \
+                 it on git"
+                    .to_owned(),
+            ));
+        }
         if git.is_shallow().map_err(MigrateError::git)? {
             return Err(MigrateError::Shallow {
                 git: git_command(git.git_dir()),
