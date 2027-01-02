@@ -272,14 +272,18 @@ fn over_store_limits(commits: &[CommitShape]) -> Option<String> {
             ))
         })
         .collect();
-    (!over.is_empty()).then(|| {
-        format!(
-            "commits over a store's limits, which no store takes, nor any commit built on \
-             them: {} ({}). This stops no migration, and the repository works without a store",
-            over.len(),
-            listed(&over)
-        )
-    })
+    let (commits, are, subject, object) = match over.len() {
+        0 => return None,
+        1 => ("commit", "is", "it", "it"),
+        _ => ("commits", "are", "they", "them"),
+    };
+    Some(format!(
+        "{} {commits} {are} too wide for a Reef store server, which is optional: {}. The \
+         migration is not stopped and nothing is wrong with the {commits}, but {subject}, and any \
+         commit built on {object}, cannot be pushed to a store server",
+        over.len(),
+        listed(&over)
+    ))
 }
 
 /// Whether `error` comes of a volume with no room, as the system or SQLite says it.
@@ -683,11 +687,18 @@ mod tests {
         let fits = [merge(0, 2)];
         assert_eq!(over_store_limits(&fits), None);
 
+        let one = over_store_limits(&[merge(1, 2000)]).unwrap();
+        assert!(one.starts_with("1 commit is too wide"), "{one}");
+        assert!(
+            one.contains("with the commit, but it, and any commit built on it, cannot"),
+            "{one}"
+        );
+
         let many: Vec<_> = (1..=NAMED + 2).map(|n| merge(n, 2000)).collect();
         let warning = over_store_limits(&many).unwrap();
 
-        assert!(warning.contains(": 7 ("), "{warning}");
-        assert!(warning.contains("and 2 more)"), "{warning}");
+        assert!(warning.starts_with("7 commits are too wide"), "{warning}");
+        assert!(warning.contains("and 2 more. The migration"), "{warning}");
         assert!(
             warning.contains(&many[NAMED - 1].id.to_string()),
             "{warning}"

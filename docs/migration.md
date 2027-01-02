@@ -44,9 +44,9 @@ The converter stops at its first refusal, so there may be more behind it.
 
 The commits whose old ids will not resolve are the ones Reef cannot rebuild exactly as git has them. An export of history that includes them to a new git host, which Reef cannot do yet, would refuse them.
 
-### Commits no store takes
+### Commits too wide for a Reef store server
 
-A [store](store-protocol.md) takes a commit of at most 1,024 parents and 2,047 trees (a conflicted commit has one tree for each side and base). Git allows more, and so does Reef's format. The check names such commits in `warnings`, by their git ids: the first five and how many more. It stops no migration, and the repository works without a store, but neither these commits nor any commit built on them can be pushed to one.
+A [Reef store server](store-protocol.md), which is optional, takes a commit of at most 1,024 parents and 2,047 trees (a conflicted commit has one tree for each side and base). Git allows more, and so does Reef's format. The check names such commits in `warnings`, by their git ids: the first five and how many more. It stops no migration, and the repository works without a store, but neither these commits nor any commit built on them can be pushed to one.
 
 ## Disk and time
 
