@@ -68,7 +68,12 @@ impl RepositoryService for RepositoriesService {
         let registered = self
             .state
             .manager
-            .register_repository(PathBuf::from(request.path), if_not_jj, agent)
+            .register_repository(
+                PathBuf::from(request.path),
+                if_not_jj,
+                request.take_in_git,
+                agent,
+            )
             .await
             .map_err(status)?;
         let record = &registered.record;
@@ -128,6 +133,7 @@ impl RepositoryService for RepositoriesService {
         Ok(Response::new(ListRepositoriesResponse {
             repositories,
             next_page_token,
+            own_git: crate::git::Guards::uses_own_git(&self.state.config),
         }))
     }
 

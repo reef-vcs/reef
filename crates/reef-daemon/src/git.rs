@@ -1,7 +1,12 @@
 //! The git a fetch or push runs (R4.14, ADR 0070): each step goes through
 //! the guard (`reef_client::git_guard`, a mode of the `reef` binary), and
 //! what the guard reports, never git's words, says why git was ended.
+//!
+//! Where no git program is found, a fetch runs Reef's own git code
+//! (`reef_lib::git_wire`) in its place, as this daemon's binary under the
+//! same guard.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +27,9 @@ pub struct Guards {
     /// `reef` beside the daemon, read at start: the running binary's path
     /// can change under it.
     beside: PathBuf,
+    /// This daemon's binary, read at start for the same reason: it runs
+    /// Reef's own fetch.
+    own: PathBuf,
     dir: PathBuf,
     next: AtomicU64,
     /// That a refusal was logged: once is enough.
@@ -45,6 +53,7 @@ impl Guards {
         }
         Guards {
             beside,
+            own: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("reef-daemon")),
             dir,
             next: AtomicU64::new(0),
             said: Arc::default(),
@@ -66,11 +75,26 @@ impl Guards {
             .unwrap_or_else(|| self.beside.clone())
     }
 
+    /// Whether Reef's own git code stands in for git: the person named no
+    /// git of their own, and the daemon's `PATH` has none.
+    pub(crate) fn uses_own_git(config: &Config) -> bool {
+        config.file.gc.git_executable == "git" && !git_installed(&|name| std::env::var_os(name))
+    }
+
     /// One run of git, ended at `deadline`.
     pub(crate) fn step(&self, config: &Config, deadline: Instant) -> Step {
+        let git = PathBuf::from(&config.file.gc.git_executable);
+        self.guarded(config, deadline, git, false)
+    }
+
+    /// One run of Reef's own git code, under the same bounds.
+    pub(crate) fn own_step(&self, config: &Config, deadline: Instant) -> Step {
+        self.guarded(config, deadline, self.own.clone(), true)
+    }
+
+    fn guarded(&self, config: &Config, deadline: Instant, git: PathBuf, own: bool) -> Step {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let report = self.dir.join(format!("{number}.report"));
-        let git = PathBuf::from(&config.file.gc.git_executable);
         let memory = config.file.git.memory_limit.0;
         let order = Order {
             git: git.clone(),
@@ -95,6 +119,7 @@ impl Guards {
             },
             report,
             git,
+            own,
             memory,
             said: Arc::clone(&self.said),
         }
@@ -165,11 +190,25 @@ pub(crate) struct Step {
     pub(crate) runner: GitRunner,
     report: PathBuf,
     git: PathBuf,
+    own: bool,
     memory: u64,
     said: Arc<AtomicBool>,
 }
 
 impl Step {
+    /// The guarded command, for a step that starts it itself.
+    pub(crate) fn command(&self) -> std::process::Command {
+        let program = self.runner.program.as_deref().unwrap_or(Path::new("reef"));
+        let mut command = std::process::Command::new(program);
+        command.envs(&self.runner.environment);
+        command
+    }
+
+    /// Where Reef's own git code writes its answer.
+    pub(crate) fn response(&self) -> PathBuf {
+        self.report.with_extension("response")
+    }
+
     /// Ends what this step's guard left running because it was killed.
     pub(crate) fn sweep(&self) {
         git_guard::end_left_behind(&self.report);
@@ -198,7 +237,13 @@ impl Step {
             return Some(Stopped::NoGuard(program.to_owned()));
         }
         if report.no_git.is_some() {
-            return Some(Stopped::NoGit(self.git.display().to_string()));
+            // Reef's own git code is the daemon's binary: without it, what
+            // the guard runs under is gone, not git.
+            return Some(if self.own {
+                Stopped::NoGuard(self.git.clone())
+            } else {
+                Stopped::NoGit(self.git.display().to_string())
+            });
         }
         match report.ended? {
             Ended::Deadline => Some(Stopped::Deadline),
@@ -221,5 +266,58 @@ impl Drop for Step {
             );
         }
         let _ = std::fs::remove_file(&self.report);
+    }
+}
+
+/// Whether a git program is found on `PATH`.
+fn git_installed(env: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    // With no `PATH` at all the system still looks in its own places.
+    if env("PATH").is_none() {
+        return true;
+    }
+    match reef_lib::git_wire::on_path("git", env) {
+        None => false,
+        // On macOS this one only asks to install the developer tools, until
+        // they are there.
+        Some(git) => {
+            !(cfg!(target_os = "macos") && git == Path::new("/usr/bin/git")) || developer_tools()
+        }
+    }
+}
+
+/// Whether macOS has developer tools; asking shows no dialog.
+fn developer_tools() -> bool {
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    FOUND.load(Ordering::Relaxed) || {
+        let found = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("-p")
+            .output()
+            .map_or(true, |output| output.status.success());
+        FOUND.store(found, Ordering::Relaxed);
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_is_installed_when_the_path_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let found = |path: Option<&Path>| {
+            git_installed(&|name| {
+                assert_eq!(name, "PATH");
+                path.map(|path| path.as_os_str().to_owned())
+            })
+        };
+        assert!(!found(Some(dir.path())));
+        assert!(found(None), "the system still finds its own");
+        let git = dir.path().join("git");
+        std::fs::write(&git, "").unwrap();
+        assert!(!found(Some(dir.path())), "not a program");
+        std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert!(found(Some(dir.path())));
     }
 }

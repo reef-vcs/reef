@@ -91,6 +91,12 @@ message RegisterRepositoryRequest {
   string path = 1;
   // What to do when no jj repository contains `path`.
   IfNotJj if_not_jj = 2;
+  // For a repository registered already: take in the branches, tags and `HEAD`
+  // that git has and jj does not, which hides commits git no longer reaches.
+  // For a call a person makes to register, as `reef repo register` is; one
+  // made on the way to something else, as `reef init` is, leaves it false.
+  // A `.jj` this call creates takes git's branches and tags in either way.
+  bool take_in_git = 3;
 }
 
 // A registered repository.
@@ -101,8 +107,8 @@ message RegisterRepositoryResponse {
   bool already_registered = 2;
   // This call created `.jj` in the checkout.
   bool initialized_jj = 3;
-  // With `already_registered`: how many branches, the remotes' included, the
-  // call took in from git.
+  // With `already_registered` and `take_in_git`, as the fields below are: how
+  // many branches, the remotes' included, the call took in from git.
   uint32 imported_branches = 4;
   // With `already_registered`: how many tags it took in.
   uint32 imported_tags = 5;
@@ -147,6 +153,9 @@ message ListRepositoriesResponse {
   repeated Repository repositories = 1;
   // The token for the next page; empty on the last page.
   string next_page_token = 2;
+  // No git program was found, so the daemon fetches with Reef's own git
+  // code, and cannot publish or push landed history (R4.14).
+  bool own_git = 3;
 }
 
 // Unregister a repository.

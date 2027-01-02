@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use reef_lib::error::ErrorChain;
-use reef_lib::jj::{CheckedTrees, ReadonlyRepo, Repo, UserSettings};
+use reef_lib::jj::{CheckedTrees, ReadonlyRepo, Repo, UserSettings, out_of_pack_slots};
 use tokio::sync::oneshot;
 
 use super::{RegistryError, RepoHandle, RepoHead, backend_kind_u8};
@@ -198,13 +198,18 @@ fn run(mut head: RepoHead, rx: &mpsc::Receiver<Message>) {
 
 /// [`Repo::reread_packs`] before a job. It takes the store's lock, so a
 /// lock that a panic off this thread poisoned panics here: the repository
-/// is reopened, as after a job's own panic.
+/// is reopened, as after a job's own panic. It is also reopened once there
+/// are more packs than its store has room for, whoever added them.
 fn reread_packs(head: &mut RepoHead) {
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pollster::block_on(head.repo.reread_packs())
     }));
     match read {
         Ok(Ok(())) => {}
+        Ok(Err(error)) if out_of_pack_slots(&error) => {
+            head.note_packs_outgrown();
+            reload(head);
+        }
         Ok(Err(error)) => {
             tracing::error!(error = %ErrorChain(&error), "cannot list the git packs again");
         }

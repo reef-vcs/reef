@@ -51,7 +51,7 @@ impl Assembled<'_> {
             objects::settle_segment(tx, repo, segment, 0, 0, times.now()).await?;
             return Ok(None);
         }
-        let known = objects::children(tx, repo, &below, times.expired()).await?;
+        let (known, generations) = objects::children(tx, repo, &below, times.expired()).await?;
         let decided = verified.clone();
         let computed =
             blocking(move || batch_complete(std::slice::from_ref(&decided), &known) == [true])
@@ -62,8 +62,8 @@ impl Assembled<'_> {
             offset: 0,
             complete,
         };
-        let inserted =
-            objects::insert(tx, repo, segment, &[row], times.until(), times.now()).await?;
+        let (until, now) = (times.until(), times.now());
+        let inserted = objects::insert(tx, repo, segment, &[row], &generations, until, now).await?;
         // Another caller's upload, or a whole object, got here first.
         let mut added = usage::Usage::default();
         if inserted.contains(&id) {

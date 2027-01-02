@@ -178,6 +178,7 @@ impl WorkspacesService {
             recent_snapshots: recent.iter().map(v1::SnapshotEntry::from).collect(),
             at_operation: view.id,
             disk_status: None,
+            own_git: false,
         }))
     }
 
@@ -820,6 +821,7 @@ impl WorkspaceService for WorkspacesService {
                 .collect(),
             at_operation: String::new(),
             disk_status: disk_status(&self.state).await,
+            own_git: crate::git::Guards::uses_own_git(&self.state.config),
         }))
     }
 

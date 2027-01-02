@@ -71,7 +71,7 @@ pub use oplog::{OpKind, OpMeta};
 pub use reef_backend::ReefBackend;
 pub use repo::{
     ChangeIdHex, ChangeSummary, CommitIdHex, InitError, OpenError, OperationIdHex, ParseHexIdError,
-    Repo, view_wc_commit,
+    Repo, out_of_pack_slots, view_wc_commit,
 };
 pub use restore::RecreateWorkingCopyError;
 pub use snapshot::{

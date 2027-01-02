@@ -53,6 +53,11 @@ success-output = "immediate"
 # retries. The overrides above apply to this profile too.
 [profile.ci]
 retries = 2
+# A run goes on after a test has failed every try, so one failure does not leave hundreds of tests
+# without a result. Up to ten and not all: a change that breaks something basic fails hundreds, each
+# tried three times and many only after a long wait, and the job could meet its time limit before it
+# had said which.
+fail-fast = { max-fail = 10 }
 
 [profile.ci.junit]
 path = "junit.xml"

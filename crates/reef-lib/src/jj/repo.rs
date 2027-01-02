@@ -28,7 +28,7 @@ use super::factories::{BackendKind, NoSources, store_factories};
 use super::fence::{ReefIndexStore, ReefOpHeadsStore, ReefOpStore, ReefWorkspaceStore};
 use super::oplog::{IMPORT_GIT_HEAD, OpKind, OpMeta};
 use super::reef_backend::ReefBackend;
-use crate::error::{Classify, ErrorKind, classify_by_source};
+use crate::error::{Classify, ErrorChain, ErrorKind, classify_by_source};
 
 macro_rules! hex_id {
     ($(#[$doc:meta])* $name:ident, $what:literal) => {
@@ -265,6 +265,16 @@ pub(crate) fn backend_kind_of(store: &Store) -> BackendKind {
     } else {
         BackendKind::Git
     }
+}
+
+/// Whether `error` says the store has no room for the packs now there. Its
+/// room is set when it is opened (gitoxide's index slots: 32, or a tenth more
+/// than the packs there then), so only a new store, from [`Repo::open`],
+/// reads them.
+pub fn out_of_pack_slots(error: &(dyn std::error::Error + 'static)) -> bool {
+    ErrorChain(error)
+        .to_string()
+        .contains("too few index slots")
 }
 
 /// [`Repo::reread_packs`]. gix answers "exists" from the pack indexes it
