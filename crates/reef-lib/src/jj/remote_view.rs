@@ -151,22 +151,7 @@ pub struct Given {
 }
 
 /// Those of `commits` this repository holds.
-///
-/// # Errors
-///
-/// The index cannot be read.
-pub async fn held_of(
-    repo: &ReadonlyRepo,
-    commits: &[ObjectId],
-) -> Result<HashSet<ObjectId>, PushError> {
-    let mut found = HashSet::new();
-    for id in held_ids(repo, commits).await? {
-        found.insert(convert::commit_id(&id)?);
-    }
-    Ok(found)
-}
-
-async fn held_ids(repo: &ReadonlyRepo, commits: &[ObjectId]) -> Result<Vec<CommitId>, PushError> {
+async fn held_of(repo: &ReadonlyRepo, commits: &[ObjectId]) -> Result<Vec<CommitId>, PushError> {
     let mut found = Vec::new();
     for &commit in commits {
         let commit = commit_id(commit);
@@ -216,9 +201,9 @@ pub async fn give(repo: &ReadonlyRepo, new: ObjectId, tips: &[Tip]) -> Result<Gi
     let root = repo.store().root_commit_id().clone();
     let mut before = Vec::new();
     for tip in tips {
-        let held_tip = held_ids(repo, &[tip.commit]).await?;
+        let held_tip = held_of(repo, &[tip.commit]).await?;
         if held_tip.is_empty() {
-            before.extend(held_ids(repo, &tip.parents).await?);
+            before.extend(held_of(repo, &tip.parents).await?);
         } else {
             before.extend(held_tip);
         }
@@ -267,11 +252,11 @@ pub async fn given_of(
     tips: &[ObjectId],
     commits: &[ObjectId],
 ) -> Result<Vec<GivenCommit>, PushError> {
-    let tips = held_ids(repo, tips).await?;
+    let tips = held_of(repo, tips).await?;
     if tips.is_empty() {
         return Ok(Vec::new());
     }
-    let commits = held_ids(repo, commits).await?;
+    let commits = held_of(repo, commits).await?;
     let mut given = Vec::new();
     for id in reachable(repo, &tips, commits).await? {
         given.push(given_commit(repo, &id).await?);

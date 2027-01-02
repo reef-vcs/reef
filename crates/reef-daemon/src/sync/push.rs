@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::attest::{self, SentAttestations};
-use super::sender::{Context, Senders, Ticket};
+use super::sender::{Context, PUSH_WAIT, Senders, Ticket};
 use crate::daemon::AppState;
 use crate::db::{Db, DbError, StoreRemoteRow, StoreStop};
 use crate::model::{RepoId, Timestamp};
@@ -222,6 +222,7 @@ pub enum PushPoint {
     /// The view and the marks are written; no attestation is sent.
     Marked,
     /// A remote's task is about to make a pass; ending there, it answers no push.
+    #[cfg(feature = "testing")]
     Sending,
 }
 
@@ -273,6 +274,8 @@ pub struct StorePushes {
     hook: Mutex<Option<Hook>>,
     #[cfg(feature = "testing")]
     call_budget: Mutex<Option<Duration>>,
+    #[cfg(feature = "testing")]
+    push_wait: Mutex<Option<Duration>>,
 }
 
 impl std::fmt::Debug for StorePushes {
@@ -292,6 +295,12 @@ impl StorePushes {
     #[cfg(feature = "testing")]
     pub fn set_call_budget(&self, budget: Duration) {
         *lock(&self.call_budget) = Some(budget);
+    }
+
+    /// Has pushes wait `wait` for their sender in place of two seconds, from now on.
+    #[cfg(feature = "testing")]
+    pub fn set_push_wait(&self, wait: Duration) {
+        *lock(&self.push_wait) = Some(wait);
     }
 
     /// Whether the task that sends what `remote` of `repo` is owed runs.
@@ -368,6 +377,10 @@ pub async fn push(
         budget: lock(&pushes.call_budget).unwrap_or(attest::CALL_BUDGET),
         #[cfg(not(feature = "testing"))]
         budget: attest::CALL_BUDGET,
+        #[cfg(feature = "testing")]
+        push_wait: lock(&pushes.push_wait).unwrap_or(PUSH_WAIT),
+        #[cfg(not(feature = "testing"))]
+        push_wait: PUSH_WAIT,
         key,
         request,
     };
@@ -436,6 +449,8 @@ struct Job {
     hook: Option<Hook>,
     /// How long the sender gives one call to the store.
     budget: Duration,
+    /// How long the push waits for the sender.
+    push_wait: Duration,
     key: RefKey,
     request: StorePush,
 }
@@ -484,14 +499,14 @@ impl Job {
             cache: Arc::clone(&cache),
             since: Mutex::new(since),
         };
-        let pushed = self
+        let (pushed, found) = self
             .send(&row.store_repository_id, &cache, &host, &plan)
             .await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
         // Owed before the view records the push: a push cut between them finds the same
         // commits again. Failing, it saves no tip, and a later push that reaches them does.
-        self.owe(&row, plan.new).await;
+        self.owe(&row, found, plan.new).await;
         let recorded = self
             .record(&plan)
             .await
@@ -520,6 +535,7 @@ impl Job {
             credential: credential.clone(),
             shutdown: self.shutdown.clone(),
             budget: self.budget,
+            push_wait: self.push_wait,
             #[cfg(feature = "testing")]
             hook: self.hook.clone(),
         });
@@ -529,7 +545,7 @@ impl Job {
 
     /// Saves what the push owes the remote. The push has succeeded, so a failure is only
     /// reported, as is how much is owed for a shutdown to answer with.
-    async fn owe(&self, row: &StoreRemoteRow, new: ObjectId) {
+    async fn owe(&self, row: &StoreRemoteRow, found: Option<ObjectId>, new: ObjectId) {
         let (repo, remote) = (self.request.repo, &self.request.remote);
         let step = attest::Step {
             db: &self.db,
@@ -542,7 +558,14 @@ impl Job {
             sigstore: self.sigstore.clone(),
             report: &|_| {},
         };
-        let problem = step.owe(new).await.err().map(|error| {
+        // What the store was found to have first: an amend since leaves it outside `new`.
+        let owed = async {
+            if let Some(found) = found {
+                step.owe(found).await?;
+            }
+            step.owe(new).await
+        };
+        let problem = owed.await.err().map(|error| {
             tracing::warn!(
                 store_remote = %remote,
                 error = %ErrorChain(&error),
@@ -606,7 +629,7 @@ impl Job {
         cache: &ObjectCache,
         host: &Host,
         plan: &BookmarkPush,
-    ) -> Result<Pushed, StorePushError> {
+    ) -> Result<(Pushed, Option<ObjectId>), StorePushError> {
         let repo = self.request.repo;
         let remote = &self.request.remote;
         let repository = self
@@ -626,6 +649,8 @@ impl Job {
             agent: self.request.agent.clone(),
         };
         let mut outcome = repository.push(cache, host, &update(plan)).await;
+        // A commit an earlier push sent, which the store shows it has.
+        let mut found = None;
         if !sent.is_empty()
             && matches!(
                 outcome,
@@ -644,10 +669,12 @@ impl Job {
                 // The local bookmark may have moved since `plan`.
                 if again.new == plan.new {
                     outcome = repository.push(cache, host, &update(&again)).await;
+                    found = Some(at);
                 }
             }
         }
-        outcome.map_err(|error| self.failed(cache, error))
+        let pushed = outcome.map_err(|error| self.failed(cache, error))?;
+        Ok((pushed, found))
     }
 
     async fn connect(&self, store_repository_id: &str) -> Result<Repository, SyncError> {

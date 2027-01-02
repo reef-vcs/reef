@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -64,6 +64,9 @@ use tokio::sync::oneshot;
 
 const TOKEN: &str = "reef_0123456789abcdef_a-secret-nobody-may-see";
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
+/// How long a test's push waits for its sender, unless the test is about the waiting: long
+/// enough that a busy machine never has the push answer first.
+const LONG_WAIT: Duration = Duration::from_secs(60);
 
 /// A `MemoryStore` with one repository.
 struct FakeStore {
@@ -194,6 +197,7 @@ impl Fixture {
         let repo = register(&daemon, &root).await;
         let fixture = Fixture { daemon, root, repo };
         fixture.add_remote(store, 0).unwrap();
+        fixture.set_push_wait(LONG_WAIT);
         fixture
     }
 
@@ -214,11 +218,13 @@ impl Fixture {
     /// The daemon again, on the same state directory.
     async fn restart(self) -> Fixture {
         let Fixture { daemon, root, repo } = self;
-        Fixture {
+        let fixture = Fixture {
             daemon: daemon.restart().await,
             root,
             repo,
-        }
+        };
+        fixture.set_push_wait(LONG_WAIT);
+        fixture
     }
 
     fn db(&self) -> &Db {
@@ -2143,6 +2149,10 @@ impl Fixture {
             .unwrap();
     }
 
+    fn set_push_wait(&self, wait: Duration) {
+        self.daemon.handle.state().store_pushes.set_push_wait(wait);
+    }
+
     fn set_call_budget(&self, budget: Duration) {
         self.daemon
             .handle
@@ -2337,6 +2347,8 @@ struct Switches {
     closed: AtomicBool,
     /// How long the store takes over each call, in milliseconds.
     delay: AtomicU64,
+    /// How many of the next calls take six seconds, whatever `delay` says.
+    slow_calls: AtomicU64,
     /// Refuse the token of the next call, then and from then on.
     deny_next_token: AtomicBool,
     denied: Mutex<Option<String>>,
@@ -2355,7 +2367,15 @@ impl Authorizer for Gate {
         if method.ends_with("/PutAttestations") {
             // Asked twice a call: the first, before the request is read.
             if matches!(resource, Resource::Unread) {
-                let delay = Duration::from_millis(self.0.delay.load(Ordering::SeqCst));
+                let slow = self
+                    .0
+                    .slow_calls
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                let millis = match slow {
+                    Ok(_) => 6_000,
+                    Err(_) => self.0.delay.load(Ordering::SeqCst),
+                };
+                let delay = Duration::from_millis(millis);
                 // Out of the way of the server's other tasks, which a sleeping worker stalls.
                 tokio::task::block_in_place(|| std::thread::sleep(delay));
             }
@@ -2868,6 +2888,7 @@ async fn a_shutdown_during_the_attestations_leaves_the_push_successful() {
 async fn a_push_does_not_wait_for_a_call_that_hangs_and_holds_no_lock() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
     let (reached, release) = fixture.hold_sender(&store);
@@ -3386,6 +3407,170 @@ async fn a_describe_keeps_the_evidence_and_its_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_is_refused_after_a_push_has_answered_is_told_to_the_next_once() {
+    // As in `one_refused_attestation_does_not_block_the_rest`, with a store slow to answer.
+    let sigstore = fake_sigstore();
+    let (store, switches) = switched_store().await;
+    let fixture = Fixture::with_sigstore(&store, &sigstore).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    let refused = fixture.keyless_evidence(&sigstore, &tree, tip).await;
+    fixture.set_push_wait(Duration::from_secs(1));
+    switches.delay.store(3_000, Ordering::SeqCst);
+
+    let first = fixture.push(&store, "main").await.unwrap().attestations;
+    assert!(first.sending && first.refused.is_empty(), "{first:?}");
+    fixture.idle().await;
+    switches.delay.store(0, Ordering::SeqCst);
+    let second = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert_eq!(second.refused.len(), 1, "{second:?}");
+    assert_eq!(second.refused[0].id, refused.id);
+    let third = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!(third.refused, Vec::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_row_that_runs_out_of_time_is_held_back_and_the_rest_go() {
+    // The first two calls are slow: all three rows, then the first alone.
+    for (slow, sent_now, owed_after) in [(2, 2, 1), (4, 0, 3)] {
+        let (store, switches) = switched_store().await;
+        let fixture = Fixture::new(&store).await;
+        let tip = fixture.commit("main", None, &[("a", "one")]).await;
+        fixture.add_many(tip, 3).await;
+        fixture.set_call_budget(Duration::from_secs(3));
+        switches.slow_calls.store(slow, Ordering::SeqCst);
+
+        let sent = fixture.push(&store, "main").await.unwrap().attestations;
+
+        assert_eq!((sent.sent, sent.owed), (sent_now, owed_after), "{sent:?}");
+        // Four slow calls are two rows alone in a row, which says it is the store.
+        assert_eq!(sent.problem.is_some(), slow == 4, "{sent:?}");
+        let sent = fixture.push(&store, "main").await.unwrap().attestations;
+        assert_eq!((sent.owed, sent.problem), (0, None));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_failure_is_not_told_once_the_store_has_answered() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.evidence_for(tip, 1).await;
+    fixture.set_call_budget(Duration::from_secs(12));
+    store.memory.set_down("PutAttestations", true);
+    let first = fixture.push(&store, "main").await.unwrap().attestations;
+    assert!(first.problem.is_some(), "{first:?}");
+    store.memory.set_down("PutAttestations", false);
+    // The store answers about the rows, and takes none.
+    store.memory.reject_call("PutAttestations", 1);
+
+    let second = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert_eq!(second.held_back.len(), 1, "{second:?}");
+    assert_eq!(second.problem, None);
+}
+
+/// Removes the index's files, and not its directories or the file that says what kind it is:
+/// jj writes into it again, and reads the commits anew.
+fn remove_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_files(&path);
+        } else if path.file_name().is_some_and(|name| name != "type") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_under_the_walk_never_shortens_what_is_owed() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let first = fixture.commit("main", None, &[("a", "one")]).await;
+    fixture.push(&store, "main").await.unwrap();
+    // The index's files go after the repository was loaded, and before the walk.
+    let tip = fixture.chain("main", Some(first), 100).await[99];
+    let evidence = fixture.evidence_for(tip, 1).await;
+    let index = fixture.root.join(".jj/repo/index");
+    fixture.at(PushPoint::Answered, move || {
+        remove_files(&index);
+        false
+    });
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!(sent.sent, 1, "{sent:?}");
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+
+    // The commits themselves go: the walk fails, and nothing is taken as given.
+    let tips = fixture.tips();
+    fixture.chain("main", Some(tip), 300).await;
+    let reef = fixture.reef_dir();
+    fixture.at(PushPoint::Answered, move || {
+        ObjectCache::open(&reef).unwrap().gc(&[], i64::MAX).unwrap();
+        false
+    });
+
+    let answer = fixture.push(&store, "main").await;
+
+    if let Ok(pushed) = answer {
+        assert!(pushed.attestations.problem.is_some(), "{pushed:?}");
+    }
+    assert_eq!((fixture.tips(), fixture.owed()), (tips, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_accepted_after_its_commit_was_described_still_sends() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let tested = fixture.commit("main", None, &[("a", "one")]).await;
+    let (change, tree) = fixture.change_and_tree(tested).await;
+    fixture
+        .write("main", Change::Describe(tested, 1), &[])
+        .await;
+    fixture.push(&store, "main").await.unwrap();
+    let result = fixture.add_evidence(&tree, 1, "").await;
+    // A finished job of the commit the describe hid, as accepting its result records it.
+    fixture.sql(&format!(
+        "INSERT INTO jobs(repo_id, id, protocol, tree_id, commit_id, change_id, kinds, targets,
+             requirements, spec_digest, wall_time_ms, priority, state, max_attempts,
+             submitted_at, queue_expires_at)
+           VALUES ('{repo}', 'job_0000000000000001', 1, '{tree}', '{commit}', '{change}', '[]',
+             '[]', '[]', 'x', 1, 0, 'completed', 1, 0, 0);
+         INSERT INTO job_evidence(repo_id, job_id, evidence_id, seq, attempt, kind, created,
+             fresh, accepted_at)
+           VALUES ('{repo}', 'job_0000000000000001', '{result}', 1, 1, 'test', 1, 1, {now})",
+        repo = fixture.repo.as_hex(),
+        commit = tested.hex(),
+        now = Timestamp::now().0
+    ));
+
+    fixture.push(&store, "main").await.unwrap();
+
+    let stored = store.attestations().await;
+    assert_eq!(ids_of(&stored), [result.as_str()]);
+    assert_eq!(stored[0].change_ids, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_the_store_took_without_answering_counts_once_it_is_found_there() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let first = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(first, 1).await;
+    // The store has the ref; the push ends before anything of it is saved here.
+    fixture.at(PushPoint::Answered, || true);
+    assert!(fixture.push(&store, "main").await.is_err());
+    fixture
+        .write("main", Change::Rewrite(first), &[("a", "two")])
+        .await;
+
+    fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_link_to_a_commit_with_another_tree_sends_nothing_about_it() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
@@ -3421,6 +3606,7 @@ async fn a_link_to_a_commit_with_another_tree_sends_nothing_about_it() {
 async fn a_store_slower_than_ten_seconds_gets_everything() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
     switches.delay.store(12_000, Ordering::SeqCst);
@@ -3437,6 +3623,7 @@ async fn a_store_slower_than_ten_seconds_gets_everything() {
 async fn a_call_that_runs_out_of_time_is_tried_again_with_half_the_rows() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.add_many(tip, 4).await;
     fixture.set_call_budget(Duration::from_secs(4));
@@ -3460,6 +3647,7 @@ async fn a_call_that_runs_out_of_time_is_tried_again_with_half_the_rows() {
 async fn the_last_failure_is_told_until_a_call_succeeds() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.evidence_for(tip, 1).await;
     // Retried for five seconds, longer than a push waits.
@@ -3489,14 +3677,17 @@ async fn a_push_with_another_token_gets_a_pass_of_its_own() {
         .authorizer(Arc::new(gate));
     let store = FakeStore::start(builder).await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
     // The first token is revoked while its call is under way.
-    switches.delay.store(3_000, Ordering::SeqCst);
+    switches.delay.store(5_000, Ordering::SeqCst);
     switches.deny_next_token.store(true, Ordering::SeqCst);
     let first = fixture.push(&store, "main").await.unwrap().attestations;
     assert!(first.sending, "{first:?}");
     switches.delay.store(0, Ordering::SeqCst);
+    // This one waits until its own pass is over.
+    fixture.set_push_wait(LONG_WAIT);
     let mut request = fixture.request(&store, bookmark_target("main"));
     request.credential.token = Token::new(OTHER);
 
@@ -3531,6 +3722,7 @@ async fn a_replaced_row_stops_the_old_connection() {
     let (first, switches) = switched_store().await;
     let second = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&first).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.add_many(tip, 150).await;
     // Long enough for the row to be replaced while the first call is under way.
@@ -3555,7 +3747,10 @@ async fn a_replaced_row_stops_the_old_connection() {
 #[derive(Debug)]
 struct About {
     daemon: usize,
-    change: String,
+    /// The change of the add that stored it; `None` for evidence that names only its tree.
+    first: Option<String>,
+    /// The changes it is linked to, that one among them.
+    linked: BTreeSet<String>,
     tree: String,
 }
 
@@ -3621,6 +3816,17 @@ impl Fixture {
         push(self.daemon.handle.state(), request).await
     }
 
+    /// Links evidence to the commit a landing landed, as the landing writes it.
+    fn link_as_a_landing(&self, evidence: &str, change: &str, landed: ObjectId) {
+        self.sql(&format!(
+            "INSERT INTO evidence_links(repo_id, change_id, evidence_id, commit_id, linked_at)
+             VALUES ('{}', '{change}', '{evidence}', '{}', {}) ON CONFLICT DO NOTHING",
+            self.repo.as_hex(),
+            landed.hex(),
+            Timestamp::now().0
+        ));
+    }
+
     /// One random change to the repository under the bookmark `name`, with `any` a commit to
     /// build on; the commit it writes.
     async fn work(&self, action: u8, step: u8, name: &str, any: ObjectId) -> Option<ObjectId> {
@@ -3663,6 +3869,27 @@ impl Fixture {
     }
 }
 
+/// A landing links what was pinned for it, some evidence here, to the commit it landed, with
+/// its tree or not.
+async fn land(
+    rng: &mut StdRng,
+    daemons: &[Fixture; 2],
+    evidence: &mut HashMap<String, About>,
+    landed: ObjectId,
+) {
+    let mut ids: Vec<&String> = evidence.keys().collect();
+    // A map's order is not the same from run to run.
+    ids.sort_unstable();
+    if ids.is_empty() {
+        return;
+    }
+    let pinned = ids[rng.random_range(0..ids.len())].clone();
+    let about = evidence.get_mut(&pinned).unwrap();
+    let (change, _) = daemons[about.daemon].change_and_tree(landed).await;
+    daemons[about.daemon].link_as_a_landing(&pinned, &change, landed);
+    about.linked.insert(change);
+}
+
 /// Each attestation each store holds is about a tree that store was given, and linked only to
 /// a change the store was given with that tree.
 async fn nothing_unknown(
@@ -3680,7 +3907,8 @@ async fn nothing_unknown(
                 "step {step}: {about:?} went to a store without its tree"
             );
             for change in &stored.change_ids {
-                assert_eq!(change, &about.change, "step {step}");
+                // A pass of a key nobody knows takes its first add's change alone.
+                assert_eq!(Some(change), about.first.as_ref(), "step {step}");
                 assert!(
                     had.iter()
                         .any(|(c, tree)| c == change && *tree == about.tree),
@@ -3711,7 +3939,9 @@ async fn everything_due(
             let held = stores[store].attestations().await;
             for (id, about) in evidence {
                 let due = about.daemon == own
-                    && given[own][store].contains(&(about.change.clone(), about.tree.clone()));
+                    && about.linked.iter().any(|change| {
+                        given[own][store].contains(&(change.clone(), about.tree.clone()))
+                    });
                 if due {
                     arrived += 1;
                     assert!(
@@ -3755,7 +3985,13 @@ async fn nothing_goes_to_a_store_that_was_not_given_its_commit_and_what_is_due_a
         let name = NAMES[rng.random_range(0..NAMES.len())];
         let any = commits[rng.random_range(0..commits.len())];
         let action = rng.random_range(0..12);
-        commits.extend(daemons[0].work(action, step, name, any).await);
+        let written = daemons[0].work(action, step, name, any).await;
+        commits.extend(written);
+        if action == 5
+            && let Some(landed) = written
+        {
+            land(&mut rng, &daemons, &mut evidence, landed).await;
+        }
         // A store restored from a backup: each daemon finds out, and is given a new row.
         if action == 7 && step % 3 == 0 {
             let store = rng.random_range(0..2);
@@ -3773,12 +4009,21 @@ async fn nothing_goes_to_a_store_that_was_not_given_its_commit_and_what_is_due_a
             let daemon = rng.random_range(0..2);
             let commit = commits[rng.random_range(0..commits.len())];
             let (change, tree) = daemons[daemon].change_and_tree(commit).await;
-            let id = daemons[daemon].evidence_for(commit, step).await;
+            // Some name only their tree, as `reef evidence add` with no revision does.
+            let named = rng.random_bool(0.8);
+            let id = if named {
+                daemons[daemon].evidence_for(commit, step).await
+            } else {
+                daemons[daemon].add_evidence(&tree, step, "").await
+            };
+            let first = named.then_some(change);
+            let linked = first.iter().cloned().collect();
             evidence.insert(
                 id,
                 About {
                     daemon,
-                    change,
+                    first,
+                    linked,
                     tree,
                 },
             );
@@ -3931,6 +4176,7 @@ async fn a_collected_tip_leaves_its_parents_given() {
 async fn a_backlog_is_sent_after_the_push_has_answered() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.add_many(tip, 150).await;
     switches.delay.store(1_500, Ordering::SeqCst);
@@ -3963,6 +4209,7 @@ async fn a_backlog_is_sent_after_the_push_has_answered() {
 async fn a_store_that_stops_answering_ends_the_sender_and_keeps_the_rows() {
     let store = FakeStore::start(MemoryStore::builder()).await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     let evidence = fixture.evidence_for(tip, 1).await;
     store.memory.set_down("PutAttestations", true);
@@ -4047,6 +4294,7 @@ async fn a_store_too_old_for_change_ids_stays_owed_the_rows() {
 async fn a_removed_repository_stops_its_sender() {
     let (store, switches) = switched_store().await;
     let fixture = Fixture::new(&store).await;
+    fixture.set_push_wait(Duration::from_secs(2));
     let tip = fixture.commit("main", None, &[("a", "one")]).await;
     fixture.add_many(tip, 250).await;
     switches.delay.store(1_000, Ordering::SeqCst);

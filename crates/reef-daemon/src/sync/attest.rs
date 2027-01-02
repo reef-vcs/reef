@@ -38,7 +38,7 @@ use reef_evidence::sigstore::{TrustedRoot, check_sigstore_bundle};
 use reef_evidence::witness::check_witness;
 use reef_evidence::{KeyId, Outcome, Verified, provenance, sha256_hex};
 use reef_lib::jj::push::PushError as IndexError;
-use reef_lib::jj::remote_view::{GivenCommit, commits_of_change, give, given_of, held_of};
+use reef_lib::jj::remote_view::{GivenCommit, commits_of_change, give, given_of};
 use reef_lib::jj::{OpenError, ReadonlyRepo};
 use reef_objects::ObjectId;
 use reef_sync::{
@@ -48,7 +48,7 @@ use tonic::Code;
 
 use crate::db::{
     AttestationKind, AuthorityRow, CommitSource, Db, DbError, EvidenceChange, NamedCommit,
-    OwedAttestation, Owing, SeenRows, StoreRemoteRow, TipsUpdate,
+    OwedAttestation, Owing, SeenRows, StoreRemoteRow, TipsUpdate, object_id,
 };
 use crate::identity::read::{authority_of, read_keys};
 use crate::model::{RepoId, Timestamp};
@@ -69,8 +69,13 @@ const CALL_ROWS: usize = 50;
 
 /// What the task of a remote keeps from one pass to the next.
 pub(super) struct Health {
-    /// Why the last call or pass failed, until a call succeeds.
+    /// Why the last call or pass failed, until the store answers about rows again.
     pub(super) failure: Option<String>,
+    /// What a pass refused, left out or could not read with no push left waiting to hear it:
+    /// the next push is told, once.
+    pub(super) untold: SentAttestations,
+    /// How many rows in a row ran out of time alone.
+    slow_rows: u8,
     /// The most rows the next call carries: halved when one runs out of time, doubled again
     /// when one goes.
     rows: usize,
@@ -80,6 +85,8 @@ impl Default for Health {
     fn default() -> Health {
         Health {
             failure: None,
+            untold: SentAttestations::default(),
+            slow_rows: 0,
             rows: CALL_ROWS,
         }
     }
@@ -200,15 +207,6 @@ fn about_request(error: &SyncError) -> bool {
     }
 }
 
-/// The object a 64-digit column names; `None` for a git id or a damaged column.
-fn object_id(text: &str) -> Option<ObjectId> {
-    let bytes: Option<Vec<u8>> = (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-        .collect();
-    ObjectId::from_bytes(&bytes?).ok()
-}
-
 fn is_change_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -295,7 +293,8 @@ struct Named {
     id: String,
     tree: Option<ObjectId>,
     links: Vec<EvidenceChange>,
-    jobs: Vec<String>,
+    /// The commit and change of each job that gave it.
+    jobs: Vec<(String, String)>,
 }
 
 /// One attestation about to be sent.
@@ -326,21 +325,23 @@ impl Step<'_> {
             .ok_or(AttestError::Stopped)
     }
 
-    async fn on_repository<T: Send + 'static>(
+    /// Runs `work` on the repository as loaded now, on this thread: the repository's own
+    /// thread only loads it, so that a walk of a long history holds nothing else up.
+    ///
+    /// A collection may run meanwhile. The index was read when the repository was loaded, and
+    /// each commit is read from the object store, so one that has gone is an error and never a
+    /// shorter answer.
+    async fn on_repository<T>(
         &self,
-        work: impl FnOnce(Arc<ReadonlyRepo>) -> LocalBoxFuture<'static, Result<T, IndexError>>
-        + Send
-        + 'static,
+        work: impl FnOnce(Arc<ReadonlyRepo>) -> LocalBoxFuture<'static, Result<T, IndexError>>,
     ) -> Result<T, AttestError> {
-        self.handle
-            .call_async(move |head| {
-                async move {
-                    let repo = head.refresh().await.map_err(AttestError::Load)?;
-                    work(repo).await.map_err(AttestError::Index)
-                }
-                .boxed_local()
+        let repo = self
+            .handle
+            .call_async(|head| {
+                async move { head.refresh().await.map_err(AttestError::Load) }.boxed_local()
             })
-            .await?
+            .await??;
+        work(repo).await.map_err(AttestError::Index)
     }
 
     /// Saves as owed the provenance and evidence a push of `new` adds to what the remote was
@@ -395,7 +396,8 @@ impl Step<'_> {
     /// `added` are the commits a push is giving the store, and `tips` reach all it was given.
     ///
     /// A link counts when the store was given a commit of the link's change with that tree
-    /// (ADR 0055 decision 5: a describe or a tree-keeping rebase keeps the evidence). A link
+    /// (ADR 0055 decision 5: a describe or a tree-keeping rebase keeps the evidence), and a
+    /// job's acceptance makes evidence due by the same rule, though it links nothing. A link
     /// to a given commit with another tree neither counts nor makes anything due: it would
     /// tell the store about work it never got. Decided now and saved, since the change can
     /// be amended before the row goes.
@@ -424,17 +426,21 @@ impl Step<'_> {
         self.on_repository(move |repo| {
             async move {
                 let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
-                for link in evidence.iter().flat_map(|one| &one.links) {
-                    if !changes.contains_key(&link.change_id) {
-                        let commits = commits_of_change(&repo, &link.change_id).await?;
-                        changes.insert(link.change_id.clone(), commits);
+                for change_id in evidence.iter().flat_map(|one| {
+                    let linked = one.links.iter().map(|link| &link.change_id);
+                    linked.chain(one.jobs.iter().map(|(_, change_id)| change_id))
+                }) {
+                    if !changes.contains_key(change_id) {
+                        let commits = commits_of_change(&repo, change_id).await?;
+                        changes.insert(change_id.clone(), commits);
                     }
                 }
                 let named: BTreeSet<ObjectId> = evidence
                     .iter()
                     .flat_map(|one| {
                         let linked = one.links.iter().map(|link| &link.commit_id);
-                        linked.chain(&one.jobs).filter_map(|id| object_id(id))
+                        let tested = one.jobs.iter().map(|(commit_id, _)| commit_id);
+                        linked.chain(tested).filter_map(|id| object_id(id))
                     })
                     .chain(changes.values().flatten().copied())
                     .collect();
@@ -447,19 +453,23 @@ impl Step<'_> {
                 let due = evidence.into_iter().filter_map(|one| {
                     let tree = one.tree?;
                     let has_it = |commit: &ObjectId| given.get(commit) == Some(&Some(tree));
-                    let named_has_it = |id: &str| object_id(id).is_some_and(|id| has_it(&id));
+                    // The commit a link or a job names, or another commit of its change.
+                    let given_with_it = |commit_id: &str, change_id: &str| {
+                        object_id(commit_id).is_some_and(|id| has_it(&id))
+                            || changes[change_id].iter().any(has_it)
+                    };
                     let links: BTreeMap<String, bool> = one
                         .links
                         .iter()
-                        .filter(|link| {
-                            named_has_it(&link.commit_id)
-                                || changes[&link.change_id].iter().any(has_it)
-                        })
+                        .filter(|link| given_with_it(&link.commit_id, &link.change_id))
                         .map(|link| (link.change_id.clone(), link.first_add))
                         .collect();
                     let due = added.contains(&tree)
                         || !links.is_empty()
-                        || one.jobs.iter().any(|job| named_has_it(job));
+                        || one
+                            .jobs
+                            .iter()
+                            .any(|(commit_id, change_id)| given_with_it(commit_id, change_id));
                     due.then_some(Owing {
                         kind: AttestationKind::Evidence,
                         id: one.id,
@@ -473,15 +483,10 @@ impl Step<'_> {
         .await
     }
 
-    /// Those of `page` that may be due: the commit a row names was given, or for a link,
-    /// another commit of its change was.
-    ///
-    /// A change is looked up only for a link naming a commit held here. A link written after
-    /// a commit was given names one that was held then; one naming a commit since collected is
-    /// old, and a push that gives a commit of its change finds it by the tree.
+    /// Those of `page` that may be due: the commit a row names was given, or for a link or a
+    /// job's acceptance, another commit of its change was.
     async fn may_be_due(
         &self,
-        source: CommitSource,
         mut page: Vec<NamedCommit>,
         tips: Vec<ObjectId>,
     ) -> Result<Vec<NamedCommit>, AttestError> {
@@ -490,9 +495,17 @@ impl Step<'_> {
         }
         self.on_repository(move |repo| {
             async move {
+                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
+                for row in page.iter().filter(|row| !row.change_id.is_empty()) {
+                    if !changes.contains_key(&row.change_id) {
+                        let commits = commits_of_change(&repo, &row.change_id).await?;
+                        changes.insert(row.change_id.clone(), commits);
+                    }
+                }
                 let named: BTreeSet<ObjectId> = page
                     .iter()
                     .filter_map(|row| object_id(&row.commit_id))
+                    .chain(changes.values().flatten().copied())
                     .collect();
                 let named: Vec<ObjectId> = named.into_iter().collect();
                 let given: HashSet<ObjectId> = given_of(&repo, &tips, &named)
@@ -500,30 +513,11 @@ impl Step<'_> {
                     .into_iter()
                     .map(|commit| commit.id)
                     .collect();
-                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
-                if source == CommitSource::Links {
-                    let held = held_of(&repo, &named).await?;
-                    for row in &page {
-                        let elsewhere = object_id(&row.commit_id)
-                            .is_some_and(|id| held.contains(&id) && !given.contains(&id));
-                        if elsewhere && !changes.contains_key(&row.row) {
-                            let commits = commits_of_change(&repo, &row.row).await?;
-                            changes.insert(row.row.clone(), commits);
-                        }
-                    }
-                }
-                let others: BTreeSet<ObjectId> = changes.values().flatten().copied().collect();
-                let others: Vec<ObjectId> = others.into_iter().collect();
-                let others: HashSet<ObjectId> = given_of(&repo, &tips, &others)
-                    .await?
-                    .into_iter()
-                    .map(|commit| commit.id)
-                    .collect();
                 page.retain(|row| {
                     object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
                         || changes
-                            .get(&row.row)
-                            .is_some_and(|commits| commits.iter().any(|c| others.contains(c)))
+                            .get(&row.change_id)
+                            .is_some_and(|commits| commits.iter().any(|c| given.contains(c)))
                 });
                 Ok(page)
             }
@@ -566,13 +560,14 @@ impl Step<'_> {
                     id: row.id.clone(),
                     row: row.row.clone(),
                     commit_id: String::new(),
+                    change_id: String::new(),
                     at: row.at,
                 });
                 let full = page.len() == PAGE;
                 page.retain(|row| !window.contains_key(&window_key(table, row)));
                 let tips = self.db.attestation_tips(self.repo, self.remote)?;
                 let tips: Vec<ObjectId> = tips.iter().map(|tip| tip.commit).collect();
-                let mut page = self.may_be_due(source, page, tips.clone()).await?;
+                let mut page = self.may_be_due(page, tips.clone()).await?;
                 let ids: BTreeSet<String> = page.iter().map(|row| row.id.clone()).collect();
                 let owing = match kind {
                     AttestationKind::Evidence => self.due(ids, &[], tips).await?,
@@ -604,6 +599,9 @@ impl Step<'_> {
     /// Queues the evidence and provenance added since the last read about commits the remote
     /// was given, and then saves how far that read got.
     pub(super) async fn find_new(&self) -> Result<(), AttestError> {
+        // A row written while this read runs can be behind it: the next read starts no later
+        // than here.
+        let started = Timestamp::now().0;
         let seen = self.db.attestations_seen(self.repo, self.remote)?;
         // A clock far behind its highest reading, or a row far ahead of it, was set back, and
         // newer rows may bear older times. Everything is read once.
@@ -620,7 +618,7 @@ impl Step<'_> {
         let now = Timestamp::now().0;
         let kept =
             Some(seen.since).filter(|&since| since <= now.saturating_add(SEEN_WINDOW_MILLIS));
-        let since = kept.max(found.newest).unwrap_or(0);
+        let since = kept.max(found.newest).unwrap_or(0).min(started);
         let mut window = seen.window;
         window.extend(found.queued);
         window.retain(|_, at| *at >= since.saturating_sub(SEEN_WINDOW_MILLIS));
@@ -657,19 +655,18 @@ impl Step<'_> {
         self.settle(std::slice::from_ref(owed))
     }
 
-    /// Leaves `batch` owed: the store refused its call.
-    fn hold_back(&self, batch: &[Entry], error: &SyncError) {
-        let why = ErrorChain(error).to_string();
+    /// Leaves `batch` owed: its call did not go through, for a reason about it alone.
+    fn hold_back(&self, batch: &[Entry], why: &str) {
         tracing::warn!(
             store_remote = %self.remote,
             attestations = batch.len(),
             why = %why,
-            "the store refused a call of attestations; they stay owed"
+            "a call of attestations did not go through; they stay owed"
         );
         self.report(|report| {
             let refused = batch.iter().map(|entry| RefusedAttestation {
                 id: entry.owed.id.clone(),
-                why: why.clone(),
+                why: why.to_owned(),
             });
             report.held_back.extend(refused);
         });
@@ -715,6 +712,30 @@ impl Step<'_> {
         }
     }
 
+    /// A call of `batch` got no answer in time: its halves go on `batches`, or for one row,
+    /// that row is held back. `false` when the second row in a row ran out alone, which says
+    /// it is the store.
+    fn ran_out(&self, batch: &mut Vec<Entry>, batches: &mut Vec<Vec<Entry>>, why: &str) -> bool {
+        let half = (batch.len() / 2).max(1);
+        let mut health = self.health();
+        health.rows = half;
+        health.failure = Some(why.to_owned());
+        if batch.len() > 1 {
+            batches.push(batch.split_off(half));
+            batches.push(std::mem::take(batch));
+            return true;
+        }
+        health.slow_rows += 1;
+        if health.slow_rows < 2 {
+            drop(health);
+            self.hold_back(batch, why);
+            batch.clear();
+            return true;
+        }
+        health.slow_rows = 0;
+        false
+    }
+
     /// Sends one batch. The call is all or nothing, so what is refused is dropped, or sent
     /// again without the part refused.
     async fn put(&self, repository: &Repository, batch: Vec<Entry>) -> Result<(), AttestError> {
@@ -734,21 +755,23 @@ impl Step<'_> {
                     Ok(_) => None,
                     Err(silent) => Some(ErrorChain(silent).to_string()),
                 };
-                if let Some(why) = ran_out {
-                    let half = (batch.len() / 2).max(1);
-                    let mut health = self.health();
-                    health.rows = half;
-                    health.failure = Some(why);
-                    if batch.len() > 1 {
-                        batches.push(batch.split_off(half));
-                        batches.push(std::mem::take(&mut batch));
-                        continue;
-                    }
+                if let Some(why) = ran_out
+                    && self.ran_out(&mut batch, &mut batches, &why)
+                {
+                    continue;
                 }
-                let (at, code, witness, why) = match answer? {
+                let answer = answer?;
+                let about_rows = match &answer {
+                    Ok(_) | Err(SyncError::AttestationRefused { .. }) => true,
+                    Err(error) => about_request(error),
+                };
+                if about_rows {
+                    self.health().failure = None;
+                }
+                let (at, code, witness, why) = match answer {
                     Ok(_) => {
                         let mut health = self.health();
-                        health.failure = None;
+                        health.slow_rows = 0;
                         health.rows = (health.rows * 2).min(CALL_ROWS);
                         break;
                     }
@@ -759,7 +782,7 @@ impl Step<'_> {
                         why,
                     }) if row < batch.len() => (row, code, witness, why),
                     Err(error) if about_request(&error) => {
-                        self.hold_back(&batch, &error);
+                        self.hold_back(&batch, &ErrorChain(&error).to_string());
                         batch.clear();
                         continue;
                     }
@@ -772,7 +795,7 @@ impl Step<'_> {
                         match self.drop_held_certificates(repository, &mut batch).await {
                             Ok(()) => {}
                             Err(AttestError::Store(error)) if about_request(&error) => {
-                                self.hold_back(&batch, &error);
+                                self.hold_back(&batch, &ErrorChain(&error).to_string());
                                 batch.clear();
                                 continue;
                             }

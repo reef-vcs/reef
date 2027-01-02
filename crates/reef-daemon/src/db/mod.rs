@@ -66,6 +66,7 @@ pub(crate) mod webhooks;
 pub(crate) mod workspace_disk;
 mod workspaces;
 
+pub(crate) use store_attestations::object_id;
 pub use store_attestations::{
     AttestationKind, CommitSource, EvidenceChange, NamedCommit, OwedAttestation, Owing, SeenRows,
     SignedRow, StoredWitness, TipsUpdate,

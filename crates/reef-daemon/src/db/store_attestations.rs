@@ -120,6 +120,9 @@ pub struct NamedCommit {
     /// What tells this row from the attestation's others: the change of a link, the job of a
     /// job's acceptance.
     pub row: String,
+    /// The change the row names the commit for; empty for none, and for a record, which goes
+    /// by its commit alone.
+    pub change_id: String,
     /// The commit.
     pub commit_id: String,
     /// When the row was written.
@@ -222,7 +225,8 @@ fn row_stands(
     Ok(row_in(conn, repo, remote)?.is_some_and(|row| row.stands_for(of)))
 }
 
-fn id_of(hex: &str) -> Option<ObjectId> {
+/// The object a 64-digit column names; `None` for a git id or a damaged column.
+pub(crate) fn object_id(hex: &str) -> Option<ObjectId> {
     let bytes: Option<Vec<u8>> = (0..hex.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
@@ -315,8 +319,8 @@ impl Db {
             for row in rows {
                 let (commit, parents) = row?;
                 let parents: Vec<String> = serde_json::from_str(&parents).unwrap_or_default();
-                if let Some(commit) = id_of(&commit) {
-                    let parents = parents.iter().filter_map(|id| id_of(id)).collect();
+                if let Some(commit) = object_id(&commit) {
+                    let parents = parents.iter().filter_map(|id| object_id(id)).collect();
                     tips.push(Tip { commit, parents });
                 }
             }
@@ -428,14 +432,15 @@ impl Db {
     ) -> Result<Vec<NamedCommit>, DbError> {
         let sql = match source {
             CommitSource::Links => {
-                "SELECT evidence_id, change_id, commit_id, CAST(linked_at AS INTEGER)
+                "SELECT evidence_id, change_id, commit_id, CAST(linked_at AS INTEGER), change_id
                  FROM evidence_links
                  WHERE repo_id = ?1 AND linked_at >= ?2 AND (change_id, evidence_id) > (?4, ?3)
                    AND ?6 IS NOT NULL
                  ORDER BY change_id, evidence_id LIMIT ?5"
             }
             CommitSource::Jobs => {
-                "SELECT e.evidence_id, e.job_id, j.commit_id, CAST(e.accepted_at AS INTEGER)
+                "SELECT e.evidence_id, e.job_id, j.commit_id, CAST(e.accepted_at AS INTEGER),
+                   coalesce(j.change_id, '')
                  FROM job_evidence e
                  JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
                  WHERE e.repo_id = ?1 AND e.accepted_at >= ?2 AND j.commit_id IS NOT NULL
@@ -444,7 +449,7 @@ impl Db {
             }
             // By the index on the times, newest first.
             CommitSource::Records => {
-                "SELECT id, '', commit_id, CAST(recorded_at AS INTEGER) FROM provenance
+                "SELECT id, '', commit_id, CAST(recorded_at AS INTEGER), '' FROM provenance
                  WHERE repo_id = ?1 AND recorded_at >= ?2
                    AND (recorded_at < ?6 OR (recorded_at = ?6 AND id > ?3)) AND ?4 IS NOT NULL
                  ORDER BY recorded_at DESC, id LIMIT ?5"
@@ -462,6 +467,7 @@ impl Db {
                         row: row.get(1)?,
                         commit_id: row.get(2)?,
                         at: row.get(3)?,
+                        change_id: row.get(4)?,
                     })
                 })?
                 .collect()
@@ -477,15 +483,20 @@ impl Db {
         })
     }
 
-    /// The commits of the jobs whose evidence `id` was accepted.
-    pub fn evidence_job_commits(&self, repo: RepoId, id: &str) -> Result<Vec<String>, DbError> {
+    /// The commit of each job whose evidence `id` was accepted, and its change; the change is
+    /// empty for a job with none.
+    pub fn evidence_job_commits(
+        &self,
+        repo: RepoId,
+        id: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
         self.with(|conn| {
             conn.prepare_cached(
-                "SELECT j.commit_id FROM job_evidence e
+                "SELECT j.commit_id, coalesce(j.change_id, '') FROM job_evidence e
                  JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
                  WHERE e.repo_id = ?1 AND e.evidence_id = ?2 AND j.commit_id IS NOT NULL",
             )?
-            .query_map(params![repo, id], |row| row.get(0))?
+            .query_map(params![repo, id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
         })
     }

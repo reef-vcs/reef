@@ -28,7 +28,7 @@ use crate::model::RepoId;
 use crate::repo::RepoHandle;
 
 /// How long a push waits for the pass it asked for.
-const PUSH_WAIT: Duration = Duration::from_secs(2);
+pub(super) const PUSH_WAIT: Duration = Duration::from_secs(2);
 
 /// What the task of one remote works with, as the last push gave it.
 #[derive(Clone)]
@@ -43,6 +43,8 @@ pub(super) struct Context {
     pub(super) shutdown: CancellationToken,
     /// How long one call to the store gets.
     pub(super) budget: Duration,
+    /// How long the push waits for the pass it asked for.
+    pub(super) push_wait: Duration,
     #[cfg(feature = "testing")]
     pub(super) hook: Option<Hook>,
 }
@@ -51,7 +53,8 @@ pub(super) struct Context {
 struct Waiter {
     /// The request it made.
     request: u64,
-    report: Arc<Mutex<SentAttestations>>,
+    /// What the push hears; `None` once it has stopped waiting.
+    report: Arc<Mutex<Option<SentAttestations>>>,
     done: oneshot::Sender<()>,
 }
 
@@ -84,20 +87,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct Ticket {
     context: Context,
     sender: Arc<Sender>,
-    report: Arc<Mutex<SentAttestations>>,
+    report: Arc<Mutex<Option<SentAttestations>>>,
     done: oneshot::Receiver<()>,
+}
+
+/// Keeps for the next push what only this one would have been told.
+fn keep_untold(health: &Mutex<Health>, report: SentAttestations) {
+    let untold = &mut lock(health).untold;
+    untold.refused.extend(report.refused);
+    untold.omitted.extend(report.omitted);
+    if untold.problem.is_none() {
+        untold.problem = report.problem;
+    }
+}
+
+impl Drop for Ticket {
+    /// A push given up before it waited hears nothing: what it had been told is kept.
+    fn drop(&mut self) {
+        if let Some(report) = lock(&self.report).take() {
+            keep_untold(&self.sender.health, report);
+        }
+    }
 }
 
 impl Ticket {
     /// What the pass did, if it ends within [`PUSH_WAIT`]; else what it has done so far, with
     /// `sending` set. It returns at once when the daemon shuts down.
-    pub(super) async fn wait(self) -> SentAttestations {
+    pub(super) async fn wait(mut self) -> SentAttestations {
         // `Some(false)`: the task is gone without having answered, so nothing is sending.
         let answered = tokio::select! {
-            done = tokio::time::timeout(PUSH_WAIT, self.done) => done.ok().map(|done| done.is_ok()),
+            done = tokio::time::timeout(self.context.push_wait, &mut self.done) => {
+                done.ok().map(|done| done.is_ok())
+            }
             () = self.context.shutdown.cancelled() => None,
         };
-        let mut report = lock(&self.report).clone();
+        // From here on the sender keeps what this push would have heard.
+        let mut report = lock(&self.report).take().unwrap_or_default();
+        let untold = std::mem::take(&mut lock(&self.sender.health).untold);
+        report.refused.extend(untold.refused);
+        report.omitted.extend(untold.omitted);
+        if report.problem.is_none() {
+            report.problem = untold.problem;
+        }
         report.sending = answered.is_none();
         if answered == Some(false) {
             report.problem.get_or_insert_with(|| {
@@ -137,7 +168,7 @@ impl Senders {
                 .entry((context.repo, context.remote.clone()))
                 .or_default(),
         );
-        let report: Arc<Mutex<SentAttestations>> = Arc::default();
+        let report = Arc::new(Mutex::new(Some(SentAttestations::default())));
         let (done, waiting) = oneshot::channel();
         let mut state = lock(&sender.state);
         state.requests += 1;
@@ -156,7 +187,9 @@ impl Senders {
             match spawned {
                 Ok(_) => state.running = true,
                 Err(error) => {
-                    lock(&report).problem = Some(format!("cannot start the sender: {error}"));
+                    if let Some(report) = lock(&report).as_mut() {
+                        report.problem = Some(format!("cannot start the sender: {error}"));
+                    }
                     state.waiters.clear();
                 }
             }
@@ -179,13 +212,18 @@ impl Senders {
     }
 }
 
-/// Marks the task ended however it ends, so that the next push starts another.
-struct Ended<'a>(&'a Sender);
+/// Ends the task unless it ended in order: on a panic, a runtime that cannot be built, a
+/// shutdown or a test's say-so, the pushes waiting are told nothing is sending, and the next
+/// push starts another.
+struct Ended<'a> {
+    sender: &'a Sender,
+    in_order: bool,
+}
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let mut state = lock(&self.0.state);
+        if !self.in_order {
+            let mut state = lock(&self.sender.state);
             state.running = false;
             state.waiters.clear();
         }
@@ -193,7 +231,10 @@ impl Drop for Ended<'_> {
 }
 
 fn run(sender: &Sender) {
-    let _ended = Ended(sender);
+    let mut ended = Ended {
+        sender,
+        in_order: false,
+    };
     let Some(shutdown) = lock(&sender.state)
         .context
         .as_ref()
@@ -205,27 +246,25 @@ fn run(sender: &Sender) {
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(async {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {}
-                () = passes(sender) => {}
-            }
-        }),
-        Err(error) => {
-            let mut state = lock(&sender.state);
-            tracing::warn!(%error, "cannot run the sender of attestations");
-            state.running = false;
-            state.waiters.clear();
+        Ok(runtime) => {
+            ended.in_order = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => false,
+                    in_order = passes(sender) => in_order,
+                }
+            });
         }
+        Err(error) => tracing::warn!(%error, "cannot run the sender of attestations"),
     }
 }
 
 /// One pass after another, while passes are asked for.
 ///
 /// An error ends a pass and not the asking: a push that asked meanwhile, with another token
-/// perhaps, gets a pass of its own.
-async fn passes(sender: &Sender) {
+/// perhaps, gets a pass of its own. `true` once the task has ended in order, with no push
+/// left waiting.
+async fn passes(sender: &Sender) -> bool {
     // Kept from pass to pass, with what it was made for.
     let mut connection: Option<(Credential, String, Repository)> = None;
     loop {
@@ -233,22 +272,29 @@ async fn passes(sender: &Sender) {
             let state = lock(&sender.state);
             (state.requests, state.context.clone())
         };
-        let Some(context) = context else { break };
+        let Some(context) = context else {
+            return false;
+        };
         #[cfg(feature = "testing")]
         if context
             .hook
             .as_ref()
             .is_some_and(|hook| hook(PushPoint::Sending))
         {
-            let mut state = lock(&sender.state);
-            state.running = false;
-            state.waiters.clear();
-            break;
+            return false;
         }
         // What a pass does is told to every push waiting when it is done.
+        // With none left to hear it, it is kept for the next push.
         let report = |change: &dyn Fn(&mut SentAttestations)| {
+            let mut heard = false;
             for waiter in &lock(&sender.state).waiters {
-                change(&mut lock(&waiter.report));
+                if let Some(report) = lock(&waiter.report).as_mut() {
+                    change(report);
+                    heard = true;
+                }
+            }
+            if !heard {
+                change(&mut lock(&sender.health).untold);
             }
         };
         let outcome = pass(&context, &sender.health, &report, &mut connection).await;
@@ -275,17 +321,15 @@ async fn passes(sender: &Sender) {
             .partition::<Vec<_>, _>(|waiter| ends || waiter.request <= request);
         state.waiters = waiting;
         for waiter in done {
-            if let Some(problem) = &problem {
-                lock(&waiter.report)
-                    .problem
-                    .get_or_insert_with(|| problem.clone());
+            if let (Some(problem), Some(report)) = (&problem, lock(&waiter.report).as_mut()) {
+                report.problem.get_or_insert_with(|| problem.clone());
             }
             // The push may have stopped waiting.
             let _ = waiter.done.send(());
         }
         if ends {
             state.running = false;
-            break;
+            return true;
         }
     }
 }
