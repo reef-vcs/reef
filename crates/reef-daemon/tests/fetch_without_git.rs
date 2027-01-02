@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use reef_api::v1::{self, FetchGitRemoteRequest, GetChangeRequest, IfNotJj};
 use reef_daemon::client::{Client, ClientError};
+use reef_daemon::testing::TestDir;
 use reef_testing::git::init_repo;
 use smart_http::{Mode, SmartHttp};
 
@@ -122,7 +123,7 @@ struct Setup {
 
 /// A `reef-daemon` process with `reef` beside it, as an install has them.
 struct Daemon {
-    tmp: tempfile::TempDir,
+    tmp: TestDir,
     child: Child,
     client: Client,
     /// The variables it runs with, and no others.
@@ -131,10 +132,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start(engine: Engine, setup: &Setup) -> Daemon {
-        let tmp = tempfile::Builder::new()
-            .prefix("reef-")
-            .tempdir_in(reef_daemon::testing::short_tmp())
-            .unwrap();
+        let tmp = TestDir::create();
         let bin = tmp.path().join("bin");
         let home = tmp.path().join("home");
         let tools = tmp.path().join("tools");
