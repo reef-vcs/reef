@@ -16,12 +16,13 @@ import "reef/api/v1/options.proto";
 // witnesses.
 service AttestationService {
   // Stores attestations, all or nothing, optionally linking them to change
-  // ids: to those of the call (`change_ids`), which every attestation gets,
-  // and to those of its own entry of `attestation_change_ids`, so that one
-  // call carries attestations of different changes. The store checks each envelope, key, signature, payload,
-  // certificate and witness as ADR 0055 decision 7 defines "valid", stamps
-  // its own receipt time `added_at` and a per-repository sequence, and
-  // decides no trust. Idempotent by content address: IDEMPOTENT.
+  // ids: every one to those of the call (`change_ids`), or each to those of
+  // its own entry of `attestation_change_ids`, so that one call carries
+  // attestations of different changes. The store checks each envelope, key,
+  // signature, payload, certificate and witness as ADR 0055 decision 7
+  // defines "valid", stamps its own receipt time `added_at` and a
+  // per-repository sequence, and decides no trust. Idempotent by content
+  // address: IDEMPOTENT.
   //
   // A put that brings a certificate for an attestation held without one, a
   // witness under a new key id or a new change id adds it and gives the

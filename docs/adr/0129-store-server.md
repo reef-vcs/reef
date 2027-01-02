@@ -1393,6 +1393,11 @@ These are peak footprints, and most of the last is memory the allocator kept aft
 
 **Not changed (issue #794).** The receive buffer of accepted sockets stays the system's. Uploads over one connection moved 227 MiB/s at no delay, 20 MiB/s at 40 ms of round trip and 8 MiB/s at 100 ms, which is the HTTP/2 connection window of 1 MiB. A buffer under that would lower it further, and on Linux setting one also ends the kernel's autotuning. What a smaller buffer does to throughput at a real round trip was not measured: that needs a delay in the kernel. The header list limit stays 16 KiB: the cost the issue gives was not reproduced.
 
+## Amendment, 2027-01-01 (R4.03 PR 10c-2): what the attestation chain covers
+
+Decision 8 says the attestation chain is over `(attestation id, witness key ids)`. Since [0127](0127-store-protocol.md)'s amendment for #747, and as `reef_store_core::attest::att_chain` computes it, the chain at a row's `sequence` is over the previous chain, the id, each witness's key id and envelope in stored order, the certificate, the issuer key, and the change ids in byte order.
+
+Two things a listing carries are outside it: `added_at`, and the order the change ids are stored and listed in. Two histories that differ only there have one chain, so the ledger does not tell them apart, and a reader relies on neither as fixed by the chain.
 
 ## Amendment, 2027-01-01 (R4.02): commit plans that stop at the haves
 

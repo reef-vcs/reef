@@ -197,6 +197,8 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("landing/automatic/mod.rs", "key"),
         ("db/evidence.rs", "list_evidence"),
         ("db/evidence.rs", "git_tree_ids"),
+        ("db/store_attestations.rs", "attestation_ids_of"),
+        ("db/store_attestations.rs", "evidence_tree"),
         ("db/evidence.rs", "doom_evidence"),
         ("db/evidence.rs", "delete_doomed_evidence"),
         ("db/artifacts.rs", "plan_artifacts"),
@@ -212,7 +214,10 @@ const ID_COLUMNS: &[IdColumn] = &[
         ("db/comments.rs", "job_usage_on_tree"),
         ("db/jobs.rs", "list_jobs"),
     ]),
-    column("jobs", "commit_id", One(Commit), Keep),
+    column("jobs", "commit_id", One(Commit), Keep).read_by(&[
+        ("db/store_attestations.rs", "named_commits"),
+        ("db/store_attestations.rs", "evidence_job_commits"),
+    ]),
     column("jobs", "base_tree_id", One(Tree), Keep)
         .read_by(&[("landing/automatic/judge.rs", "lacks")]),
     column("jobs", "base_commit_id", One(Commit), Keep),
@@ -295,6 +300,8 @@ const ID_COLUMNS: &[IdColumn] = &[
     column("provenance", "commit_id", One(Commit), Keep).read_by(&[
         ("db/provenance.rs", "provenance_by_commit"),
         ("db/provenance.rs", "provenance_to_compact"),
+        ("db/store_attestations.rs", "attestation_ids_of"),
+        ("db/store_attestations.rs", "named_commits"),
         READ_PROVENANCE,
     ]),
     column("provenance", "tree_id", One(Tree), Keep).read_by(&[READ_PROVENANCE]),

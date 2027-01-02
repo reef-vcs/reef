@@ -171,6 +171,19 @@ Evidence, provenance and certificates move as attestations: the canonical envelo
 
 **`ListAttestations`.** `ListAttestationsRequest` holds `repository`, `subjects`, `predicate_types`, `change_ids`, `ids`, `after_sequence`, `page_size` (0 means 100; more than 1,000 means 1,000; a page is also cut at 3,145,728 bytes of its encoded attestations, change ids and witnesses included, and holds at least one while any remain), `page_token` and `witness_key_ids` (witnesses under these key ids are returned first in each response attestation, at most 4). `ListAttestationsResponse` holds `attestations` in sequence order and `next_page_token` (empty on the last page). A put between two pages moves what it adds to after every earlier sequence, so a later page may list an attestation again, and none is missed. A page token that does not decode or was issued for other filters is `INVALID_ARGUMENT`, reason `INVALID_PAGE_TOKEN`; a negative `page_size` is `INVALID_ARGUMENT`.
 
+## What a push tells a store
+
+A daemon's push of a ref sends the ref and its objects, and then the evidence and provenance it holds about what its pushes gave that store (ADR 0127, amendment of 2027-01-01). No command pushes to a store yet. The store learns what is in them, which is more than the source:
+
+- **Evidence:** tree id, kind, result, target, times, behavior results (test names, base tree), artifact names, digests, URIs and media types (not their bytes), and the producer's annotations.
+- **Provenance:** commit, change and tree ids, workspace id, recording kind, session id and sequence, agent label, time, and the declared model, harness, task, instruction SHA-256 and client session.
+- **A daemon's certificate:** identity id, name and kind, actor, agent, session, validity, the daemon's key and hostname; for a passkey also the credential, the relying party, the browser's signed client data (which names the local web UI's origin and port) and the change it approved.
+- **A Sigstore bundle:** the OIDC issuer and subject (an email address or a workflow identity), CI claims and the log entry.
+- **A witness:** its time, kind and signer's key.
+- **Links:** the change ids of each attestation.
+
+A signed envelope or certificate can itself name a change or tree the store does not hold: signed bytes are not edited. A key revoked on the daemon is sent without saying so (ADR 0127, open questions). The store token only authenticates, and is in no log or error.
+
 ## `reef.api.v1` additions at revision 79
 
 The store serves `reef.api.v1` for the calls that make sense on it, and two additive fields and one RPC serve R4.11 and R4.03:

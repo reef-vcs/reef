@@ -1952,7 +1952,7 @@ pub async fn reachable_from(
 
 /// The commits of `ids` that are ancestors of `heads`: one evaluation of
 /// `ids & ::heads`, not a walk per commit and head.
-async fn reachable(
+pub(super) async fn reachable(
     repo: &ReadonlyRepo,
     heads: &[CommitId],
     ids: Vec<CommitId>,

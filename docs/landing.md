@@ -186,7 +186,7 @@ With no `[history]` table (or `message = "keep"`), a change lands as written: a 
 
 A summarized change is a new commit even for a fast-forward (same change, tree and author; the committer is the daemon at landing), and changes on top of it are rebased onto it in the same operation, their trees unchanged. A proposal on top of it reads `amended` and is proposed again.
 
-**A summarized branch needs descriptions.** The built-in rule `builtin:description` blocks a change with no description at the gate (`reef describe <id> -m "<summary>"`). The default trailers are ids only, because the destination is what leaves the machine; `agents` and `signoffs` put names and emails in it. A trailer is a reference into Reef's records, not proof: evidence, sign-offs and provenance stay local.
+**A summarized branch needs descriptions.** The built-in rule `builtin:description` blocks a change with no description at the gate (`reef describe <id> -m "<summary>"`). The default trailers are ids only, because the destination is what leaves the machine; `agents` and `signoffs` put names and emails in it. A trailer is a reference into Reef's records, not proof, and a git push carries none of the records. A push to a Reef store, which no command does yet, sends them: see [what a push tells a store](store-protocol.md#what-a-push-tells-a-store).
 
 **Sign-offs (DCO).** The projection never adds `Signed-off-by`: a sign-off certifies the [Developer Certificate of Origin](https://developercertificate.org/) in a person's name, so that person adds it (`reef describe --signoff`). A repository that requires one says so in a rule ([policy recipes](policy.md#recipes)).
 

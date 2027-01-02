@@ -1,8 +1,9 @@
 //! Faults a test arms on the store's unary calls: an answer lost after the
 //! call ran, the call refused before it ran, an answer that never comes, or a
-//! call that waits for the test before it runs.
+//! call that waits for the test before it runs. A method can also be down, or
+//! have one of its calls rejected for what it asks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,6 +21,8 @@ const RETRY_AFTER_MS: u64 = 1000;
 pub(crate) enum Fault {
     LoseAnswer,
     Refuse,
+    /// `INVALID_ARGUMENT`, without running the call.
+    Reject,
     /// Never answers, having run the call or not, and says when it got there.
     Stall {
         run: bool,
@@ -38,6 +41,10 @@ pub(crate) struct Faults {
     /// Each call's method, in the order they arrived.
     pub(crate) calls: Vec<String>,
     armed: BTreeMap<usize, Fault>,
+    /// Methods whose every call is refused as unavailable.
+    pub(crate) down: BTreeSet<String>,
+    /// For a method, how many of its calls from now until the one rejected.
+    pub(crate) reject: BTreeMap<String, usize>,
 }
 
 impl Faults {
@@ -49,6 +56,16 @@ impl Faults {
     fn next_call(&mut self, path: &str) -> Option<Fault> {
         let method = path.rsplit('/').next().unwrap_or(path);
         self.calls.push(method.to_owned());
+        if self.down.contains(method) {
+            return Some(Fault::Refuse);
+        }
+        if let Some(left) = self.reject.get_mut(method) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.reject.remove(method);
+                return Some(Fault::Reject);
+            }
+        }
         self.armed.remove(&self.calls.len())
     }
 }
@@ -109,6 +126,9 @@ where
             let unavailable = || unavailable_cause("injected_fault", RETRY_AFTER_MS).into_http();
             match fault {
                 Some(Fault::Refuse) => Ok(unavailable()),
+                Some(Fault::Reject) => {
+                    Ok(tonic::Status::invalid_argument("rejected by the test").into_http())
+                }
                 Some(Fault::LoseAnswer) => {
                     inner.call(request).await?;
                     Ok(unavailable())
