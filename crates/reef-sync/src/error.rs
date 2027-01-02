@@ -129,7 +129,7 @@ pub enum SyncError {
     #[error("the store refused: {0}")]
     Refused(Box<Refusal>),
     /// The store stayed unavailable for the whole retry budget.
-    #[error("the store did not answer in time: {0}")]
+    #[error("the store stayed unavailable: {0}")]
     Unavailable(Box<Refusal>),
     /// A ref is not where the update expected it.
     #[error("a ref moved: {moved}")]

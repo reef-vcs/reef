@@ -3,10 +3,11 @@
 //! ordinary push still says that everything went, and no push waits on a long list or a silent
 //! store.
 //!
-//! A pass reads the rows added since the last one and sends everything owed. The task ends when
-//! nothing was asked of it during its last pass, or when the store stops answering, and what is
-//! owed stays for the next push to start it again. A request is counted and the end is decided
-//! under one lock, so no row saved before a request is left without a sender.
+//! A pass reads the rows added since the last one and sends everything owed. An error ends the
+//! pass and what is owed stays. The task ends when nothing was asked of it during its last pass,
+//! and the next push starts it again. A request is counted and the end is decided under one
+//! lock, so no row saved before a request is left without a sender. Why the last call failed is
+//! kept, and every push reports it until a call succeeds.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,8 +19,10 @@ use reef_sync::{Credential, Repository, Store};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::attest::{AttestError, CALL_BUDGET, Report, SentAttestations, Step, within};
+use super::attest::{AttestError, Health, Report, SentAttestations, Step, within};
 use super::push::Positions;
+#[cfg(feature = "testing")]
+use super::push::{Hook, PushPoint};
 use crate::db::Db;
 use crate::model::RepoId;
 use crate::repo::RepoHandle;
@@ -38,6 +41,10 @@ pub(super) struct Context {
     pub(super) sigstore: Option<Arc<TrustedRoot>>,
     pub(super) credential: Credential,
     pub(super) shutdown: CancellationToken,
+    /// How long one call to the store gets.
+    pub(super) budget: Duration,
+    #[cfg(feature = "testing")]
+    pub(super) hook: Option<Hook>,
 }
 
 /// One push waiting for a pass.
@@ -60,6 +67,7 @@ struct State {
 #[derive(Default)]
 struct Sender {
     state: Mutex<State>,
+    health: Mutex<Health>,
 }
 
 /// The senders of one daemon.
@@ -75,6 +83,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A push's wait for the pass it asked for.
 pub(super) struct Ticket {
     context: Context,
+    sender: Arc<Sender>,
     report: Arc<Mutex<SentAttestations>>,
     done: oneshot::Receiver<()>,
 }
@@ -83,12 +92,22 @@ impl Ticket {
     /// What the pass did, if it ends within [`PUSH_WAIT`]; else what it has done so far, with
     /// `sending` set. It returns at once when the daemon shuts down.
     pub(super) async fn wait(self) -> SentAttestations {
-        let done = tokio::select! {
-            done = tokio::time::timeout(PUSH_WAIT, self.done) => matches!(done, Ok(Ok(()))),
-            () = self.context.shutdown.cancelled() => false,
+        // `Some(false)`: the task is gone without having answered, so nothing is sending.
+        let answered = tokio::select! {
+            done = tokio::time::timeout(PUSH_WAIT, self.done) => done.ok().map(|done| done.is_ok()),
+            () = self.context.shutdown.cancelled() => None,
         };
         let mut report = lock(&self.report).clone();
-        report.sending = !done;
+        report.sending = answered.is_none();
+        if answered == Some(false) {
+            report.problem.get_or_insert_with(|| {
+                "the task that sends attestations ended early; the next push starts it again"
+                    .to_owned()
+            });
+        }
+        if let Some(failure) = &lock(&self.sender.health).failure {
+            report.problem.get_or_insert_with(|| failure.clone());
+        }
         if self.context.shutdown.is_cancelled() {
             report.sending = false;
             report
@@ -145,6 +164,7 @@ impl Senders {
         drop(state);
         Ticket {
             context,
+            sender,
             report,
             done: waiting,
         }
@@ -202,6 +222,9 @@ fn run(sender: &Sender) {
 }
 
 /// One pass after another, while passes are asked for.
+///
+/// An error ends a pass and not the asking: a push that asked meanwhile, with another token
+/// perhaps, gets a pass of its own.
 async fn passes(sender: &Sender) {
     // Kept from pass to pass, with what it was made for.
     let mut connection: Option<(Credential, String, Repository)> = None;
@@ -211,13 +234,24 @@ async fn passes(sender: &Sender) {
             (state.requests, state.context.clone())
         };
         let Some(context) = context else { break };
+        #[cfg(feature = "testing")]
+        if context
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook(PushPoint::Sending))
+        {
+            let mut state = lock(&sender.state);
+            state.running = false;
+            state.waiters.clear();
+            break;
+        }
         // What a pass does is told to every push waiting when it is done.
         let report = |change: &dyn Fn(&mut SentAttestations)| {
             for waiter in &lock(&sender.state).waiters {
                 change(&mut lock(&waiter.report));
             }
         };
-        let outcome = pass(&context, &report, &mut connection).await;
+        let outcome = pass(&context, &sender.health, &report, &mut connection).await;
         let problem = outcome.as_ref().err().map(|error| {
             tracing::warn!(
                 store_remote = %context.remote,
@@ -226,9 +260,15 @@ async fn passes(sender: &Sender) {
             );
             ErrorChain(error).to_string()
         });
+        // A removed or replaced row says nothing of the store the next push goes to.
+        if let (Some(problem), Err(error)) = (&problem, &outcome)
+            && !matches!(error, AttestError::Stopped)
+        {
+            lock(&sender.health).failure = Some(problem.clone());
+        }
 
         let mut state = lock(&sender.state);
-        let ends = outcome.is_err() || state.requests == request;
+        let ends = state.requests == request;
         // A push that asked while this pass ran is answered by the next, unless none follows.
         let (done, waiting) = std::mem::take(&mut state.waiters)
             .into_iter()
@@ -250,21 +290,29 @@ async fn passes(sender: &Sender) {
     }
 }
 
-/// Reads the rows added since the last pass and sends everything owed. An error ends the task.
+/// Reads the rows added since the last pass and sends everything owed.
 async fn pass(
     context: &Context,
+    health: &Mutex<Health>,
     report: &Report<'_>,
     connection: &mut Option<(Credential, String, Repository)>,
 ) -> Result<(), AttestError> {
+    let row = context
+        .db
+        .store_remote(context.repo, &context.remote)?
+        .filter(|row| row.stopped.is_none())
+        .ok_or(AttestError::Stopped)?;
     let step = Step {
         db: &context.db,
         repo: context.repo,
         remote: &context.remote,
+        row: &row,
         handle: &context.handle,
+        health,
+        budget: context.budget,
         sigstore: context.sigstore.clone(),
         report,
     };
-    let row = step.present()?;
     // A failure to read new rows keeps nothing else from going.
     if let Err(error) = step.find_new().await {
         tracing::warn!(
@@ -282,13 +330,15 @@ async fn pass(
         .count_owed_attestations(context.repo, &context.remote)?
         == 0
     {
+        // Nothing is left that a failure was about.
+        lock(health).failure = None;
         return Ok(());
     }
     // The token goes only to the URL and pin the remote was made for (B14).
     if row.endpoint.as_ref() != Some(&context.credential.remote) {
         return Err(AttestError::Stopped);
     }
-    let made_for = (context.credential.clone(), row.store_repository_id);
+    let made_for = (context.credential.clone(), row.store_repository_id.clone());
     let repository = match connection {
         Some((credential, id, repository))
             if credential.remote == made_for.0.remote
@@ -303,9 +353,12 @@ async fn pass(
                 repo: context.repo,
                 remote: context.remote.clone(),
             });
-            let repository = within(CALL_BUDGET, async {
+            let repository = within(context.budget, async {
+                // A call's own retries end in time for it to answer with the store's reason:
+                // one attempt takes 35 seconds at most.
                 Store::connect(&made_for.0.remote, &made_for.0)
                     .await?
+                    .with_retry_budget(context.budget * 5 / 12)
                     .repository(&made_for.1, positions)
                     .await
             })

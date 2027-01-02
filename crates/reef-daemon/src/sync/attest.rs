@@ -1,26 +1,32 @@
 //! The attestations of a store push (R4.03, ADR 0127 decision 11): the evidence and provenance
-//! of the commits the push adds to its remote, each with its certificate and witnesses.
+//! about what the daemon's pushes gave its remote, each with its certificate and witnesses.
 //!
 //! The ref has moved when this runs, so nothing here fails the push: what cannot be sent is
 //! reported, and what is not yet sent stays owed to the remote. A push saves what it owes
 //! ([`Step::owe`]) and the remote's task sends it (`sender`).
 //!
-//! A push adds what the new commit and the remote's bookmarks reach that no head does
-//! ([`Step::owe`]). A head is, for each ref of the remote, the commit this daemon has owed
-//! attestations up to. The view's bookmarks do not say it: another daemon on the repository, or
-//! an import, moves them too. The heads are saved with what they owe, in one transaction and
-//! before the view records the push, so a push cut anywhere finds the same commits again.
+//! What a store was given is what this daemon pushed to it itself, as the store acknowledged:
+//! the tips, and all they reach. Refs, bookmarks and the view play no part: they name a remote
+//! and not the store behind it, another daemon on the repository moves them, and they forget
+//! what an amend or a landing replaced. A new remote row, and a rolled back or restored store,
+//! start with none; a restored state directory keeps them, since older ones only owe more.
+//! The tips are saved with what they owe, in one transaction and before the view records the
+//! push, so a push cut anywhere finds the same commits again.
 //!
-//! A row added after its commit was owed is found by its time ([`SeenRows`]): a link's, a job's
-//! acceptance, a record's. Evidence that names only a tree goes with a commit that has the tree.
-//! A clock set back by more than the window is noticed by a pass made while it is that far behind
-//! the highest reading of an earlier one; set back and passed again between two passes, it can
-//! hide a row.
+//! One rule says what goes, for a row found by either way ([`Step::due`]): evidence goes only
+//! when the store was given a commit with the evidence's tree. A provenance record goes with
+//! the commit it names.
+//!
+//! A row added after its commit was given is found by its time ([`SeenRows`]): a link's, a
+//! job's acceptance, a record's. Evidence that names only a tree goes with a commit that has
+//! the tree. A clock set back by more than the window is noticed by a pass made while it is
+//! that far behind the highest reading of an earlier one; set back and passed again between
+//! two passes, it can hide a row.
 //!
 //! No mark is read or written, and no store is asked what it holds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -32,17 +38,17 @@ use reef_evidence::sigstore::{TrustedRoot, check_sigstore_bundle};
 use reef_evidence::witness::check_witness;
 use reef_evidence::{KeyId, Outcome, Verified, provenance, sha256_hex};
 use reef_lib::jj::push::PushError as IndexError;
-use reef_lib::jj::remote_view::{changes_reached, held_of, reached_by, remote_range};
+use reef_lib::jj::remote_view::{GivenCommit, commits_of_change, give, given_of, held_of};
 use reef_lib::jj::{OpenError, ReadonlyRepo};
 use reef_objects::ObjectId;
 use reef_sync::{
-    AttestationQuery, MAX_CHANGE_IDS, MAX_WITNESSES, NewAttestation, RefKey, Repository, SyncError,
+    AttestationQuery, MAX_CHANGE_IDS, MAX_WITNESSES, NewAttestation, Repository, SyncError,
 };
 use tonic::Code;
 
 use crate::db::{
-    AttestationKind, AuthorityRow, CommitSource, Db, DbError, EvidenceChange, HeadsUpdate,
-    NamedCommit, OwedAttestation, SeenRows, StoreRemoteRow,
+    AttestationKind, AuthorityRow, CommitSource, Db, DbError, EvidenceChange, NamedCommit,
+    OwedAttestation, Owing, SeenRows, StoreRemoteRow, TipsUpdate,
 };
 use crate::identity::read::{authority_of, read_keys};
 use crate::model::{RepoId, Timestamp};
@@ -55,8 +61,29 @@ const SEEN_WINDOW_MILLIS: i64 = 10 * 60 * 1000;
 const CHUNK: usize = 500;
 /// How many rows are read at a time when looking for new ones.
 const PAGE: usize = 10_000;
-/// How long the sender gives one call to the store, its retries included.
-pub(super) const CALL_BUDGET: Duration = Duration::from_secs(10);
+/// How long the sender gives one call to the store, its retries included. Nobody waits for the
+/// sender, and a call carries up to 3 MiB.
+pub(super) const CALL_BUDGET: Duration = Duration::from_mins(1);
+/// The most rows one call carries.
+const CALL_ROWS: usize = 50;
+
+/// What the task of a remote keeps from one pass to the next.
+pub(super) struct Health {
+    /// Why the last call or pass failed, until a call succeeds.
+    pub(super) failure: Option<String>,
+    /// The most rows the next call carries: halved when one runs out of time, doubled again
+    /// when one goes.
+    rows: usize,
+}
+
+impl Default for Health {
+    fn default() -> Health {
+        Health {
+            failure: None,
+            rows: CALL_ROWS,
+        }
+    }
+}
 
 /// What a push did with attestations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,7 +164,7 @@ pub(super) enum AttestError {
     #[error("the store remote was stopped or removed")]
     Stopped,
     /// A call got no answer within [`CALL_BUDGET`].
-    #[error("the store did not answer within {} seconds", CALL_BUDGET.as_secs())]
+    #[error("the store did not answer in time")]
     Silent,
 }
 
@@ -191,75 +218,6 @@ fn window_key(table: &str, row: &NamedCommit) -> String {
     format!("{table}:{}:{}", row.id, row.row)
 }
 
-/// The commits saved heads name.
-fn commits_of(heads: Option<&BTreeMap<String, String>>) -> Vec<ObjectId> {
-    heads
-        .into_iter()
-        .flat_map(BTreeMap::values)
-        .filter_map(|id| object_id(id))
-        .collect()
-}
-
-/// The heads after a push that moves `pushed` to `new`, from `heads` before it, with the
-/// remote's `bookmarks` as the view has them.
-///
-/// The bookmarks' heads follow the view, and one whose bookmark is gone is dropped. A change
-/// ref's head is dropped once its change is under a bookmark, or its commit is no longer held
-/// here, which bounds them to the changes pushed and not landed.
-async fn heads_after(
-    repo: &ReadonlyRepo,
-    heads: &BTreeMap<String, String>,
-    bookmarks: &[(String, ObjectId)],
-    pushed: &RefKey,
-    new: ObjectId,
-) -> Result<HeadsUpdate, IndexError> {
-    // A conflicted bookmark has a head for each side: no ref's name holds a line break.
-    let mut set: BTreeMap<String, ObjectId> = BTreeMap::new();
-    for (side, (name, target)) in bookmarks.iter().enumerate() {
-        let key = RefKey::Bookmark(name.clone());
-        if key == *pushed {
-            continue;
-        }
-        let mut label = key.label();
-        if set.contains_key(&label) {
-            label = format!("{label}\n{side}");
-        }
-        set.insert(label, *target);
-    }
-    set.insert(pushed.label(), new);
-    let under: Vec<ObjectId> = set
-        .iter()
-        .filter(|(label, _)| label.starts_with("bookmark:"))
-        .map(|(_, &target)| target)
-        .collect();
-
-    let held = held_of(repo, &commits_of(Some(heads))).await?;
-    let changes: Vec<String> = heads
-        .keys()
-        .filter_map(|label| label.strip_prefix("change:"))
-        .map(str::to_owned)
-        .collect();
-    let landed = changes_reached(repo, &under, &changes).await?;
-    let remove = heads
-        .iter()
-        .filter(|(label, id)| match label.strip_prefix("change:") {
-            Some(change) => {
-                landed.contains(change) || !object_id(id).is_some_and(|id| held.contains(&id))
-            }
-            None => !set.contains_key(*label),
-        })
-        .map(|(label, _)| label.clone())
-        .collect();
-    Ok(HeadsUpdate {
-        from_saved: false,
-        set: set
-            .into_iter()
-            .map(|(label, id)| (label, id.hex()))
-            .collect(),
-        remove,
-    })
-}
-
 /// What reading the rows from one time on found.
 struct Found {
     /// The newest time read that is not ahead of the clock.
@@ -278,32 +236,38 @@ pub(super) struct Step<'a> {
     pub(super) db: &'a Arc<Db>,
     pub(super) repo: RepoId,
     pub(super) remote: &'a str,
+    /// The remote's row as it was when this step was made: what is sent to its store is
+    /// never written under another's.
+    pub(super) row: &'a StoreRemoteRow,
     pub(super) handle: &'a RepoHandle,
+    pub(super) health: &'a Mutex<Health>,
+    /// How long one call gets.
+    pub(super) budget: Duration,
     /// The root Sigstore bundles are checked against; `None` when keyless keys are off.
     pub(super) sigstore: Option<Arc<TrustedRoot>>,
     pub(super) report: &'a Report<'a>,
 }
 
-/// The change ids to send `owed` with, of `links` to commits the remote was given: `None` when
-/// its stored envelope does not verify, or is not the one its id names. `human` says a person's
-/// key signed it.
+/// The change ids to send `owed` with: `None` when its stored envelope does not verify, or is
+/// not the one its id names. `not_a_persons` says the daemon knows the signing key, and not
+/// as a person's.
 fn change_ids_of(
     owed: &OwedAttestation,
     envelope: &[u8],
     public_key: &[u8],
-    links: &[EvidenceChange],
-    human: bool,
+    not_a_persons: bool,
 ) -> Option<BTreeSet<String>> {
     let (canonical, change_ids) = match owed.kind {
         AttestationKind::Evidence => {
             let verified = Verified::check(envelope, public_key).ok()?;
             // A person's pass is about the diff they read, so only the change the add that
-            // stored it named goes with it (ADR 0112).
-            let persons_pass = verified.index.result == Outcome::Pass && human;
-            let change_ids = links
+            // stored it named goes with it (ADR 0112). So too when the key may be one.
+            let every_link = verified.index.result != Outcome::Pass || not_a_persons;
+            let change_ids = owed
+                .links
                 .iter()
-                .filter(|link| link.first_add || !persons_pass)
-                .map(|link| link.change_id.clone())
+                .filter(|&(_, &first_add)| first_add || every_link)
+                .map(|(change_id, _)| change_id.clone())
                 .collect();
             (verified.canonical, change_ids)
         }
@@ -326,6 +290,14 @@ struct Signer {
     keyless_off: bool,
 }
 
+/// A piece of evidence and what names commits for it.
+struct Named {
+    id: String,
+    tree: Option<ObjectId>,
+    links: Vec<EvidenceChange>,
+    jobs: Vec<String>,
+}
+
 /// One attestation about to be sent.
 struct Entry {
     owed: OwedAttestation,
@@ -340,11 +312,17 @@ impl Step<'_> {
         (self.report)(&change);
     }
 
-    /// The remote's row, while it is there and not stopped.
-    pub(super) fn present(&self) -> Result<StoreRemoteRow, AttestError> {
+    fn health(&self) -> MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails once the remote's row is not the one this step was made with: removed, stopped,
+    /// or for another store.
+    pub(super) fn present(&self) -> Result<(), AttestError> {
         self.db
             .store_remote(self.repo, self.remote)?
-            .filter(|row| row.stopped.is_none())
+            .filter(|row| row.stands_for(self.row))
+            .map(drop)
             .ok_or(AttestError::Stopped)
     }
 
@@ -365,53 +343,191 @@ impl Step<'_> {
             .await?
     }
 
-    /// Saves as owed the provenance and evidence of the commits a push of `pushed` to `new`
-    /// adds to the remote, and the heads it owes up to. It runs before the view records the
-    /// push. Nothing of a commit's files is read: they may not be on this machine.
-    pub(super) async fn owe(&self, pushed: &RefKey, new: ObjectId) -> Result<(), AttestError> {
-        let saved = self.db.attestation_heads(self.repo, self.remote)?;
-        let from_saved = saved.is_some();
-        let (remote, pushed) = (self.remote.to_owned(), pushed.clone());
-        let (commits, mut update) = self
-            .on_repository(move |repo| {
-                async move {
-                    let heads = saved.unwrap_or_default();
-                    let range =
-                        remote_range(&repo, &remote, new, &commits_of(Some(&heads))).await?;
-                    let update = heads_after(&repo, &heads, &range.bookmarks, &pushed, new).await?;
-                    Ok((range.commits, update))
-                }
-                .boxed_local()
-            })
+    /// Saves as owed the provenance and evidence a push of `new` adds to what the remote was
+    /// given, and the tips. It runs before the view records the push. Nothing of a commit's
+    /// files is read: they may not be on this machine.
+    pub(super) async fn owe(&self, new: ObjectId) -> Result<(), AttestError> {
+        let saved = self.db.attestation_tips(self.repo, self.remote)?;
+        let tips = saved.clone();
+        let given = self
+            .on_repository(move |repo| async move { give(&repo, new, &tips).await }.boxed_local())
             .await?;
-        update.from_saved = from_saved;
-        let mut rows = BTreeSet::new();
-        for commit in commits {
+        let mut evidence = BTreeSet::new();
+        let mut records = BTreeSet::new();
+        for commit in &given.commits {
             let tree = commit.tree.map(|tree| tree.hex());
-            let (evidence, record) =
+            let (about_tree, record) =
                 self.db
                     .attestation_ids_of(self.repo, &commit.id.hex(), tree.as_deref())?;
-            rows.extend(
-                evidence
-                    .into_iter()
-                    .map(|id| (AttestationKind::Evidence, id)),
-            );
-            rows.extend(record.map(|id| (AttestationKind::Provenance, id)));
+            evidence.extend(about_tree);
+            records.extend(record);
         }
-        let rows: Vec<(AttestationKind, String)> = rows.into_iter().collect();
-        self.db
-            .owe_attestations(self.repo, self.remote, &rows, Some(&update), None)?;
+        let tips = given.tips.iter().map(|tip| tip.commit).collect();
+        let mut owing = self.due(evidence, &given.commits, tips).await?;
+        owing.extend(records.into_iter().map(record_owing));
+        let update = TipsUpdate {
+            from_saved: !saved.is_empty(),
+            remove: saved
+                .iter()
+                .map(|tip| tip.commit)
+                .filter(|&commit| given.tips.iter().all(|tip| tip.commit != commit))
+                .collect(),
+            add: given
+                .tips
+                .into_iter()
+                .filter(|tip| !saved.contains(tip))
+                .collect(),
+        };
+        self.db.owe_attestations(
+            self.repo,
+            self.remote,
+            self.row,
+            &owing,
+            Some(&update),
+            None,
+        )?;
         Ok(())
     }
 
-    /// Those of `commits` the remote was given: the ones a head reaches.
-    async fn given(&self, commits: Vec<ObjectId>) -> Result<HashSet<ObjectId>, AttestError> {
-        if commits.is_empty() {
-            return Ok(HashSet::new());
+    /// **Evidence goes to a store only when the store was given a commit with the evidence's
+    /// tree.** This is the one place that says so, for a row found by the commits a push adds
+    /// and for one found by its time. Of `ids`, those due, each with the links that count.
+    /// `added` are the commits a push is giving the store, and `tips` reach all it was given.
+    ///
+    /// A link counts when the store was given a commit of the link's change with that tree
+    /// (ADR 0055 decision 5: a describe or a tree-keeping rebase keeps the evidence). A link
+    /// to a given commit with another tree neither counts nor makes anything due: it would
+    /// tell the store about work it never got. Decided now and saved, since the change can
+    /// be amended before the row goes.
+    async fn due(
+        &self,
+        ids: BTreeSet<String>,
+        added: &[GivenCommit],
+        tips: Vec<ObjectId>,
+    ) -> Result<Vec<Owing>, AttestError> {
+        let mut evidence = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(tree) = self.db.evidence_tree(self.repo, &id)? else {
+                continue;
+            };
+            evidence.push(Named {
+                tree: object_id(&tree),
+                links: self.db.evidence_changes(self.repo, &id)?,
+                jobs: self.db.evidence_job_commits(self.repo, &id)?,
+                id,
+            });
         }
-        let heads = commits_of(self.db.attestation_heads(self.repo, self.remote)?.as_ref());
+        if evidence.is_empty() {
+            return Ok(Vec::new());
+        }
+        let added: HashSet<ObjectId> = added.iter().filter_map(|commit| commit.tree).collect();
         self.on_repository(move |repo| {
-            async move { reached_by(&repo, &heads, &commits).await }.boxed_local()
+            async move {
+                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
+                for link in evidence.iter().flat_map(|one| &one.links) {
+                    if !changes.contains_key(&link.change_id) {
+                        let commits = commits_of_change(&repo, &link.change_id).await?;
+                        changes.insert(link.change_id.clone(), commits);
+                    }
+                }
+                let named: BTreeSet<ObjectId> = evidence
+                    .iter()
+                    .flat_map(|one| {
+                        let linked = one.links.iter().map(|link| &link.commit_id);
+                        linked.chain(&one.jobs).filter_map(|id| object_id(id))
+                    })
+                    .chain(changes.values().flatten().copied())
+                    .collect();
+                let named: Vec<ObjectId> = named.into_iter().collect();
+                let given: HashMap<ObjectId, Option<ObjectId>> = given_of(&repo, &tips, &named)
+                    .await?
+                    .into_iter()
+                    .map(|commit| (commit.id, commit.tree))
+                    .collect();
+                let due = evidence.into_iter().filter_map(|one| {
+                    let tree = one.tree?;
+                    let has_it = |commit: &ObjectId| given.get(commit) == Some(&Some(tree));
+                    let named_has_it = |id: &str| object_id(id).is_some_and(|id| has_it(&id));
+                    let links: BTreeMap<String, bool> = one
+                        .links
+                        .iter()
+                        .filter(|link| {
+                            named_has_it(&link.commit_id)
+                                || changes[&link.change_id].iter().any(has_it)
+                        })
+                        .map(|link| (link.change_id.clone(), link.first_add))
+                        .collect();
+                    let due = added.contains(&tree)
+                        || !links.is_empty()
+                        || one.jobs.iter().any(|job| named_has_it(job));
+                    due.then_some(Owing {
+                        kind: AttestationKind::Evidence,
+                        id: one.id,
+                        links,
+                    })
+                });
+                Ok(due.collect())
+            }
+            .boxed_local()
+        })
+        .await
+    }
+
+    /// Those of `page` that may be due: the commit a row names was given, or for a link,
+    /// another commit of its change was.
+    ///
+    /// A change is looked up only for a link naming a commit held here. A link written after
+    /// a commit was given names one that was held then; one naming a commit since collected is
+    /// old, and a push that gives a commit of its change finds it by the tree.
+    async fn may_be_due(
+        &self,
+        source: CommitSource,
+        mut page: Vec<NamedCommit>,
+        tips: Vec<ObjectId>,
+    ) -> Result<Vec<NamedCommit>, AttestError> {
+        if page.is_empty() {
+            return Ok(page);
+        }
+        self.on_repository(move |repo| {
+            async move {
+                let named: BTreeSet<ObjectId> = page
+                    .iter()
+                    .filter_map(|row| object_id(&row.commit_id))
+                    .collect();
+                let named: Vec<ObjectId> = named.into_iter().collect();
+                let given: HashSet<ObjectId> = given_of(&repo, &tips, &named)
+                    .await?
+                    .into_iter()
+                    .map(|commit| commit.id)
+                    .collect();
+                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
+                if source == CommitSource::Links {
+                    let held = held_of(&repo, &named).await?;
+                    for row in &page {
+                        let elsewhere = object_id(&row.commit_id)
+                            .is_some_and(|id| held.contains(&id) && !given.contains(&id));
+                        if elsewhere && !changes.contains_key(&row.row) {
+                            let commits = commits_of_change(&repo, &row.row).await?;
+                            changes.insert(row.row.clone(), commits);
+                        }
+                    }
+                }
+                let others: BTreeSet<ObjectId> = changes.values().flatten().copied().collect();
+                let others: Vec<ObjectId> = others.into_iter().collect();
+                let others: HashSet<ObjectId> = given_of(&repo, &tips, &others)
+                    .await?
+                    .into_iter()
+                    .map(|commit| commit.id)
+                    .collect();
+                page.retain(|row| {
+                    object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
+                        || changes
+                            .get(&row.row)
+                            .is_some_and(|commits| commits.iter().any(|c| others.contains(c)))
+                });
+                Ok(page)
+            }
+            .boxed_local()
         })
         .await
     }
@@ -454,21 +570,24 @@ impl Step<'_> {
                 });
                 let full = page.len() == PAGE;
                 page.retain(|row| !window.contains_key(&window_key(table, row)));
-                let commits = page.iter().filter_map(|row| object_id(&row.commit_id));
-                let given = self.given(commits.collect()).await?;
-                page.retain(|row| {
-                    object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
-                });
+                let tips = self.db.attestation_tips(self.repo, self.remote)?;
+                let tips: Vec<ObjectId> = tips.iter().map(|tip| tip.commit).collect();
+                let mut page = self.may_be_due(source, page, tips.clone()).await?;
+                let ids: BTreeSet<String> = page.iter().map(|row| row.id.clone()).collect();
+                let owing = match kind {
+                    AttestationKind::Evidence => self.due(ids, &[], tips).await?,
+                    AttestationKind::Provenance => ids.into_iter().map(record_owing).collect(),
+                };
+                let due: HashSet<&str> = owing.iter().map(|one| one.id.as_str()).collect();
+                page.retain(|row| due.contains(row.id.as_str()));
                 found.ahead |= page
                     .iter()
                     .any(|row| row.at > now.saturating_add(SEEN_WINDOW_MILLIS));
-                let mut rows = Vec::with_capacity(page.len());
-                for row in page {
-                    found.queued.insert(window_key(table, &row), row.at);
-                    rows.push((kind, row.id));
+                for row in &page {
+                    found.queued.insert(window_key(table, row), row.at);
                 }
                 self.db
-                    .owe_attestations(self.repo, self.remote, &rows, None, None)?;
+                    .owe_attestations(self.repo, self.remote, self.row, &owing, None, None)?;
                 // What is too old to stay in the window need not be held meanwhile.
                 if found.queued.len() > 2 * PAGE {
                     let from = found.newest.unwrap_or(0) - SEEN_WINDOW_MILLIS;
@@ -512,13 +631,14 @@ impl Step<'_> {
             window,
         };
         self.db
-            .owe_attestations(self.repo, self.remote, &[], None, Some(&seen))?;
+            .owe_attestations(self.repo, self.remote, self.row, &[], None, Some(&seen))?;
         Ok(())
     }
 
     /// Takes `owed` off the list.
     fn settle(&self, owed: &[OwedAttestation]) -> Result<(), DbError> {
-        self.db.settle_attestations(self.repo, self.remote, owed)
+        self.db
+            .settle_attestations(self.repo, self.remote, self.row, owed)
     }
 
     fn refuse(&self, owed: &OwedAttestation, why: &str) -> Result<(), DbError> {
@@ -567,7 +687,7 @@ impl Step<'_> {
                 return Ok(());
             };
             last = Some(end.clone());
-            let entries = self.load(owed).await?;
+            let entries = self.load(owed)?;
             let rows: Vec<NewAttestation> = entries.iter().map(|entry| entry.row.clone()).collect();
             let plan = repository.attestation_batches(&rows);
             let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
@@ -579,13 +699,18 @@ impl Step<'_> {
                 }
             }
             for batch in plan.batches {
-                // Nothing goes on for a remote or a repository removed meanwhile.
-                self.present()?;
-                let batch = batch
+                let mut rest: Vec<Entry> = batch
                     .into_iter()
                     .filter_map(|row| entries[row].take())
                     .collect();
-                self.put(repository, batch).await?;
+                while !rest.is_empty() {
+                    // Nothing goes on for a remote removed or replaced meanwhile.
+                    self.present()?;
+                    let take = self.health().rows.min(rest.len());
+                    let later = rest.split_off(take);
+                    let batch = std::mem::replace(&mut rest, later);
+                    self.put(repository, batch).await?;
+                }
             }
         }
     }
@@ -601,9 +726,32 @@ impl Step<'_> {
             while !batch.is_empty() {
                 let rows: Vec<NewAttestation> =
                     batch.iter().map(|entry| entry.row.clone()).collect();
-                let answer = within(CALL_BUDGET, repository.put_attestations(&rows)).await?;
-                let (at, code, witness, why) = match answer {
-                    Ok(_) => break,
+                let answer = within(self.budget, repository.put_attestations(&rows)).await;
+                let ran_out = match &answer {
+                    Ok(Err(error @ SyncError::Unavailable(refusal))) => (refusal.code
+                        == Code::DeadlineExceeded)
+                        .then(|| ErrorChain(error).to_string()),
+                    Ok(_) => None,
+                    Err(silent) => Some(ErrorChain(silent).to_string()),
+                };
+                if let Some(why) = ran_out {
+                    let half = (batch.len() / 2).max(1);
+                    let mut health = self.health();
+                    health.rows = half;
+                    health.failure = Some(why);
+                    if batch.len() > 1 {
+                        batches.push(batch.split_off(half));
+                        batches.push(std::mem::take(&mut batch));
+                        continue;
+                    }
+                }
+                let (at, code, witness, why) = match answer? {
+                    Ok(_) => {
+                        let mut health = self.health();
+                        health.failure = None;
+                        health.rows = (health.rows * 2).min(CALL_ROWS);
+                        break;
+                    }
                     Err(SyncError::AttestationRefused {
                         row,
                         code,
@@ -709,7 +857,7 @@ impl Step<'_> {
             ids: batch.iter().map(|entry| entry.owed.id.clone()).collect(),
             ..AttestationQuery::default()
         };
-        let held = within(CALL_BUDGET, repository.list_attestations(query)).await??;
+        let held = within(self.budget, repository.list_attestations(query)).await??;
         let authorities = self.db.authorities()?;
         for stored in held {
             let held = &stored.attestation;
@@ -753,15 +901,10 @@ impl Step<'_> {
 
     /// The owed rows as they are sent. One that is gone is settled, and one that cannot be sent
     /// is refused here.
-    async fn load(&self, owed: Vec<OwedAttestation>) -> Result<Vec<Entry>, AttestError> {
+    fn load(&self, owed: Vec<OwedAttestation>) -> Result<Vec<Entry>, AttestError> {
         let mut rows = Vec::new();
-        let mut links = Vec::new();
         for one in owed {
             if let Some(row) = self.db.signed_row(self.repo, one.kind, &one.id)? {
-                links.push(match one.kind {
-                    AttestationKind::Evidence => self.db.evidence_changes(self.repo, &one.id)?,
-                    AttestationKind::Provenance => Vec::new(),
-                });
                 rows.push((one, row));
                 continue;
             }
@@ -771,31 +914,19 @@ impl Step<'_> {
             );
             self.settle(std::slice::from_ref(&one))?;
         }
-        // Only the links whose commits the remote was given are named to it.
-        let commits: BTreeSet<ObjectId> = links
-            .iter()
-            .flatten()
-            .filter_map(|link: &EvidenceChange| object_id(&link.commit_id))
-            .collect();
-        let given = self.given(commits.into_iter().collect()).await?;
-        for links in &mut links {
-            links.retain(|link| {
-                object_id(&link.commit_id).is_some_and(|commit| given.contains(&commit))
-            });
-        }
         let keys: BTreeSet<&str> = rows.iter().map(|(_, row)| row.key_id.as_str()).collect();
         let signers = self.signers(&keys.into_iter().collect::<Vec<_>>())?;
         let authorities = self.db.authorities()?;
 
         let mut entries = Vec::new();
-        for ((one, row), links) in rows.into_iter().zip(links) {
+        for (one, row) in rows {
             let Some(public_key) = row.public_key else {
                 self.refuse(&one, "its signing key is not recorded here")?;
                 continue;
             };
             let signer = signers.get(&row.key_id);
-            let human = signer.is_some_and(|signer| signer.human);
-            let Some(change_ids) = change_ids_of(&one, &row.envelope, &public_key, &links, human)
+            let not_a_persons = signer.is_some_and(|signer| !signer.human);
+            let Some(change_ids) = change_ids_of(&one, &row.envelope, &public_key, not_a_persons)
             else {
                 self.refuse(&one, "its stored envelope does not verify")?;
                 continue;
@@ -915,6 +1046,14 @@ impl Step<'_> {
         let beyond = witnesses.len().saturating_sub(MAX_WITNESSES);
         let witnesses = witnesses.into_iter().take(MAX_WITNESSES);
         Ok((witnesses.map(|(_, witness)| witness).collect(), beyond))
+    }
+}
+
+fn record_owing(id: String) -> Owing {
+    Owing {
+        kind: AttestationKind::Provenance,
+        id,
+        links: BTreeMap::new(),
     }
 }
 

@@ -57,6 +57,52 @@ impl std::fmt::Display for StoreStop {
     }
 }
 
+/// The store remote `name` of `repo`, read on `conn`.
+pub(super) fn row_in(
+    conn: &rusqlite::Connection,
+    repo: RepoId,
+    name: &str,
+) -> rusqlite::Result<Option<StoreRemoteRow>> {
+    let endpoint = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [format!("{}{name}", endpoint_prefix(repo))],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|value| serde_json::from_str::<Endpoint>(&value).ok())
+        .and_then(|endpoint| {
+            Some(StoreRemote {
+                url: RemoteUrl::parse(&endpoint.url)?,
+                pin: endpoint.pin,
+            })
+        });
+    conn.query_row(
+        "SELECT store_repository_id, epoch, seen_sequence, stopped
+         FROM store_remotes WHERE repo_id = ?1 AND name = ?2",
+        params![repo, name],
+        |row| {
+            let stopped: Option<String> = row.get(3)?;
+            Ok(StoreRemoteRow {
+                endpoint,
+                store_repository_id: row.get(0)?,
+                position: Position {
+                    epoch: unsigned(row, 1)?,
+                    sequence: unsigned(row, 2)?,
+                },
+                // Any reason this daemon does not know still stops.
+                stopped: stopped.map(|why| {
+                    [StoreStop::Restored, StoreStop::WrongRepository]
+                        .into_iter()
+                        .find(|known| why == known.as_str())
+                        .unwrap_or(StoreStop::RolledBack)
+                }),
+            })
+        },
+    )
+    .optional()
+}
+
 /// What the daemon saved of one store remote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreRemoteRow {
@@ -68,6 +114,18 @@ pub struct StoreRemoteRow {
     pub position: Position,
     /// Set once the store is found to have gone back or been restored.
     pub stopped: Option<StoreStop>,
+}
+
+impl StoreRemoteRow {
+    /// Whether this row, read now, is not stopped and still names the store `of` did: the
+    /// same URL and pin, repository and epoch. What was read or sent under `of` may then be
+    /// written under this row.
+    pub(crate) fn stands_for(&self, of: &StoreRemoteRow) -> bool {
+        self.stopped.is_none()
+            && self.endpoint == of.endpoint
+            && self.store_repository_id == of.store_repository_id
+            && self.position.epoch == of.position.epoch
+    }
 }
 
 /// A [`StoreRemote`] as `meta` holds it.
@@ -244,41 +302,7 @@ impl Db {
         repo: RepoId,
         name: &str,
     ) -> Result<Option<StoreRemoteRow>, DbError> {
-        let endpoint = self
-            .meta(&format!("{}{name}", endpoint_prefix(repo)))?
-            .and_then(|value| serde_json::from_str::<Endpoint>(&value).ok())
-            .and_then(|endpoint| {
-                Some(StoreRemote {
-                    url: RemoteUrl::parse(&endpoint.url)?,
-                    pin: endpoint.pin,
-                })
-            });
-        self.with(|conn| {
-            conn.query_row(
-                "SELECT store_repository_id, epoch, seen_sequence, stopped
-                 FROM store_remotes WHERE repo_id = ?1 AND name = ?2",
-                params![repo, name],
-                |row| {
-                    let stopped: Option<String> = row.get(3)?;
-                    Ok(StoreRemoteRow {
-                        endpoint,
-                        store_repository_id: row.get(0)?,
-                        position: Position {
-                            epoch: unsigned(row, 1)?,
-                            sequence: unsigned(row, 2)?,
-                        },
-                        // Any reason this daemon does not know still stops.
-                        stopped: stopped.map(|why| {
-                            [StoreStop::Restored, StoreStop::WrongRepository]
-                                .into_iter()
-                                .find(|known| why == known.as_str())
-                                .unwrap_or(StoreStop::RolledBack)
-                        }),
-                    })
-                },
-            )
-            .optional()
-        })
+        self.with(|conn| row_in(conn, repo, name))
     }
 
     /// Raises the saved sequence to `position`'s, in one statement that requires the same epoch
@@ -304,21 +328,21 @@ impl Db {
         })
     }
 
-    /// Stops the remote `name` of `repo`. The first reason saved is kept. The caller has cleared
-    /// the repository's `on_store` marks.
+    /// Stops the remote `name` of `repo`, and drops what it was owed and given. The first
+    /// reason saved is kept. The caller has cleared the repository's `on_store` marks.
     pub(crate) fn stop_store_remote(
         &self,
         repo: RepoId,
         name: &str,
         why: StoreStop,
     ) -> Result<(), DbError> {
-        self.with(|conn| {
-            conn.execute(
+        self.in_transaction(|tx| {
+            tx.execute(
                 "UPDATE store_remotes SET stopped = ?3
                  WHERE repo_id = ?1 AND name = ?2 AND stopped IS NULL",
                 params![repo, name, why.as_str()],
-            )
-            .map(drop)
+            )?;
+            Ok(store_attestations::forget_in(tx, repo, name)?)
         })
     }
 
@@ -442,8 +466,7 @@ impl Db {
     pub(crate) fn clear_push_records(&self) -> Result<(), DbError> {
         self.with(|conn| {
             delete_prefix(conn, STAGING_PREFIX)?;
-            delete_prefix(conn, SENT_PREFIX)?;
-            delete_prefix(conn, store_attestations::HEADS)
+            delete_prefix(conn, SENT_PREFIX)
         })
     }
 }

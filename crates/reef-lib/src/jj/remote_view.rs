@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 
@@ -121,7 +122,7 @@ pub async fn plan_bookmark_push(
     })
 }
 
-/// One commit a store remote is newly given.
+/// One commit and the tree a store holds with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GivenCommit {
     /// The commit.
@@ -130,14 +131,23 @@ pub struct GivenCommit {
     pub tree: Option<ObjectId>,
 }
 
-/// What a push of one commit gives a store remote that it was not given before.
+/// A commit a push gave a store, kept so that later pushes know what the store was given:
+/// everything the tips reach.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteRange {
-    /// The commits `new` and the remote's bookmarks reach that none of the old heads does.
+pub struct Tip {
+    /// The commit.
+    pub commit: ObjectId,
+    /// Its parents, which take its place once it is no longer held here.
+    pub parents: Vec<ObjectId>,
+}
+
+/// What one push does to what a store was given.
+#[derive(Debug)]
+pub struct Given {
+    /// The commits the store is newly given.
     pub commits: Vec<GivenCommit>,
-    /// The remote's bookmarks as the view has them; one that is conflicted is listed once for
-    /// each side.
-    pub bookmarks: Vec<(String, ObjectId)>,
+    /// The tips after the push: no one of them reaches another.
+    pub tips: Vec<Tip>,
 }
 
 /// Those of `commits` this repository holds.
@@ -150,129 +160,146 @@ pub async fn held_of(
     commits: &[ObjectId],
 ) -> Result<HashSet<ObjectId>, PushError> {
     let mut found = HashSet::new();
+    for id in held_ids(repo, commits).await? {
+        found.insert(convert::commit_id(&id)?);
+    }
+    Ok(found)
+}
+
+async fn held_ids(repo: &ReadonlyRepo, commits: &[ObjectId]) -> Result<Vec<CommitId>, PushError> {
+    let mut found = Vec::new();
     for &commit in commits {
-        if repo.index().has_id(&commit_id(commit)).await? {
-            found.insert(commit);
+        let commit = commit_id(commit);
+        if repo.index().has_id(&commit).await? {
+            found.push(commit);
         }
     }
     Ok(found)
 }
 
-/// What a push of `new` to the store `remote` adds to what the remote was given up to `heads`:
-/// the commits that `new` and the remote's bookmarks in the view reach and no head does. A head
-/// this repository no longer holds counts as absent, which only adds commits.
-///
-/// # Errors
-///
-/// `new` is not held here, or the index cannot be read.
-pub async fn remote_range(
+async fn given_commit(repo: &ReadonlyRepo, id: &CommitId) -> Result<GivenCommit, PushError> {
+    let commit = repo.store().get_commit_async(id).await?;
+    Ok(GivenCommit {
+        id: convert::commit_id(id)?,
+        tree: commit
+            .tree_ids()
+            .as_resolved()
+            .map(convert::tree_id)
+            .transpose()?,
+    })
+}
+
+async fn commits_of(
     repo: &ReadonlyRepo,
-    remote: &str,
-    new: ObjectId,
-    heads: &[ObjectId],
-) -> Result<RemoteRange, PushError> {
-    let mut bookmarks = Vec::new();
-    for (name, remote_ref) in repo.view().remote_bookmarks(RemoteName::new(remote)) {
-        for target in remote_ref.target.adds().flatten() {
-            bookmarks.push((name.as_str().to_owned(), convert::commit_id(target)?));
-        }
-    }
-    let targets: Vec<ObjectId> = bookmarks
-        .iter()
-        .map(|&(_, target)| target)
-        .chain([new])
-        .collect();
-    let targets: Vec<CommitId> = held_of(repo, &targets)
-        .await?
-        .into_iter()
-        .map(commit_id)
-        .collect();
-    let mut old: Vec<CommitId> = held_of(repo, heads)
-        .await?
-        .into_iter()
-        .map(commit_id)
-        .collect();
-    old.push(repo.store().root_commit_id().clone());
-    held(repo, &commit_id(new)).await?;
-    let expression =
-        ResolvedRevsetExpression::commits(old).range(&ResolvedRevsetExpression::commits(targets));
-    let revset = expression.evaluate(repo)?;
+    expression: &Arc<ResolvedRevsetExpression>,
+) -> Result<Vec<CommitId>, PushError> {
+    let revset = expression.clone().evaluate(repo)?;
     let mut stream = revset.stream();
     let mut commits = Vec::new();
     while let Some(id) = stream.next().await {
-        let id = id?;
-        let commit = repo.store().get_commit_async(&id).await?;
-        commits.push(GivenCommit {
-            id: convert::commit_id(&id)?,
-            tree: commit
-                .tree_ids()
-                .as_resolved()
-                .map(convert::tree_id)
-                .transpose()?,
-        });
+        commits.push(id?);
     }
-    Ok(RemoteRange { commits, bookmarks })
+    Ok(commits)
 }
 
-/// Those of `commits` that one of `heads` reaches. An id this repository does not hold is
-/// reached by none, and reaches nothing.
+/// What a push of `new` gives a store that was given everything `tips` reach: the commits that
+/// `new` reaches and no tip does, and the tips afterwards.
+///
+/// A tip this repository no longer holds is replaced by those of its parents it does hold.
+/// What is below a parent that is gone too is no longer known to have been given.
 ///
 /// # Errors
 ///
-/// The index cannot be read.
-pub async fn reached_by(
-    repo: &ReadonlyRepo,
-    heads: &[ObjectId],
-    commits: &[ObjectId],
-) -> Result<HashSet<ObjectId>, PushError> {
-    let heads: Vec<CommitId> = held_of(repo, heads)
-        .await?
-        .into_iter()
-        .map(commit_id)
-        .collect();
-    let commits: Vec<CommitId> = held_of(repo, commits)
-        .await?
-        .into_iter()
-        .map(commit_id)
-        .collect();
-    if heads.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let found = reachable(repo, &heads, commits).await?;
-    found.iter().map(|id| Ok(convert::commit_id(id)?)).collect()
-}
-
-/// Those of the `changes` that have a commit visible here which one of `heads` reaches: the
-/// change is under a bookmark, by its own commit or by a rewrite of it, as a landing makes.
-///
-/// # Errors
-///
-/// The index cannot be read.
-pub async fn changes_reached(
-    repo: &ReadonlyRepo,
-    heads: &[ObjectId],
-    changes: &[String],
-) -> Result<HashSet<String>, PushError> {
-    let mut visible = Vec::new();
-    for change in changes {
-        let Some(id) = jj_lib::backend::ChangeId::try_from_hex(change) else {
-            continue;
-        };
-        let targets = repo.resolve_change_id(&id).await?;
-        let commits = targets
-            .iter()
-            .flat_map(jj_lib::index::ResolvedChangeTargets::visible_with_offsets);
-        for (_, commit) in commits {
-            visible.push((change, convert::commit_id(commit)?));
+/// `new` is not held here, or the index or a commit cannot be read.
+pub async fn give(repo: &ReadonlyRepo, new: ObjectId, tips: &[Tip]) -> Result<Given, PushError> {
+    held(repo, &commit_id(new)).await?;
+    let root = repo.store().root_commit_id().clone();
+    let mut before = Vec::new();
+    for tip in tips {
+        let held_tip = held_ids(repo, &[tip.commit]).await?;
+        if held_tip.is_empty() {
+            before.extend(held_ids(repo, &tip.parents).await?);
+        } else {
+            before.extend(held_tip);
         }
     }
-    let commits: Vec<ObjectId> = visible.iter().map(|&(_, commit)| commit).collect();
-    let reached = reached_by(repo, heads, &commits).await?;
-    Ok(visible
-        .into_iter()
-        .filter(|(_, commit)| reached.contains(commit))
-        .map(|(change, _)| change.clone())
-        .collect())
+    before.push(root.clone());
+    let range = ResolvedRevsetExpression::commits(before.clone())
+        .range(&ResolvedRevsetExpression::commits(vec![commit_id(new)]));
+    let mut commits = Vec::new();
+    for id in commits_of(repo, &range).await? {
+        commits.push(given_commit(repo, &id).await?);
+    }
+    before.push(commit_id(new));
+    let mut after = Vec::new();
+    for id in commits_of(repo, &ResolvedRevsetExpression::commits(before).heads()).await? {
+        if id == root {
+            continue;
+        }
+        let commit = convert::commit_id(&id)?;
+        let parents = if let Some(tip) = tips.iter().find(|tip| tip.commit == commit) {
+            tip.parents.clone()
+        } else {
+            let read = repo.store().get_commit_async(&id).await?;
+            read.parent_ids()
+                .iter()
+                .filter(|&parent| *parent != root)
+                .map(convert::commit_id)
+                .collect::<Result<_, _>>()?
+        };
+        after.push(Tip { commit, parents });
+    }
+    Ok(Given {
+        commits,
+        tips: after,
+    })
+}
+
+/// Those of `commits` that one of `tips` reaches, which a store that was given the tips holds,
+/// each with its tree. An id this repository does not hold is reached by none, and reaches
+/// nothing.
+///
+/// # Errors
+///
+/// The index or a commit cannot be read.
+pub async fn given_of(
+    repo: &ReadonlyRepo,
+    tips: &[ObjectId],
+    commits: &[ObjectId],
+) -> Result<Vec<GivenCommit>, PushError> {
+    let tips = held_ids(repo, tips).await?;
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let commits = held_ids(repo, commits).await?;
+    let mut given = Vec::new();
+    for id in reachable(repo, &tips, commits).await? {
+        given.push(given_commit(repo, &id).await?);
+    }
+    Ok(given)
+}
+
+/// Every commit of the change `change` that the index has, hidden ones among them: a describe
+/// or an amend hides the commit it replaces.
+///
+/// # Errors
+///
+/// The index cannot be read.
+pub async fn commits_of_change(
+    repo: &ReadonlyRepo,
+    change: &str,
+) -> Result<Vec<ObjectId>, PushError> {
+    let Some(change) = jj_lib::backend::ChangeId::try_from_hex(change) else {
+        return Ok(Vec::new());
+    };
+    let Some(targets) = repo.resolve_change_id(&change).await? else {
+        return Ok(Vec::new());
+    };
+    targets
+        .targets
+        .iter()
+        .map(|(commit, _)| Ok(convert::commit_id(commit)?))
+        .collect()
 }
 
 /// The change id of `commit`, which names its change ref on a store.

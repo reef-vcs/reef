@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use reef_error::{Classify, ErrorChain, ErrorKind};
@@ -32,7 +33,7 @@ use tracing::Instrument as _;
 use super::attest::{self, SentAttestations};
 use super::sender::{Context, Senders, Ticket};
 use crate::daemon::AppState;
-use crate::db::{Db, DbError, StoreStop};
+use crate::db::{Db, DbError, StoreRemoteRow, StoreStop};
 use crate::model::{RepoId, Timestamp};
 use crate::repo::{RepoHandle, RepoThreadError};
 use crate::workspace::ManagerError;
@@ -220,11 +221,13 @@ pub enum PushPoint {
     Cleared,
     /// The view and the marks are written; no attestation is sent.
     Marked,
+    /// A remote's task is about to make a pass; ending there, it answers no push.
+    Sending,
 }
 
 /// Returns `true` to end the push at that point, as a crash would.
 #[cfg(feature = "testing")]
-type Hook = Arc<dyn Fn(PushPoint) -> bool + Send + Sync>;
+pub(super) type Hook = Arc<dyn Fn(PushPoint) -> bool + Send + Sync>;
 
 /// How far a push got, for a shutdown to answer with.
 #[derive(Default)]
@@ -268,6 +271,8 @@ pub struct StorePushes {
     senders: Arc<Senders>,
     #[cfg(feature = "testing")]
     hook: Mutex<Option<Hook>>,
+    #[cfg(feature = "testing")]
+    call_budget: Mutex<Option<Duration>>,
 }
 
 impl std::fmt::Debug for StorePushes {
@@ -281,6 +286,12 @@ impl StorePushes {
     #[cfg(feature = "testing")]
     pub fn set_hook(&self, hook: impl Fn(PushPoint) -> bool + Send + Sync + 'static) {
         *lock(&self.hook) = Some(Arc::new(hook));
+    }
+
+    /// Gives each call of the senders `budget` in place of a minute, from now on.
+    #[cfg(feature = "testing")]
+    pub fn set_call_budget(&self, budget: Duration) {
+        *lock(&self.call_budget) = Some(budget);
     }
 
     /// Whether the task that sends what `remote` of `repo` is owed runs.
@@ -353,6 +364,10 @@ pub async fn push(
         progress: Arc::default(),
         #[cfg(feature = "testing")]
         hook: lock(&pushes.hook).clone(),
+        #[cfg(feature = "testing")]
+        budget: lock(&pushes.call_budget).unwrap_or(attest::CALL_BUDGET),
+        #[cfg(not(feature = "testing"))]
+        budget: attest::CALL_BUDGET,
         key,
         request,
     };
@@ -419,6 +434,8 @@ struct Job {
     progress: Arc<Progress>,
     #[cfg(feature = "testing")]
     hook: Option<Hook>,
+    /// How long the sender gives one call to the store.
+    budget: Duration,
     key: RefKey,
     request: StorePush,
 }
@@ -473,8 +490,8 @@ impl Job {
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
         // Owed before the view records the push: a push cut between them finds the same
-        // commits again. Failing, it saves no head, and a later push finds them too.
-        self.owe(plan.new).await;
+        // commits again. Failing, it saves no tip, and a later push that reaches them does.
+        self.owe(&row, plan.new).await;
         let recorded = self
             .record(&plan)
             .await
@@ -502,6 +519,9 @@ impl Job {
             sigstore: self.sigstore.clone(),
             credential: credential.clone(),
             shutdown: self.shutdown.clone(),
+            budget: self.budget,
+            #[cfg(feature = "testing")]
+            hook: self.hook.clone(),
         });
         let pushed = self.progress.pushed().ok_or(StorePushError::Stopping)?;
         Ok((pushed, Some(ticket)))
@@ -509,17 +529,20 @@ impl Job {
 
     /// Saves what the push owes the remote. The push has succeeded, so a failure is only
     /// reported, as is how much is owed for a shutdown to answer with.
-    async fn owe(&self, new: ObjectId) {
+    async fn owe(&self, row: &StoreRemoteRow, new: ObjectId) {
         let (repo, remote) = (self.request.repo, &self.request.remote);
         let step = attest::Step {
             db: &self.db,
             repo,
             remote,
+            row,
             handle: &self.handle,
+            health: &Mutex::default(),
+            budget: self.budget,
             sigstore: self.sigstore.clone(),
             report: &|_| {},
         };
-        let problem = step.owe(&self.key, new).await.err().map(|error| {
+        let problem = step.owe(new).await.err().map(|error| {
             tracing::warn!(
                 store_remote = %remote,
                 error = %ErrorChain(&error),

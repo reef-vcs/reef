@@ -1,14 +1,17 @@
-//! What this daemon still owes each store remote of attestations, the commits it has owed them
-//! up to, how far it has looked for rows added since (R4.03), and the rows a push reads to send
-//! them. What is remembered lives in `meta`: one row per owed attestation, so that settling one
-//! rewrites nothing else.
+//! What this daemon still owes each store remote of attestations, the commits its pushes gave
+//! the store, how far it has looked for rows added since (R4.03), and the rows a push reads to
+//! send them. What is remembered lives in `meta`: one row per owed attestation and one per
+//! tip, so that neither is rewritten for another.
 
 use std::collections::BTreeMap;
 
+use reef_lib::jj::remote_view::Tip;
+use reef_objects::ObjectId;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Db, DbError};
+use super::store_remotes::row_in;
+use super::{Db, DbError, StoreRemoteRow};
 use crate::model::RepoId;
 
 /// The `meta` key of an owed attestation is this, the repository, `:`, the remote's name as a
@@ -17,8 +20,9 @@ const OWED_PREFIX: &str = "attest_owed:";
 /// The `meta` key of [`SeenRows`] is this, the repository, `:`, the remote's name as a JSON
 /// string and `:`.
 const SEEN_PREFIX: &str = "attest_seen:";
-/// The `meta` key of a remote's heads is this, as [`SEEN_PREFIX`]'s is.
-const HEADS_PREFIX: &str = "attest_heads:";
+/// The `meta` key of a tip is this, the repository, `:`, the remote's name as a JSON string,
+/// `:` and the commit's id; its value is the ids of the commit's parents, as a JSON list.
+const TIP_PREFIX: &str = "attest_tip:";
 
 /// Which table an attestation's row is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,18 +51,42 @@ pub struct OwedAttestation {
     pub id: String,
     /// How often it has been owed: settling one read earlier leaves it owed again.
     pub version: i64,
+    /// The changes evidence was linked to by a commit the remote was given, each saying
+    /// whether the add that first stored it wrote the link.
+    pub links: BTreeMap<String, bool>,
 }
 
-/// How a push changes the heads of one remote: the commit this daemon has owed each of its refs
-/// up to, by the ref's name.
+/// An attestation to owe a remote.
+#[derive(Clone, Debug)]
+pub struct Owing {
+    /// Which table holds it.
+    pub kind: AttestationKind,
+    /// SHA-256 of its envelope.
+    pub id: String,
+    /// As [`OwedAttestation::links`]; these are added to those already saved.
+    pub links: BTreeMap<String, bool>,
+}
+
+/// The `meta` value of an owed attestation.
+#[derive(Default, Serialize, Deserialize)]
+struct OwedValue {
+    version: i64,
+    links: BTreeMap<String, bool>,
+}
+
+fn owed_value(value: &str) -> OwedValue {
+    serde_json::from_str(value).unwrap_or_default()
+}
+
+/// How a push changes the tips of one remote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HeadsUpdate {
-    /// What was owed was worked out from heads that were saved, not from none.
+pub struct TipsUpdate {
+    /// What was owed was worked out from tips that were saved, not from none.
     pub from_saved: bool,
-    /// The heads to save, each by its ref.
-    pub set: BTreeMap<String, String>,
-    /// The refs whose head is dropped.
-    pub remove: Vec<String>,
+    /// The tips to save.
+    pub add: Vec<Tip>,
+    /// The commits that are tips no more.
+    pub remove: Vec<ObjectId>,
 }
 
 /// How far the rows added to `evidence_links`, `job_evidence` and `provenance` were read for one
@@ -154,87 +182,112 @@ fn value_of(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
-/// The owed rows of `remote`, by a range of the primary key.
-fn owed_range(repo: RepoId, remote: &str) -> (String, String) {
-    let from = remote_prefix(OWED_PREFIX, repo, remote);
-    // Every key under the prefix goes on with a kind's letter, and `~` sorts after them all.
+/// The rows of `table` for `remote`, by a range of the primary key: every key under the
+/// prefix goes on with a letter or a digit, and `~` sorts after them all.
+fn range_of(table: &str, repo: RepoId, remote: &str) -> (String, String) {
+    let from = remote_prefix(table, repo, remote);
     let to = format!("{from}~");
     (from, to)
 }
 
-/// Drops what is owed to `remote`, its heads and how far rows were read.
+/// Drops what is owed to `remote`, its tips and how far rows were read.
 pub(super) fn forget_in(conn: &Connection, repo: RepoId, remote: &str) -> rusqlite::Result<()> {
-    let (from, to) = owed_range(repo, remote);
+    for table in [OWED_PREFIX, TIP_PREFIX] {
+        let (from, to) = range_of(table, repo, remote);
+        conn.execute(
+            "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+            params![from, to],
+        )?;
+    }
     conn.execute(
-        "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
-        params![from, to],
-    )?;
-    conn.execute(
-        "DELETE FROM meta WHERE key IN (?1, ?2)",
-        [
-            remote_prefix(SEEN_PREFIX, repo, remote),
-            remote_prefix(HEADS_PREFIX, repo, remote),
-        ],
+        "DELETE FROM meta WHERE key = ?1",
+        [remote_prefix(SEEN_PREFIX, repo, remote)],
     )
     .map(drop)
 }
 
 /// The `meta` prefixes of every remote of `repo`, for the removal of the repository.
 pub(super) fn repository_prefixes(repo: RepoId) -> [String; 3] {
-    [OWED_PREFIX, SEEN_PREFIX, HEADS_PREFIX].map(|table| format!("{table}{}:", repo.as_hex()))
+    [OWED_PREFIX, SEEN_PREFIX, TIP_PREFIX].map(|table| format!("{table}{}:", repo.as_hex()))
 }
 
-/// The prefix of every remote's heads, which a restore drops: what is owed is then worked out
-/// from none.
-pub(super) const HEADS: &str = HEADS_PREFIX;
+/// Whether the remote's row still stands for `of`. What was sent to one store is never
+/// written under another's row.
+fn row_stands(
+    conn: &Connection,
+    repo: RepoId,
+    remote: &str,
+    of: &StoreRemoteRow,
+) -> rusqlite::Result<bool> {
+    Ok(row_in(conn, repo, remote)?.is_some_and(|row| row.stands_for(of)))
+}
 
-fn heads_in(conn: &Connection, key: &str) -> rusqlite::Result<Option<BTreeMap<String, String>>> {
-    Ok(value_of(conn, key)?.and_then(|value| serde_json::from_str(&value).ok()))
+fn id_of(hex: &str) -> Option<ObjectId> {
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect();
+    ObjectId::from_bytes(&bytes?).ok()
 }
 
 impl Db {
-    /// Adds `owed` to what `remote` is owed, changes its heads by `heads` and saves `seen`, in
-    /// one transaction: no head or saved time is ever ahead of what is owed.
+    /// Adds `owed` to what `remote` is owed, changes its tips by `tips` and saves `seen`, in
+    /// one transaction: no tip or saved time is ever ahead of what is owed.
     ///
-    /// Heads that were dropped after `heads` was worked out from them stay dropped. Nothing is
-    /// saved for a remote that has no row any more, as after its repository was removed.
+    /// Tips that were dropped after `tips` was worked out from them stay dropped. Nothing is
+    /// saved unless the remote's row is still the one `of` was read from.
     pub fn owe_attestations(
         &self,
         repo: RepoId,
         remote: &str,
-        owed: &[(AttestationKind, String)],
-        heads: Option<&HeadsUpdate>,
+        of: &StoreRemoteRow,
+        owed: &[Owing],
+        tips: Option<&TipsUpdate>,
         seen: Option<&SeenRows>,
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
-            let there = tx
-                .query_row(
-                    "SELECT 1 FROM store_remotes WHERE repo_id = ?1 AND name = ?2",
-                    params![repo, remote],
-                    |_| Ok(()),
-                )
-                .optional()?;
-            if there.is_none() {
+            if !row_stands(tx, repo, remote, of)? {
                 return Ok(());
             }
-            for (kind, id) in owed {
+            for one in owed {
+                let key = owed_key(repo, remote, one.kind, &one.id);
+                let mut value = value_of(tx, &key)?
+                    .map(|value| owed_value(&value))
+                    .unwrap_or_default();
+                value.version += 1;
+                for (change_id, first_add) in &one.links {
+                    *value.links.entry(change_id.clone()).or_default() |= first_add;
+                }
                 tx.execute(
-                    "INSERT INTO meta(key, value) VALUES (?1, '1')
-                     ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-                    [owed_key(repo, remote, *kind, id)],
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, json(&value)?],
                 )?;
             }
-            if let Some(update) = heads {
-                let key = remote_prefix(HEADS_PREFIX, repo, remote);
-                let held = heads_in(tx, &key)?;
-                if held.is_some() || !update.from_saved {
-                    let mut held = held.unwrap_or_default();
-                    held.retain(|name, _| !update.remove.contains(name));
-                    held.extend(update.set.clone());
-                    tx.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-                        params![key, json(&held)?],
-                    )?;
+            if let Some(update) = tips {
+                let (from, to) = range_of(TIP_PREFIX, repo, remote);
+                let dropped = update.from_saved
+                    && tx
+                        .query_row(
+                            "SELECT 1 FROM meta WHERE key >= ?1 AND key < ?2 LIMIT 1",
+                            params![from, to],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_none();
+                if !dropped {
+                    for commit in &update.remove {
+                        tx.execute(
+                            "DELETE FROM meta WHERE key = ?1",
+                            [format!("{from}{}", commit.hex())],
+                        )?;
+                    }
+                    for tip in &update.add {
+                        let parents: Vec<String> = tip.parents.iter().map(ObjectId::hex).collect();
+                        tx.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                            params![format!("{from}{}", tip.commit.hex()), json(&parents)?],
+                        )?;
+                    }
                 }
             }
             if let Some(seen) = seen {
@@ -247,15 +300,28 @@ impl Db {
         })
     }
 
-    /// The heads of `remote`, as hex ids by ref name. `None`: nothing was owed to it yet, or
-    /// they were dropped, so everything it is known to have is owed.
-    pub fn attestation_heads(
-        &self,
-        repo: RepoId,
-        remote: &str,
-    ) -> Result<Option<BTreeMap<String, String>>, DbError> {
-        let key = remote_prefix(HEADS_PREFIX, repo, remote);
-        self.with(|conn| heads_in(conn, &key))
+    /// The commits pushes gave the store of `remote`, as tips: it was given all they reach.
+    pub fn attestation_tips(&self, repo: RepoId, remote: &str) -> Result<Vec<Tip>, DbError> {
+        let (from, to) = range_of(TIP_PREFIX, repo, remote);
+        self.with(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT substr(key, length(?1) + 1), value FROM meta
+                 WHERE key >= ?1 AND key < ?2 ORDER BY key",
+            )?;
+            let rows = statement.query_map(params![from, to], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut tips = Vec::new();
+            for row in rows {
+                let (commit, parents) = row?;
+                let parents: Vec<String> = serde_json::from_str(&parents).unwrap_or_default();
+                if let Some(commit) = id_of(&commit) {
+                    let parents = parents.iter().filter_map(|id| id_of(id)).collect();
+                    tips.push(Tip { commit, parents });
+                }
+            }
+            Ok(tips)
+        })
     }
 
     /// At most `limit` of what `remote` is owed, in one order, after `after`.
@@ -266,7 +332,7 @@ impl Db {
         after: Option<&OwedAttestation>,
         limit: usize,
     ) -> Result<Vec<OwedAttestation>, DbError> {
-        let (from, to) = owed_range(repo, remote);
+        let (from, to) = range_of(OWED_PREFIX, repo, remote);
         let last = after.map_or_else(
             || from.clone(),
             |after| owed_key(repo, remote, after.kind, &after.id),
@@ -274,15 +340,16 @@ impl Db {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with(|conn| {
             let mut statement = conn.prepare(
-                "SELECT substr(key, length(?1) + 1), CAST(value AS INTEGER) FROM meta
+                "SELECT substr(key, length(?1) + 1), value FROM meta
                  WHERE key > ?2 AND key < ?3 ORDER BY key LIMIT ?4",
             )?;
             let rows = statement.query_map(params![from, last, to, limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             let mut owed = Vec::new();
             for row in rows {
-                let (key, version) = row?;
+                let (key, value) = row?;
+                let value = owed_value(&value);
                 let (kind, id) = match key.split_once(':') {
                     Some(("e", id)) => (AttestationKind::Evidence, id),
                     Some(("p", id)) => (AttestationKind::Provenance, id),
@@ -291,7 +358,8 @@ impl Db {
                 owed.push(OwedAttestation {
                     kind,
                     id: id.to_owned(),
-                    version,
+                    version: value.version,
+                    links: value.links,
                 });
             }
             Ok(owed)
@@ -300,7 +368,7 @@ impl Db {
 
     /// How many attestations `remote` is owed.
     pub fn count_owed_attestations(&self, repo: RepoId, remote: &str) -> Result<usize, DbError> {
-        let (from, to) = owed_range(repo, remote);
+        let (from, to) = range_of(OWED_PREFIX, repo, remote);
         self.with(|conn| {
             conn.query_row(
                 "SELECT count(*) FROM meta WHERE key >= ?1 AND key < ?2",
@@ -311,17 +379,22 @@ impl Db {
         })
     }
 
-    /// Removes what was sent or will never be. One owed again since it was read stays.
+    /// Removes what was sent or will never be. One owed again since it was read stays, and so
+    /// does everything once the remote's row is not the one `of` was read from.
     pub fn settle_attestations(
         &self,
         repo: RepoId,
         remote: &str,
+        of: &StoreRemoteRow,
         settled: &[OwedAttestation],
     ) -> Result<(), DbError> {
         self.in_transaction(|tx| {
+            if !row_stands(tx, repo, remote, of)? {
+                return Ok(());
+            }
             for one in settled {
                 tx.execute(
-                    "DELETE FROM meta WHERE key = ?1 AND CAST(value AS INTEGER) = ?2",
+                    "DELETE FROM meta WHERE key = ?1 AND json_extract(value, '$.version') = ?2",
                     params![owed_key(repo, remote, one.kind, &one.id), one.version],
                 )?;
             }
@@ -337,7 +410,7 @@ impl Db {
             .unwrap_or_default())
     }
 
-    /// Drops what is owed to `remote`, its heads and how far rows were read: the store no
+    /// Drops what is owed to `remote`, its tips and how far rows were read: the store no
     /// longer vouches for what it held.
     pub fn forget_attestations(&self, repo: RepoId, remote: &str) -> Result<(), DbError> {
         self.in_transaction(|tx| Ok(forget_in(tx, repo, remote)?))
@@ -392,6 +465,28 @@ impl Db {
                     })
                 })?
                 .collect()
+        })
+    }
+
+    /// The tree the evidence `id` is about; `None` when no row has the id.
+    pub fn evidence_tree(&self, repo: RepoId, id: &str) -> Result<Option<String>, DbError> {
+        self.with(|conn| {
+            conn.prepare_cached("SELECT tree_id FROM evidence WHERE repo_id = ?1 AND id = ?2")?
+                .query_row(params![repo, id], |row| row.get(0))
+                .optional()
+        })
+    }
+
+    /// The commits of the jobs whose evidence `id` was accepted.
+    pub fn evidence_job_commits(&self, repo: RepoId, id: &str) -> Result<Vec<String>, DbError> {
+        self.with(|conn| {
+            conn.prepare_cached(
+                "SELECT j.commit_id FROM job_evidence e
+                 JOIN jobs j ON j.repo_id = e.repo_id AND j.id = e.job_id
+                 WHERE e.repo_id = ?1 AND e.evidence_id = ?2 AND j.commit_id IS NOT NULL",
+            )?
+            .query_map(params![repo, id], |row| row.get(0))?
+            .collect()
         })
     }
 
