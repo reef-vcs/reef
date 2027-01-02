@@ -288,11 +288,32 @@ const READ_AGAIN_BYTES: u64 = 16;
 /// again in every round: at [`LOOKS`] to one, its fetches of a long history
 /// would be refused.
 const LOOKS_BESIDE: u64 = 256;
+/// The most encoded bytes of the haves' trees a walk uses beside one tree,
+/// since it never splits one tree from them: about a turn of the store's walk,
+/// 1,048,576 of work, as an entry takes 35 bytes or more. One tree is at most
+/// [`crate::limits::MAX_OBJECT`], so the first is always used.
+const BESIDE_BYTES: u64 = 32 << 20;
 
 impl At {
     fn bytes(&self) -> usize {
         size_of::<At>() + self.haves.as_deref().map_or(0, size_of_val)
     }
+}
+
+/// A place a round named an id for: the id there, and the haves' trees.
+type Asked = (ObjectId, Option<Arc<[ObjectId]>>);
+
+/// What a walk comes to, as far as it can tell.
+struct Ahead {
+    /// The ids it still has to be fed, at most [`WANTED`].
+    wanted: Vec<ObjectId>,
+    /// All it will need.
+    comes_to: Vec<ObjectId>,
+    asked: Vec<Asked>,
+    /// The places and entries looked at.
+    looked: usize,
+    /// The entries of the haves' trees read beside them.
+    beside: usize,
 }
 
 /// An object the walk has still to come to.
@@ -328,7 +349,10 @@ enum EntryInfo {
 struct Entries {
     names: String,
     /// Each entry's end in `names`, and what it names.
+    #[expect(clippy::struct_field_names, reason = "they are the entries")]
     entries: Vec<(u32, EntryInfo)>,
+    /// The bytes of the tree's encoding.
+    bytes: u32,
 }
 
 impl Entries {
@@ -452,7 +476,13 @@ impl Prefixes {
                     EntryInfo::File(id) => {
                         held.insert((name, id));
                     }
-                    EntryInfo::Tree(id) => theirs_below.entry(name).or_default().push(id),
+                    EntryInfo::Tree(id) => {
+                        // In the haves' order, which says which are used.
+                        let ids = theirs_below.entry(name).or_default();
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
                 }
             }
         }
@@ -462,12 +492,7 @@ impl Prefixes {
             };
             match info {
                 EntryInfo::Tree(id) => {
-                    let haves = theirs_below.get(name).map(|ids| {
-                        let mut ids = ids.clone();
-                        ids.sort_unstable();
-                        ids.dedup();
-                        ids.into()
-                    });
+                    let haves = theirs_below.get(name).map(|ids| ids.as_slice().into());
                     let task = Task::Tree(Box::new(At { within, haves }));
                     push(Visit { id, task });
                 }
@@ -512,6 +537,14 @@ pub struct TreeWalker {
     walked: HashSet<u128>,
     /// The trees and chunk lists fed, so that another read of one is counted.
     read: HashSet<u128>,
+    /// The encoded bytes of each have's tree the walk was told of, 0 for one
+    /// that is no tree.
+    have_sizes: HashMap<u128, u32>,
+    /// What the last round asked for: each place it named an id for, with the
+    /// haves' trees there.
+    asked: Vec<Asked>,
+    /// [`BESIDE_BYTES`], which a test lowers.
+    beside_bytes: u64,
     /// The bytes of the request's prefixes, which the walk keeps.
     prefix_bytes: usize,
     /// The bytes of what the stack's trees hold beside their places.
@@ -525,9 +558,13 @@ impl TreeWalker {
     /// Starts a walk for `request`.
     pub fn new(request: &ValidFetchObjects) -> TreeWalker {
         let prefixes = Prefixes::new(&request.prefixes);
-        let mut haves = request.haves.clone();
-        haves.sort_unstable();
-        haves.dedup();
+        // In the request's order, which says which are used.
+        let mut haves: Vec<ObjectId> = Vec::new();
+        for have in &request.haves {
+            if !haves.contains(have) {
+                haves.push(*have);
+            }
+        }
         let haves: Option<Arc<[ObjectId]>> = (!haves.is_empty()).then(|| haves.into());
         let mut walker = TreeWalker {
             closure: request.closure,
@@ -539,6 +576,9 @@ impl TreeWalker {
             absent: HashSet::new(),
             walked: HashSet::new(),
             read: HashSet::new(),
+            have_sizes: HashMap::new(),
+            asked: Vec::new(),
+            beside_bytes: BESIDE_BYTES,
             prefix_bytes: prefixes
                 .0
                 .iter()
@@ -574,7 +614,14 @@ impl TreeWalker {
     /// Looking ahead takes as long as the walk itself can, and what it looks
     /// at counts toward [`TreeWalker::work`].
     pub fn wants(&mut self) -> Vec<ObjectId> {
-        let (mut wanted, comes_to, looked, beside) = self.look_ahead();
+        let Ahead {
+            mut wanted,
+            comes_to,
+            asked,
+            looked,
+            beside,
+        } = self.look_ahead();
+        self.asked = asked;
         self.work += looked as u64 / LOOKS + beside as u64 / LOOKS_BESIDE;
         if self.loaded.len() > KEPT || self.loaded_bytes > KEPT_BYTES {
             self.keep_first(&comes_to);
@@ -588,13 +635,67 @@ impl TreeWalker {
         wanted
     }
 
+    /// Takes from `wanted`, which [`TreeWalker::wants`] has just named, the
+    /// haves' trees left out beside every tree that would have them, so that
+    /// they are neither read nor fed. `tree_bytes` says how many bytes each id's
+    /// tree takes, as it is stored, and 0 for what is no tree or not stored.
+    ///
+    /// A walk that is not told is fed them, and makes the same plan.
+    pub fn leave_out(&mut self, wanted: &mut Vec<ObjectId>, tree_bytes: impl Fn(&ObjectId) -> u32) {
+        let asked = std::mem::take(&mut self.asked);
+        let named: HashSet<ObjectId> = wanted.iter().copied().collect();
+        for have in asked.iter().filter_map(|(_, haves)| haves.as_deref()) {
+            for have in have.iter().filter(|have| named.contains(have)) {
+                self.have_sizes.insert(short(have), tree_bytes(have));
+            }
+        }
+        let mut needed = HashSet::new();
+        for (id, haves) in &asked {
+            needed.insert(*id);
+            needed.extend(self.used(haves.as_deref().unwrap_or_default()));
+        }
+        wanted.retain(|id| needed.contains(id));
+    }
+
+    /// The haves' trees a walk uses beside one tree: in the order the request
+    /// gave them, up to the one that would take them past [`BESIDE_BYTES`]
+    /// together. It and those after it are left out there, which can only send
+    /// more, since a have only takes objects out of a plan. All of them, while
+    /// the size of one before that is not known.
+    fn used<'haves>(&self, haves: &'haves [ObjectId]) -> &'haves [ObjectId] {
+        let mut bytes = 0;
+        for (nth, have) in haves.iter().enumerate() {
+            bytes += u64::from(match self.loaded.get(have) {
+                Some(Loaded::Tree(tree)) => tree.bytes,
+                Some(_) => 0,
+                None => match self.have_sizes.get(&short(have)) {
+                    Some(size) => *size,
+                    None => return haves,
+                },
+            });
+            if bytes > self.beside_bytes {
+                return &haves[..nth];
+            }
+        }
+        haves
+    }
+
+    /// The ids `visit` cannot be done without.
+    fn needs<'visit>(&self, visit: &'visit Visit) -> impl Iterator<Item = ObjectId> + use<'visit> {
+        let haves = match &visit.task {
+            Task::Tree(at) => self.used(at.haves.as_deref().unwrap_or_default()),
+            Task::Exact | Task::File => &[],
+        };
+        std::iter::once(visit.id).chain(haves.iter().copied())
+    }
+
     /// Drops what the walk holds, but what `comes_to` names first, as much as
     /// half its room, and all that the next place on the stack needs.
     fn keep_first(&mut self, comes_to: &[ObjectId]) {
         let next: HashSet<ObjectId> = self
             .stack
             .last()
-            .map_or_else(HashSet::new, |visit| needs(visit).collect());
+            .map_or_else(HashSet::new, |visit| self.needs(visit).collect());
         let mut kept = HashSet::new();
         let mut bytes = 0;
         for id in comes_to {
@@ -611,15 +712,11 @@ impl TreeWalker {
         self.loaded_bytes = self.loaded.values().map(Loaded::bytes).sum();
     }
 
-    /// What the walk comes to from here, as far as it can tell: the ids it
-    /// still has to be fed, at most [`WANTED`], and all it will need, each in
-    /// its own order.
-    ///
-    /// The two counts are of the places and entries looked at, and of the
-    /// entries of the haves' trees read beside them.
-    fn look_ahead(&self) -> (Vec<ObjectId>, Vec<ObjectId>, usize, usize) {
+    /// What the walk comes to from here, its ids in its own order.
+    fn look_ahead(&self) -> Ahead {
         let mut wanted = Vec::new();
         let mut comes_to = Vec::new();
+        let mut asked = Vec::new();
         let mut named = HashSet::new();
         // Trees gone into, and what lies below them that is still to look at.
         let mut entered = HashSet::new();
@@ -641,7 +738,8 @@ impl TreeWalker {
                 continue;
             }
             let mut held = true;
-            for id in needs(visit) {
+            let before = wanted.len();
+            for id in self.needs(visit) {
                 let loaded = self.loaded.contains_key(&id);
                 held &= loaded;
                 if named.insert(id) {
@@ -650,6 +748,13 @@ impl TreeWalker {
                         wanted.push(id);
                     }
                 }
+            }
+            if wanted.len() > before {
+                let haves = match &visit.task {
+                    Task::Tree(at) => at.haves.clone(),
+                    Task::Exact | Task::File => None,
+                };
+                asked.push((visit.id, haves));
             }
             if !held {
                 continue;
@@ -665,8 +770,8 @@ impl TreeWalker {
                         && entered.insert(Self::walk_of(visit.id, at.within, haves))
                     {
                         looked += tree.entries.len();
-                        let theirs: Vec<&Entries> = haves
-                            .unwrap_or_default()
+                        let theirs: Vec<&Entries> = self
+                            .used(haves.unwrap_or_default())
                             .iter()
                             .filter_map(|have| match self.loaded.get(have) {
                                 Some(Loaded::Tree(entries)) => Some(entries),
@@ -688,7 +793,13 @@ impl TreeWalker {
                 _ => {}
             }
         }
-        (wanted, comes_to, looked, beside)
+        Ahead {
+            wanted,
+            comes_to,
+            asked,
+            looked,
+            beside,
+        }
     }
 
     /// Supplies the encoding for a wanted id; `None` when not stored. Only
@@ -709,6 +820,8 @@ impl TreeWalker {
                             tree.entries.iter().map(|entry| entry.name.len()).sum(),
                         ),
                         entries: Vec::with_capacity(tree.entries.len()),
+                        // A tree is at most 16 MiB.
+                        bytes: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                     };
                     for entry in &tree.entries {
                         let info = match &entry.value {
@@ -743,6 +856,8 @@ impl TreeWalker {
     pub fn held_bytes(&self) -> usize {
         (self.emitted.capacity() + self.walked.capacity() + self.read.capacity())
             * (size_of::<u128>() + 1)
+            + self.have_sizes.capacity() * (size_of::<(u128, u32)>() + 1)
+            + self.asked.capacity() * size_of::<Asked>()
             + (self.missing.capacity() + self.absent.capacity()) * (size_of::<u128>() + 1)
             + self.stack.capacity() * size_of::<Visit>()
             + self.loaded.capacity() * size_of::<(ObjectId, Loaded)>()
@@ -840,8 +955,8 @@ impl TreeWalker {
     /// Puts what a walked tree names on the stack, its first entry on top.
     fn descend(&mut self, tree: &Entries, within: Within, haves: Option<&[ObjectId]>) {
         // The haves' trees are kept: other paths of theirs may name them.
-        let read: Vec<(ObjectId, Loaded)> = haves
-            .unwrap_or_default()
+        let read: Vec<(ObjectId, Loaded)> = self
+            .used(haves.unwrap_or_default())
             .iter()
             .filter_map(|have| Some((*have, self.take(*have)?)))
             .collect();
@@ -888,7 +1003,7 @@ impl TreeWalker {
                 self.pop();
                 continue;
             }
-            if needs(visit).any(|id| !self.loaded.contains_key(&id)) {
+            if self.needs(visit).any(|id| !self.loaded.contains_key(&id)) {
                 return None;
             }
             let visit = self.pop()?;
@@ -923,15 +1038,6 @@ impl TreeWalker {
             }
         }
     }
-}
-
-/// The ids `visit` cannot be done without.
-fn needs(visit: &Visit) -> impl Iterator<Item = ObjectId> + '_ {
-    let haves = match &visit.task {
-        Task::Tree(at) => at.haves.as_deref().unwrap_or_default(),
-        Task::Exact | Task::File => &[],
-    };
-    std::iter::once(visit.id).chain(haves.iter().copied())
 }
 
 /// One packed frame of a fetch stream.
@@ -1690,5 +1796,241 @@ mod tests {
             "65 objects took {rounds} rounds, more than the tree's depth of 2"
         );
         assert_eq!(max_batch, 64, "all 64 siblings are asked for in one round");
+    }
+
+    fn a_file(id: ObjectId) -> EntryValue<'static> {
+        EntryValue::File {
+            id,
+            executable: false,
+            size: 1,
+        }
+    }
+
+    /// The encoded bytes of the tree stored as `id`, as a row says them; 0 for
+    /// what is no tree or not stored.
+    fn tree_bytes(store: &Store, id: &ObjectId) -> u32 {
+        match store
+            .get(id)
+            .map(|bytes| (bytes, reef_objects::decode(bytes)))
+        {
+            Some((bytes, Ok(Object::Tree(_)))) => u32::try_from(bytes.len()).unwrap(),
+            _ => 0,
+        }
+    }
+
+    /// The plan of a walk of `ids` beside `haves` that uses so many bytes of
+    /// them beside one tree, and what it was fed. `told` of the rows' sizes,
+    /// as the served store tells it, or not, as `MemoryStore` does not.
+    fn plan_beside(
+        store: &Store,
+        ids: &[ObjectId],
+        haves: &[ObjectId],
+        beside_bytes: u64,
+        told: bool,
+    ) -> (Vec<Emit>, HashSet<ObjectId>) {
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: ids.iter().map(|id| id.as_bytes().to_vec()).collect(),
+            closure: v1::Closure::Files.into(),
+            path_prefixes: Vec::new(),
+            have_ids: haves.iter().map(|id| id.as_bytes().to_vec()).collect(),
+            resume_token: String::new(),
+        })
+        .expect("a valid fetch");
+        let mut walker = TreeWalker::new(&valid);
+        walker.beside_bytes = beside_bytes;
+        let (mut plan, mut fed) = (Vec::new(), HashSet::new());
+        loop {
+            while let Some(emit) = walker.next() {
+                plan.push(emit);
+            }
+            let mut wanted = walker.wants();
+            if wanted.is_empty() {
+                return (plan, fed);
+            }
+            if told {
+                walker.leave_out(&mut wanted, |id| tree_bytes(store, id));
+            }
+            for id in wanted {
+                fed.insert(id);
+                walker.feed(id, store.get(&id).map(Vec::as_slice));
+            }
+        }
+    }
+
+    /// Beside one tree the haves' trees are used in the order the request gave
+    /// them while they fit, and a walk that is told their sizes is fed no other.
+    #[test]
+    fn haves_that_do_not_fit_are_left_out_in_the_request_s_order() {
+        let mut store = Store::new();
+        let [a, b, c] = [b"a", b"b", b"c"].map(|content| keep(&mut store, &Object::Blob(content)));
+        let root = tree_of(
+            &mut store,
+            &[("a", a_file(a)), ("b", a_file(b)), ("c", a_file(c))],
+        );
+        let have_a = tree_of(&mut store, &[("a", a_file(a))]);
+        let have_b = tree_of(&mut store, &[("b", a_file(b))]);
+        let have_c = tree_of(&mut store, &[("c", a_file(c))]);
+        let two = 2 * u64::from(tree_bytes(&store, &have_a));
+        for told in [false, true] {
+            for (haves, sent, left_out) in [
+                ([have_a, have_b, have_c], c, have_c),
+                ([have_c, have_a, have_b], b, have_b),
+            ] {
+                let (plan, fed) = plan_beside(&store, &[root], &haves, two, told);
+                assert_eq!(plan, [Emit::Object(root), Emit::Object(sent)], "{told}");
+                assert_eq!(fed.contains(&left_out), !told, "{told}");
+            }
+            let (all, _) = plan_beside(&store, &[root], &[have_a, have_b, have_c], u64::MAX, told);
+            assert_eq!(all, [Emit::Object(root)], "{told}");
+        }
+    }
+
+    /// An entry both sides of which are the same is not sent, whichever of the
+    /// used haves it is the same as, and below the root the haves keep their
+    /// order.
+    #[test]
+    fn what_a_used_have_holds_at_the_same_path_is_not_sent() {
+        let mut store = Store::new();
+        let [x, y, z] = [b"x", b"y", b"z"].map(|content| keep(&mut store, &Object::Blob(content)));
+        let [with_x, with_y, with_z] =
+            [x, y, z].map(|id| tree_of(&mut store, &[("f", a_file(id))]));
+        let both = tree_of(&mut store, &[("f", a_file(x)), ("g", a_file(y))]);
+        let dir = |id| EntryValue::Tree(id);
+        let root = tree_of(&mut store, &[("d", dir(with_y)), ("e", dir(both))]);
+        let first = tree_of(&mut store, &[("d", dir(with_x)), ("e", dir(with_z))]);
+        let second = tree_of(&mut store, &[("d", dir(with_y)), ("e", dir(with_y))]);
+        let (plan, _) = plan_beside(&store, &[root], &[first, second], u64::MAX, true);
+        let sent = [root, both, x, y].map(Emit::Object);
+        assert_eq!(plan, sent, "`d` is the second's, and `e/g` is in no have");
+        // Room for one tree beside `e`: the first's child there, `with_z`,
+        // which holds neither file, as the second's would have held `y`.
+        let one = u64::from(tree_bytes(&store, &first));
+        let (plan, fed) = plan_beside(&store, &[root], &[first, second], one, true);
+        assert!(!fed.contains(&second), "the second root does not fit");
+        assert_eq!(plan, [root, with_y, y, both, x].map(Emit::Object));
+    }
+
+    /// At the real bound, three haves' trees of 12 MiB beside one tree: the
+    /// third is not read.
+    #[test]
+    fn the_haves_trees_beside_one_tree_are_bounded_in_bytes() {
+        let mut store = Store::new();
+        let pad = "p".repeat(996);
+        let names: Vec<String> = (0..12_500).map(|at| format!("{at:05}{pad}")).collect();
+        let files = [b"1", b"2", b"3"].map(|content| keep(&mut store, &Object::Blob(content)));
+        let haves = files.map(|own| {
+            let mut entries: Vec<(&str, EntryValue<'_>)> = names
+                .iter()
+                .map(|name| (name.as_str(), a_file(files[0])))
+                .collect();
+            entries[0].1 = a_file(own);
+            tree_of(&mut store, &entries)
+        });
+        let root = tree_of(&mut store, &[(names[0].as_str(), a_file(files[2]))]);
+        let (plan, fed) = plan_beside(&store, &[root], &haves, BESIDE_BYTES, true);
+        assert!(tree_bytes(&store, &haves[0]) > 12 << 20);
+        assert_eq!(plan, [root, files[2]].map(Emit::Object));
+        assert_eq!(haves.map(|have| fed.contains(&have)), [true, true, false]);
+    }
+
+    /// A xorshift: the same stores every run.
+    struct Dice(u64);
+
+    impl Dice {
+        /// One of `0..most`.
+        fn below(&mut self, most: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % most as u64).expect("less than a usize")
+        }
+    }
+
+    /// A tree of some of six names, each a file or a tree from `made`, which
+    /// it joins.
+    fn some_tree(
+        store: &mut Store,
+        dice: &mut Dice,
+        blobs: &[ObjectId],
+        made: &mut Vec<ObjectId>,
+    ) -> ObjectId {
+        let mut entries = Vec::new();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let value = match dice.below(6) {
+                0 | 1 => continue,
+                2 if !made.is_empty() => EntryValue::Tree(made[dice.below(made.len())]),
+                _ => a_file(blobs[dice.below(blobs.len())]),
+            };
+            entries.push((name, value));
+        }
+        let tree = tree_of(store, &entries);
+        made.push(tree);
+        tree
+    }
+
+    /// All the ids under `roots`, they among them.
+    fn closure(store: &Store, roots: &[ObjectId]) -> HashSet<ObjectId> {
+        let mut all = HashSet::new();
+        let mut next = roots.to_vec();
+        while let Some(id) = next.pop() {
+            if !all.insert(id) {
+                continue;
+            }
+            if let Some(bytes) = store.get(&id) {
+                next.extend(reef_objects::decode(bytes).unwrap().references());
+            }
+        }
+        all
+    }
+
+    /// Whatever is left out, the plan holds at least all that the client lacks,
+    /// by a plain difference of sets, and nothing outside the wanted trees; and
+    /// it is the same plan for a walk told the sizes and one that is not.
+    #[test]
+    fn a_plan_with_haves_left_out_holds_all_the_client_lacks() {
+        let mut dice = Dice(0x2545_f491_4f6c_dd1d);
+        let mut left_out = 0;
+        for case in 0..2_000 {
+            let mut store = Store::new();
+            let blobs: Vec<ObjectId> = (0..6_u8)
+                .map(|at| keep(&mut store, &Object::Blob(&[at])))
+                .collect();
+            let mut made = Vec::new();
+            for _ in 0..4 + dice.below(20) {
+                some_tree(&mut store, &mut dice, &blobs, &mut made);
+            }
+            let some = |dice: &mut Dice| made[dice.below(made.len())];
+            let wants: Vec<ObjectId> = (0..=dice.below(3)).map(|_| some(&mut dice)).collect();
+            let mut haves: Vec<ObjectId> = (0..dice.below(12)).map(|_| some(&mut dice)).collect();
+            // A have may be no tree, or not stored.
+            if dice.below(4) == 0 {
+                haves.insert(0, blobs[0]);
+                haves.insert(0, ObjectId::of(b"never stored"));
+            }
+            let all: u32 = haves.iter().map(|have| tree_bytes(&store, have)).sum();
+            let beside_bytes = dice.below(all as usize + 2) as u64;
+            let (plan, fed) = plan_beside(&store, &wants, &haves, beside_bytes, true);
+            let (untold, untold_fed) = plan_beside(&store, &wants, &haves, beside_bytes, false);
+            assert_eq!(plan, untold, "case {case}");
+            left_out += usize::from(fed.len() < untold_fed.len());
+            let sent: HashSet<ObjectId> = plan
+                .iter()
+                .map(|emit| match emit {
+                    Emit::Object(id) => *id,
+                    Emit::Missing(id) => panic!("case {case}: {id:?} is stored"),
+                })
+                .collect();
+            let (mut wanted, held) = (closure(&store, &wants), closure(&store, &haves));
+            // Never stored, and never sent.
+            wanted.remove(&ObjectId::EMPTY_TREE);
+            let lacking: Vec<&ObjectId> = wanted.difference(&held).collect();
+            assert!(
+                lacking.iter().all(|id| sent.contains(id)),
+                "case {case}: an object the client lacks is not sent"
+            );
+            assert!(sent.is_subset(&wanted), "case {case}");
+        }
+        assert!(left_out > 100, "{left_out} cases had a tree left unread");
     }
 }

@@ -1647,6 +1647,92 @@ async fn gated(services: &TestServices, timings: Timings) -> (Served, Arc<Gate>)
     (served, gate)
 }
 
+/// Of the haves' trees beside one tree, only the first that come to 32 MiB
+/// together are read, in the request's order.
+#[tokio::test(flavor = "multi_thread")]
+async fn haves_left_out_beside_a_tree_are_not_read() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    let (served, gate) = gated(&services, Timings::default()).await;
+    // Three trees of 12 MiB, each with a file of its own under the first name.
+    let pad = "p".repeat(996);
+    let names: Vec<String> = (0..12_500).map(|at| format!("{at:05}{pad}")).collect();
+    let files = [blob(b"1"), blob(b"2"), blob(b"3")];
+    let haves = files.each_ref().map(|own| {
+        let mut entries: Vec<(&str, EntryValue<'_>)> = names
+            .iter()
+            .map(|name| (name.as_str(), file(&files[0])))
+            .collect();
+        entries[0].1 = file(own);
+        tree(&entries)
+    });
+    let root = tree(&[(names[0].as_str(), file(&files[2]))]);
+    served.at.put(&files.each_ref()).await;
+    served.at.put(&[&root]).await;
+    for have in &haves {
+        served.at.put_large(have).await;
+    }
+    let size = haves[0].1.len() as u64;
+    let fetched = async |order: [usize; 3]| {
+        let order = order.map(|nth| haves[nth].0);
+        let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &order);
+        gate.hold_one(0);
+        let frames = served.at.objects(request).await.unwrap();
+        (
+            of_objects(&frames).objects.len(),
+            gate.asked.load(Ordering::Relaxed),
+        )
+    };
+    // The third is left out, and its file is sent though the client has it.
+    let (sent, asked) = fetched([0, 1, 2]).await;
+    assert_eq!(sent, 2);
+    assert!((2 * size..3 * size).contains(&asked), "{asked} of {size}");
+    let (sent, _) = fetched([2, 0, 1]).await;
+    assert_eq!(sent, 1, "the file is the first have's");
+}
+
+/// What a round decodes counts until the walk drops it: a fetch with no room
+/// for that, and room for what is left of it, is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_not_refused_for_what_its_walk_drops() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    // Half a MiB for a stream beside what every one is counted as.
+    let timings = Timings {
+        stream_memory: 9 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let dirs: Vec<Encoded> = (0..100)
+        .map(|at| {
+            let names: Vec<String> = (0..200).map(|file| format!("{at:03}-{file:03}")).collect();
+            let empty = blob(b"");
+            let entries: Vec<(&str, EntryValue<'_>)> = names
+                .iter()
+                .map(|name| (name.as_str(), file(&empty)))
+                .collect();
+            tree(&entries)
+        })
+        .collect();
+    let names: Vec<String> = (0..dirs.len()).map(|at| format!("d{at:03}")).collect();
+    let entries: Vec<(&str, EntryValue<'_>)> = names
+        .iter()
+        .zip(&dirs)
+        .map(|(name, dir)| (name.as_str(), EntryValue::Tree(dir.0)))
+        .collect();
+    let root = tree(&entries);
+    put_many(&served.at, &dirs).await;
+    served.at.put(&[&root]).await;
+    let request = objects_request(&served.at.repo, &[root.0], TREES, &[], &[]);
+    let frames = served.at.objects(request).await.unwrap();
+    assert_eq!(of_objects(&frames).objects.len(), 101);
+    let metrics = served.metrics().await;
+    let none = r#"{limit="fetch_memory"} 0"#;
+    assert!(metrics.contains(none), "{metrics}");
+}
+
 /// A repository of its own with one tree of over 1 MiB, which makes the plan
 /// of a fetch of it wide.
 async fn wide_tree(served: &Served, name: &str) -> (At, ObjectId) {

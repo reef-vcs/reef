@@ -145,14 +145,26 @@ impl Entry {
     /// refuses it: for good where no wait would make room. Only the stream's
     /// task counts.
     pub(crate) fn holds(&self, bytes: usize) -> Result<(), Status> {
+        let counted = self.count(bytes);
+        if counted.is_err() {
+            self.metrics.refused("fetch_memory", self.repository);
+        }
+        counted
+    }
+
+    /// [`Entry::holds`], for a count that refuses nothing when there is no
+    /// room: `false` then, and the stream is counted as holding what it was.
+    pub(crate) fn try_holds(&self, bytes: usize) -> bool {
+        self.count(bytes).is_ok()
+    }
+
+    fn count(&self, bytes: usize) -> Result<(), Status> {
         let now = STREAM_BYTES.saturating_add(bytes);
         if !self.budget.fits_alone(now) {
-            self.metrics.refused("fetch_memory", self.repository);
             return Err(beyond("fetch_memory"));
         }
         let before = self.bytes.load(Ordering::Relaxed);
         if !self.budget.change(&self.caller.token_id, before, now) {
-            self.metrics.refused("fetch_memory", self.repository);
             return Err(exhausted("fetch_memory", RETRY_AFTER_MS));
         }
         self.bytes.store(now, Ordering::Relaxed);
@@ -188,8 +200,10 @@ impl Drop for Entry {
 //    where the other wide plan would wait in the same line behind it.
 // 5. A place to walk in (half of `walk_places` a token, at least one), for one
 //    turn of `TURN` work. Its holder waits for nothing. A stream waits for one
-//    with no part of the decoding memory: what it decoded is counted as its
-//    own memory by then.
+//    with no part of the decoding memory where what it decoded has room as its
+//    own memory. Where it has none, the part stays until the walk is done,
+//    which drops most of it: one token holds at most its share of `DECODING`
+//    so.
 //
 // A bucket request waits for one of the client's 64 with a part in hand, and
 // their holders wait for the bucket alone.
@@ -695,13 +709,18 @@ pub(crate) mod tests {
     /// A stream of each of two tokens, on a replica with so many places to
     /// walk in.
     pub(crate) fn two_tokens(walk_places: usize) -> (Opened, Opened) {
+        two_tokens_with(walk_places, MEMORY)
+    }
+
+    /// [`two_tokens`], on a replica whose streams hold `memory` between them.
+    pub(crate) fn two_tokens_with(walk_places: usize, memory: usize) -> (Opened, Opened) {
         let judge = Judge {
             age: None,
             authorizer: Arc::new(ScopeAuthorizer),
             ended: CancellationToken::new(),
         };
         let bounds = Bounds {
-            memory: MEMORY,
+            memory,
             stall: STALL,
             grace: GRACE,
             walk_work: WALK_WORK,
