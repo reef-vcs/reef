@@ -7,7 +7,7 @@ use std::io::{self, Write as _};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use reef_error::{Classify, ErrorKind};
@@ -21,6 +21,7 @@ use crate::gc::{self, GcStats};
 use crate::gitmap::{self, GitMap, MapKind};
 use crate::hook::{self, HookPoint};
 use crate::index::{Index, Sharing};
+use crate::migration::MigrationRecord;
 use crate::pack::{self, PACK_HEADER_LEN, PACK_SEAL_BYTES, RecordReadError};
 use crate::rebuild::{self, RebuildStats};
 use crate::recover;
@@ -284,6 +285,8 @@ pub struct ObjectCache {
     // A shared lock on `format` held for this instance's life; `rebuild_index` takes it
     // exclusively so it never replaces the index under a live instance.
     _instance_lock: LockedFile,
+    // The migrator's record, looked for once, at the first read of an old id.
+    record: OnceLock<Option<MigrationRecord>>,
 }
 
 /// A file whose `flock` is explicitly unlocked before its descriptor closes.
@@ -545,7 +548,19 @@ impl ObjectCache {
             pending: RwLock::new(HashMap::new()),
             pending_sizes: RwLock::new(HashMap::new()),
             _instance_lock: instance_lock,
+            record: OnceLock::new(),
         })
+    }
+
+    /// The migrator's record of this store: `Some` only where the repository was migrated
+    /// from git. It grants nothing (see [`MigrationRecord`]).
+    pub fn migration_record(&self) -> Result<Option<&MigrationRecord>, CacheError> {
+        if let Some(found) = self.record.get() {
+            return Ok(found.as_ref());
+        }
+        // A failure is not kept: "not migrated" unpins what was recorded under git ids.
+        let opened = MigrationRecord::existing(&self.dir)?;
+        Ok(self.record.get_or_init(|| opened).as_ref())
     }
 
     /// The only way in: hashes, decodes, and appends (or queues a refresh). A delivered tree

@@ -174,16 +174,32 @@ pub fn grant(
     row.granted = row.granted.saturating_add(add);
 }
 
+/// What the provenance record that names a resolving commit says of who wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolver<'a> {
+    /// No record names it.
+    Unrecorded,
+    /// The actor of the session whose record names it.
+    Actor(&'a str),
+    /// A record that only a migration's record ties to the commit (ADR 0128 decision 16):
+    /// there is one, and it never makes a person of anyone.
+    RecordOnly,
+}
+
 /// Whether landing a resolution of `row` (as it was when the conflict
 /// went) needs a person's sign-off: not when a person resolved it (the
 /// resolving session's actor is `human`, or the conflict was taken and no
-/// agent's session wrote the resolution); otherwise when the tier is not
-/// `land`, or the conflict was blocked when it was resolved, or its
-/// resolver escalated it (R3.29): escalating means "ask first", and the
+/// record says an agent's session wrote the resolution); otherwise when the
+/// tier is not `land`, or the conflict was blocked when it was resolved, or
+/// its resolver escalated it (R3.29): escalating means "ask first", and the
 /// sign-off is where a person checks the resolver built what they decided.
-pub fn approval(row: &AssignmentRow, resolver_actor: Option<&str>) -> bool {
-    let by_person = resolver_actor == Some("human")
-        || (row.state == State::Taken.as_str() && resolver_actor != Some("agent"));
+pub fn approval(row: &AssignmentRow, resolver: Resolver<'_>) -> bool {
+    let taken = row.state == State::Taken.as_str();
+    let by_person = match resolver {
+        Resolver::Unrecorded => taken,
+        Resolver::Actor(actor) => actor == "human" || (taken && actor != "agent"),
+        Resolver::RecordOnly => false,
+    };
     !by_person
         && (tier_of(row) != Tier::Land
             || row.state == State::Blocked.as_str()
@@ -636,8 +652,9 @@ mod tests {
             (State::Blocked, "ask", Some("human"), false),
         ];
         for (state, tier, actor, expected) in rows {
+            let resolver = actor.map_or(Resolver::Unrecorded, Resolver::Actor);
             assert_eq!(
-                approval(&row(state, tier, 1), actor),
+                approval(&row(state, tier, 1), resolver),
                 expected,
                 "{state:?} {tier} {actor:?}"
             );
@@ -645,12 +662,24 @@ mod tests {
         // R3.29 test 3: an escalated resolution needs a sign-off whatever the
         // tier; a person's own still needs none.
         let escalated = escalated_row(State::Assigned, "land", 1, "ses_a", 10, Some(20));
-        assert!(approval(&escalated, Some("agent")));
-        assert!(approval(&escalated, None));
-        assert!(!approval(&escalated, Some("human")));
+        assert!(approval(&escalated, Resolver::Actor("agent")));
+        assert!(approval(&escalated, Resolver::Unrecorded));
+        assert!(!approval(&escalated, Resolver::Actor("human")));
         let taken = escalated_row(State::Taken, "land", 1, "ses_a", 10, Some(20));
-        assert!(!approval(&taken, None));
-        assert!(!approval(&row(State::Assigned, "land", 1), Some("agent")));
+        assert!(!approval(&taken, Resolver::Unrecorded));
+        assert!(!approval(
+            &row(State::Assigned, "land", 1),
+            Resolver::Actor("agent")
+        ));
+        // A record-only resolver counts as a person in no state.
+        assert!(approval(
+            &row(State::Taken, "approve", 1),
+            Resolver::RecordOnly
+        ));
+        assert!(!approval(
+            &row(State::Assigned, "land", 1),
+            Resolver::RecordOnly
+        ));
     }
 
     #[test]

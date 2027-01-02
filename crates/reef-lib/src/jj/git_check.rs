@@ -247,7 +247,7 @@ pub(crate) async fn paired_commit(
 }
 
 /// A Reef tree or commit id written in hex.
-fn reef_id(text: &str) -> Option<ObjectId> {
+pub(super) fn reef_id(text: &str) -> Option<ObjectId> {
     let id = CommitId::try_from_hex(text)?;
     ObjectId::from_bytes(id.as_bytes()).ok()
 }

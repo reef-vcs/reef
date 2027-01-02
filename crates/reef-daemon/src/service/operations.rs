@@ -229,6 +229,7 @@ async fn plan_undo(
                 _ => crate::lifecycle::Actor::Agent,
             },
         )
+        .await
         .map_err(status)?;
         if !view {
             return Ok(());

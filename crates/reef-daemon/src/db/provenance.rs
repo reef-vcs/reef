@@ -698,6 +698,22 @@ impl Db {
         })
     }
 
+    /// The commit id and envelope of each of `repo`'s records recorded before `before`.
+    pub fn provenance_commits_before(
+        &self,
+        repo: RepoId,
+        before: Timestamp,
+    ) -> Result<Vec<(String, Vec<u8>)>, DbError> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT commit_id, envelope FROM provenance
+                 WHERE repo_id = ?1 AND recorded_at < ?2",
+            )?;
+            stmt.query_map(params![repo, before], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+    }
+
     /// GC's compaction (R3.04): the ids of `repo`'s records recorded before
     /// `before` that are neither the first nor the last of their run (the
     /// consecutive records of one session and change, by sequence, with one

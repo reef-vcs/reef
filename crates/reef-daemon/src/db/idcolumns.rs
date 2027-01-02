@@ -188,7 +188,9 @@ const ID_COLUMNS: &[IdColumn] = &[
     // tree, which the alias rule does not reach.
     column("evidence", "envelope", Json(&[Tree]), Keep)
         .read_by(&[("service/policy.rs", "input_behavior")]),
-    // Retention deletes what no live tree pins.
+    // Retention deletes what no live tree pins. Its three reads take the live set, which the
+    // step fills with each git id of a live tree and each one nothing translates
+    // (`artifacts/retention.rs` `with_old_names`).
     column("evidence", "tree_id", One(Tree), Keep).read_by(&[
         ("service/policy.rs", "read_evidence"),
         CACHED_OFFER,

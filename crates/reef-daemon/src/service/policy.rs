@@ -16,7 +16,7 @@ mod targets;
 
 pub(crate) use targets::targets_of;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,6 +28,7 @@ use reef_lib::jj::diff::{self, DiffBase, DiffFormat, DiffOptions};
 use reef_lib::jj::files;
 use reef_lib::jj::git_check::checked_tree;
 use reef_lib::jj::log::Describer;
+use reef_lib::jj::old_ids::Translated;
 use reef_lib::jj::revset::{self, RevsetScope};
 use reef_lib::jj::{CommitIdHex, ReadonlyRepo};
 use reef_policy::input::{self, Author, Change, File, Input, ProposedPolicy};
@@ -847,8 +848,18 @@ pub(crate) async fn read_evidence_filtered(
     mut filter: EvidenceFilter,
 ) -> Result<EvidenceRead, Status> {
     {
+        // Git tree ids that only the record says name the tree. Evidence under one may
+        // block and never satisfies: a pass is left out, the rest marked.
+        let mut recorded = Vec::new();
+        let old = old_ids::of(state, repo).await?;
         if let Some(tree) = &filter.tree_id {
             filter.tree_git_ids = old_ids::tree_names(state, repo, tree).await?;
+            if let Some(old) = &old {
+                let names = old.names_of_tree(tree).map_err(old_ids::failed)?;
+                recorded = names.recorded().to_vec();
+                recorded.retain(|id| !filter.tree_git_ids.contains(id));
+                filter.tree_git_ids.extend(recorded.iter().cloned());
+            }
         }
         let mut cursor: Option<(Timestamp, String)> = None;
         let mut ignored = 0i64;
@@ -879,9 +890,18 @@ pub(crate) async fn read_evidence_filtered(
             }
             read += rows.len();
             if !rows.is_empty() {
+                let only: HashSet<String> = rows
+                    .iter()
+                    .filter(|row| recorded.contains(&row.row.tree_id))
+                    .map(|row| row.row.id.clone())
+                    .collect();
                 let messages =
                     super::evidence::messages(state, repo, rows, true, None, None).await?;
-                let (page, bad) = convert(state, repo, &messages)?;
+                let (mut page, bad) = convert(state, repo, &messages)?;
+                for e in &mut page {
+                    e.record_only = only.contains(&e.id);
+                }
+                page.retain(|e| !(e.record_only && e.result == "pass"));
                 evidence.extend(page);
                 ignored += i64::try_from(bad.len()).unwrap_or(i64::MAX);
                 invalid.extend(bad);
@@ -899,6 +919,19 @@ pub(crate) async fn read_evidence_filtered(
             .filter(|base| !base.is_empty())
             .collect();
         old_ids::translate(state, repo, checked_tree, bases).await?;
+        // A result that is not a pass is also read against a base only the record names.
+        if let Some(old) = &old {
+            for e in &mut evidence {
+                if e.digest != reef_evidence::statement::GIT_TREE || e.result == "pass" {
+                    continue;
+                }
+                let base = old.tree(&e.behavior.base_tree).map_err(old_ids::failed)?;
+                if let Some(Translated::Recorded(base)) = base {
+                    e.behavior.base_tree = base;
+                    e.record_only = true;
+                }
+            }
+        }
         Ok(EvidenceRead {
             evidence,
             ignored,
@@ -973,6 +1006,7 @@ fn convert(
                     .as_ref()
                     .map(input_behavior)
                     .unwrap_or_default(),
+                record_only: false,
             });
         }
         Ok((evidence, invalid))
@@ -1012,6 +1046,7 @@ pub(crate) async fn read_provenance(
                 break;
             }
         }
+        let old = old_ids::of(state, repo).await?;
         // At least this many were not read: `builtin:input` blocks on them.
         let unread = rows.len().saturating_sub(MAX_PROVENANCE_READ);
         rows.truncate(MAX_PROVENANCE_READ);
@@ -1022,7 +1057,7 @@ pub(crate) async fn read_provenance(
         .await
         .map_err(|error| task(&error))?
         .map_err(status)?;
-        let records = records
+        let mut records: Vec<input::Provenance> = records
             .into_iter()
             .map(|record| {
                 let context = record.context.clone().unwrap_or_default();
@@ -1048,9 +1083,27 @@ pub(crate) async fn read_provenance(
                         "SIGNATURE_CHECK_",
                     ),
                     key: key_of(record.identity.as_ref(), &record.key_id),
+                    recorded_commit: String::new(),
+                    recorded_tree: String::new(),
                 }
             })
             .collect();
+        if let Some(old) = &old {
+            for record in &mut records {
+                // A commit or tree recorded under git is named as it is now: where the
+                // pair is checked, and by the record for refusals alone.
+                match old.commit(&record.commit).map_err(old_ids::failed)? {
+                    Some(Translated::Checked(id)) => record.commit = id,
+                    Some(Translated::Recorded(id)) => record.recorded_commit = id,
+                    None => {}
+                }
+                match old.tree(&record.tree).map_err(old_ids::failed)? {
+                    Some(Translated::Checked(id)) => record.tree = id,
+                    Some(Translated::Recorded(id)) => record.recorded_tree = id,
+                    None => {}
+                }
+            }
+        }
         Ok((records, i64::try_from(unread).unwrap_or(i64::MAX)))
     }
 }
@@ -1494,11 +1547,13 @@ impl PolicyService for PolicyHandler {
             &read.change.id,
             read.change.state == "landed",
         )?;
+        let old = old_ids::names_of_commit(state, repo_id, &read.change.commit).await?;
         read.change.resolutions = crate::assign::resolutions(
             state,
             repo_id,
             &read.change.id,
             &read.change.commit,
+            &old,
             read.change.conflicted,
         )
         .map_err(status)?;

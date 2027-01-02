@@ -1854,13 +1854,35 @@ fn cancel_all(state: &AppState, batch: &Formed, why: &str) {
     }
 }
 
+/// The trial commits of interrupted batches, as they are named now. One recorded under git
+/// is translated through the record too, since it is only tidied away. A failed read leaves
+/// them for the next batch.
+async fn interrupted_trials(state: &AppState, repo: RepoId) -> Vec<CommitIdHex> {
+    let Ok(mut found) = state.db.interrupted_trial_commits(repo) else {
+        return Vec::new();
+    };
+    match crate::old_ids::of(state, repo).await {
+        Ok(Some(old)) => {
+            for commit in &mut found {
+                if let Ok(Some(now)) = old.commit(commit) {
+                    *commit = now.protecting();
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%repo, %error, "cannot translate old trial commits"),
+    }
+    found
+        .iter()
+        .filter_map(|commit| commit_hex(commit))
+        .collect()
+}
+
 /// Abandons `batch`'s trial commits, and those of interrupted batches, in
 /// an operation of kind `batch`; a failure is logged.
 async fn end_trials(state: &AppState, repo: RepoId, batch: &Formed) {
     let mut commits = batch.trial_commits();
-    if let Ok(more) = state.db.interrupted_trial_commits(repo) {
-        commits.extend(more.iter().filter_map(|commit| commit_hex(commit)));
-    }
+    commits.extend(interrupted_trials(state, repo).await);
     commits.sort();
     commits.dedup();
     if commits.is_empty() {
@@ -2240,9 +2262,7 @@ async fn land_prefix_part(
         ));
     };
     let mut trials = batch.trial_commits();
-    if let Ok(more) = state.db.interrupted_trial_commits(repo) {
-        trials.extend(more.iter().filter_map(|commit| commit_hex(commit)));
-    }
+    trials.extend(interrupted_trials(state, repo).await);
     trials.sort();
     trials.dedup();
     let several = (p > 1).then(|| batch.id().to_owned());

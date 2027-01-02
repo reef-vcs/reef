@@ -24,6 +24,7 @@ use jj_lib::transaction::TransactionCommitError;
 use jj_lib::working_copy::CheckoutError;
 
 use super::effects::{bookmarks_of, visible_difference};
+use super::old_ids::{self, OldIds};
 use super::oplog::{
     ATTR_UNDO, OpKind, OpLogError, OpMeta, STORE_PUSH_PREFIX, UndoAttr, classify, entry,
 };
@@ -558,8 +559,17 @@ async fn landed_heads(
     let mut heads = revset::destination_heads(head, names);
     let mut seen: HashSet<CommitId> = heads.iter().map(|(_, id)| id.clone()).collect();
     let recorded_from = heads.len();
+    // A landing recorded before a migration holds a git id: translated through the record
+    // too, since a head here only protects.
+    let old = OldIds::of(head)?;
     for (destination, commit) in &landings.landed {
-        let id = commit.to_id();
+        let mut id = commit.to_id();
+        if let Some(old) = &old {
+            id = old_ids::protected_commit(old, &id)?;
+        }
+        if id.as_bytes().len() != head.store().commit_id_length() {
+            continue;
+        }
         if head.index().has_id(&id).await.map_err(index_error)? && seen.insert(id.clone()) {
             heads.push((destination.clone(), id));
         }

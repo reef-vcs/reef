@@ -1,0 +1,3 @@
+section: Added
+
+- On a Reef-backend repository converted from git, what Reef recorded under git ids still refuses, protects and is shown: a check that did not pass still blocks, a resolver that cannot be shown to be a person is not counted as one, an undo still cannot take back a landed commit, and evidence under an id nothing translates is never collected. What only the migration's record says can block and never satisfies a rule, and a blocking reason names the result it rests on. MCP tools say `resolved_from`, as the CLI does. No user can create such a repository until R4.03 PR 9's migration; git repositories are unchanged.

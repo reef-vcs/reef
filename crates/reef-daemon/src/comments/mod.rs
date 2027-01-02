@@ -820,19 +820,20 @@ pub fn ceiling_refusal(estimate: &Estimate, ceilings: &Ceilings) -> Option<Strin
 pub const TOKENS_UNKNOWN: &str = "model tokens and price are not visible to Reef";
 
 /// Computes the estimate for an instruction on `change`, whose checks ran
-/// on `tree` and whose target declared `client_session`, `model` and
+/// on the tree `trees` name and whose target declared `client_session`, `model` and
 /// `harness`.
 pub fn estimate(
     state: &AppState,
     repo: RepoId,
     change: &str,
-    tree: Option<&str>,
+    trees: &[String],
     target: Option<&TargetFacts>,
 ) -> Result<Estimate, DbError> {
     let mut estimate = Estimate::default();
-    let (checks, wall, cpu) = match tree {
-        Some(tree) => state.db.job_usage_on_tree(repo, tree)?,
-        None => (0, 0, 0),
+    let (checks, wall, cpu) = if trees.is_empty() {
+        (0, 0, 0)
+    } else {
+        state.db.job_usage_on_tree(repo, trees)?
     };
     if checks > 0 {
         estimate.checks_known = true;
@@ -1520,7 +1521,11 @@ async fn create_inner(
             .proposal_tree
             .clone()
             .or_else(|| facts.info.tree_id.clone());
-        let estimate = estimate(state, repo, &change, tree.as_deref(), target.as_ref())?;
+        let trees = match &tree {
+            Some(tree) => crate::old_ids::tree_and_old_names(state, repo, tree).await,
+            None => Vec::new(),
+        };
+        let estimate = estimate(state, repo, &change, &trees, target.as_ref())?;
         // An answer is confirmed as written, as the daemon's own are: the
         // agent asked and is waiting for it.
         let initial = if request.actor == Some(Actor::Daemon) || answering.is_some() {

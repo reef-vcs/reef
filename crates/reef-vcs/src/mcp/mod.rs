@@ -175,12 +175,8 @@ impl Call<'_> {
         let unregistering;
         let ctx = if repo.is_some() && self.ctx.auto_register {
             unregistering = Ctx {
-                client: self.ctx.client.clone(),
-                out: self.ctx.out.clone(),
-                timeout: self.ctx.timeout,
-                timeout_flag: self.ctx.timeout_flag,
                 auto_register: false,
-                agent: self.ctx.agent.clone(),
+                ..self.ctx.clone()
             };
             &unregistering
         } else {
@@ -435,14 +431,29 @@ impl ReefServer {
         let mut retried = false;
         loop {
             let ctx = self.ctx().await?;
+            // Calls run side by side on one connection, so each has its own mark for a
+            // revision that named a git id from before a migration.
+            let from_git = Arc::new(AtomicBool::new(false));
+            let marked = Ctx {
+                client: ctx.client.clone().noting_git_ids(Arc::clone(&from_git)),
+                ..(*ctx).clone()
+            };
             let call = Call {
                 server: self,
                 tool: tool.name,
-                ctx: &ctx,
+                ctx: &marked,
                 request,
             };
             let error = match (tool.call)(&call, arguments.clone()).await {
-                Ok(value) => return Ok(value),
+                Ok(mut value) => {
+                    // As the CLI's JSON says it.
+                    if from_git.load(Ordering::SeqCst)
+                        && let Value::Object(result) = &mut value
+                    {
+                        result.insert("resolved_from".to_owned(), "git".into());
+                    }
+                    return Ok(value);
+                }
                 Err(ToolError::Cli(error)) => error,
                 Err(own) => return Err(own),
             };

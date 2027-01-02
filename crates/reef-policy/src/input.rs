@@ -306,6 +306,10 @@ pub struct Cached {
     pub symbols: CachedSymbols,
     /// The verified evidence on `tree` of the kinds the rules name.
     pub evidence: Vec<Evidence>,
+    /// Only a migration's record names this commit (ADR 0128 decision 16): its evidence is
+    /// all `record_only`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 /// The symbol index's cross-check for one cached tree (R3.18).
@@ -555,6 +559,12 @@ pub struct Evidence {
     /// A `behavioral-diff` object's outcome changes (R3.22); zero for any
     /// other kind.
     pub behavior: Behavior,
+    /// Only a migration's record says that this result is about the tree it is read for, not
+    /// a checked pair (ADR 0128 decision 16). It may block and never satisfies, and a `pass`
+    /// is never read this way. The evaluator judges such an input twice; CEL never sees the
+    /// field.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 /// One artifact an evidence object names.
@@ -685,6 +695,13 @@ pub struct Provenance {
     pub signature: String,
     /// The key that signed it.
     pub key: Key,
+    /// The commit that `commit`, a git id from before a migration, names by the migration's
+    /// record alone; empty otherwise. As for `Evidence.record_only`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub recorded_commit: String,
+    /// `recorded_commit` for `tree`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub recorded_tree: String,
 }
 
 /// The change's own `reef-policy.toml`, for `builtin:policy-file`.

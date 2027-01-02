@@ -21,12 +21,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use reef_evidence::provenance::GIT_COMMIT;
 use reef_lib::jj::files;
+use reef_lib::jj::old_ids::OldIds;
 
 use reef_lib::telemetry::elapsed_ms;
 
 use crate::daemon::AppState;
+use crate::db::Db;
 use crate::model::{RepoId, Timestamp};
+use crate::old_ids;
+use crate::provenance::read::unchecked_commit_key;
 
 /// What the step did, or would have in a dry run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +63,34 @@ pub enum ProvenanceRetentionError {
     /// A blocking task did not finish.
     #[error("the provenance step's task failed: {0}")]
     Task(String),
+    /// A commit recorded before a migration could not be translated, so nothing may be
+    /// compacted.
+    #[error("translate ids recorded before the repository moved to Reef")]
+    OldIds(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Adds to `visible` each git commit id of a record from before `before` that compaction
+/// must take for visible: one of a visible commit, and one nothing translates (ADR 0128
+/// decision 16), since no retention may guess that such a commit is gone.
+fn with_old_names(
+    db: &Db,
+    repo: RepoId,
+    before: Timestamp,
+    old: &OldIds,
+    visible: &mut HashSet<String>,
+) -> Result<(), ProvenanceRetentionError> {
+    for (commit, envelope) in db.provenance_commits_before(repo, before)? {
+        if unchecked_commit_key(&envelope) != Some(GIT_COMMIT) {
+            continue;
+        }
+        let now = old
+            .commit(&commit)
+            .map_err(|error| ProvenanceRetentionError::OldIds(Box::new(error)))?;
+        if now.is_none_or(|now| visible.contains(&now.protecting())) {
+            visible.insert(commit);
+        }
+    }
+    Ok(())
 }
 
 /// `min(now - age, keep_newer)`; `None` when `age` is zero (never).
@@ -117,9 +150,15 @@ pub async fn run(
             .filter(|(_, commits)| !commits.is_empty())
             .map(|(change, _)| change.clone())
             .collect();
-        let visible: HashSet<String> = visible_commits.into_values().flatten().collect();
+        let mut visible: HashSet<String> = visible_commits.into_values().flatten().collect();
+        let old = old_ids::of(state, repo)
+            .await
+            .map_err(|error| ProvenanceRetentionError::OldIds(Box::new(error)))?;
         let db = Arc::clone(&db);
         let (compacted, removed) = tokio::task::spawn_blocking(move || {
+            if let (Some(before), Some(old)) = (compact_before, &old) {
+                with_old_names(&db, repo, before, old, &mut visible)?;
+            }
             let compact = match compact_before {
                 Some(before) => db.provenance_to_compact(repo, before, &visible)?,
                 None => Vec::new(),
@@ -136,7 +175,7 @@ pub async fn run(
             expire.retain(|id| !compacted_ids.contains(id));
             let count = |ids: &[String]| u64::try_from(ids.len()).unwrap_or(u64::MAX);
             if dry_run {
-                return Ok::<_, crate::db::DbError>((count(&compact), count(&expire)));
+                return Ok::<_, ProvenanceRetentionError>((count(&compact), count(&expire)));
             }
             Ok((
                 db.delete_provenance(repo, &compact)?,

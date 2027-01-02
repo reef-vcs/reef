@@ -44,6 +44,7 @@ pub mod glob;
 pub mod input;
 pub mod origin;
 pub mod priority;
+mod record;
 pub mod schema;
 pub mod test_code;
 
@@ -64,6 +65,7 @@ pub use input::{
 };
 pub use origin::Origin;
 pub use priority::PriorityDecision;
+pub use record::evaluated_twice;
 pub use test_code::{LineKind, TestLanguage, TestPathReason, TestPaths};
 
 /// Where a tree's policy file is: at its root.

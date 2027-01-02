@@ -384,3 +384,20 @@ Decision 12's `store_remotes` has no column for the URL and pin a remote was mad
 The object index of decision 8 gains `git_exports`, a cache of computed git ids that grants nothing, added on open under the same schema version.
 
 The store of decision 8, `store/reef`, gains `git-hash`: `sha1` or `sha256`, the hash of the repository's git ids, written when the store is made and copied by a backup. A store without it does not open. Where decision 17 leaves the hash to the export, it is the one recorded here.
+
+## Amendment, 2027-01-01 (R4.03 PR 9d-2): what the record alone says
+
+Where this differs from decisions 15 and 16 and the amendments above, this is newer.
+
+A read that **grants** (a sign-off, a passing check, a carried approval, a reused check) takes an old name through `git_map` only. A read that **refuses, protects or shows** also takes it from the migrator's record. Only a repository whose store holds the record is translated this way, so one that was never migrated pays no lookup. The record gains an index by Reef id, which those reads search.
+
+- **Evidence.** A result that is not a `pass`, about a git tree only the record names, is read with that tree and marked record-only. A record-only `pass` is never read. The same holds for the versions a change had (R3.48), for the trees a check may be reused from (R3.18), for a sign-off that reaches down from a stack member, and for a behavioral diff's base.
+- **An input with record-only facts is evaluated twice**, without them and with them, and the stricter answer stands in every part: the verdict, each rule, what is missing, and how many sign-offs are had. One evaluation cannot keep the promise that such a fact never satisfies, because a condition can turn on the presence of a fact in either direction: `!evidence.exists(e, e.result == "fail")` turns false with one fail more, and `evidence.exists(e, e.kind == "review")` turns true with it. A reason only the second evaluation gave names the record-only result.
+- **Provenance.** A record's commit and tree are named as they are now in both evaluations where the pair is checked, and in the second alone where only the record says so.
+- **A resolver** known only through the record never counts as a person, and the assumption that a person resolved a taken conflict does not apply to it. Where its session is a person's, neither the session nor the actor is recorded, so `resolver_actor` is empty, as for a resolver Reef does not know.
+- **Retention** pins every git tree and commit id that nothing translates, in evidence, its artifacts and provenance compaction, over the artifact cap too. The set cannot grow: a Reef repository accepts no new record under a git id.
+- **Pointers and history.** An undo restores a transition under the converted commit, and protects a landed head recorded under git. A proposal read as of an old operation, the landing a commit came from, the pushed landings, an interrupted batch's trial commits, a commit's provenance and a tree's jobs are found under the old names.
+- **MCP** tools say `resolved_from`, as the CLI does.
+
+`ListEvidence` by tree still reads checked pairs only; a record-only result that blocks is named by its id in the evaluation.
+

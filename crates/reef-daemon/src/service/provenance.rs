@@ -21,6 +21,7 @@ use crate::daemon::AppState;
 use crate::db::{DbError, ProvenanceFilter, StoredProvenance};
 use crate::error::status;
 use crate::model::{RepoId, Timestamp};
+use crate::old_ids;
 use crate::provenance::session::{For, patch_of};
 use crate::provenance::{MAX_CHANGE_IDS, ProvenanceError};
 use crate::snapshot::SnapshotKind;
@@ -77,24 +78,24 @@ fn parse_cursor(cursor: &str) -> Result<(Timestamp, String), Status> {
     ))
 }
 
-/// The record of `repo`'s commit `commit_id`; `PROVENANCE_NOT_FOUND`, with
-/// the change, when it has none.
-fn by_commit(
+/// The record of `repo`'s commit `commit_id`, also one written under a git id before a
+/// migration; `PROVENANCE_NOT_FOUND`, with the change, when it has none.
+async fn by_commit(
     state: &AppState,
     repo: RepoId,
     commit_id: &str,
     change_id: &str,
 ) -> Result<StoredProvenance, Status> {
-    state
-        .db
-        .provenance_by_commit(repo, commit_id)
-        .map_err(status)?
-        .ok_or_else(|| {
-            status(ProvenanceError::CommitNotFound {
-                commit_id: commit_id.to_owned(),
-                change_id: change_id.to_owned(),
-            })
-        })
+    let old = old_ids::of(state, repo).await?;
+    for name in old_ids::commit_and_old_names(old.as_ref(), commit_id) {
+        if let Some(found) = state.db.provenance_by_commit(repo, &name).map_err(status)? {
+            return Ok(found);
+        }
+    }
+    Err(status(ProvenanceError::CommitNotFound {
+        commit_id: commit_id.to_owned(),
+        change_id: change_id.to_owned(),
+    }))
 }
 
 #[tonic::async_trait]
@@ -212,7 +213,7 @@ impl ProvenanceService for ProvenanceHandler {
                 }
             }
             Some(v1::get_provenance_request::Target::CommitId(commit_id)) => {
-                by_commit(state, repo, &commit_id.trim().to_ascii_lowercase(), "")?
+                by_commit(state, repo, &commit_id.trim().to_ascii_lowercase(), "").await?
             }
             target_revision => {
                 let revision = match target_revision {
@@ -237,7 +238,8 @@ impl ProvenanceService for ProvenanceHandler {
                     repo,
                     resolved.commit_id.as_str(),
                     resolved.change_id.as_str(),
-                )?
+                )
+                .await?
             }
         };
         let mut records = read(state, vec![stored], true).await?;

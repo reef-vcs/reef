@@ -208,8 +208,8 @@ pub struct JobFilter {
     pub repo: Option<RepoId>,
     /// Only these states.
     pub states: Vec<JobState>,
-    /// Only this tree.
-    pub tree_id: Option<String>,
+    /// Only the tree these ids name; empty for any.
+    pub tree_ids: Vec<String>,
     /// Only this change.
     pub change_id: Option<String>,
     /// Only this executor name.
@@ -697,8 +697,13 @@ impl Db {
             sql.push(')');
             values.extend(filter.states.iter().map(|state| text(state.as_str())));
         }
+        if !filter.tree_ids.is_empty() {
+            sql.push_str(" AND tree_id IN (");
+            sql.push_str(&vec!["?"; filter.tree_ids.len()].join(", "));
+            sql.push(')');
+            values.extend(filter.tree_ids.iter().map(|tree| text(tree)));
+        }
         for (column, wanted) in [
-            ("tree_id", &filter.tree_id),
             ("change_id", &filter.change_id),
             ("executor_name", &filter.executor),
         ] {

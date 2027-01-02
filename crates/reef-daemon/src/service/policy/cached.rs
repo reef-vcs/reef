@@ -7,7 +7,7 @@
 //! an `--input` evaluates the same shape offline only under `reef policy
 //! check`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use reef_lib::jj::diff::{DiffBase, DiffFormat, DiffOptions, DiffPair};
 use reef_lib::jj::files;
 use reef_lib::jj::git_check::checked_commit;
 use reef_lib::jj::land::{self, LandError};
+use reef_lib::jj::old_ids::Translated;
 use reef_policy::input::{Cached, CachedSymbols};
 use reef_policy::{MAX_CACHED, MAX_CACHED_PATHS};
 
@@ -30,6 +31,9 @@ use crate::symbols::{State, SymbolError};
 /// How long the landing service waits for the judged commit's index
 /// (R3.18): past it the selection is the full set and the pass goes on.
 pub(crate) const SELECT_WAIT: Duration = Duration::from_secs(30);
+
+/// How much evidence of one tree is looked through for a result known only by the record.
+const RECORDED_READ: usize = 200;
 
 /// What a judgment offers beyond its parents.
 pub(crate) struct Offer<'a> {
@@ -115,6 +119,15 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
             .flatten()
             .unwrap_or_default()
     };
+    // Commits only the record names: their trees can stop a reuse and never give one.
+    let mut recorded = HashSet::new();
+    // Commits this judgment names by their current ids, whatever history also says.
+    let mut current: HashSet<String> = parents
+        .iter()
+        .map(|commit| commit.as_str().to_owned())
+        .chain(offer.extra.iter().map(|(commit, _)| commit.clone()))
+        .chain(offer.destination_commit.map(str::to_owned))
+        .collect();
     let mut versions = Vec::new();
     if let Some(change) = offer.change
         && let Ok(Some(row)) = state.db.lifecycle_row(offer.repo, change)
@@ -124,6 +137,12 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
             super::earlier::under_checked_names(state, offer.repo, &mut transitions).await
         {
             tracing::warn!(repo = %offer.repo, %error, "cannot translate a change's versions");
+        }
+        match super::earlier::under_recorded_names(state, offer.repo, &mut transitions).await {
+            Ok(found) => recorded.extend(found),
+            Err(error) => {
+                tracing::warn!(repo = %offer.repo, %error, "cannot translate a change's versions");
+            }
         }
         versions =
             super::earlier::versions(Some(&row), &transitions, offer.commit, offer.destination)
@@ -149,6 +168,7 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
                 .flatten()
         };
         if let Some(head) = head {
+            current.insert(head.as_str().to_owned());
             destination.push(head.as_str().to_owned());
         }
         if let Ok(landings) = state.db.landing_page(
@@ -169,6 +189,20 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
             if let Err(error) = old_ids::translate(state, offer.repo, checked_commit, commits).await
             {
                 tracing::warn!(repo = %offer.repo, %error, "cannot translate landed commits");
+            }
+            match old_ids::of(state, offer.repo).await {
+                Ok(Some(old)) => {
+                    for commit in &mut landed {
+                        if let Ok(Some(Translated::Recorded(id))) = old.commit(commit) {
+                            recorded.insert(id.clone());
+                            *commit = id;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(repo = %offer.repo, %error, "cannot translate landed commits");
+                }
             }
             destination.extend(landed);
         }
@@ -221,22 +255,41 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
             .and_then(Result::ok)
             .unwrap_or_default()
     };
-    let mut kept: Vec<(String, String, &'static str)> = Vec::new();
+    // One per tree however many commits carry it, and never the judged tree. What only the
+    // record offers is counted apart, so that it displaces nothing a checked pair offers.
+    let mut kept: Vec<(String, String, &'static str, Held)> = Vec::new();
     let mut seen_trees: BTreeSet<String> = BTreeSet::new();
+    let mut seen_recorded: BTreeSet<String> = BTreeSet::new();
+    let (mut checked, mut only_recorded) = (0, 0);
     for ((commit, relation), tree) in candidates.into_iter().zip(trees) {
         let Some(tree) = tree else {
             continue;
         };
-        // Never the judged tree, and one per tree however many commits
-        // carry it.
-        if tree == offer.tree || !seen_trees.insert(tree.clone()) {
+        if tree == offer.tree || seen_trees.contains(&tree) {
             continue;
         }
-        if relation != "parent" && !holds_evidence(state, offer.repo, &tree, &kinds).await {
+        let mut held = if relation == "parent" {
+            Held::Checked
+        } else {
+            let Some(held) = holds_evidence(state, offer.repo, &tree, &kinds).await else {
+                continue;
+            };
+            held
+        };
+        if recorded.contains(&commit) && !current.contains(&commit) {
+            held = Held::RecordedCommit;
+        }
+        let (count, seen) = if held == Held::Checked {
+            (&mut checked, &mut seen_trees)
+        } else {
+            (&mut only_recorded, &mut seen_recorded)
+        };
+        if *count == MAX_CACHED || !seen.insert(tree.clone()) {
             continue;
         }
-        kept.push((commit, tree, relation));
-        if kept.len() == MAX_CACHED {
+        *count += 1;
+        kept.push((commit, tree, relation, held));
+        if checked == MAX_CACHED {
             break;
         }
     }
@@ -249,7 +302,7 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
         )
     };
     let mut offered = Vec::with_capacity(kept.len());
-    for (commit, tree, relation) in kept {
+    for (commit, tree, relation, held) in kept {
         // The facts are keyed by the store generation before they are
         // computed. A write while they compute (an inline extraction, a
         // pass ending) moves the store past that key, so no later judgment
@@ -297,31 +350,67 @@ pub(crate) async fn offer(state: &AppState, offer: &Offer<'_>) -> Vec<Cached> {
         .await
         .map(|read| read.evidence)
         .unwrap_or_default();
+        if held == Held::RecordedCommit {
+            super::earlier::only_to_refuse(&mut cached.evidence);
+        }
+        cached.record_only = held != Held::Checked;
         offered.push(cached);
     }
     offered
 }
 
-/// Whether `tree` holds evidence of a kind some `unaffected` rule names:
-/// after the parents, a tree with none is not offered.
-async fn holds_evidence(state: &AppState, repo: RepoId, tree: &str, kinds: &[String]) -> bool {
+/// How a candidate tree is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// By checked pairs, or as a commit of this repository.
+    Checked,
+    /// Its evidence is known only through the record.
+    RecordedEvidence,
+    /// The record alone names its commit.
+    RecordedCommit,
+}
+
+/// Whether `tree` holds evidence of a kind some `unaffected` rule names, and how that is
+/// known: after the parents, a tree with none is not offered.
+async fn holds_evidence(
+    state: &AppState,
+    repo: RepoId,
+    tree: &str,
+    kinds: &[String],
+) -> Option<Held> {
     let tree_git_ids = old_ids::tree_names(state, repo, tree)
         .await
         .unwrap_or_default();
-    state
-        .db
-        .list_evidence(
-            repo,
-            &EvidenceFilter {
-                tree_id: Some(tree.to_owned()),
-                tree_git_ids,
-                kinds: kinds.to_vec(),
-                ..EvidenceFilter::default()
-            },
-            None,
-            1,
-        )
-        .is_ok_and(|rows| !rows.is_empty())
+    let mut filter = EvidenceFilter {
+        tree_id: Some(tree.to_owned()),
+        tree_git_ids,
+        kinds: kinds.to_vec(),
+        ..EvidenceFilter::default()
+    };
+    let found = |filter: &EvidenceFilter, limit| {
+        state
+            .db
+            .list_evidence(repo, filter, None, limit)
+            .unwrap_or_default()
+    };
+    if !found(&filter, 1).is_empty() {
+        return Some(Held::Checked);
+    }
+    let names = match old_ids::names_of_tree(state, repo, tree).await {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(%repo, tree, %error, "cannot translate a tree's names");
+            return None;
+        }
+    };
+    if names.recorded().is_empty() {
+        return None;
+    }
+    filter.tree_git_ids.extend(names.recorded().iter().cloned());
+    found(&filter, RECORDED_READ)
+        .iter()
+        .any(|stored| stored.row.result != "pass")
+        .then_some(Held::RecordedEvidence)
 }
 
 /// The facts of one candidate, without its evidence: how the two trees

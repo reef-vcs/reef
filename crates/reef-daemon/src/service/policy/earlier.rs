@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use futures::FutureExt as _;
 use reef_lib::jj::CommitIdHex;
 use reef_lib::jj::git_check::checked_commit;
 use reef_lib::jj::land::{self, VersionDiff};
 use reef_lib::jj::lifecycle::{LifecycleState, TransitionCause};
+use reef_lib::jj::old_ids::Translated;
 use reef_policy::input::{Earlier, Evidence};
 use tonic::Status;
 
@@ -170,6 +171,7 @@ pub(crate) async fn offer(
         .round_transitions(repo, change, row.round)
         .map_err(status)?;
     under_checked_names(state, repo, &mut transitions).await?;
+    let recorded = under_recorded_names(state, repo, &mut transitions).await?;
     let versions = versions(Some(&row), &transitions, commit, destination);
     if versions.is_empty() {
         return Ok(Vec::new());
@@ -225,6 +227,9 @@ pub(crate) async fn offer(
                         &signoffs,
                         &mut earlier.evidence,
                     )?;
+                    if recorded.contains(&version.commit) {
+                        only_to_refuse(&mut earlier.evidence);
+                    }
                 }
             }
             Ok(None) => {}
@@ -253,6 +258,36 @@ pub(super) async fn under_checked_names(
 ) -> Result<(), Status> {
     let commits = transitions.iter_mut().map(|t| &mut t.commit_id).collect();
     old_ids::translate(state, repo, checked_commit, commits).await
+}
+
+/// `transitions` with each commit that only the record names under the id it names, and
+/// those ids. A version at one of them can stop a carry and never gives one: see
+/// [`only_to_refuse`].
+pub(super) async fn under_recorded_names(
+    state: &AppState,
+    repo: RepoId,
+    transitions: &mut [TransitionRow],
+) -> Result<HashSet<String>, Status> {
+    let mut recorded = HashSet::new();
+    let Some(old) = old_ids::of(state, repo).await? else {
+        return Ok(recorded);
+    };
+    for transition in transitions {
+        let found = old.commit(&transition.commit_id).map_err(old_ids::failed)?;
+        if let Some(Translated::Recorded(id)) = found {
+            recorded.insert(id.clone());
+            transition.commit_id = id;
+        }
+    }
+    Ok(recorded)
+}
+
+/// What a commit known only through the record offers: no pass, and results that only block.
+pub(super) fn only_to_refuse(evidence: &mut Vec<Evidence>) {
+    evidence.retain(|e| e.result != "pass");
+    for e in evidence {
+        e.record_only = true;
+    }
 }
 
 /// Keeps of an earlier version's `evidence` what it offers, since another

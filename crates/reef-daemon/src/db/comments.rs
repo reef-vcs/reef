@@ -1054,24 +1054,32 @@ impl Db {
         })
     }
 
-    /// The latest finished run of each check (R3.05) of `repo` on `tree`: how many, their wall
-    /// time and their CPU time, in milliseconds.
-    pub fn job_usage_on_tree(&self, repo: RepoId, tree: &str) -> Result<(u64, u64, u64), DbError> {
+    /// The latest finished run of each check (R3.05) of `repo` on the tree that `trees` name:
+    /// how many, their wall time and their CPU time, in milliseconds.
+    pub fn job_usage_on_tree(
+        &self,
+        repo: RepoId,
+        trees: &[String],
+    ) -> Result<(u64, u64, u64), DbError> {
         self.with(|conn| {
             // The latest finished run of each distinct check (by spec), so
             // retries and repeated runs count once: what running them again
             // costs. At most 500 of the newest jobs are looked at.
+            let marks = vec!["?"; trees.len()].join(", ");
+            let repo = repo.as_hex();
             let (count, wall, cpu): (i64, i64, i64) = conn.query_row(
-                "SELECT count(*), coalesce(sum(wall), 0), coalesce(sum(cpu), 0) FROM (
-                   SELECT coalesce(usage_wall_ms, elapsed_ms) AS wall,
-                          coalesce(usage_cpu_ms, 0) AS cpu,
-                          row_number() OVER (PARTITION BY spec_digest ORDER BY finished_at DESC)
-                            AS newest
-                   FROM (SELECT * FROM jobs WHERE repo_id = ?1 AND tree_id = ?2
-                         AND finished_at IS NOT NULL AND state = 'completed'
-                         ORDER BY finished_at DESC LIMIT 500))
-                 WHERE newest = 1",
-                params![repo, tree],
+                &format!(
+                    "SELECT count(*), coalesce(sum(wall), 0), coalesce(sum(cpu), 0) FROM (
+                       SELECT coalesce(usage_wall_ms, elapsed_ms) AS wall,
+                              coalesce(usage_cpu_ms, 0) AS cpu,
+                              row_number() OVER (PARTITION BY spec_digest ORDER BY finished_at DESC)
+                                AS newest
+                       FROM (SELECT * FROM jobs WHERE tree_id IN ({marks}) AND repo_id = ?
+                             AND finished_at IS NOT NULL AND state = 'completed'
+                             ORDER BY finished_at DESC LIMIT 500))
+                     WHERE newest = 1"
+                ),
+                params_from_iter(trees.iter().chain(std::iter::once(&repo))),
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             let positive = |value: i64| u64::try_from(value).unwrap_or(0);

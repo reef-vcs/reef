@@ -465,6 +465,7 @@ enum Command {
 }
 
 /// What a command that talks to the daemon gets.
+#[derive(Clone)]
 pub(crate) struct Ctx {
     pub(crate) client: Client,
     pub(crate) out: Out,
