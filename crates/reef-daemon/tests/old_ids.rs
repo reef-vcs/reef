@@ -25,6 +25,7 @@ use reef_api::v1::{
     edit_files_request, file_edit, move_workspace_request,
 };
 use reef_daemon::client::Client;
+use reef_daemon::config::{ByteSize, Config};
 use reef_daemon::maintenance::restore::{RestoreOptions, restore};
 use reef_daemon::testing::{
     TestBackend, TestDaemon, init_synthetic_repo_on, no_automatic_snapshots, test_settings,
@@ -89,9 +90,14 @@ enum Trees {
 }
 
 async fn fixture(policy: &str, trees: Trees) -> Fixture {
+    fixture_with(policy, trees, |_| {}).await
+}
+
+async fn fixture_with(policy: &str, trees: Trees, configure: impl FnOnce(&mut Config)) -> Fixture {
     let daemon = TestDaemon::start_with(|config| {
         no_automatic_snapshots(config);
         config.file.history.enabled = false;
+        configure(config);
     })
     .await;
     daemon.handle.state().manager.scheduler().pause_watcher();
@@ -226,6 +232,16 @@ fn signed_for(
     digest: &TreeDigest,
     key: &SigningKey,
 ) -> SignedEvidence {
+    signed_as(kind, Verdict::Pass, target, digest, key)
+}
+
+fn signed_as(
+    kind: &str,
+    result: Verdict,
+    target: Option<&str>,
+    digest: &TreeDigest,
+    key: &SigningKey,
+) -> SignedEvidence {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -233,7 +249,7 @@ fn signed_for(
     let started = UNIX_EPOCH + Duration::from_secs(secs);
     let claim = Claim {
         kind: kind.to_owned(),
-        result: Verdict::Pass,
+        result,
         target: target.map(str::to_owned),
         started_on: started,
         finished_on: started + Duration::from_secs(1),
@@ -346,6 +362,7 @@ fn rewrite_rows(state_dir: &Path, store: &Path) {
         ("evidence_links", "commit_id", MapKind::Commit, true),
         ("evidence_links", "base_tree_id", MapKind::Tree, true),
         ("lifecycle", "commit_id", MapKind::Commit, false),
+        ("conflict_assignments", "commit_id", MapKind::Commit, false),
     ] {
         let mut found = conn
             .prepare(&format!(
@@ -572,6 +589,27 @@ mod alias {
             })
             .await
             .expect_err("a recorded pair resolves nothing");
+        fixture.daemon.stop().await;
+    }
+
+    /// A version only the record names is compared, so that a fail on it can stop a carry,
+    /// and none of its passes carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_of_a_record_only_version_never_carries() {
+        let fixture = fixture(&format!("{CHECKS}{CARRIED}"), Trees::Padded).await;
+        let x = carried_review(&fixture).await;
+        let fixture = migrate_stopped(fixture).await;
+        let seen = x.clone();
+        let fixture = offline(fixture, move |root, _| {
+            only_recorded(&root.join(".jj/repo/store/reef"), &seen);
+        })
+        .await;
+        let after = evaluate(&fixture.daemon.client, &fixture.repo, &x.change_id).await;
+        assert_eq!(after.decision(), PolicyDecision::Block, "{after:#?}");
+        assert!(
+            after.rules.iter().all(|rule| rule.transferred.is_empty()),
+            "{after:#?}"
+        );
         fixture.daemon.stop().await;
     }
 }
@@ -1217,7 +1255,7 @@ kinds = ["test"]
             .signing_key
     }
 
-    async fn add(client: &Client, repo: &str, signed: SignedEvidence) {
+    pub(super) async fn add(client: &Client, repo: &str, signed: SignedEvidence) {
         client
             .add_evidence(AddEvidenceRequest {
                 repo: repo.to_owned(),
@@ -1230,7 +1268,7 @@ kinds = ["test"]
             .unwrap();
     }
 
-    async fn pass_targets(
+    pub(super) async fn pass_targets(
         client: &Client,
         repo: &str,
         tree: &str,
@@ -1246,7 +1284,7 @@ kinds = ["test"]
     const ALL: [&str; 3] = ["crates/a", "crates/b", "crates/c"];
 
     /// A fixture whose `main` holds three crates with a passing test each.
-    async fn crates(key: &mut Option<SigningKey>) -> (Fixture, v1::Change) {
+    pub(super) async fn crates(key: &mut Option<SigningKey>) -> (Fixture, v1::Change) {
         let fixture = fixture(TARGETS, Trees::Padded).await;
         let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
         let base = commit_on(client, repo, &fixture.main, &CRATES).await;
@@ -1365,25 +1403,26 @@ kinds = ["test"]
         fixture.daemon.stop().await;
     }
 
-    /// A behavioral diff names its base by the git tree it was run against.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_old_behavioral_base_is_still_the_base() {
-        let fixture = fixture(BEHAVIOR, Trees::Padded).await;
-        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
-        let main = get_change(client, repo, &fixture.main).await;
-        let change = commit_on(client, repo, &fixture.main, &[("a.txt", "a\n")]).await;
+    /// A behavioral diff of `at` against the tree `base`, with `newly_failing` tests.
+    pub(super) async fn behavioral(
+        client: &Client,
+        at: &v1::Change,
+        base: &str,
+        result: Verdict,
+        newly_failing: u32,
+    ) -> SignedEvidence {
         let behavior = Behavior {
-            base_tree: main.tree_id.clone(),
+            base_tree: base.to_owned(),
             tests: 1,
             base_tests: 1,
-            newly_failing: 0,
+            newly_failing,
             newly_passing: 0,
             newly_skipped: 0,
             added: 0,
             removed: 0,
-            unchanged: 1,
+            unchanged: 1 - newly_failing,
             changes: Vec::new(),
-            changes_total: 0,
+            changes_total: newly_failing,
             unknown: std::collections::BTreeMap::new(),
         };
         let secs = SystemTime::now()
@@ -1393,14 +1432,14 @@ kinds = ["test"]
         let started = UNIX_EPOCH + Duration::from_secs(secs);
         let claim = Claim {
             kind: reef_evidence::BEHAVIORAL_DIFF.to_owned(),
-            result: Verdict::Pass,
+            result,
             target: None,
             started_on: started,
             finished_on: started + Duration::from_secs(1),
             artifacts: Vec::new(),
             annotations: Map::new(),
         };
-        let digest = TreeDigest::git(&change.tree_id).unwrap();
+        let digest = TreeDigest::git(&at.tree_id).unwrap();
         let mut statement = serde_json::to_value(claim.statement(&digest).unwrap()).unwrap();
         statement["predicate"]["behavior"] = serde_json::to_value(&behavior).unwrap();
         let key = executor_key(client).await;
@@ -1410,10 +1449,20 @@ kinds = ["test"]
                 &serde_json::to_vec(&statement).unwrap(),
             )
             .to_bytes();
-        let signed = SignedEvidence {
+        SignedEvidence {
             envelope,
             public_key: key.public_key().spki().to_vec(),
-        };
+        }
+    }
+
+    /// A behavioral diff names its base by the git tree it was run against.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_behavioral_base_is_still_the_base() {
+        let fixture = fixture(BEHAVIOR, Trees::Padded).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let main = get_change(client, repo, &fixture.main).await;
+        let change = commit_on(client, repo, &fixture.main, &[("a.txt", "a\n")]).await;
+        let signed = behavioral(client, &change, &main.tree_id, Verdict::Pass, 0).await;
         add(client, repo, signed).await;
         let before = evaluate(client, repo, &change.commit_id).await;
         assert_eq!(before.decision(), PolicyDecision::Allow, "{before:#?}");
@@ -1492,5 +1541,1188 @@ mod record {
         ObjectCache::rebuild_index(&store).unwrap();
         assert_eq!(kept(&store).as_ref(), Some(&row), "after a rebuild");
         stopped.start().await.stop().await;
+    }
+}
+
+/// Leaves the ids of the git commit `commit` and its tree known only through the migrator's
+/// record, as the pairs of a commit git's encoding cannot give back are.
+fn only_recorded(store: &Path, commit: &v1::Change) {
+    let index = rusqlite::Connection::open(store.join("index.sqlite3")).unwrap();
+    for (kind, id) in [
+        (MapKind::Commit, &commit.commit_id),
+        (MapKind::Tree, &commit.tree_id),
+    ] {
+        let git = gix::ObjectId::from_hex(id.as_bytes()).unwrap();
+        index
+            .execute(
+                "DELETE FROM git_map WHERE kind = ?1 AND git_id = ?2",
+                rusqlite::params![kind as u8, git.as_bytes()],
+            )
+            .unwrap();
+    }
+}
+
+/// `result` of the check `kind` on `at`'s git tree, signed by `key`.
+async fn verdict(
+    client: &Client,
+    repo: &str,
+    at: &v1::Change,
+    (kind, result, target): (&str, Verdict, Option<&str>),
+    key: &SigningKey,
+) -> String {
+    let digest = TreeDigest::git(&at.tree_id).unwrap();
+    let evidence = signed_as(kind, result, target, &digest, key);
+    client
+        .add_evidence(AddEvidenceRequest {
+            repo: repo.to_owned(),
+            workspace: String::new(),
+            envelope: evidence.envelope,
+            public_key: evidence.public_key,
+            revision: at.commit_id.clone(),
+        })
+        .await
+        .unwrap()
+        .evidence
+        .unwrap()
+        .evidence_id
+}
+
+async fn checker(client: &Client) -> SigningKey {
+    client
+        .issue_session_key("alice", Actor::Executor, None, "")
+        .await
+        .unwrap()
+        .signing_key
+}
+
+fn rule<'a>(evaluation: &'a v1::PolicyEvaluation, name: &str) -> &'a v1::PolicyRuleResult {
+    evaluation
+        .rules
+        .iter()
+        .find(|rule| rule.name == name)
+        .unwrap_or_else(|| panic!("no rule {name}: {evaluation:#?}"))
+}
+
+fn holds(evaluation: &v1::PolicyEvaluation, name: &str) -> bool {
+    matches!(
+        rule(evaluation, name).status(),
+        v1::PolicyRuleStatus::Satisfied | v1::PolicyRuleStatus::NotApplicable
+    )
+}
+
+mod gate {
+    use super::*;
+
+    /// Rules that block on a result, and rules that need one: `[[forbid]]` and `[[rule]]`
+    /// of each.
+    const RESULTS: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[forbid]]
+name = "failed-checks"
+paths = ["**"]
+when = 'evidence.exists(e, e.result == "fail")'
+
+[[forbid]]
+name = "untested"
+paths = ["**"]
+when = '!evidence.exists(e, e.kind == "test" && e.result == "pass")'
+
+[[rule]]
+name = "no-errors"
+expr = '!evidence.exists(e, e.result == "error")'
+
+[[rule]]
+name = "tested"
+expr = 'evidence.exists(e, e.kind == "test" && e.result == "pass")'
+
+[[rule]]
+name = "reviewed"
+expr = 'evidence.exists(e, e.kind == "review")'
+"#;
+
+    /// R4.03 PR 9d-2: what is known only through the record blocks and never satisfies, also
+    /// where a condition turns on the presence of a result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fail_known_only_through_the_record_blocks() {
+        let fixture = fixture(RESULTS, Trees::Unpairable).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let x = commit_on(client, repo, &fixture.main, &[("a.txt", "x\n")]).await;
+        transition(client, repo, &x.change_id).await;
+        let key = checker(client).await;
+        verdict(client, repo, &x, ("test", Verdict::Pass, None), &key).await;
+        let failed = verdict(client, repo, &x, ("lint", Verdict::Fail, None), &key).await;
+        let errored = verdict(client, repo, &x, ("review", Verdict::Error, None), &key).await;
+        let before = evaluate(client, repo, &x.change_id).await;
+        for (name, expected) in [
+            ("failed-checks", false),
+            ("untested", true),
+            ("no-errors", false),
+            ("tested", true),
+            ("reviewed", true),
+        ] {
+            assert_eq!(holds(&before, name), expected, "{name}: {before:#?}");
+        }
+        let main = get_change(client, repo, "main").await;
+
+        let fixture = migrate_stopped(fixture).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let after = evaluate(client, repo, &x.change_id).await;
+        assert_eq!(after.decision(), PolicyDecision::Block, "{after:#?}");
+        for name in [
+            "failed-checks",
+            "untested",
+            "no-errors",
+            "tested",
+            "reviewed",
+        ] {
+            assert!(!holds(&after, name), "{name}: {after:#?}");
+        }
+        // The answer says which result a reason rests on.
+        for (name, id) in [("failed-checks", &failed), ("no-errors", &errored)] {
+            let message = &rule(&after, name).message;
+            assert!(message.contains("record-only"), "{name}: {message}");
+            assert!(message.contains(&id[..12]), "{name}: {message}");
+        }
+        let landing = land(client, repo, &x.change_id).await.unwrap();
+        assert_eq!(landing.outcome(), LandingOutcome::Blocked, "{landing:#?}");
+        let now = get_change(client, repo, "main").await;
+        assert_eq!(now.change_id, main.change_id);
+        fixture.daemon.stop().await;
+    }
+
+    /// A newer fail on an earlier version stops an older pass from carrying, also where only
+    /// the record names that version.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fail_on_a_record_only_version_stops_a_carry() {
+        let fixture = fixture(&format!("{CHECKS}{CARRIED}"), Trees::Padded).await;
+        let x = carried_review(&fixture).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let second = get_change(client, repo, &x.change_id).await;
+        let key = checker(client).await;
+        verdict(client, repo, &second, ("lint", Verdict::Fail, None), &key).await;
+        let moved = commit_on(client, repo, "main", &[("c.txt", "c\n")]).await;
+        bookmark(&fixture.root, "main", &moved.commit_id).await;
+        client
+            .rebase_change(RebaseChangeRequest {
+                repo: repo.to_owned(),
+                revision: x.change_id.clone(),
+                onto: "main".to_owned(),
+                skip_fetch: true,
+                ..RebaseChangeRequest::default()
+            })
+            .await
+            .unwrap();
+        transition(client, repo, &x.change_id).await;
+        let before = evaluate(client, repo, &x.change_id).await;
+        assert!(!holds(&before, "checks"), "{before:#?}");
+
+        let fixture = migrate_stopped(fixture).await;
+        let seen = second.clone();
+        let fixture = offline(fixture, move |root, _| {
+            only_recorded(&root.join(".jj/repo/store/reef"), &seen);
+        })
+        .await;
+        let after = evaluate(&fixture.daemon.client, &fixture.repo, &x.change_id).await;
+        assert!(!holds(&after, "checks"), "{after:#?}");
+        fixture.daemon.stop().await;
+    }
+
+    /// A landing of `change` still lacks crates/b's check, whether it is answered waiting
+    /// for an executor or blocked: with the reuse of it, it would land.
+    async fn lacks_b(client: &Client, repo: &str, change: &str) {
+        let response = client
+            .land_change(LandChangeRequest {
+                repo: repo.to_owned(),
+                revision: change.to_owned(),
+                wait_ms: 1_000,
+                actor: v1::TransitionActor::Agent.into(),
+                ..LandChangeRequest::default()
+            })
+            .await
+            .unwrap();
+        let blocked = response
+            .landing
+            .iter()
+            .flat_map(|landing| &landing.changes)
+            .filter_map(|change| change.evaluation.as_ref())
+            .flat_map(|evaluation| &evaluation.rules)
+            .flat_map(|rule| rule.missing.iter().chain(&rule.failed));
+        let waiting = response.waiting.iter().flat_map(|status| &status.missing);
+        assert!(
+            blocked.chain(waiting).any(|need| need.target == "crates/b"),
+            "{response:#?}"
+        );
+    }
+
+    /// A newer fail in the pool of unaffected trees stops a reuse, also where only the
+    /// record names the commit that holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fail_on_a_record_only_landed_head_stops_a_reuse() {
+        let mut key = None;
+        let (fixture, base) = reads::crates(&mut key).await;
+        let key = key.unwrap();
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let landed = |change: v1::Change| async move {
+            transition(client, repo, &change.change_id).await;
+            let landing = land(client, repo, &change.change_id).await.unwrap();
+            assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+            landing.changes[0].landed_commit_id.clone()
+        };
+        let edit_c = |on: String, n: u8| async move {
+            let text = format!("pub fn c() -> u8 {{ {n} }}\n");
+            let files = [("crates/c/src/lib.rs", text.as_str())];
+            commit_on(client, repo, &on, &files).await
+        };
+        let one = edit_c(base.commit_id.clone(), 4).await;
+        reads::pass_targets(client, repo, &one.tree_id, &["crates/c"], &key).await;
+        let one = get_change(client, repo, &landed(one).await).await;
+        reads::pass_targets(client, repo, &one.tree_id, &["crates/a", "crates/b"], &key).await;
+        let two = edit_c(one.commit_id.clone(), 5).await;
+        reads::pass_targets(client, repo, &two.tree_id, &["crates/c"], &key).await;
+        let two = get_change(client, repo, &landed(two).await).await;
+        reads::pass_targets(client, repo, &two.tree_id, &["crates/a", "crates/b"], &key).await;
+        // Newer than the parent's pass, on a tree only the landed heads reach.
+        let failed = signed_as(
+            "test",
+            Verdict::Fail,
+            Some("crates/b"),
+            &TreeDigest::git(&one.tree_id).unwrap(),
+            &key,
+        );
+        reads::add(client, repo, failed).await;
+        let three = commit_on(
+            client,
+            repo,
+            &two.commit_id,
+            &[("crates/a/src/lib.rs", "pub fn a() -> u8 { 6 }\n")],
+        )
+        .await;
+        reads::pass_targets(client, repo, &three.tree_id, &["crates/a"], &key).await;
+        transition(client, repo, &three.change_id).await;
+        // A landing, since only one is offered the landed heads.
+        lacks_b(client, repo, &three.change_id).await;
+
+        let fixture = migrate_stopped(fixture).await;
+        let seen = one.clone();
+        let fixture = offline(fixture, move |root, _| {
+            only_recorded(&root.join(".jj/repo/store/reef"), &seen);
+        })
+        .await;
+        lacks_b(&fixture.daemon.client, &fixture.repo, &three.change_id).await;
+        fixture.daemon.stop().await;
+    }
+
+    /// A behavioral diff that found a new failure still blocks when only the record names the
+    /// base it was run against.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_failure_against_a_record_only_base_blocks() {
+        const POLICY: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[forbid]]
+name = "new-failures"
+paths = ["**"]
+when = 'evidence.exists(e, e.behavior.newly_failing > 0)'
+"#;
+        let fixture = fixture(POLICY, Trees::Padded).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let main = get_change(client, repo, &fixture.main).await;
+        let x = commit_on(client, repo, &fixture.main, &[("a.txt", "x\n")]).await;
+        let failing = reads::behavioral(client, &x, &main.tree_id, Verdict::Fail, 1).await;
+        reads::add(client, repo, failing).await;
+        let before = evaluate(client, repo, &x.change_id).await;
+        assert!(!holds(&before, "new-failures"), "{before:#?}");
+
+        let fixture = migrate_stopped(fixture).await;
+        let seen = main.clone();
+        let fixture = offline(fixture, move |root, _| {
+            only_recorded(&root.join(".jj/repo/store/reef"), &seen);
+        })
+        .await;
+        let after = evaluate(&fixture.daemon.client, &fixture.repo, &x.change_id).await;
+        assert!(!holds(&after, "new-failures"), "{after:#?}");
+        fixture.daemon.stop().await;
+    }
+
+    /// A provenance record that only the record ties to the commit can refuse it and never
+    /// satisfies a rule about it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_only_provenance_commit_refuses() {
+        const POLICY: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[[forbid]]
+name = "recorded-work"
+paths = ["**"]
+when = 'provenance.exists(p, p.commit == change.commit)'
+
+[[rule]]
+name = "declared"
+expr = 'provenance.exists(p, p.commit == change.commit)'
+"#;
+        let fixture = fixture(POLICY, Trees::Unpairable).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let ws = workspace(client, repo, "agent@test", None, v1::SessionActor::Agent).await;
+        let x = written(client, &ws, "a.txt", "x\n").await;
+        release(client, &ws).await;
+        let before = evaluate(client, repo, &x.change_id).await;
+        assert!(!holds(&before, "recorded-work"), "{before:#?}");
+        assert!(holds(&before, "declared"), "{before:#?}");
+
+        let fixture = migrate_stopped(fixture).await;
+        let after = evaluate(&fixture.daemon.client, &fixture.repo, &x.change_id).await;
+        assert!(!holds(&after, "recorded-work"), "{after:#?}");
+        assert!(!holds(&after, "declared"), "{after:#?}");
+        fixture.daemon.stop().await;
+    }
+}
+
+/// `commit` rebased onto `onto` outside the daemon; the new commit's id.
+async fn rebase_outside(root: &Path, commit: &str, onto: &str) -> String {
+    let (root, commit, onto) = (root.to_owned(), commit.to_owned(), onto.to_owned());
+    tokio::task::spawn_blocking(move || {
+        use jj_lib::backend::CommitId;
+        use jj_lib::object_id::ObjectId as _;
+        use jj_lib::repo::Repo as _;
+        let repo = load(&root);
+        let mut tx = repo.start_transaction();
+        let store = tx.repo().store().clone();
+        let id = |hex: &str| CommitId::try_from_hex(hex).unwrap();
+        let old = pollster::block_on(store.get_commit_async(&id(&commit))).unwrap();
+        let new = pollster::block_on(jj_lib::rewrite::rebase_commit(
+            tx.repo_mut(),
+            old.clone(),
+            vec![id(&onto)],
+        ))
+        .unwrap();
+        tx.repo_mut()
+            .set_rewritten_commit(old.id().clone(), new.id().clone());
+        pollster::block_on(tx.repo_mut().rebase_descendants()).unwrap();
+        pollster::block_on(tx.commit("rebase")).unwrap();
+        new.id().hex()
+    })
+    .await
+    .unwrap()
+}
+
+/// The repository at `root`, on either backend, at its head.
+fn load(root: &Path) -> Arc<jj_lib::repo::ReadonlyRepo> {
+    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
+        &test_settings(),
+        &root.join(".jj/repo"),
+        &reef_lib::jj::store_factories(Arc::new(reef_lib::jj::NoSources)),
+    )
+    .unwrap();
+    pollster::block_on(loader.load_at_head(None)).unwrap()
+}
+
+async fn workspace(
+    client: &Client,
+    repo: &str,
+    owner: &str,
+    change: Option<&str>,
+    actor: v1::SessionActor,
+) -> v1::Workspace {
+    client
+        .create_workspace(CreateWorkspaceRequest {
+            repo: repo.to_owned(),
+            owner: owner.to_owned(),
+            start: change.map(|c| create_workspace_request::Start::Change(c.to_owned())),
+            provenance: Some(v1::ProvenanceDeclaration {
+                actor: actor.into(),
+                ..v1::ProvenanceDeclaration::default()
+            }),
+            ..CreateWorkspaceRequest::default()
+        })
+        .await
+        .unwrap()
+        .workspace
+        .unwrap()
+}
+
+/// Writes `file` in `ws` and snapshots it; the change it made.
+async fn written(client: &Client, ws: &v1::Workspace, file: &str, text: &str) -> v1::Change {
+    let path = Path::new(&ws.path).join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    let snapshot = client.snapshot_workspace("", &ws.id, "").await.unwrap();
+    assert!(snapshot.changed);
+    get_change(client, &ws.repo_id, &snapshot.commit_id).await
+}
+
+async fn release(client: &Client, ws: &v1::Workspace) {
+    client
+        .release_workspace(&ws.repo_id, &ws.id, true, true)
+        .await
+        .unwrap();
+}
+
+fn database(state_dir: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(state_dir.join("reef.sqlite3")).unwrap()
+}
+
+mod assign {
+    use super::*;
+
+    /// A tier that needs approval, and a rule for each direction of `resolver_actor`. For a
+    /// resolver Reef does not know, the actor is empty: `== "human"` is false and blocks, and
+    /// `!= "agent"` is true and passes. A person known only through the record is treated no
+    /// better than that.
+    const APPROVE: &str = r#"
+version = 1
+
+[owners]
+identities = ["alice"]
+
+[conflicts]
+tier = "approve"
+attempts = 3
+
+[[rule]]
+name = "resolved-by-a-person"
+expr = 'change.resolutions.all(r, r.resolver_actor == "human")'
+
+[[rule]]
+name = "not-by-an-agent"
+expr = 'change.resolutions.all(r, r.resolver_actor != "agent")'
+"#;
+
+    struct Case {
+        taken: bool,
+        actor: v1::SessionActor,
+        assignment: String,
+        state: &'static str,
+        reason: String,
+        resolved: v1::Change,
+    }
+
+    async fn assignment(client: &Client, repo: &str, id: &str) -> v1::ConflictAssignment {
+        client
+            .get_conflict_assignment(v1::GetConflictAssignmentRequest {
+                repo: repo.to_owned(),
+                assignment: id.to_owned(),
+                ..v1::GetConflictAssignmentRequest::default()
+            })
+            .await
+            .unwrap()
+            .assignment
+            .unwrap()
+    }
+
+    async fn closed(client: &Client, repo: &str, id: &str) -> v1::ConflictAssignment {
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let found = assignment(client, repo, id).await;
+                if found.state() == v1::ConflictAssignmentState::Closed {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the follower closes it")
+    }
+
+    async fn opened(client: &Client, repo: &str, change: &str) -> v1::ConflictAssignment {
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let open = client
+                    .list_conflict_assignments(
+                        v1::ListConflictAssignmentsRequest {
+                            repo: repo.to_owned(),
+                            ..v1::ListConflictAssignmentsRequest::default()
+                        },
+                        0,
+                    )
+                    .await
+                    .unwrap()
+                    .items;
+                if let Some(found) = open.into_iter().find(|a| a.change_id == change) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the follower opens it")
+    }
+
+    /// A conflict resolved by a session of `actor`, on an assigned or a taken assignment.
+    async fn resolve(fixture: &Fixture, n: usize, taken: bool, actor: v1::SessionActor) -> Case {
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let file = format!("notes/{n}.md");
+        let a = workspace(client, repo, "agent-a@test", None, v1::SessionActor::Agent).await;
+        let b = workspace(client, repo, "agent-b@test", None, v1::SessionActor::Agent).await;
+        let ours = written(client, &a, &file, "from a\n").await;
+        let theirs = written(client, &b, &file, "from b\n").await;
+        let rebased = rebase_outside(&fixture.root, &theirs.commit_id, &ours.commit_id).await;
+        let mut open = opened(client, repo, &theirs.change_id).await;
+        if taken {
+            open = client
+                .assign_conflict(v1::AssignConflictRequest {
+                    repo: repo.to_owned(),
+                    assignment: open.id.clone(),
+                    target: Some(v1::assign_conflict_request::Target::Take(true)),
+                    actor: v1::TransitionActor::Human.into(),
+                    ..v1::AssignConflictRequest::default()
+                })
+                .await
+                .unwrap()
+                .assignment
+                .unwrap();
+        }
+        let state = if taken { "taken" } else { "assigned" };
+        let reason = database(&fixture.daemon.handle.state().config.paths.state_dir)
+            .query_row(
+                "SELECT reason FROM conflict_assignments WHERE id = ?1",
+                [&open.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fixer = workspace(
+            client,
+            repo,
+            &format!("fixer-{n}@test"),
+            Some(&rebased),
+            actor,
+        )
+        .await;
+        let resolved = written(client, &fixer, &file, "merged\n").await;
+        assert!(!resolved.conflict);
+        let done = closed(client, repo, &open.id).await;
+        assert_eq!(
+            done.approval,
+            actor != v1::SessionActor::Human,
+            "before the move: {done:#?}"
+        );
+        for ws in [&a, &b, &fixer] {
+            release(client, ws).await;
+        }
+        Case {
+            taken,
+            actor,
+            assignment: open.id,
+            state,
+            reason,
+            resolved,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resolver_known_only_through_the_record_still_needs_a_sign_off() {
+        let fixture = fixture(APPROVE, Trees::Unpairable).await;
+        let mut cases = Vec::new();
+        // The taken ones first: there the assumption that a person resolved it must not apply.
+        for (n, (taken, actor)) in [
+            (true, v1::SessionActor::Human),
+            (true, v1::SessionActor::Agent),
+            (false, v1::SessionActor::Human),
+            (false, v1::SessionActor::Agent),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases.push(resolve(&fixture, n, taken, actor).await);
+        }
+        let fixture = migrate_stopped(fixture).await;
+        // The move between the resolving snapshot and the follower's look: each row is open.
+        let rows: Vec<(String, &'static str, String)> = cases
+            .iter()
+            .map(|case| (case.assignment.clone(), case.state, case.reason.clone()))
+            .collect();
+        let fixture = offline(fixture, move |_, state_dir| {
+            let conn = database(state_dir);
+            for (id, state, reason) in rows {
+                conn.execute(
+                    "UPDATE conflict_assignments SET state = ?2, reason = ?3, closed_at = NULL,
+                     closed_commit_id = NULL, resolved_session_id = NULL, approval = 0
+                     WHERE id = ?1",
+                    [id.as_str(), state, reason.as_str()],
+                )
+                .unwrap();
+            }
+        })
+        .await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        // The follower looks when an operation is recorded.
+        commit_on(client, repo, "main", &[("wake.txt", "wake\n")]).await;
+        for case in &cases {
+            let which = format!("taken {} {:?}", case.taken, case.actor);
+            let done = closed(client, repo, &case.assignment).await;
+            assert!(done.approval, "{which}: {done:#?}");
+            let agent = case.actor == v1::SessionActor::Agent;
+            assert_eq!(!done.resolved_session_id.is_empty(), agent, "{which}");
+            let evaluation = evaluate(client, repo, &case.resolved.change_id).await;
+            assert!(
+                !holds(&evaluation, "builtin:resolution"),
+                "{which}: {evaluation:#?}"
+            );
+            assert!(
+                !holds(&evaluation, "resolved-by-a-person"),
+                "{which}: {evaluation:#?}"
+            );
+            assert_eq!(
+                holds(&evaluation, "not-by-an-agent"),
+                !agent,
+                "{which}: {evaluation:#?}"
+            );
+        }
+        fixture.daemon.stop().await;
+    }
+}
+
+/// A policy that asks nothing of a change to another file.
+const OWNED: &str = "version = 1\n[owners]\nidentities = [\"alice\"]\n";
+
+/// A repository that is on the Reef backend from the start, its record written by the test:
+/// the daemon holds ids of it, and [`recorded`] rewrites them to git ids the record names.
+async fn reef_fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
+    let (daemon, synth) =
+        TestDaemon::with_synthetic_repo_and_on(TestBackend::Reef, Preset::Small, |config| {
+            no_automatic_snapshots(config);
+            config.file.history.enabled = false;
+            configure(config);
+        })
+        .await;
+    daemon.handle.state().manager.scheduler().pause_watcher();
+    let (client, repo) = (&daemon.client, synth.id.as_str());
+    let main = commit_on(client, repo, "root()", &[("reef-policy.toml", OWNED)]).await;
+    move_bookmark(&synth.root, "main", &main.commit_id).await;
+    client
+        .create_identity(CreateIdentityRequest {
+            name: "alice".to_owned(),
+            kind: Kind::Person.into(),
+            ..CreateIdentityRequest::default()
+        })
+        .await
+        .unwrap();
+    Fixture {
+        repo: synth.id,
+        root: synth.root,
+        main: main.commit_id,
+        daemon,
+    }
+}
+
+async fn move_bookmark(root: &Path, name: &str, commit: &str) {
+    let (root, name, commit) = (root.to_owned(), name.to_owned(), commit.to_owned());
+    tokio::task::spawn_blocking(move || {
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        let repo = load(&root);
+        let mut tx = repo.start_transaction();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(&name),
+            RefTarget::normal(jj_lib::backend::CommitId::try_from_hex(&commit).unwrap()),
+        );
+        pollster::block_on(tx.commit("bookmark set")).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Writes in the record that the git id `git` became `reef`, a `kind` of the Reef store.
+fn record_pair(root: &Path, kind: MapKind, git: &str, reef: &str) {
+    let bytes = |hex: &str| {
+        use jj_lib::object_id::ObjectId as _;
+        jj_lib::backend::CommitId::try_from_hex(hex)
+            .unwrap()
+            .to_bytes()
+    };
+    MigrationRecord::open(&root.join(".jj/repo/store/reef"))
+        .unwrap()
+        .put(&[Converted {
+            kind,
+            git_id: bytes(git),
+            reef_id: ObjectId::from_bytes(&bytes(reef)).unwrap(),
+            checked: false,
+        }])
+        .unwrap();
+}
+
+/// With the daemon stopped, replaces each Reef id in `column`s of `reef.sqlite3` by a git
+/// id the record names it by.
+async fn recorded(
+    fixture: Fixture,
+    ids: Vec<(MapKind, &'static str, String)>,
+    columns: &'static [(&'static str, &'static str)],
+) -> Fixture {
+    offline(fixture, move |root, state_dir| {
+        let conn = database(state_dir);
+        for (kind, git, reef) in &ids {
+            record_pair(root, *kind, git, reef);
+            for (table, column) in columns {
+                conn.execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"),
+                    [git, &reef.as_str()],
+                )
+                .unwrap();
+            }
+        }
+    })
+    .await
+}
+
+const OLD_ONE: &str = "1111111111111111111111111111111111111111";
+const OLD_TWO: &str = "2222222222222222222222222222222222222222";
+const OLD_THREE: &str = "3333333333333333333333333333333333333333";
+
+async fn amend(client: &Client, repo: &str, change: &str, text: &str) -> v1::EditFilesResponse {
+    client
+        .edit_files(EditFilesRequest {
+            repo: repo.to_owned(),
+            target: Some(edit_files_request::Target::Revision(change.to_owned())),
+            edits: edits(&[("a.txt", text)]),
+            ..EditFilesRequest::default()
+        })
+        .await
+        .unwrap()
+}
+
+mod undo {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restored_transition_names_the_converted_commit() {
+        let fixture = reef_fixture(|_| {}).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let x = commit_on(client, repo, &fixture.main, &[("a.txt", "one\n")]).await;
+        transition(client, repo, &x.change_id).await;
+        amend(client, repo, &x.change_id, "two\n").await;
+        transition(client, repo, &x.change_id).await;
+        let lifecycle = get_change(client, repo, &x.change_id)
+            .await
+            .lifecycle
+            .unwrap();
+        let operation = lifecycle.last.unwrap().operation_id;
+
+        let fixture = recorded(
+            fixture,
+            vec![(MapKind::Commit, OLD_ONE, x.commit_id.clone())],
+            &[("lifecycle_transitions", "commit_id")],
+        )
+        .await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        client
+            .undo_operation(v1::UndoOperationRequest {
+                repo: repo.to_owned(),
+                operation_id: operation,
+                ..v1::UndoOperationRequest::default()
+            })
+            .await
+            .unwrap();
+        let restored = get_change(client, repo, &x.change_id)
+            .await
+            .lifecycle
+            .unwrap();
+        assert_eq!(restored.commit_id, x.commit_id, "{restored:#?}");
+        fixture.daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_landed_head_known_only_through_the_record_is_protected() {
+        let fixture = reef_fixture(|_| {}).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let made = client
+            .edit_files(EditFilesRequest {
+                repo: repo.to_owned(),
+                target: Some(edit_files_request::Target::NewOn(fixture.main.clone())),
+                edits: edits(&[("a.txt", "one\n")]),
+                ..EditFilesRequest::default()
+            })
+            .await
+            .unwrap();
+        let x = made.change.unwrap();
+        let operation = made.operation.unwrap().id;
+        transition(client, repo, &x.change_id).await;
+        let landing = land(client, repo, &x.change_id).await.unwrap();
+        assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+        // The bookmark no longer holds it: only the recorded head does.
+        move_bookmark(&fixture.root, "main", &fixture.main).await;
+
+        let fixture = recorded(
+            fixture,
+            vec![(MapKind::Commit, OLD_ONE, landing.destination_after.clone())],
+            &[("landings", "destination_after")],
+        )
+        .await;
+        let refused = fixture
+            .daemon
+            .client
+            .undo_operation(v1::UndoOperationRequest {
+                repo: fixture.repo.clone(),
+                operation_id: operation,
+                ..v1::UndoOperationRequest::default()
+            })
+            .await
+            .expect_err("the undo would take a landing back");
+        assert!(refused.to_string().contains("which landed on"), "{refused}");
+        fixture.daemon.stop().await;
+    }
+}
+
+mod shown {
+    use super::*;
+
+    /// History recorded under git ids is still found: a proposal as of an old operation, the
+    /// landing a reverted commit came from, a commit's provenance and a tree's jobs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::too_many_lines, reason = "one repository, four reads of it")]
+    async fn history_recorded_under_git_ids_is_found() {
+        let fixture = reef_fixture(|_| {}).await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let ws = workspace(client, repo, "agent@test", None, v1::SessionActor::Agent).await;
+        let first = written(client, &ws, "a.txt", "one\n").await;
+        transition(client, repo, &first.change_id).await;
+        let proposed = get_change(client, repo, &first.change_id)
+            .await
+            .lifecycle
+            .unwrap();
+        let operation = proposed.last.unwrap().operation_id;
+        let by_commit = |client: Client, repo: String, commit: String| async move {
+            client
+                .get_provenance(v1::GetProvenanceRequest {
+                    repo,
+                    target: Some(v1::get_provenance_request::Target::Revision(commit)),
+                    ..v1::GetProvenanceRequest::default()
+                })
+                .await
+                .unwrap()
+                .record
+                .unwrap()
+        };
+        let signed = by_commit(client.clone(), repo.to_owned(), first.commit_id.clone()).await;
+        release(client, &ws).await;
+        let landing = land(client, repo, &first.change_id).await.unwrap();
+        assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+        let landed = landing.changes[0].landed_commit_id.clone();
+        let job = client
+            .submit_job(v1::SubmitJobRequest {
+                repo: repo.to_owned(),
+                source: Some(v1::submit_job_request::Source::Revision(
+                    first.commit_id.clone(),
+                )),
+                kinds: vec!["test".to_owned()],
+                ..v1::SubmitJobRequest::default()
+            })
+            .await
+            .unwrap()
+            .job
+            .unwrap();
+
+        let fixture = recorded(
+            fixture,
+            vec![
+                (MapKind::Commit, OLD_ONE, first.commit_id.clone()),
+                (MapKind::Tree, OLD_TWO, first.tree_id.clone()),
+            ],
+            &[
+                ("lifecycle_transitions", "commit_id"),
+                ("landing_changes", "landed_commit"),
+                ("provenance", "commit_id"),
+                ("jobs", "tree_id"),
+            ],
+        )
+        .await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        assert_eq!(landed, first.commit_id, "landed without a rebase");
+
+        let then = client
+            .get_change(v1::GetChangeRequest {
+                repo: repo.to_owned(),
+                revision: first.change_id.clone(),
+                at_operation: operation,
+                ..v1::GetChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap()
+            .lifecycle
+            .unwrap();
+        assert_eq!(then.commit_id, first.commit_id, "{then:#?}");
+        assert!(!then.amended, "{then:#?}");
+
+        let record = by_commit(client.clone(), repo.to_owned(), first.commit_id.clone()).await;
+        assert_eq!(record.id, signed.id, "{record:#?}");
+
+        let jobs = client
+            .list_jobs(
+                v1::ListJobsRequest {
+                    repo: repo.to_owned(),
+                    tree_id: first.tree_id.clone(),
+                    ..v1::ListJobsRequest::default()
+                },
+                10,
+            )
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(
+            jobs.iter().map(|found| &found.job_id).collect::<Vec<_>>(),
+            [&job.job_id]
+        );
+
+        let main = get_change(client, repo, "main").await;
+        let reverted = client
+            .revert_change(RevertChangeRequest {
+                repo: repo.to_owned(),
+                destination: "main".to_owned(),
+                expected_destination_commit: main.commit_id,
+                commits: vec![landed],
+                ..RevertChangeRequest::default()
+            })
+            .await
+            .unwrap()
+            .change
+            .unwrap();
+        assert!(
+            reverted.description.contains(&landing.id),
+            "{}",
+            reverted.description
+        );
+        fixture.daemon.stop().await;
+    }
+}
+
+mod retention {
+    use super::*;
+
+    const DAY: Duration = Duration::from_hours(24);
+
+    /// A signed check of the tree `tree`, naming an artifact of `data`.
+    async fn with_artifact(
+        client: &Client,
+        repo: &str,
+        tree: &str,
+        data: &[u8],
+    ) -> (String, String) {
+        let sha = reef_evidence::sha256_hex(data);
+        let size = u64::try_from(data.len()).unwrap();
+        client
+            .upload_artifact(v1::UploadArtifactRequest {
+                repo: repo.to_owned(),
+                sha256: sha.clone(),
+                size,
+                offset: 0,
+                data: data.to_vec(),
+            })
+            .await
+            .unwrap();
+        let key = SigningKey::from_seed(&[3; 32]).unwrap();
+        let started = UNIX_EPOCH + Duration::from_secs(1_793_872_801);
+        let claim = Claim {
+            kind: "test".to_owned(),
+            result: Verdict::Pass,
+            target: None,
+            started_on: started,
+            finished_on: started,
+            artifacts: vec![reef_evidence::Artifact {
+                name: "a.log".to_owned(),
+                sha256: sha.clone(),
+                uri: None,
+                media_type: None,
+            }],
+            annotations: Map::new(),
+        };
+        let envelope = claim
+            .sign(&TreeDigest::reef(tree).unwrap(), &key)
+            .unwrap()
+            .to_bytes();
+        let id = client
+            .add_evidence(AddEvidenceRequest {
+                repo: repo.to_owned(),
+                workspace: String::new(),
+                envelope,
+                public_key: key.public_key().spki().to_vec(),
+                revision: String::new(),
+            })
+            .await
+            .unwrap()
+            .evidence
+            .unwrap()
+            .evidence_id;
+        (id, sha)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untranslatable_id_stays_pinned_over_the_artifact_cap() {
+        let fixture = reef_fixture(|config| {
+            config.file.evidence.retention = DAY;
+            config.file.artifacts.retention = Duration::ZERO;
+            config.file.artifacts.max_size = ByteSize(1);
+        })
+        .await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let main = get_change(client, repo, "main").await;
+        // Trees of abandoned changes, so that nothing but the rewritten id can pin them.
+        let mut trees = Vec::new();
+        let mut dead = Vec::new();
+        for text in ["one\n", "two\n", "three\n"] {
+            let change = commit_on(client, repo, &fixture.main, &[("a.txt", text)]).await;
+            trees.push(change.tree_id.clone());
+            dead.push(change.commit_id);
+        }
+        let mut held = Vec::new();
+        for (n, tree) in trees.iter().enumerate() {
+            held.push(with_artifact(client, repo, tree, format!("log {n}\n").as_bytes()).await);
+        }
+        for revision in dead {
+            client
+                .abandon_change(AbandonChangeRequest {
+                    repo: repo.to_owned(),
+                    revision,
+                    ..AbandonChangeRequest::default()
+                })
+                .await
+                .unwrap();
+        }
+        let (unknown, gone, live) = (held[0].clone(), held[1].clone(), held[2].clone());
+        let rows = [
+            (unknown.0.clone(), OLD_ONE),
+            (gone.0.clone(), OLD_TWO),
+            (live.0.clone(), OLD_THREE),
+        ];
+        let (main_tree, dead_tree) = (main.tree_id.clone(), trees[1].clone());
+        let fixture = offline(fixture, move |root, state_dir| {
+            record_pair(root, MapKind::Tree, OLD_TWO, &dead_tree);
+            record_pair(root, MapKind::Tree, OLD_THREE, &main_tree);
+            let conn = database(state_dir);
+            for (id, old) in rows {
+                conn.execute(
+                    "UPDATE evidence SET tree_id = ?2, digest = 'gitTree', added_at = 0
+                     WHERE id = ?1",
+                    [id.as_str(), old],
+                )
+                .unwrap();
+            }
+            conn.execute("UPDATE artifacts SET used_at = 0, stored_at = 0", [])
+                .unwrap();
+        })
+        .await;
+        let state = fixture.daemon.handle.state();
+        let id = fixture.repo.parse().unwrap();
+        let report = reef_daemon::artifacts::retention::run(state, id, SystemTime::now(), false)
+            .await
+            .unwrap();
+        assert_eq!(report.evidence_removed, 1, "{report:?}");
+        assert_eq!(report.artifacts_collected, 1, "{report:?}");
+        assert!(report.artifact_bytes > 1, "{report:?}");
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        for (sha, stored) in [(&unknown.1, true), (&gone.1, false), (&live.1, true)] {
+            // One that nothing names any more is not found.
+            let found = client
+                .get_artifact(repo, sha)
+                .await
+                .ok()
+                .and_then(|response| response.artifact);
+            assert_eq!(
+                found.is_some_and(|a| a.state() == v1::ArtifactState::Stored),
+                stored,
+                "{sha}"
+            );
+        }
+        fixture.daemon.stop().await;
+    }
+
+    /// A provenance record of a commit the record cannot translate is never compacted, as
+    /// one of a visible commit is not. The records are real, signed over git ids.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provenance_record_of_an_untranslatable_commit_is_kept() {
+        let fixture = fixture_with("version = 1\n", Trees::Padded, |config| {
+            config.file.provenance.compact_after = Duration::from_millis(1);
+            config.file.provenance.retention = Duration::ZERO;
+        })
+        .await;
+        let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+        let ws = workspace(client, repo, "agent@test", None, v1::SessionActor::Agent).await;
+        let mut commits = Vec::new();
+        for n in 0..5 {
+            commits.push(written(client, &ws, "a.txt", &format!("{n}\n")).await);
+        }
+        release(client, &ws).await;
+
+        let fixture = migrate_stopped(fixture).await;
+        let lost = commits[1].commit_id.clone();
+        let fixture = offline(fixture, move |root, _| {
+            let store = root.join(".jj/repo/store/reef");
+            let git = gix::ObjectId::from_hex(lost.as_bytes()).unwrap();
+            for (file, table) in [
+                ("index.sqlite3", "git_map"),
+                ("migration.sqlite3", "converted"),
+            ] {
+                rusqlite::Connection::open(store.join(file))
+                    .unwrap()
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE git_id = ?1"),
+                        [git.as_bytes()],
+                    )
+                    .unwrap();
+            }
+        })
+        .await;
+        let state = fixture.daemon.handle.state();
+        let id = fixture.repo.parse().unwrap();
+        reef_daemon::provenance::retention::run(state, id, SystemTime::now(), false)
+            .await
+            .unwrap();
+        let conn = database(&state.config.paths.state_dir);
+        let kept = |commit: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM provenance WHERE commit_id = ?1)",
+                [commit],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(kept(&commits[1].commit_id), "untranslatable");
+        assert!(!kept(&commits[2].commit_id), "translated and hidden");
+        assert!(!kept(&commits[3].commit_id), "translated and hidden");
+        assert!(kept(&commits[4].commit_id), "visible");
+        fixture.daemon.stop().await;
+    }
+}
+
+mod never {
+    use super::*;
+
+    /// A repository that was never migrated pays nothing, on git and on the Reef backend: no
+    /// translator of old ids is made, which every query this adds is behind, and no input is
+    /// judged twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repository_never_migrated_pays_nothing() {
+        let git = fixture(&format!("{CHECKS}{CARRIED}"), Trees::Padded).await;
+        let reviewed = carried_review(&git).await;
+        let reef = reef_fixture(|_| {}).await;
+        let x = commit_on(
+            &reef.daemon.client,
+            &reef.repo,
+            &reef.main,
+            &[("a.txt", "x\n")],
+        )
+        .await;
+        transition(&reef.daemon.client, &reef.repo, &x.change_id).await;
+        for (fixture, change) in [(&git, &reviewed.change_id), (&reef, &x.change_id)] {
+            let (client, repo) = (&fixture.daemon.client, fixture.repo.as_str());
+            evaluate(client, repo, change).await;
+            let landing = land(client, repo, change).await.unwrap();
+            assert_eq!(landing.outcome(), LandingOutcome::Landed, "{landing:#?}");
+            client.collect_garbage(repo, false).await.unwrap();
+            get_change(client, repo, change).await;
+        }
+        assert_eq!(reef_daemon::testing::old_id_translators(), 0);
+        assert_eq!(reef_policy::evaluated_twice(), 0);
+        git.daemon.stop().await;
+        reef.daemon.stop().await;
     }
 }

@@ -297,8 +297,14 @@ pub async fn fill<'a>(
         .map(|change| change.change_id.clone())
         .collect();
     await_pending(state, repo, Some(&ids)).await;
+    let past = at.is_some();
     match lookup(state, repo, &ids, at) {
-        Ok(found) => {
+        Ok(mut found) => {
+            // As of an old operation the row is read from history, which a migration left
+            // under git ids: a proposal from before it would read as amended.
+            if past {
+                under_current_names(state, repo, &mut found).await;
+            }
             for change in &mut changes {
                 let commit = (!change.hidden).then_some(change.commit_id.as_str());
                 change.lifecycle = Some(match found.get(&change.change_id) {
@@ -316,6 +322,32 @@ pub async fn fill<'a>(
         }
         Err(error) => {
             tracing::warn!(error = %reef_lib::error::ErrorChain(&error), "cannot read changes' lifecycles; answering without them");
+        }
+    }
+}
+
+/// Names each row's commit as it is now, where it was recorded under a git id: shown only, so
+/// the record's word is enough. A translation that cannot be read is logged.
+async fn under_current_names(
+    state: &AppState,
+    repo: RepoId,
+    found: &mut HashMap<String, (LifecycleRow, Option<TransitionRow>)>,
+) {
+    let old = match crate::old_ids::of(state, repo).await {
+        Ok(Some(old)) => old,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%repo, %error, "cannot translate changes' recorded commits");
+            return;
+        }
+    };
+    for (row, _) in found.values_mut() {
+        match old.commit(&row.commit_id) {
+            Ok(Some(now)) => row.commit_id = now.protecting(),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%repo, error = %reef_lib::error::ErrorChain(&error), "cannot translate a change's recorded commit");
+            }
         }
     }
 }

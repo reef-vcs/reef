@@ -55,6 +55,12 @@ impl tower::Service<Name> for Loopback {
 /// How a test's HTTP client reaches the web UI by its name.
 pub type WebConnector = HttpConnector<Loopback>;
 
+/// How many times this process made a translator of a migrated repository's old ids: none
+/// for a repository that was never migrated.
+pub fn old_id_translators() -> u64 {
+    crate::old_ids::translators_made()
+}
+
 /// A [`WebConnector`].
 pub fn web_connector() -> WebConnector {
     HttpConnector::new_with_resolver(Loopback)

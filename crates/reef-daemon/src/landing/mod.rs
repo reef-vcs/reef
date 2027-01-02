@@ -966,11 +966,15 @@ pub(crate) async fn judge_with(
     LifecycleState::Queued
         .as_str()
         .clone_into(&mut change.change.state);
+    let old = crate::old_ids::names_of_commit(state, repo, &change.change.commit)
+        .await
+        .map_err(|status| LandingError::Input(status.message().to_owned()))?;
     change.change.resolutions = crate::assign::resolutions(
         state,
         repo,
         &change.change.id,
         &change.change.commit,
+        &old,
         change.change.conflicted,
     )
     .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?;
@@ -1293,11 +1297,22 @@ async fn signoffs_above(
             .map(|evidence| evidence.id.as_str())
             .collect();
         let links = state.db.first_add_links(repo, &member.change, &ids)?;
-        found.extend(signoffs.into_iter().filter(|evidence| {
-            links
-                .get(&evidence.id)
-                .is_some_and(|link| link.commit_id == member.commit)
-        }));
+        // A link under a git id that only the record names keeps what can stop a carry.
+        let names = crate::old_ids::names_of_commit(state, repo, &member.commit)
+            .await
+            .map_err(|status| LandingError::Input(status.message().to_owned()))?;
+        for mut evidence in signoffs {
+            let Some(link) = links.get(&evidence.id) else {
+                continue;
+            };
+            if link.commit_id != member.commit {
+                if evidence.result == "pass" || !names.recorded().contains(&link.commit_id) {
+                    continue;
+                }
+                evidence.record_only = true;
+            }
+            found.push(evidence);
+        }
     }
     Ok(found)
 }

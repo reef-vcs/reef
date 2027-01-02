@@ -22,6 +22,7 @@ use crate::format::{
 };
 use crate::glob::{PathFilter, Patterns};
 use crate::input::{Earlier, Evidence, Input, Key};
+use crate::record;
 
 /// What a policy decides about a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1505,6 +1506,17 @@ impl Policy {
     /// Evaluates the policy over `input`, on a thread of its own
     /// ([`crate::env::STACK_BYTES`]).
     pub fn evaluate(&self, input: &Input) -> Evaluation {
+        match record::views(input) {
+            None => self.evaluate_view(input),
+            Some(views) => {
+                let checked = self.evaluate_view(&views.checked);
+                let recorded = self.evaluate_view(&views.recorded);
+                record::stricter(checked, recorded, &views)
+            }
+        }
+    }
+
+    fn evaluate_view(&self, input: &Input) -> Evaluation {
         env::on_policy_stack(|| self.evaluate_here(input)).unwrap_or_else(|| Evaluation {
             decision: Decision::Block,
             sha256: self.sha256.clone(),

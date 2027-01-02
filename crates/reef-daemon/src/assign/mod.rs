@@ -41,10 +41,12 @@ use futures::FutureExt as _;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::assignment::{self as jj_assignment, AssignmentNotice, Conflicted, Visible};
 use reef_lib::jj::conflict::ConflictError;
+use reef_lib::jj::old_ids::{OldIds, OldNames};
 use reef_lib::jj::oplog::{self, OpMeta};
 use reef_lib::jj::revset::{self, RevisionError, RevsetScope};
 use reef_lib::jj::{ChangeIdHex, OpKind, OperationIdHex};
 
+use self::tier::Resolver;
 use crate::daemon::AppState;
 use crate::db::{
     AssignmentEventRow, AssignmentRow, DbError, IntentColumns, OwnerColumns, ProvenanceFilter,
@@ -947,6 +949,9 @@ struct Scan {
     lookups: Vec<Lookup>,
     /// Lookups were left for the next look ([`LOOKUPS_PER_LOOK`]).
     truncated: bool,
+    /// The translator of old ids, on a repository that was migrated: a close reads the
+    /// resolving commit's provenance under them.
+    old: Option<OldIds>,
 }
 
 /// `trunk()`'s commit and its policy file; a `trunk()` that cannot be
@@ -1185,6 +1190,10 @@ async fn look_locked(
 
 /// A look at the head, reloaded first when `reload` (as reads do); what
 /// it unblocked goes in `unblocked`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one look: the scan, what it changes, then the liveness and undo passes"
+)]
 async fn look_at(
     state: &Arc<AppState>,
     repo: RepoId,
@@ -1245,6 +1254,7 @@ async fn look_at(
                     }
                 }
                 Ok::<_, AssignError>(Scan {
+                    old: None,
                     found,
                     more,
                     gone,
@@ -1257,6 +1267,10 @@ async fn look_at(
             .map_err(|error| AssignError::Read(Box::new(error)))??;
         let warned = looked.warned_full;
         let truncated = scan.truncated;
+        let old = crate::old_ids::of(state, repo)
+            .await
+            .map_err(|error| AssignError::Read(Box::new(error)))?;
+        let scan = Scan { old, ..scan };
         let (changes, warned) = blocking(state, move |state| {
             let mut scan = scan;
             let mut looked = Looked {
@@ -1710,20 +1724,26 @@ fn closes<'a>(
             }
             _ => continue,
         };
-        let resolved_session = match (&closed_commit, reason) {
-            (Some(commit), Reason::Resolved) => resolver_of(state, repo, commit, row.opened_at)?,
+        let found = match (&closed_commit, reason) {
+            (Some(commit), Reason::Resolved) => {
+                let names = scan
+                    .old
+                    .as_ref()
+                    .map(|old| old.names_of_commit(commit))
+                    .transpose()
+                    .map_err(|error| AssignError::Read(Box::new(error)))?
+                    .unwrap_or_default();
+                resolver_of(state, repo, commit, &names, row.opened_at)?
+            }
             _ => None,
         };
-        let resolver_actor = match &resolved_session {
-            Some(session) => state.db.provenance_session(session)?.map(|row| row.actor),
-            None => None,
-        };
+        let (resolved_session, actor, record_only) = credit(state, found)?;
         let mut next = moved(row, State::Closed, reason, row.owner.clone(), now);
         next.closed_at = Some(now);
         next.closed_commit_id = closed_commit;
         next.resolved_session_id = resolved_session;
-        next.approval =
-            reason == Reason::Resolved && tier::approval(row, resolver_actor.as_deref());
+        next.approval = reason == Reason::Resolved
+            && tier::approval(row, resolver(actor.as_deref(), record_only));
         changes.push((
             next.clone(),
             event_of(Some(row), &next, reason, None, &daemon, now),
@@ -1732,17 +1752,66 @@ fn closes<'a>(
     Ok(changes)
 }
 
+/// The session whose record names a resolving commit.
+struct Found {
+    session: String,
+    /// Only a migration's record ties the record to the commit.
+    record_only: bool,
+}
+
+/// What a resolution records of who wrote it: the session, and what approval asks about.
+/// A person known only through the record is not named at all, so that nothing reads
+/// `human` of them.
+fn credit(
+    state: &AppState,
+    found: Option<Found>,
+) -> Result<(Option<String>, Option<String>, bool), DbError> {
+    let Some(found) = found else {
+        return Ok((None, None, false));
+    };
+    let actor = state
+        .db
+        .provenance_session(&found.session)?
+        .map(|row| row.actor)
+        .filter(|actor| !actor.is_empty());
+    if found.record_only && actor.as_deref() == Some("human") {
+        return Ok((None, None, true));
+    }
+    Ok((Some(found.session), actor, found.record_only))
+}
+
+/// [`tier::approval`]'s view of what [`credit`] found.
+fn resolver(actor: Option<&str>, record_only: bool) -> Resolver<'_> {
+    if record_only {
+        Resolver::RecordOnly
+    } else {
+        actor.map_or(Resolver::Unrecorded, Resolver::Actor)
+    }
+}
+
 /// The session whose provenance record names `commit`, when that record
 /// verifies and was made after the assignment opened (`opened_at`): an undo
 /// that brings back a commit from before the conflict names no resolver.
+/// A record from before a migration names `commit` by one of `old`.
 /// Blocking.
 fn resolver_of(
     state: &AppState,
     repo: RepoId,
     commit: &str,
+    old: &OldNames,
     opened_at: Timestamp,
-) -> Result<Option<String>, DbError> {
-    let Some(stored) = state.db.provenance_by_commit(repo, commit)? else {
+) -> Result<Option<Found>, DbError> {
+    let names = std::iter::once((commit, false))
+        .chain(old.checked().iter().map(|name| (name.as_str(), false)))
+        .chain(old.recorded().iter().map(|name| (name.as_str(), true)));
+    let mut stored = None;
+    for (name, record_only) in names {
+        if let Some(found) = state.db.provenance_by_commit(repo, name)? {
+            stored = Some((found, record_only));
+            break;
+        }
+    }
+    let Some((stored, record_only)) = stored else {
         return Ok(None);
     };
     if stored.row.recorded_at < opened_at {
@@ -1752,7 +1821,10 @@ fn resolver_of(
     let verified = crate::provenance::read::read_records(&state.db, vec![stored], false)?
         .into_iter()
         .any(|record| record.signature() == reef_api::v1::SignatureCheck::Valid);
-    Ok(verified.then_some(session))
+    Ok(verified.then_some(Found {
+        session,
+        record_only,
+    }))
 }
 
 /// A new (or reopened) assignment for `found`, with its default owner.
@@ -2541,6 +2613,7 @@ pub fn resolutions(
     repo: RepoId,
     change: &str,
     commit: &str,
+    old: &OldNames,
     conflicted: bool,
 ) -> Result<Vec<reef_policy::input::Resolution>, DbError> {
     let actor = |session: Option<&str>| -> Result<String, DbError> {
@@ -2557,13 +2630,14 @@ pub fn resolutions(
     // commits between the two reads shows in the second, never in neither.
     let pending = match state.db.assignment_of_change(repo, change)? {
         Some(open) if !conflicted && open.closed_at.is_none() => {
-            let session = resolver_of(state, repo, commit, open.opened_at)?;
-            let resolver_actor = actor(session.as_deref())?;
-            let approval = tier::approval(
+            let found = resolver_of(state, repo, commit, old, open.opened_at)?;
+            let (_, resolver_actor, record_only) = credit(state, found)?;
+            let approval = tier::approval(&open, resolver(resolver_actor.as_deref(), record_only));
+            Some(resolution_input(
                 &open,
-                Some(resolver_actor.as_str()).filter(|a| !a.is_empty()),
-            );
-            Some(resolution_input(&open, resolver_actor, approval))
+                resolver_actor.unwrap_or_default(),
+                approval,
+            ))
         }
         _ => None,
     };

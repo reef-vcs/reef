@@ -758,9 +758,24 @@ async fn carried(
     destination: &str,
     head: &CommitIdHex,
 ) -> Result<(Vec<String>, usize), LandingError> {
-    let unpushed = state.db.unpushed_landings(repo, destination)?;
+    let mut unpushed = state.db.unpushed_landings(repo, destination)?;
     if unpushed.is_empty() {
         return Ok((Vec::new(), 0));
+    }
+    // A head recorded under git is looked for as the commit it was converted to: this only
+    // marks landings pushed.
+    let old = crate::old_ids::of(state, repo)
+        .await
+        .map_err(|error| LandingError::Input(error.message().to_owned()))?;
+    if let Some(old) = old {
+        for (_, commit) in &mut unpushed {
+            let now = old
+                .commit(commit)
+                .map_err(|error| LandingError::Input(ErrorChain(&error).to_string()))?;
+            if let Some(now) = now {
+                *commit = now.protecting();
+            }
+        }
     }
     let handle = state.manager.handle(repo)?;
     let head = head.clone();

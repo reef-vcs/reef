@@ -5745,6 +5745,65 @@ mod resolve {
             "{refused}"
         );
     }
+
+    /// R4.03 PR 9d-2: an MCP tool says that a revision it was given was a git commit id, and
+    /// an id from before the migration that names nothing says what it is, there and in the
+    /// CLI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_says_that_an_id_was_old() {
+        let daemon = TestDaemon::start().await;
+        let root = daemon.tmp.path().join("migrated");
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || init_synthetic_repo(&at, Preset::Small))
+            .await
+            .unwrap();
+        json(&run(reef_at(&daemon, &root), &["repo", "register", "."]).await);
+        let before = json(&run(reef_at(&daemon, &root), &["show", "visible_heads()"]).await);
+        let old = before["commit_id"].as_str().unwrap().to_owned();
+        let daemon = migrated(daemon, &root).await;
+
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_reef"));
+        for var in CLEARED_ENV {
+            command.env_remove(var);
+        }
+        command
+            .env("REEF_STATE_DIR", daemon.state_dir())
+            .current_dir(&root)
+            .args(["--no-autostart", "mcp"]);
+        let mut mcp = common::mcp::Mcp::start(command).await;
+        let shown = mcp
+            .ok("get_change", serde_json::json!({"revision": old}))
+            .await;
+        assert_eq!(shown["resolved_from"], "git", "{shown}");
+        let now = shown["change"]["commit_id"].as_str().unwrap().to_owned();
+        assert_eq!(now.len(), 64, "{shown}");
+        let again = mcp
+            .ok("get_change", serde_json::json!({"revision": now}))
+            .await;
+        assert_eq!(again.get("resolved_from"), None, "{again}");
+
+        // As long as a git id of this repository, and paired with nothing: a conflicted
+        // commit's old id is one.
+        let gone = "0123456789".repeat(4);
+        let (is_error, refused) = mcp
+            .tool("get_change", serde_json::json!({"revision": gone}))
+            .await;
+        assert!(is_error, "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("from before the repository moved to Reef"),
+            "{refused}"
+        );
+        let refused = failed(
+            &run(reef_at(&daemon, &root), &["show", &gone]).await,
+            3,
+            "not_found",
+        );
+        assert!(
+            refused.contains("from before the repository moved to Reef"),
+            "{refused}"
+        );
+    }
 }
 
 /// R4.16: what a `NOT_EXPORTABLE` refusal says to type gets the change landed.

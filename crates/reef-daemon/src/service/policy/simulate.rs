@@ -30,6 +30,7 @@ use super::{
     proposed_policy, read_change, report_unbound, rule_kind, source_message, task,
 };
 use crate::error::status;
+use crate::old_ids;
 
 /// The method a page token is bound to.
 const SIMULATE_POLICY: &str = "/reef.api.v1.PolicyService/SimulatePolicy";
@@ -633,11 +634,13 @@ pub(super) async fn simulate(
             .await
             .map_err(status)??;
         let mut read = read;
+        let old = old_ids::names_of_commit(state, repo_id, &read.change.commit).await?;
         read.change.resolutions = crate::assign::resolutions(
             state,
             repo_id,
             &read.change.id,
             &read.change.commit,
+            &old,
             read.change.conflicted,
         )
         .map_err(status)?;

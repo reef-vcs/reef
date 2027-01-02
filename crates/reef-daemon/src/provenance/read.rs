@@ -249,7 +249,7 @@ pub fn read_records(
 
 /// The subject digest key of a stored provenance envelope's payload,
 /// without checking its signature: what an invalid record can still show.
-fn unchecked_commit_key(envelope: &[u8]) -> Option<&'static str> {
+pub(crate) fn unchecked_commit_key(envelope: &[u8]) -> Option<&'static str> {
     let envelope: reef_evidence::Envelope = serde_json::from_slice(envelope).ok()?;
     let payload = envelope.payload_bytes()?;
     let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;

@@ -70,6 +70,7 @@ async fn read(
         .map_err(status)?;
     let (destination, reverted, change_id) = read;
     let mut commits = Vec::with_capacity(reverted.len());
+    let old = crate::old_ids::of(state, target.repo.id).await?;
     for revert::RevertedCommit {
         commit,
         change,
@@ -77,13 +78,19 @@ async fn read(
     } in reverted
     {
         let (commit, change) = (commit.to_string(), change.to_string());
+        // A landing recorded under git names its commit by a git id.
+        let known_as = crate::old_ids::commit_and_old_names(old.as_ref(), &commit);
         let landing = state
             .db
-            .landed_landing_of(target.repo.id, &change, &commit)
+            .landed_landing_of(target.repo.id, &change, &known_as)
             .map_err(status)?
             .filter(|landing| {
                 landing.changes.iter().any(|row| {
-                    row.change_id == change && row.landed_commit.as_deref() == Some(commit.as_str())
+                    row.change_id == change
+                        && row
+                            .landed_commit
+                            .as_ref()
+                            .is_some_and(|landed| known_as.contains(landed))
                 })
             })
             .map(|landing| (landing.row.id, landing.row.operation_id));

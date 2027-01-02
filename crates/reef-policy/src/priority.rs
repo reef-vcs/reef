@@ -49,6 +49,10 @@ impl Policy {
     /// names none) and its `when` holds. Every matching rule adds; a rule
     /// that errors adds nothing and is reported.
     pub fn priority(&self, input: &Input) -> PriorityDecision {
+        // A priority neither blocks nor satisfies: what only a migration's record says stays
+        // out of it.
+        let views = crate::record::views(input);
+        let input = views.as_ref().map_or(input, |views| &views.checked);
         env::on_policy_stack(|| self.priority_here(input)).unwrap_or_default()
     }
 

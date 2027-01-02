@@ -35,12 +35,13 @@
 //!
 //! [`ArtifactLock`]: super::ArtifactLock
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::files::{self, LiveSet};
+use reef_lib::jj::old_ids::OldIds;
 use reef_lib::jj::revset::RevisionError;
 use reef_lib::telemetry::elapsed_ms;
 
@@ -48,6 +49,7 @@ use super::{ArtifactBytes, Digest, Holder};
 use crate::daemon::AppState;
 use crate::db::{Db, DbError, PlannedArtifact};
 use crate::model::{RepoId, Timestamp};
+use crate::old_ids;
 use crate::read::ReadError;
 
 /// How old a partial upload's last write must be for the tidy to delete
@@ -104,6 +106,10 @@ pub enum RetentionError {
     /// A blocking task panicked.
     #[error("a retention task failed")]
     Task(#[from] tokio::task::JoinError),
+    /// An id recorded before a migration could not be translated, so nothing may be
+    /// collected.
+    #[error("translate ids recorded before the repository moved to Reef")]
+    OldIds(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl Classify for RetentionError {
@@ -115,6 +121,7 @@ impl Classify for RetentionError {
             Self::Db(error) => error.kind(),
             Self::Io(error) => reef_lib::error::classify_by_source(error),
             Self::Task(_) => ErrorKind::Internal,
+            Self::OldIds(error) => reef_lib::error::classify_by_source(&**error),
         }
     }
 }
@@ -219,8 +226,11 @@ pub async fn run(
         .run(&handle, move || async move { files::live_set(&head).await })
         .await??;
     let live_ms = elapsed_ms(begun);
+    let old = old_ids::of(state, repo)
+        .await
+        .map_err(|error| RetentionError::OldIds(Box::new(error)))?;
     let db = Arc::clone(&state.db);
-    let result = sweep(state, repo, keep_newer, dry_run, &live).await;
+    let result = sweep(state, repo, keep_newer, dry_run, &live, old).await;
     if let Err(error) = db.drop_live_tables() {
         tracing::warn!(error = %ErrorChain(&error), "cannot drop GC's temporary tables");
     }
@@ -239,6 +249,27 @@ pub async fn run(
     Ok(report)
 }
 
+/// The live trees, and with them each git tree id of the repository's evidence that pins as
+/// one: an id of a live tree, and an id nothing translates (ADR 0128 decision 16), since no
+/// retention may guess that such a tree is dead. Every pin read from the live set, by
+/// evidence and by the artifacts it names, then holds for them.
+fn with_old_names(
+    db: &Db,
+    repo: RepoId,
+    old: &OldIds,
+    mut trees: BTreeSet<String>,
+) -> Result<BTreeSet<String>, RetentionError> {
+    for id in db.git_tree_ids(repo)? {
+        let now = old
+            .tree(&id)
+            .map_err(|error| RetentionError::OldIds(Box::new(error)))?;
+        if now.is_none_or(|now| trees.contains(&now.protecting())) {
+            trees.insert(id);
+        }
+    }
+    Ok(trees)
+}
+
 /// Steps 2 to 5, with the live set marked.
 async fn sweep(
     state: &AppState,
@@ -246,6 +277,7 @@ async fn sweep(
     keep_newer: SystemTime,
     dry_run: bool,
     live: &LiveSet,
+    old: Option<OldIds>,
 ) -> Result<Retention, RetentionError> {
     let file = &state.config.file;
     let now = SystemTime::now();
@@ -266,10 +298,14 @@ async fn sweep(
     let lock = state.artifacts.lock(repo);
     let doomed = {
         let db = Arc::clone(&db);
-        tokio::task::spawn_blocking(move || -> Result<u64, DbError> {
+        tokio::task::spawn_blocking(move || -> Result<u64, RetentionError> {
+            let trees = match &old {
+                Some(old) => with_old_names(&db, repo, old, trees)?,
+                None => trees,
+            };
             db.create_live_tables(&trees, &changes)?;
             match evidence_cutoff {
-                Some(cut) => db.doom_evidence(repo, cut),
+                Some(cut) => Ok(db.doom_evidence(repo, cut)?),
                 None => Ok(0),
             }
         })

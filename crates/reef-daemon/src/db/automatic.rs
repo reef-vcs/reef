@@ -2,7 +2,7 @@
 //! indexed, so a pass can compare every open proposal's evaluation key
 //! without verifying a signature or reading a diff.
 
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{OptionalExtension as _, params, params_from_iter};
 
 use super::jobs::{COLUMNS as JOB_COLUMNS, from_row as job_from_row};
 use super::lifecycle::{LIFECYCLE_COLUMNS, lifecycle_from_row};
@@ -63,15 +63,20 @@ impl Db {
         })
     }
 
-    /// Every job of `repo` on `tree`, the newest first.
-    pub fn jobs_on_tree(&self, repo: RepoId, tree: &str) -> Result<Vec<JobRow>, DbError> {
+    /// Every job of `repo` on the tree that `trees` name, the newest first.
+    pub fn jobs_on_tree(&self, repo: RepoId, trees: &[String]) -> Result<Vec<JobRow>, DbError> {
         self.with(|conn| {
+            let marks = vec!["?"; trees.len()].join(", ");
             let mut statement = conn.prepare(&format!(
-                "SELECT {JOB_COLUMNS} FROM jobs WHERE repo_id = ?1 AND tree_id = ?2
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE tree_id IN ({marks}) AND repo_id = ?
                  ORDER BY submitted_at DESC, id DESC LIMIT 200"
             ))?;
+            let repo = repo.as_hex();
             let rows = statement
-                .query_map(params![repo, tree], job_from_row)?
+                .query_map(
+                    params_from_iter(trees.iter().chain(std::iter::once(&repo))),
+                    job_from_row,
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })

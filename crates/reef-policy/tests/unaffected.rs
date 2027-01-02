@@ -143,6 +143,7 @@ fn cached(changed: &[&str], evidence: Vec<Evidence>) -> Cached {
             callers: Vec::new(),
         },
         evidence,
+        record_only: false,
     }
 }
 

@@ -3,9 +3,10 @@
 //! beside the store, in `migration.sqlite3`.
 //!
 //! It grants nothing. Only `git_map` pairs a git id with a Reef object, so no reader may treat
-//! a row here, checked or not, as evidence about an id. A row is a memo: it commits after the
-//! object it names is durable, and like a `git_map` row it says nothing about whether the
-//! object is still here.
+//! a row here, checked or not, as evidence that something passed. It does say what an id
+//! Reef recorded before the migration names, which is enough to refuse, protect or show
+//! (amendment of 2027-01-01). A row is a memo: it commits after the object it names is
+//! durable, and like a `git_map` row it says nothing about whether the object is still here.
 
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS converted (
   checked INTEGER NOT NULL,
   PRIMARY KEY (kind, git_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS converted_reef ON converted(kind, reef_id);
 ";
 
 /// One converted object.
@@ -62,6 +64,32 @@ impl MigrationRecord {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// The record in the store directory `dir`, if the store has one: a repository that was
+    /// migrated. Nothing is created, and others may read it meanwhile.
+    pub(crate) fn existing(dir: &Path) -> Result<Option<Self>, CacheError> {
+        let path = dir.join(FILE);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            conn: Mutex::new(index::connect(&path)?),
+        }))
+    }
+
+    /// The git ids of `kind` that were converted to `reef_id`.
+    pub fn git_ids(&self, kind: MapKind, reef_id: &ObjectId) -> Result<Vec<Vec<u8>>, CacheError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut statement =
+            conn.prepare_cached("SELECT git_id FROM converted WHERE kind = ?1 AND reef_id = ?2")?;
+        let ids = statement
+            .query_map(
+                params![kind.as_u8(), reef_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 
     /// The Reef object the git object `git_id` of `kind` was converted to, if it was.

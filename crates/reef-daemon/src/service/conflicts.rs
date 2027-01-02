@@ -24,6 +24,7 @@ use reef_lib::jj::conflict::{
 };
 use reef_lib::jj::diff;
 use reef_lib::jj::log::Describer;
+use reef_lib::jj::old_ids::OldIds;
 use reef_lib::jj::revset::{self, RevisionError};
 use reef_policy::input::{ConflictInput, ConflictSide};
 use tonic::{Request, Response, Status};
@@ -193,7 +194,8 @@ pub(crate) fn input_of(
     read: InputRead,
 ) -> Result<ConflictInput, DbError> {
     let reads = vec![read.0];
-    let summaries = provenance_for(state, repo, &reads)?;
+    // The input reads each side's newest record, found by change: no old commit id.
+    let summaries = provenance_for(state, repo, &reads, None)?;
     Ok(reads
         .into_iter()
         .next()
@@ -255,6 +257,7 @@ fn provenance_for(
     state: &AppState,
     repo: RepoId,
     reads: &[Read],
+    old: Option<&OldIds>,
 ) -> Result<HashMap<ProvenanceKey, v1::ConflictSideProvenance>, DbError> {
     let mut wanted: Vec<(ProvenanceKey, SystemTime)> = Vec::new();
     let mut seen: HashSet<ProvenanceKey> = HashSet::new();
@@ -285,7 +288,7 @@ fn provenance_for(
             let records = change_records(state, repo, &change)?;
             changes.insert(change.clone(), records);
         }
-        let summary = commit_provenance(state, repo, &change, &changes[&change], &commit, at)?;
+        let summary = commit_provenance(state, repo, &change, &changes[&change], &commit, old, at)?;
         found.insert((change, commit), summary);
     }
     Ok(found)
@@ -619,8 +622,9 @@ impl ConflictService for ConflictHandler {
         let summaries = {
             let state = Arc::clone(state);
             let repo = target.repo.id;
+            let old = crate::old_ids::of(&state, repo).await?;
             tokio::task::spawn_blocking(move || {
-                let summaries = provenance_for(&state, repo, &found);
+                let summaries = provenance_for(&state, repo, &found, old.as_ref());
                 (found, summaries)
             })
             .await
@@ -833,9 +837,10 @@ impl ConflictService for ConflictHandler {
         let (read, summaries, input) = {
             let state = Arc::clone(state);
             let repo = target.repo.id;
+            let old = crate::old_ids::of(&state, repo).await?;
             tokio::task::spawn_blocking(move || {
                 let reads = vec![read];
-                let summaries = provenance_for(&state, repo, &reads);
+                let summaries = provenance_for(&state, repo, &reads, old.as_ref());
                 let input = input_read.map(|read| input_of(&state, repo, read));
                 (reads, summaries, input)
             })

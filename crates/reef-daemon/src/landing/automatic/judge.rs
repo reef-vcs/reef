@@ -74,6 +74,13 @@ pub(super) struct Judging<'a> {
     pub(super) spend: Option<&'a Spend>,
 }
 
+/// The names a member's tree and its base are read under in the job records: their own, and
+/// the git ids they were known by.
+pub(super) struct TreeNames {
+    tree: Vec<String>,
+    base: Vec<String>,
+}
+
 /// What one member's verdict asks of the service.
 enum Verdict {
     Passes,
@@ -85,6 +92,20 @@ enum Verdict {
 }
 
 impl Judging<'_> {
+    async fn old_names(&self, tree: Option<&str>, base: Option<&policy_input::Base>) -> TreeNames {
+        let read = |tree| crate::old_ids::tree_and_old_names(self.state, self.repo, tree);
+        TreeNames {
+            tree: match tree {
+                Some(tree) => read(tree).await,
+                None => Vec::new(),
+            },
+            base: match base {
+                Some(base) => read(base.tree.as_str()).await,
+                None => Vec::new(),
+            },
+        }
+    }
+
     fn request(&self, head: &str, members: &[StackMember]) -> Result<LandRequest, String> {
         let record = self
             .state
@@ -259,15 +280,18 @@ impl Judging<'_> {
                     status
                 }
                 Verdict::Blocked(status) => *status,
-                Verdict::Lacks(needs, base) => self.lacks(
-                    &change,
-                    &commit,
-                    tree.as_deref(),
-                    base.as_ref(),
-                    &priority,
-                    needs,
-                    slots,
-                ),
+                Verdict::Lacks(needs, base) => {
+                    let names = self.old_names(tree.as_deref(), base.as_ref()).await;
+                    self.lacks(
+                        &change,
+                        &commit,
+                        (tree.as_deref(), &names),
+                        base.as_ref(),
+                        &priority,
+                        needs,
+                        slots,
+                    )
+                }
             };
             status.priority = priority.base();
             status.waiting = priority.waiting;
@@ -584,10 +608,13 @@ impl Judging<'_> {
         if !found.failed.is_empty() || found.missing.is_empty() || !found.budget.is_empty() {
             return Vec::new();
         }
+        let names = self
+            .old_names(judged.tree.as_deref(), judged.base.as_ref())
+            .await;
         self.lacks(
             target.change.as_str(),
             target.commit.as_str(),
-            judged.tree.as_deref(),
+            (judged.tree.as_deref(), &names),
             judged.base.as_ref(),
             &judged.priority,
             found.missing,
@@ -744,7 +771,7 @@ impl Judging<'_> {
         &self,
         change: &str,
         commit: &str,
-        tree: Option<&str>,
+        (tree, names): (Option<&str>, &TreeNames),
         base: Option<&policy_input::Base>,
         priority: &Priority,
         needs: Vec<Need>,
@@ -802,7 +829,7 @@ impl Judging<'_> {
         let jobs = self
             .state
             .db
-            .jobs_on_tree(self.repo, tree)
+            .jobs_on_tree(self.repo, &names.tree)
             .unwrap_or_default();
         let mut open = Vec::new();
         let mut submit = Vec::new();
@@ -821,7 +848,10 @@ impl Judging<'_> {
                             || (!targets.is_empty()
                                 && targets.iter().all(|target| job.targets.contains(target))))
                         && (kind != reef_evidence::BEHAVIORAL_DIFF
-                            || job.base_tree_id.as_deref() == base.map(|b| b.tree.as_str()))
+                            || match &job.base_tree_id {
+                                Some(id) => names.base.contains(id),
+                                None => base.is_none(),
+                            })
                 })
                 .collect();
             if let Some(job) = ours.iter().find(|job| job.state.is_open()) {

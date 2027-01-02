@@ -39,6 +39,7 @@ use crate::executor::{
     MIN_LEASE, NewJob, Update, full_id, id_prefix,
 };
 use crate::model::Timestamp;
+use crate::old_ids;
 
 const LIST_JOBS: &str = "/reef.api.v1.ExecutorService/ListJobs";
 
@@ -669,10 +670,16 @@ impl ExecutorService for ExecutorHandler {
         } else {
             Some(full_change_id(&request.change_id)?)
         };
+        let tree = request.tree_id.trim();
+        let tree_ids = match (repo, tree.is_empty()) {
+            (_, true) => Vec::new(),
+            (Some(repo), false) => old_ids::tree_and_old_names(state, repo, tree).await,
+            (None, false) => vec![tree.to_owned()],
+        };
         let filter = JobFilter {
             repo,
             states,
-            tree_id: Some(request.tree_id.trim().to_owned()).filter(|tree| !tree.is_empty()),
+            tree_ids,
             change_id,
             executor: Some(request.executor.trim().to_owned()).filter(|name| !name.is_empty()),
             since: request.since.map(|since| {

@@ -1729,7 +1729,7 @@ pub async fn undo(
     clippy::too_many_lines,
     reason = "the checks per transition, then the inverse rows"
 )]
-pub(crate) fn plan_rows(
+pub(crate) async fn plan_rows(
     state: &AppState,
     repo: RepoId,
     op_id: &OperationIdHex,
@@ -1840,6 +1840,21 @@ pub(crate) fn plan_rows(
             },
         });
     }
+    // A commit recorded under git is restored as the one it was converted to, as a current
+    // pointer is (ADR 0128 decision 16).
+    let old = crate::old_ids::of(state, repo)
+        .await
+        .map_err(|error| LifecycleError::Read(error.message().to_owned()))?;
+    if let Some(old) = old {
+        for plan in &mut planned {
+            let now = old
+                .commit(&plan.row.commit_id)
+                .map_err(|error| LifecycleError::from(RevisionError::Backend(error)))?;
+            if let Some(now) = now {
+                plan.row.commit_id = now.protecting();
+            }
+        }
+    }
     Ok(planned)
 }
 
@@ -1863,7 +1878,8 @@ async fn undo_inner(
         op_id,
         (agent.as_deref(), remote.as_ref()),
         actor,
-    )?;
+    )
+    .await?;
     let agent = agent.or_else(|| workspace.map(|record| record.owner.clone()));
     if view {
         let request = WriteRequest {

@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reef_api::v1;
 
+use reef_lib::jj::old_ids::OldIds;
+
 use crate::daemon::AppState;
 use crate::db::{DbError, ProvenanceFilter};
 use crate::model::RepoId;
@@ -67,23 +69,30 @@ pub(crate) fn commit_provenance(
     change_id: &str,
     change: &ChangeRecords,
     commit_id: &str,
+    old: Option<&OldIds>,
     committed_at: SystemTime,
 ) -> Result<v1::ConflictSideProvenance, DbError> {
     let db = &state.db;
     let records = &change.records;
     let valid = |record: &&v1::ProvenanceRecord| record.signature() == v1::SignatureCheck::Valid;
     let invalid = records.iter().filter(|record| !valid(record)).count();
+    // A record from before a migration names the commit by a git id.
+    let names = crate::old_ids::commit_and_old_names(old, commit_id);
     let mut commit_record = records
         .iter()
-        .find(|record| record.commit_id == commit_id)
+        .find(|record| names.contains(&record.commit_id))
         .cloned();
-    if commit_record.is_none()
-        && let Some(stored) = db.provenance_by_commit(repo, commit_id)?
-        && stored.row.change_id == change_id
-    {
-        commit_record = crate::provenance::read::read_records(db, vec![stored], false)?
-            .into_iter()
-            .next();
+    for name in &names {
+        if commit_record.is_some() {
+            break;
+        }
+        if let Some(stored) = db.provenance_by_commit(repo, name)?
+            && stored.row.change_id == change_id
+        {
+            commit_record = crate::provenance::read::read_records(db, vec![stored], false)?
+                .into_iter()
+                .next();
+        }
     }
     // The newest record that verifies, at or before the commit, else the
     // newest that verifies: a record that does not verify never speaks

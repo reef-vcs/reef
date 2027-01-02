@@ -1,15 +1,21 @@
-//! Ids stored before a repository moved to the Reef backend (ADR 0128 decision 16), as the
-//! reads that **grant** take them: passing evidence, a sign-off, a carried approval. They
-//! translate through checked pairs (`git_map`) only, never a claim or the migrator's record.
+//! Ids stored before a repository moved to the Reef backend (ADR 0128 decision 16).
+//!
+//! A read that **grants** (passing evidence, a sign-off, a carried approval) translates
+//! through checked pairs (`git_map`) only, never a claim or the migrator's record:
+//! [`translate`] and [`tree_names`]. One that **refuses, protects or shows** takes the
+//! record too, through [`of`], whose answers say which is which
+//! ([`reef_lib::jj::old_ids`]). Every lookup that only a migrated repository needs starts
+//! at [`of`], so that one that was not migrated pays none.
 //!
 //! Also the mark a request carries to wherever its revisions are resolved, so that its
 //! response can say one of them was a git id (`reef-resolved-from`). A repository thread and
 //! the read pool take it by [`Mark`], a spawned task by [`spawn`].
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reef_lib::jj::git_check::tree_git_ids;
+use reef_lib::jj::old_ids::{OldIds, OldNames};
 use reef_lib::jj::revset::{RESOLVED_FROM_GIT, RevisionError};
 use reef_lib::jj::{BackendKind, ReadonlyRepo};
 use tokio::task::JoinHandle;
@@ -36,6 +42,81 @@ async fn reef(
     }
     let head = state.reads.loaded(&handle).await.map_err(status)?;
     Ok(Some((handle, head)))
+}
+
+/// The translators made in this process: none for a repository that was never migrated.
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "testing")]
+pub(crate) fn translators_made() -> u64 {
+    MADE.load(Ordering::Relaxed)
+}
+
+/// The translator of `repo`'s old ids, when it was migrated.
+pub(crate) async fn of(state: &AppState, repo: RepoId) -> Result<Option<OldIds>, Status> {
+    let Some((_, head)) = reef(state, repo).await? else {
+        return Ok(None);
+    };
+    let found = OldIds::of(&head).map_err(failed)?;
+    if found.is_some() {
+        MADE.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(found)
+}
+
+/// A translation that could not be read.
+pub(crate) fn failed(error: reef_lib::jj::BackendError) -> Status {
+    status(RevisionError::Backend(error))
+}
+
+/// The git ids the Reef commit `commit` was converted from: none on a repository that was
+/// not migrated.
+pub(crate) async fn names_of_commit(
+    state: &AppState,
+    repo: RepoId,
+    commit: &str,
+) -> Result<OldNames, Status> {
+    match of(state, repo).await? {
+        Some(old) => old.names_of_commit(commit).map_err(failed),
+        None => Ok(OldNames::default()),
+    }
+}
+
+/// [`names_of_commit`] for a tree.
+pub(crate) async fn names_of_tree(
+    state: &AppState,
+    repo: RepoId,
+    tree: &str,
+) -> Result<OldNames, Status> {
+    match of(state, repo).await? {
+        Some(old) => old.names_of_tree(tree).map_err(failed),
+        None => Ok(OldNames::default()),
+    }
+}
+
+/// `commit` and every git commit id it was known by, for a read that shows what was recorded
+/// about it and grants nothing. A translation that cannot be read is logged.
+pub(crate) fn commit_and_old_names(old: Option<&OldIds>, commit: &str) -> Vec<String> {
+    let mut names = vec![commit.to_owned()];
+    match old.map(|old| old.names_of_commit(commit)) {
+        Some(Ok(found)) => names.extend(found.protecting().cloned()),
+        Some(Err(error)) => {
+            tracing::warn!(commit, error = %reef_lib::error::ErrorChain(&error), "cannot translate a commit's names");
+        }
+        None => {}
+    }
+    names
+}
+
+/// `tree` and every git tree id it was known by, for a read of jobs, which grants nothing. A
+/// translation that cannot be read is logged, and the tree alone is read.
+pub(crate) async fn tree_and_old_names(state: &AppState, repo: RepoId, tree: &str) -> Vec<String> {
+    let mut names = vec![tree.to_owned()];
+    match names_of_tree(state, repo, tree).await {
+        Ok(old) => names.extend(old.protecting().cloned()),
+        Err(error) => tracing::warn!(%repo, tree, %error, "cannot translate a tree's names"),
+    }
+    names
 }
 
 /// The git tree ids that evidence keyed `gitTree` may name the Reef tree `tree` of `repo` by.

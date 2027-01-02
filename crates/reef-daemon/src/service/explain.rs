@@ -15,6 +15,7 @@ use reef_lib::jj::ReadonlyRepo;
 use reef_lib::jj::annotate::{self, Lines};
 use reef_lib::jj::files;
 use reef_lib::jj::log::{Describer, SignatureInfo};
+use reef_lib::jj::old_ids::OldIds;
 use reef_lib::jj::revset::{self, RevisionError};
 use tonic::{Request, Response, Status};
 
@@ -130,6 +131,7 @@ fn explain(
     state: &AppState,
     repo: RepoId,
     subjects: Vec<Subject>,
+    old: Option<&OldIds>,
 ) -> Result<Vec<(ChangeExplanation, Vec<StoredEvidence>)>, Status> {
     let mut explanations = Vec::with_capacity(subjects.len());
     let mut declared_by_change: Vec<Vec<Declared>> = Vec::with_capacity(subjects.len());
@@ -145,6 +147,7 @@ fn explain(
                     &subject.change_id,
                     &change,
                     subject.commit_id.as_deref().unwrap_or(""),
+                    old,
                     subject.committed_at,
                 )
                 .map_err(status)?,
@@ -194,13 +197,11 @@ fn explain(
         declared.truncate(INSTRUCTIONS_LISTED);
         all_shas.extend(declared.iter().map(|declared| declared.sha256.clone()));
 
+        let names =
+            crate::old_ids::commit_and_old_names(old, subject.commit_id.as_deref().unwrap_or(""));
         let landing = state
             .db
-            .landed_landing_of(
-                repo,
-                &subject.change_id,
-                subject.commit_id.as_deref().unwrap_or(""),
-            )
+            .landed_landing_of(repo, &subject.change_id, &names)
             .map_err(status)?;
         let mut pinned: Vec<String> = Vec::new();
         let landing = match landing {
@@ -289,9 +290,11 @@ async fn explain_all(
     subjects: Vec<Subject>,
 ) -> Result<Vec<ChangeExplanation>, Status> {
     let state_clone = Arc::clone(state);
-    let explained = crate::work::blocking(move || explain(&state_clone, repo, subjects))
-        .await
-        .map_err(|error| Status::internal(error.to_string()))??;
+    let old = crate::old_ids::of(state, repo).await?;
+    let explained =
+        crate::work::blocking(move || explain(&state_clone, repo, subjects, old.as_ref()))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))??;
     let mut messages = Vec::with_capacity(explained.len());
     for (explanation, evidence) in explained {
         let issued = super::evidence::messages(state, repo, evidence, false, None, None).await?;
