@@ -1,13 +1,17 @@
-//! `reef repo register | list | forget | migrate`.
+//! `reef repo register | list | forget | migrate | export`.
 
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use reef_api::v1::export_repository_response::Event as ExportEvent;
 use reef_api::v1::migrate_repository_response::Event;
-use reef_api::v1::{IfNotJj, MigrateAction, MigrateStep};
+use reef_api::v1::{ExportRepositoryRequest, ExportStep, IfNotJj, MigrateAction, MigrateStep};
 use reef_client::ClientError;
-use reef_client::json::{MigrationCheck, Registration, Repository, human_bytes};
+use reef_client::json::{
+    ExportLeftOut, MigrationCheck, Registration, Repository, RepositoryExport, human_bytes,
+};
 use reef_error::{Advice, ErrorKind};
 
 use super::out::{Out, TextRender, block};
@@ -17,7 +21,15 @@ use super::{CliError, Ctx, REGISTER_TIMEOUT, RepoArg, absolute};
 /// repository, which takes minutes on a large one.
 const MIGRATE_TIMEOUT: Duration = Duration::from_hours(1);
 
-/// How often a check's progress is a new line when stderr is no terminal.
+/// An export's deadline when `--timeout` is not given: it reads and writes
+/// the whole history, twice.
+const EXPORT_TIMEOUT: Duration = Duration::from_hours(4);
+
+/// The most entries of a list an export prints as text; `-o json` has all.
+const LISTED: usize = 10;
+
+/// How often a check's or an export's progress is a new line when stderr is
+/// no terminal.
 const PROGRESS_LINES: Duration = Duration::from_secs(5);
 
 /// The API revision from which a daemon looks in git when a repository is
@@ -37,7 +49,10 @@ impl Args {
     pub(crate) fn is_admin(&self) -> bool {
         matches!(
             self.command,
-            RepoCommand::Register { .. } | RepoCommand::Forget { .. } | RepoCommand::Migrate { .. }
+            RepoCommand::Register { .. }
+                | RepoCommand::Forget { .. }
+                | RepoCommand::Migrate { .. }
+                | RepoCommand::Export { .. }
         )
     }
 }
@@ -78,6 +93,32 @@ enum RepoCommand {
         /// A repository id, id prefix, or path inside its root.
         #[arg(default_value = ".")]
         repo: String,
+    },
+    /// Write a Reef-backend repository out as a bare git repository that needs no Reef.
+    ///
+    /// The default bookmark, landing destinations, bookmarks on a git remote
+    /// and each `--bookmark` go out, with their tags. Other branches are
+    /// listed as left out. For a git-backed repository it says how to push.
+    #[command(
+        after_help = "An export is always a new directory. To bring an older copy up to date, \
+                      export to another and `git push` from it. docs/leaving.md says what comes \
+                      along and what does not.\n\nExample: reef repo export ../repo.git \
+                      --bookmark feature"
+    )]
+    Export {
+        /// Where to make it: a path with nothing there, in a directory that
+        /// is there.
+        dir: PathBuf,
+        /// A repository id, id prefix, or path inside its root.
+        #[arg(long, default_value = ".")]
+        repo: String,
+        /// Export this bookmark too (repeatable).
+        #[arg(long = "bookmark", value_name = "NAME")]
+        bookmarks: Vec<String>,
+        /// The git repository this was migrated from, for its annotated tags
+        /// (default: found by itself on the machine that migrated).
+        #[arg(long, value_name = "DIR")]
+        from_git: Option<PathBuf>,
     },
     /// Unregister a repository; refused while it has active workspaces.
     Forget {
@@ -133,6 +174,23 @@ pub(crate) async fn run(ctx: &Ctx, args: Args) -> Result<(), CliError> {
             ctx.out.list(&repos)
         }
         RepoCommand::Migrate { check, repo } => migrate(ctx, check, &repo).await,
+        RepoCommand::Export {
+            dir,
+            repo,
+            bookmarks,
+            from_git,
+        } => {
+            let request = ExportRepositoryRequest {
+                repo: RepoArg::parse(&repo)?.text(),
+                dir: utf8(&dir)?,
+                bookmarks,
+                from_git: from_git
+                    .map(|path| utf8(&path))
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            export(ctx, request).await
+        }
         RepoCommand::Forget { repo } => {
             let response = ctx
                 .call(ctx.client.forget_repository(&RepoArg::parse(&repo)?.text()))
@@ -197,7 +255,49 @@ async fn migrate(ctx: &Ctx, check: bool, repo: &str) -> Result<(), CliError> {
     ctx.out.object(&MigrationCheck::from(found))
 }
 
-/// A check's progress on stderr: on a terminal, one line rewritten in place;
+/// `path` from the caller's directory, as the daemon takes it.
+fn utf8(path: &Path) -> Result<String, CliError> {
+    let path = absolute(path)?;
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| CliError::Usage(format!("the path {} is not UTF-8", path.display())))
+}
+
+async fn export(ctx: &Ctx, request: ExportRepositoryRequest) -> Result<(), CliError> {
+    let deadline = ctx.timeout_flag.unwrap_or(EXPORT_TIMEOUT);
+    let mut shown = ProgressLine::new(io::stderr().is_terminal());
+    // Not `call_with_repo_within`, which registers an unregistered
+    // repository: an export changes nothing of one.
+    let made = ctx
+        .call_within_as(deadline, |after| CliError::ExportTimeout { after }, async {
+            let mut events = ctx.client.export_repository(request).await?;
+            let mut listings = Vec::new();
+            while let Some(response) = events.message().await.map_err(ClientError::from)? {
+                match response.event {
+                    Some(ExportEvent::Progress(progress)) => {
+                        let text = match progress.step() {
+                            ExportStep::ReadingBack => {
+                                format!("reef: reading back: {}/{}", progress.done, progress.total)
+                            }
+                            _ => format!("reef: writing objects: {}", progress.done),
+                        };
+                        shown.show(&ctx.out, &text);
+                    }
+                    Some(ExportEvent::Listing(listing)) => listings.push(listing),
+                    Some(ExportEvent::Export(summary)) => {
+                        return Ok(Some(RepositoryExport::of(summary, listings)));
+                    }
+                    None => {}
+                }
+            }
+            Ok(None)
+        })
+        .await;
+    shown.end(&ctx.out);
+    ctx.out.object(&made?.ok_or_else(|| missing("export"))?)
+}
+
+/// A check's or an export's progress on stderr: on a terminal, one line rewritten in place;
 /// otherwise a line at most every [`PROGRESS_LINES`].
 struct ProgressLine {
     terminal: bool,
@@ -330,11 +430,151 @@ impl TextRender for MigrationCheck {
     }
 }
 
+/// Why an export left a ref out, as a person reads it.
+fn reason_words(reason: &str) -> &str {
+    match reason {
+        "not_asked" => "not a branch an export takes by itself: `--bookmark <name>` adds one",
+        "not_in_originals" => {
+            "not a branch an export takes by itself, and in no git repository here: \
+             `--bookmark <name>` adds one"
+        }
+        "outside_history" => "tags of commits that no exported branch has",
+        "no_tag" => "tags of commits that the repository has no tag for",
+        "conflicted" => "conflicted, so at no one commit",
+        "symbolic" => "names of other refs",
+        "unreadable" => "cannot be read whole",
+        "not_utf8" => "names that are not UTF-8",
+        "not_branch_or_tag" => "neither a branch nor a tag, such as a remote's branch or a note",
+        "kept_by_jj" => "the refs jj keeps commits by, drafts among them",
+        other => other,
+    }
+}
+
+/// The first [`LISTED`] of `names`, each on its own line, and how many more
+/// there are.
+fn names_of(w: &mut dyn Write, names: &[String]) -> io::Result<()> {
+    for name in names.iter().take(LISTED) {
+        writeln!(w, "  {name}")?;
+    }
+    if names.len() > LISTED {
+        writeln!(
+            w,
+            "  and {} more (`-o json` lists them all)",
+            names.len() - LISTED
+        )?;
+    }
+    Ok(())
+}
+
+impl TextRender for RepositoryExport {
+    fn render(&self, w: &mut dyn Write) -> io::Result<()> {
+        block(
+            w,
+            &[
+                ("repo", self.repo_id.clone()),
+                ("exported to", self.dir.clone()),
+                (
+                    "originals",
+                    self.from_git.clone().unwrap_or_else(|| "none".to_owned()),
+                ),
+                ("commits", self.commits.to_string()),
+                ("trees", self.trees.to_string()),
+                ("files", self.blobs.to_string()),
+                ("tag objects", self.tag_objects.to_string()),
+                ("pack", human_bytes(self.pack_bytes)),
+            ],
+        )?;
+        writeln!(w, "written: {} branches and tags", self.refs.len())?;
+        let refs: Vec<String> = self
+            .refs
+            .iter()
+            .map(|found| format!("{} {}", found.name, found.id))
+            .collect();
+        names_of(w, &refs)?;
+        if !self.plain_tags.is_empty() {
+            writeln!(
+                w,
+                "plain tags: {}. If one had a message or a signature, it is not here: the \
+                 machine that migrated this repository has the original",
+                self.plain_tags.len()
+            )?;
+            names_of(w, &self.plain_tags)?;
+        }
+        let mut left: BTreeMap<&str, Vec<&ExportLeftOut>> = BTreeMap::new();
+        for found in &self.left_out {
+            left.entry(&found.reason).or_default().push(found);
+        }
+        for (reason, found) in left {
+            let count: u64 = found.iter().map(|left| left.count.unwrap_or(1)).sum();
+            writeln!(w, "left out: {count}: {}", reason_words(reason))?;
+            let names: Vec<String> = found.iter().map(|left| left.name.clone()).collect();
+            names_of(w, &names)?;
+        }
+        if self.lfs_pointers > 0 {
+            writeln!(
+                w,
+                "LFS: {} files are Git LFS pointers. The files they stand for are not in the \
+                 export: send them with `git lfs push` from where you have them",
+                self.lfs_pointers
+            )?;
+        }
+        if self.changed_change_ids > 0 {
+            writeln!(
+                w,
+                "change ids: {} commits show another change id in git than here",
+                self.changed_change_ids
+            )?;
+        }
+        for path in &self.unfinished {
+            writeln!(
+                w,
+                "unfinished: {path} is an export that did not finish, or one still being \
+                 written: delete it when no export is"
+            )?;
+        }
+        writeln!(w, "next: {}", self.push)?;
+        writeln!(
+            w,
+            "To bring an older copy up to date, export to a new directory and push from it."
+        )
+    }
+}
+
 /// A response without a field the daemon always sets.
 pub(crate) fn missing(field: &str) -> CliError {
     CliError::Refused {
         kind: ErrorKind::Internal,
         message: format!("the daemon's answer has no {field}"),
         advice: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text cuts a long list and says how many there are; JSON has them all.
+    #[test]
+    fn a_long_list_is_cut_in_text() {
+        let summary = reef_api::v1::RepositoryExport {
+            dir: "/it's here".to_owned(),
+            ..Default::default()
+        };
+        let listing = reef_api::v1::ExportListing {
+            plain_tags: (0..25).map(|n| format!("release-{n:02}")).collect(),
+            ..Default::default()
+        };
+        let export = RepositoryExport::of(summary, vec![listing]);
+        let mut text = Vec::new();
+        export.render(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("plain tags: 25."), "{text}");
+        assert!(text.contains("release-09\n  and 15 more"), "{text}");
+        assert!(!text.contains("release-10"), "{text}");
+        assert!(
+            text.contains(r"next: git -C '/it'\''s here' push <url>"),
+            "{text}"
+        );
+        assert_eq!(export.plain_tags.len(), 25);
     }
 }

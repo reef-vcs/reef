@@ -108,6 +108,15 @@ pub(crate) enum CliError {
         /// The deadline.
         after: Duration,
     },
+    /// `reef repo export` did not finish within `--timeout`.
+    #[error(
+        "the export did not finish within {} (--timeout); it was cancelled",
+        humantime::format_duration(*after)
+    )]
+    ExportTimeout {
+        /// The deadline.
+        after: Duration,
+    },
     /// A workspace create did not answer within its deadline (#188).
     #[error(
         "the daemon did not create the workspace within {} (--timeout); a base checkout it started goes on",
@@ -239,7 +248,7 @@ impl CliError {
             Self::Timeout { .. } => Some(Advice::hint(
                 "Retry with a longer --timeout; the request may have finished anyway. A create that timed out keeps no workspace: the daemon undoes it, or releases it if it finished, so run it again.",
             )),
-            Self::CheckTimeout { .. } => {
+            Self::CheckTimeout { .. } | Self::ExportTimeout { .. } => {
                 Some(Advice::hint("Run it again with a longer --timeout."))
             }
             Self::CreateTimeout { .. } => Some(Advice::hint(
@@ -290,6 +299,7 @@ impl Classify for CliError {
             | Self::Autostart { .. }
             | Self::Timeout { .. }
             | Self::CheckTimeout { .. }
+            | Self::ExportTimeout { .. }
             | Self::CreateTimeout { .. } => ErrorKind::Unavailable,
             Self::Config(error) => error.kind(),
             Self::Logging(error) => error.kind(),

@@ -39,6 +39,7 @@ use crate::history::HistoryError;
 use crate::identity::IdentityError;
 use crate::lease::LeaseError;
 use crate::maintenance::backup::{BackupError, ManifestError};
+use crate::maintenance::export::ExportRepositoryError;
 use crate::maintenance::gc::GcRunError;
 use crate::maintenance::migrate::MigrateCheckError;
 use crate::maintenance::quiesce::QuiesceError;
@@ -104,6 +105,8 @@ pub fn advice_of(error: &(dyn Error + 'static)) -> Option<Advice> {
         } else if let Some(error) = error.downcast_ref::<QuiesceError>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<MigrateCheckError>() {
+            error.advice()
+        } else if let Some(error) = error.downcast_ref::<ExportRepositoryError>() {
             error.advice()
         } else if let Some(error) = error.downcast_ref::<RestoreError>() {
             error.advice()
@@ -734,6 +737,10 @@ fn wrapped_db<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a DbError> {
     } else if let Some(BackupError::Db(db)) = error.downcast_ref::<BackupError>() {
         Some(db)
     } else if let Some(MigrateCheckError::Db(db)) = error.downcast_ref::<MigrateCheckError>() {
+        Some(db)
+    } else if let Some(ExportRepositoryError::Db(db)) =
+        error.downcast_ref::<ExportRepositoryError>()
+    {
         Some(db)
     } else if let Some(BaseCacheError::Db(db)) = error.downcast_ref::<BaseCacheError>() {
         Some(db)

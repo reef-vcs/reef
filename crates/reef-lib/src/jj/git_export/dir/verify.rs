@@ -6,11 +6,12 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::objs::Kind;
 use gix::zlib::{Decompress, stream::inflate};
 
-use super::{ExportDirError, Result, io_at, open_git};
+use super::{ExportDirError, ExportProgress, ExportStep, Result, io_at, open_git};
 use crate::jj::git_export::pack::{Packed, checksum, index_bytes};
 
 pub(super) fn read_back(
@@ -19,6 +20,8 @@ pub(super) fn read_back(
     pack: gix::ObjectId,
     written: &[Packed],
     roots: &[gix::ObjectId],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<()> {
     let bad = |what: String| ExportDirError::ReadBack(what);
     // The walk's roots are the ids asked for, so what the files say of them is held here.
@@ -42,7 +45,16 @@ pub(super) fn read_back(
     // In the order the pack lies in, so that a chain of deltas is resolved once.
     let mut order: Vec<&Packed> = written.iter().collect();
     order.sort_unstable_by_key(|object| object.offset);
-    for object in order {
+    let total = order.len() as u64;
+    for (done, object) in (0..).zip(order) {
+        if done % 1000 == 0 {
+            progress(ExportProgress {
+                step: ExportStep::ReadingBack,
+                done,
+                total,
+            });
+        }
+        stop(cancel)?;
         let id = object.id;
         let hashed = if let Some((kind, size)) = object.streamed {
             hash_streamed(&path, object.offset, kind, size, id.kind())?
@@ -58,7 +70,14 @@ pub(super) fn read_back(
         }
     }
     let packed = written.iter().map(|object| object.id).collect();
-    walk(&repo, &packed, roots)
+    walk(&repo, &packed, roots, cancel)
+}
+
+fn stop(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExportDirError::Cancelled);
+    }
+    Ok(())
 }
 
 /// The header's count and the checksum the file ends with, against the file and what was
@@ -123,11 +142,13 @@ fn walk(
     repo: &gix::Repository,
     packed: &HashSet<gix::ObjectId>,
     roots: &[gix::ObjectId],
+    cancel: &AtomicBool,
 ) -> Result<()> {
     let missing = |id: gix::ObjectId| ExportDirError::ReadBack(format!("object {id} is not there"));
     let mut pending: Vec<gix::ObjectId> = roots.to_vec();
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     while let Some(id) = pending.pop() {
+        stop(cancel)?;
         if !seen.insert(id) {
             continue;
         }
@@ -172,6 +193,25 @@ fn walk(
 mod tests {
     use super::*;
     use crate::jj::git_export::{GitObjectSink as _, pack::PackSink};
+
+    /// [`super::read_back`] of a run nobody stops.
+    fn read_back(
+        dir: &Path,
+        files: &[(&str, String)],
+        pack: gix::ObjectId,
+        written: &[Packed],
+        roots: &[gix::ObjectId],
+    ) -> Result<()> {
+        super::read_back(
+            dir,
+            files,
+            pack,
+            written,
+            roots,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
 
     /// A repository of a small blob and one streamed, with its pack's checksum and objects.
     fn packed(out: &Path) -> (gix::ObjectId, Vec<Packed>) {

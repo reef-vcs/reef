@@ -1,7 +1,8 @@
 //! Maintenance of the daemon's repositories and state: garbage collection
 //! ([`gc`], R1.17), backup ([`backup`]) and quiesce ([`quiesce`]), the
-//! offline restore ([`restore`]) (R1.18, ADR 0020), and the check that a
-//! repository can migrate to Reef's own format ([`migrate`], ADR 0128).
+//! offline restore ([`restore`]) (R1.18, ADR 0020), the check that a
+//! repository can migrate to Reef's own format ([`migrate`], ADR 0128) and
+//! the export of one to plain git ([`export`], ADR 0132).
 //!
 //! Every maintenance task holds the daemon's one [`Lock`]. A second task
 //! asked for while one runs is refused (`Unavailable`, "maintenance in
@@ -16,6 +17,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod backup;
+pub mod export;
 pub mod gc;
 pub mod migrate;
 pub mod quiesce;
@@ -43,6 +45,8 @@ pub enum Task {
     /// `Maintenance.MigrateRepository`'s check (`reef repo migrate
     /// --check`).
     MigrateCheck,
+    /// `Maintenance.ExportRepository` (`reef repo export`).
+    Export,
 }
 
 impl fmt::Display for Task {
@@ -53,6 +57,7 @@ impl fmt::Display for Task {
             Task::Backup => "a backup",
             Task::Quiesce => "a quiesce",
             Task::MigrateCheck => "a migration check",
+            Task::Export => "an export",
         })
     }
 }

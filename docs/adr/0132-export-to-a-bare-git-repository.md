@@ -72,3 +72,13 @@ A history of 10 million objects would need about 3 to 6 GB of heap. This is an e
 - **Accept an empty directory and rename over it.** It is replaced, not filled: its mode, its owner and its access lists go, and a private history can come out readable by everybody on the machine.
 - **Remove what an ended run left, under a lock that a live run holds.** Such a lock on a directory does not hold between the machines of a network file system, and what was checked can be exchanged before it is removed.
 - **Take a raw tree on its hash alone.** A commit can carry the origin of a public one with other content, and the export would then show the public history under a Reef commit that says something else.
+
+## Amendment, 2027-01-01 (R4.16 PR 3b): the command
+
+`reef repo export` calls `MaintenanceService.ExportRepository`: ADMIN, on the local socket only, a server stream. It holds the daemon's maintenance lock and loads the head on the repository's thread; the walk runs off it, so the repository's other work goes on.
+
+**Which branches go.** `trunk()`, every landing destination, every bookmark whose commit is on a git remote, and each one the caller names. The remote of a Reef store is not a git remote, since what is only there may be a draft.
+
+**What is history.** The commits of `trunk()`, of the destinations and of the git remotes' branches and tags, with all they reach. The rest of an export has not landed, and [0131](0131-one-git-id-for-each-commit.md) asks the landing gate's question of it first: its names and paths (`check_brought`) and its fields, whatever its origin says.
+
+**Lists are sent in parts.** A repository can have more refs than one message holds, so the lists of what was written and left out come in `listing` messages of about 1 MiB before the summary.

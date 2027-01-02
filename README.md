@@ -82,6 +82,7 @@ A **proposal** is the unit of review: a change or stack of changes, with its evi
 - **Stacks.** A task split into several changes lands as a stack, one commit per change, or as the prefix that passes. When a change below others is amended, the ones above follow and keep their IDs, and one that no longer applies gets a conflict for its owner.
 - **History on your git host.** Landed history is one commit per change, and a `[history]` table writes each message as the change's description with `Reef-Change` and `Reef-Landing` trailers. With `[landing] push = "origin"`, Reef pushes landed history to that git remote after each landing, fast-forward only. Evidence, provenance and conflicts stay local; only the `agents` and `signoffs` trailers, which are off by default, put agents' and reviewers' names in pushed messages. `reef publish` pushes a change to a `reef/<id>` branch for review in an ordinary pull request ([docs/publishing.md](docs/publishing.md)).
 - **Revert.** `reef revert` makes a change that takes landed commits out. The destination's policy judges it like any change, and it lands only on a person's passkey touch on the revert itself, never automatically ([docs/landing.md](docs/landing.md#reverting-a-landing)).
+- **A way out.** A repository in Reef's own format (experimental) is written out as an ordinary git repository by `reef repo export`, its git ids the same on every machine ([docs/leaving.md](docs/leaving.md)).
 
 ### Resolve conflicts with agents
 

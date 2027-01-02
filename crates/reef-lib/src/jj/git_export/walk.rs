@@ -24,8 +24,8 @@ use reef_objects::{EntryValue, GitMode, Object, ObjectId, decode};
 use reef_pack::MapKind;
 
 use super::{
-    ExportError, Exporter, NotExportable, as_commit, check_brought, commit_body, entries,
-    object_id, reef_id, refused, tree_body, tree_bytes, without_root,
+    ExportError, Exporter, NotExportable, as_commit, check_brought, check_fields, commit_body,
+    entries, object_id, reef_id, refused, tree_body, tree_bytes, without_root,
 };
 use crate::jj::git_check::{gix_hash, other};
 use crate::jj::migrate::parse_git_tree;
@@ -238,7 +238,11 @@ impl Exporter<'_> {
                 before.push(tree);
             }
         }
-        if commit.git_origin.is_empty() {
+        let unlanded = self.unlanded.contains(&CommitId::from_bytes(id.as_bytes()));
+        if unlanded {
+            check_fields(&commit).map_err(|why| refused(id, why))?;
+        }
+        if unlanded || commit.git_origin.is_empty() {
             check_brought(self.backend, id, *reef, &commit.parents).await?;
         }
         let tree = match self.git_tree(*reef, commit.git_origin).await? {
