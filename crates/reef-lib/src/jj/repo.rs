@@ -21,6 +21,7 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::workspace::{Workspace, WorkspaceInitError, WorkspaceLoadError};
+use reef_objects::git::GitHash;
 use reef_pack::ObjectCache;
 
 use super::factories::{BackendKind, NoSources, store_factories};
@@ -389,7 +390,9 @@ impl Repo {
     #[tracing::instrument(skip_all, fields(path = %path.display()))]
     pub async fn init_reef(path: &Path, settings: &UserSettings) -> Result<Self, InitError> {
         let backend_initializer: &BackendInitializer<'_> = &|_settings, store_path| {
-            Ok(Box::new(ReefBackend::init(store_path, None)?) as Box<dyn jj_lib::backend::Backend>)
+            // A repository made without git history has SHA-1 git ids.
+            let backend = ReefBackend::init(store_path, None, GitHash::Sha1)?;
+            Ok(Box::new(backend) as Box<dyn jj_lib::backend::Backend>)
         };
         let signer = jj_lib::signing_factory::signer_from_settings(settings)
             .map_err(WorkspaceInitError::from)?;

@@ -429,7 +429,6 @@ Keeping the first silently would let any writer keep out the signer's own certif
 
 **Decision 8: a have skips files.** `FetchObjects` skips a file or symlink, as it does a subtree, whose id equals the have's at the same path. That is safe only for a client that still holds the have's whole closure, as `closure` says, under the `path_prefixes` it asks for. It sends no other root as a have, since it would not be told about the files it lacks.
 
-
 ## Amendment, 2027-01-01 (R4.02 PR 3b): a store's limits on a commit
 
 A store takes a commit of at most 1,024 parents and 2,047 trees. A `PutObjects` that carries one over either is refused whole, sent whole or as the last part of a large object: `INVALID_ARGUMENT` with an empty reason and metadata `limit` (`commit_parents` or `commit_trees`), `count` and `id`. A client does not send it again, and says which commit it is.
@@ -437,3 +436,13 @@ A store takes a commit of at most 1,024 parents and 2,047 trees. A `PutObjects` 
 It is a limit of the store, not of the object format (ADR 0128): a repository with such a commit works locally, and only a push of that history to a store is refused. A merge has far fewer parents than this. The format allows about 524,000, and planning a fetch of a history looks each parent up, so commits of that size let one stored object make every caller of a replica wait. `predecessors` are bounded by the object's size alone, since a store neither walks nor joins them.
 
 `MemoryStore` refuses the same commits, and the conformance case `commits_over_the_limits_are_refused` holds a later store to it.
+
+## Amendment, 2027-01-01 (R4.03 PR 10c-2): change ids for each attestation
+
+Decision 11 gave a `PutAttestations` call one list of change ids, which every attestation of the call got. A daemon's push sends evidence and provenance that each belong to their own change, so with one list it has to make one call for each change: 1,000 calls for a first push of 1,000 commits that each have some. Nothing records a reason for the single list, and no store serves the call yet.
+
+`PutAttestationsRequest` gains `attestation_change_ids = 4`, a list of `ChangeIdList`, one for each attestation in the order of `attestations` (`STORE_REVISION` 4). A call gives its links as one list for all, in `change_ids`, or one for each, in `attestation_change_ids`. A call that sets both is refused: no caller needs the union, a client that fills both by mistake would link every attestation to every id, and no call removes a link. Allowing both later breaks no client.
+
+The new field is empty or as long as `attestations`; another length is `INVALID_ARGUMENT` with an empty reason, as is a change id in either field that is not 32 lowercase hex digits, and nothing is stored. The refusal of an id in `attestation_change_ids` carries the metadata `index`, the attestation's position in `attestations`. The limit of 64 change ids an attestation holds is unchanged. `change_ids` keeps its meaning. R4.02's PR 5 serves both fields.
+
+A store before revision 4 ignores `attestation_change_ids`, stores the attestations without those links and answers success. A client therefore checks that each entry of the answer holds, in `change_ids`, the ids it sent for that attestation, and reports a store that left them out as too old. What such a store stored stays; sending the same attestations again to a store at revision 4 adds the links.

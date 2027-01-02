@@ -121,6 +121,11 @@ pub(crate) fn gc(
                 )?;
                 if changed == 1 {
                     deleted = deleted.saturating_add(1);
+                    // `kind IN` so the primary key is searched, not scanned.
+                    conn.execute(
+                        "DELETE FROM git_exports WHERE kind IN (1, 3, 4, 5) AND reef_id = ?1",
+                        params![id_bytes.as_slice()],
+                    )?;
                     conn.execute(
                         "UPDATE packs SET live = MAX(live - ?1, 0) WHERE pack = ?2",
                         params![stored, pack],

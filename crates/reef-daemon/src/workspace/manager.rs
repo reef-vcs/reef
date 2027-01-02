@@ -469,11 +469,14 @@ impl Manager {
     }
 
     /// Registers the repository containing `path`; see
-    /// [`RepoRegistry::register`].
+    /// [`RepoRegistry::register`]. With `take_in_git`, a repository
+    /// registered before takes in what git has that jj lacks; only a person
+    /// asking to register wants that (#812).
     pub async fn register_repository(
         &self,
         path: PathBuf,
         if_not_jj: IfNotJj,
+        take_in_git: bool,
         agent: Option<String>,
     ) -> Result<Registered, ManagerError> {
         let repos = Arc::clone(&self.repos);
@@ -486,7 +489,7 @@ impl Manager {
         .await??;
         ensure_repo_dir(&self.config.paths.repo_dir(registered.record.id)).await;
         let id = registered.record.id;
-        let imported = if registered.already_registered {
+        let imported = if registered.already_registered && take_in_git {
             self.take_in_git(id, caller).await?
         } else {
             // A `.jj` made by this call has nothing to hide, and takes the

@@ -7,18 +7,28 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use nix::sys::stat::Mode;
+use nix::unistd::{Pid, mkfifo};
 use serde_json::Value;
 use tempfile::TempDir;
 
 const STAGING: &str = ".jj/repo.migrating";
+
+/// A file of jj's that a check reads part way: after it has looked for a
+/// cancel and made staging, and before it converts anything. A named pipe
+/// here holds it there.
+const CONVERTING: &str = ".jj/repo/submodule_store/held";
+
+/// What a check is refused with while the daemon still has another.
+const BUSY: &str = "maintenance in progress (a migration check)";
 
 /// A daemon of its own, in a process, so it can be killed.
 struct Env {
@@ -112,9 +122,18 @@ impl Env {
         output
     }
 
-    /// The check's report on `root`.
+    /// The check's report on `root`. The daemon is free a moment after the
+    /// repository of the check before is, so a refusal for that is asked again.
     fn check(&self, root: &Path) -> Value {
-        let output = self.reef(&["repo", "migrate", "--check", root.to_str().unwrap()]);
+        let args = ["repo", "migrate", "--check", root.to_str().unwrap()];
+        let mut output = None;
+        wait_for("the daemon to be free", || {
+            let answer = self.reef(&args);
+            let busy = stderr(&answer).contains(BUSY);
+            output = Some(answer);
+            !busy
+        });
+        let output = output.unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -207,22 +226,29 @@ impl Env {
         }
     }
 
-    /// Starts a check and returns once the converter is under way.
-    fn start_check(&self, root: &Path) -> Child {
-        let mut command =
-            self.reef_command(&["repo", "migrate", "--check", root.to_str().unwrap()]);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let started = lines
-            .by_ref()
-            .map(Result::unwrap)
-            .find(|line| line.contains("converting"));
-        let started = started.unwrap_or_default();
-        assert!(started.contains("converting objects: 1000/"), "{started}");
-        // Drained, so the client never blocks on a full pipe.
-        std::thread::spawn(move || lines.for_each(drop));
-        child
+    /// Starts a check and returns once it is part way, where it stays until
+    /// what is returned is dropped. One the daemon refuses, because it still
+    /// has the one before, is started again.
+    fn start_held_check(&self, root: &Path) -> (Child, std::fs::File) {
+        let pipe = root.join(CONVERTING);
+        make_pipe(&pipe);
+        let start = || {
+            let mut command =
+                self.reef_command(&["repo", "migrate", "--check", root.to_str().unwrap()]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let mut check = start();
+        let held = reached(&pipe, || {
+            if check.try_wait().unwrap().is_some() {
+                let mut said = String::new();
+                let mut stderr = check.stderr.take().unwrap();
+                stderr.read_to_string(&mut said).unwrap();
+                assert!(said.contains(BUSY), "{said}");
+                check = start();
+            }
+        });
+        (check, held)
     }
 
     /// The daemon's log, all of it.
@@ -263,6 +289,40 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "waited too long for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn make_pipe(at: &Path) {
+    mkfifo(at, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+}
+
+/// Waits until a check is reading the named pipe `at`, and removes it. The
+/// check waits there until what is returned is dropped. `meanwhile` runs each
+/// time there is no reader yet.
+fn reached(at: &Path, mut meanwhile: impl FnMut()) -> std::fs::File {
+    let mut options = std::fs::File::options();
+    // Opens only once there is a reader.
+    options.write(true).custom_flags(libc::O_NONBLOCK);
+    let mut writer = None;
+    wait_for("the check to reach the pipe", || {
+        writer = options.open(at).ok();
+        if writer.is_none() {
+            meanwhile();
+        }
+        writer.is_some()
+    });
+    std::fs::remove_file(at).unwrap();
+    writer.unwrap()
+}
+
+/// Waits for the check of `root` to end: it holds `.jj` locked until then.
+fn wait_for_the_end(root: &Path) {
+    let jj = std::fs::File::open(root.join(".jj")).unwrap();
+    wait_for("the check to end", || jj.try_lock().is_ok());
+}
+
+/// How many checks the daemon has cancelled.
+fn cancels(env: &Env) -> usize {
+    env.log().matches("cancelling the migration check").count()
 }
 
 /// Every file and link of the repository outside staging, `.git` and the
@@ -694,6 +754,27 @@ fn every_next_step_runs_without_jj() {
     assert_ready(&env.follow(&root, &report));
 }
 
+// The check makes a Reef store, which records the git hash of the repository it is made
+// from (R4.16), and reads it back.
+#[test]
+fn a_sha256_repository_is_checked() {
+    let env = Env::start();
+    let root = env.dir().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    env.git(
+        &root,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    std::fs::write(root.join("first"), "one\n").unwrap();
+    env.git(&root, &["add", "-A"]);
+    env.git(&root, &["commit", "-qm", "first"]);
+    env.register(&root);
+
+    let report = env.check(&root);
+
+    assert_ready(&report);
+}
+
 // The converter's refusals of what git holds name commands that mend it.
 #[test]
 fn a_refused_source_names_git_commands_that_help() {
@@ -998,11 +1079,18 @@ fn what_git_cannot_read_is_named_and_its_next_steps_end() {
         "{done}"
     );
 
-    // `reef init` on a registered repository says what it took in.
+    // `reef init` on a registered repository takes nothing in; registering it
+    // again does, and says so.
     env.git(&root, &["checkout", "-q", "main"]);
     env.git(&root, &["branch", "later"]);
     let output = env.reef(&["init", path]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("already registered"),
+        "{}",
+        stderr(&output)
+    );
+    let output = env.register_output(&root);
     let said = "already registered; updated 1 branch from git";
     assert!(stderr(&output).contains(said), "{}", stderr(&output));
 }
@@ -1168,19 +1256,35 @@ fn progress_and_the_deadline_say_what_happens() {
     assert!(output.status.success(), "{}", stderr(&output));
     let said = stderr(&output);
     assert!(said.starts_with("reef: sizing"), "{said}");
+    // The first line the daemon sends: the client prints it whenever it comes.
+    assert!(said.contains("reef: converting objects: 1000/"), "{said}");
     let lines = u64::try_from(said.lines().count()).unwrap();
     assert!(lines <= 2 + seconds / 5, "{seconds} s: {said}");
 
-    let late = env.reef(&["--timeout", "300ms", "repo", "migrate", "--check", path]);
+    // Held where it first reads the repository, before the converter looks for
+    // a cancel, so the deadline passes however fast the machine is. The
+    // deadline only has to be long enough for the daemon to get the request.
+    let first_read = root.join(".jj/repo/store/type");
+    let kind = std::fs::read(&first_read).unwrap();
+    std::fs::remove_file(&first_read).unwrap();
+    make_pipe(&first_read);
+    // A check that was not cancelled stops here, and never ends.
+    make_pipe(&root.join(CONVERTING));
+    let late = env.reef(&["--timeout", "5s", "repo", "migrate", "--check", path]);
     assert_eq!(late.status.code(), Some(6), "{}", stderr(&late));
     assert!(
         stderr(&late).contains("it was cancelled"),
         "{}",
         stderr(&late)
     );
-    wait_for("the daemon to cancel", || {
-        env.log().contains("cancelling the migration check") && !root.join(STAGING).exists()
-    });
+    let mut held = reached(&first_read, || ());
+    // A file again for what reads it later.
+    std::fs::write(&first_read, &kind).unwrap();
+    wait_for("the daemon to cancel", || cancels(&env) == 1);
+    held.write_all(&kind).unwrap();
+    drop(held);
+    wait_for_the_end(&root);
+    assert!(!root.join(STAGING).exists());
 }
 
 #[test]
@@ -1348,26 +1452,28 @@ fn only_a_check_is_answered() {
 #[test]
 fn an_interrupted_check_leaves_the_repository_as_it_was() {
     let mut env = Env::start();
-    let root = env.repository("repo", 3000);
+    let root = env.repository("repo", 1);
     let before = snapshot(&root);
     let client = |child: &Child| Pid::from_raw(i32::try_from(child.id()).unwrap());
 
     // Cancelled, and gone without a word.
     for (round, signal) in [Signal::SIGINT, Signal::SIGKILL].into_iter().enumerate() {
-        let mut check = env.start_check(&root);
+        let (mut check, held) = env.start_held_check(&root);
         kill(client(&check), signal).unwrap();
         check.wait().unwrap();
-        wait_for("the daemon to cancel", || {
-            env.log().matches("cancelling the migration check").count() == round + 1
-                && !root.join(STAGING).exists()
-        });
+        wait_for("the daemon to cancel", || cancels(&env) == round + 1);
+        drop(held);
+        wait_for_the_end(&root);
+        assert!(!root.join(STAGING).exists());
         assert_unchanged(&before, &root);
     }
     assert_ready(&env.check(&root));
 
     // The daemon stopping.
-    let mut check = env.start_check(&root);
+    let (mut check, held) = env.start_held_check(&root);
     kill(env.daemon_pid(), Signal::SIGTERM).unwrap();
+    wait_for("the daemon to cancel", || cancels(&env) == 3);
+    drop(held);
     env.daemon.take().unwrap().wait().unwrap();
     // Nobody cancelled it, and it may be run again.
     assert_eq!(check.wait().unwrap().code(), Some(6));
@@ -1377,7 +1483,7 @@ fn an_interrupted_check_leaves_the_repository_as_it_was() {
 
     // The daemon killed: staging stays, with jj's lock file as a killed `jj`
     // leaves it, and the next check removes both.
-    let mut check = env.start_check(&root);
+    let (mut check, _held) = env.start_held_check(&root);
     kill(env.daemon_pid(), Signal::SIGKILL).unwrap();
     env.daemon.take().unwrap().wait().unwrap();
     check.wait().unwrap();
@@ -1397,11 +1503,11 @@ fn an_interrupted_check_leaves_the_repository_as_it_was() {
 #[test]
 fn two_checks_do_not_run_at_once() {
     let env = Env::start();
-    let root = env.repository("repo", 3000);
+    let root = env.repository("repo", 1);
     let before = snapshot(&root);
     let path = root.to_str().unwrap();
 
-    let mut first = env.start_check(&root);
+    let (mut first, held) = env.start_held_check(&root);
     let second = env.reef(&["repo", "migrate", "--check", path]);
     assert!(!second.status.success());
     assert!(
@@ -1409,6 +1515,7 @@ fn two_checks_do_not_run_at_once() {
         "{}",
         stderr(&second)
     );
+    drop(held);
     let status = first.wait().unwrap();
     assert!(status.success());
 
@@ -1426,9 +1533,27 @@ fn two_checks_do_not_run_at_once() {
 
 #[cfg(target_os = "macos")]
 mod small_volume {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, BufReader};
 
     use super::*;
+
+    /// Starts a check and returns once the converter is under way, and still
+    /// running.
+    fn start_check(env: &Env, root: &Path) -> Child {
+        let mut command = env.reef_command(&["repo", "migrate", "--check", root.to_str().unwrap()]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let started = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.contains("converting"));
+        let started = started.unwrap_or_default();
+        assert!(started.contains("converting objects: 1000/"), "{started}");
+        // Drained, so the client never blocks on a full pipe.
+        std::thread::spawn(move || lines.for_each(drop));
+        child
+    }
 
     fn hdiutil(args: &[&std::ffi::OsStr]) {
         let output = Command::new("hdiutil").args(args).output().unwrap();
@@ -1540,11 +1665,12 @@ mod small_volume {
         assert_ready(&report);
         std::fs::remove_file(filler).unwrap();
 
-        // Full while it converts: the daemon is held while the volume fills.
-        let mut check = env.start_check(&root);
-        kill(env.daemon_pid(), Signal::SIGSTOP).unwrap();
-        let filler = volume.fill(64 << 10);
-        kill(env.daemon_pid(), Signal::SIGCONT).unwrap();
+        // Full while it converts: the check is held while the volume fills. With
+        // this much left the staging store most often runs out as it writes
+        // objects; with much less or more, its database is what says so.
+        let (mut check, held) = env.start_held_check(&root);
+        let filler = volume.fill(256 << 10);
+        drop(held);
         let status = check.wait().unwrap();
         let mut said = String::new();
         check
@@ -1629,7 +1755,7 @@ mod small_volume {
             env.git(&root, &["commit", "-qm", "files"]);
             env.register(&root);
 
-            let mut check = env.start_check(&root);
+            let mut check = start_check(&env, &root);
             std::thread::sleep(Duration::from_millis(pause));
             drop(volume);
             check.wait().unwrap();

@@ -9,16 +9,20 @@
 //! None joins `objects` to what another part of it selected: with no
 //! statistics for a new repository the planner expects one row of it, and
 //! would compare every row with every id.
+//!
+//! A commit's `generation`, the longest path to it from the root, is written
+//! by the statement that sets its `complete`: [`insert`] or [`set_complete`].
+//! Every parent of a complete commit is a complete commit, so has one, in a
+//! database that never held commits written before generations were.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
-use futures::TryStreamExt as _;
 use reef_objects::{Kind, ObjectId};
+use reef_store_core::fetch::{Commit, Read};
 use reef_store_core::names::RepoId;
 use reef_store_core::objects::{Expect, Facts, Known, Partial, Verified, edge_ids};
 use tokio_postgres::GenericClient;
-use tokio_postgres::types::ToSql;
 
 use super::DbError;
 use crate::segment::SegmentId;
@@ -200,41 +204,52 @@ pub(crate) async fn stored(
         .collect()
 }
 
-/// The commits of those of `ids` the repository holds, each with its parents,
-/// and their ancestors; `None` for parents where the object is not a commit.
-/// The ids asked about are answered first, so `limit` is to be at least their
-/// number. No more than `limit` ids are looked up, parents that are not stored
-/// among them, so what one query does is bounded whatever the commits name.
+/// The rows one fetch of a plan's query answers.
+const PORTAL_ROWS: usize = 500;
+
+fn generation(row: &tokio_postgres::Row, column: usize) -> Result<Option<u64>, DbError> {
+    row.get::<_, Option<i64>>(column)
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| DbError::Corrupt("a negative generation".to_owned()))
+}
+
+fn parents(bytes: &[u8]) -> Result<Vec<ObjectId>, DbError> {
+    bytes.chunks(32).map(object_id).collect()
+}
+
+/// What `read` asks for: the commits of those of its ids the repository holds,
+/// and their ancestors down to its floor; `None` where the object is not a
+/// commit. The ids asked about are answered first, so its limit is to be at
+/// least their number. No more than that many ids are looked up, parents that
+/// are not stored among them, so what one query does is bounded whatever the
+/// commits name.
 ///
-/// Each row goes to `row` as it arrives, until it answers `false`. Answers
-/// whether the query's rows all arrived. Postgres ends the query after
-/// `within`, so that it does not go on once its caller has given it up. Unless
-/// the answer is `true`, the connection is in the middle of a transaction and
-/// is not one to use again.
+/// The rows are read through a portal and go to `rows` some hundred at a
+/// time, until it answers `false`. Between two fetches no query runs, so
+/// stopping leaves the connection fit for the next caller. Postgres ends a
+/// fetch after `within`.
 pub(crate) async fn ancestors(
-    client: &impl GenericClient,
+    client: &mut tokio_postgres::Client,
     repo: RepoId,
-    ids: &[ObjectId],
-    limit: usize,
+    read: &Read,
     within: Duration,
-    mut row: impl FnMut(ObjectId, Option<Vec<ObjectId>>) -> bool,
-) -> Result<bool, DbError> {
-    let (repo, ids) = (repo.as_i64(), bytes_of(ids));
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    mut rows: impl FnMut(Vec<(ObjectId, Option<Commit>)>) -> bool,
+) -> Result<(), DbError> {
+    let (repo, ids) = (repo.as_i64(), bytes_of(&read.from));
+    let limit = i64::try_from(read.limit).unwrap_or(i64::MAX);
+    let floor = i64::try_from(read.floor).unwrap_or(i64::MAX);
     let commit = i16::from(Kind::Commit.byte());
-    let parameters: [&(dyn ToSql + Sync); 4] = [&repo, &ids, &limit, &commit];
-    let begin = format!(
-        "BEGIN READ ONLY; SET LOCAL statement_timeout = {}",
-        within.as_millis()
-    );
-    client.batch_execute(&begin).await?;
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let timeout = format!("SET LOCAL statement_timeout = {}", within.as_millis());
+    tx.batch_execute(&timeout).await?;
     // The parents of a commit lead its edges. Only ids go through the
     // recursion, so that Postgres holds little for it and nothing on disk; the
     // parents are read again as the rows are answered. Each step looks one id
     // up at a time: a join would leave the planner, which expects one row of a
     // repository it has no statistics for, to compare every row with every id.
-    let found = client
-        .query_raw(
+    let portal = tx
+        .bind(
             "WITH RECURSIVE walk (object_id) AS (
                  SELECT object_id FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
                UNION
@@ -244,35 +259,43 @@ pub(crate) async fn ancestors(
                      SELECT substring(edges FROM 1 FOR parent_count * 32) AS parents
                      FROM objects
                      WHERE repo_id = $1 AND object_id = walk.object_id AND kind = $4
+                       AND (generation IS NULL OR generation > $5)
                      OFFSET 0
                  ) AS held
                  CROSS JOIN LATERAL generate_series(0, length(held.parents) / 32 - 1) AS nth
              )
-             SELECT found.object_id, found.parents
+             SELECT found.object_id, found.parents, found.generation
              FROM (SELECT object_id FROM walk LIMIT $3) AS named
              CROSS JOIN LATERAL (
-                 SELECT object_id, CASE WHEN kind = $4 THEN
+                 SELECT object_id, generation, CASE WHEN kind = $4 THEN
                             COALESCE(substring(edges FROM 1 FOR parent_count * 32), ''::bytea)
                         END AS parents
                  FROM objects
                  WHERE repo_id = $1 AND object_id = named.object_id
                  OFFSET 0
              ) AS found",
-            parameters,
+            &[&repo, &ids, &limit, &commit, &floor],
         )
         .await?;
-    let mut found = std::pin::pin!(found);
-    while let Some(next) = found.try_next().await? {
-        let parents = next
-            .get::<_, Option<&[u8]>>(1)
-            .map(|parents| parents.chunks(32).map(object_id).collect())
-            .transpose()?;
-        if !row(object_id(next.get(0))?, parents) {
-            return Ok(false);
+    let most = i32::try_from(PORTAL_ROWS).unwrap_or(i32::MAX);
+    loop {
+        let fetched = tx.query_portal(&portal, most).await?;
+        let found = fetched
+            .iter()
+            .map(|row| {
+                let commit = row
+                    .get::<_, Option<&[u8]>>(1)
+                    .map(|bytes| Ok::<_, DbError>((parents(bytes)?, generation(row, 2)?)))
+                    .transpose()?;
+                Ok((object_id(row.get(0))?, commit))
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        if !rows(found) || fetched.len() < PORTAL_ROWS {
+            break;
         }
     }
-    client.batch_execute("COMMIT").await?;
-    Ok(true)
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The sizes of the caller's partial uploads of those of `ids` it has one of.
@@ -295,52 +318,96 @@ pub(crate) async fn upload_sizes(
         .collect()
 }
 
-/// What a new parent needs to know of the stored ones of `ids`, its children.
-/// Each unanchored one that had expired by `expired` is recorded as
-/// resurrected: the new parent is what reaches it now.
+/// What a new parent needs to know of the stored ones of `ids`, its children,
+/// and the generations of the commits among them. Each unanchored one that had
+/// expired by `expired` is recorded as resurrected: the new parent is what
+/// reaches it now.
 pub(crate) async fn children(
     client: &impl GenericClient,
     repo: RepoId,
     ids: &[ObjectId],
     expired: SystemTime,
-) -> Result<HashMap<ObjectId, Known>, DbError> {
+) -> Result<(HashMap<ObjectId, Known>, HashMap<ObjectId, u64>), DbError> {
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     }
     let found = client
         .query(
             "WITH found AS (
-                 SELECT object_id, kind, content_size, level, complete, anchored, retained_until
+                 SELECT object_id, kind, content_size, level, complete, anchored, retained_until,
+                        generation
                  FROM objects WHERE repo_id = $1 AND object_id = ANY($2)
              ), resurrected AS (
                  INSERT INTO gc_resurrected (repo_id, object_id)
                  SELECT $1, object_id FROM found WHERE NOT anchored AND retained_until <= $3
              )
-             SELECT object_id, kind, content_size, level, complete FROM found",
+             SELECT object_id, kind, content_size, level, complete, generation FROM found",
             &[&repo.as_i64(), &bytes_of(ids), &expired],
         )
         .await?;
+    let mut known = HashMap::with_capacity(found.len());
+    let mut generations = HashMap::new();
+    for row in &found {
+        let id = object_id(row.get(0))?;
+        known.insert(
+            id,
+            Known {
+                facts: facts(row)?,
+                complete: row.get(4),
+            },
+        );
+        if let Some(found) = generation(row, 5)? {
+            generations.insert(id, found);
+        }
+    }
+    Ok((known, generations))
+}
+
+/// The generation of each of `commits`, given with its parents: one more than
+/// the highest of theirs, and 1 with none. `below` are those of commits that
+/// are not among `commits`. A commit with a parent in neither gets none.
+fn generations(
+    commits: &HashMap<ObjectId, Vec<ObjectId>>,
+    below: &HashMap<ObjectId, u64>,
+) -> HashMap<ObjectId, u64> {
+    let mut found: HashMap<ObjectId, u64> = HashMap::with_capacity(commits.len());
+    // An explicit stack: a chain is as long as a call can make it. An id is
+    // the hash of what names its parents, so none is under itself.
+    let mut stack: Vec<(ObjectId, bool)> = commits.keys().map(|id| (*id, false)).collect();
+    while let Some((id, parents_done)) = stack.pop() {
+        if found.contains_key(&id) {
+            continue;
+        }
+        let parents = &commits[&id];
+        if !parents_done {
+            stack.push((id, true));
+            stack.extend(
+                parents
+                    .iter()
+                    .filter(|parent| commits.contains_key(parent) && !found.contains_key(parent))
+                    .map(|parent| (*parent, false)),
+            );
+            continue;
+        }
+        let highest = parents.iter().try_fold(0, |highest, parent| {
+            let generation = found.get(parent).or_else(|| below.get(parent))?;
+            Some(highest.max(*generation))
+        });
+        if let Some(highest) = highest {
+            found.insert(id, highest + 1);
+        }
+    }
     found
-        .iter()
-        .map(|row| {
-            Ok((
-                object_id(row.get(0))?,
-                Known {
-                    facts: facts(row)?,
-                    complete: row.get(4),
-                },
-            ))
-        })
-        .collect()
 }
 
 /// Inserts `rows`, which are sorted by id, and answers those that were not
-/// there.
+/// there. `below` are the generations of the stored commits they name.
 pub(crate) async fn insert(
     client: &impl GenericClient,
     repo: RepoId,
     segment: SegmentId,
     rows: &[New<'_>],
+    below: &HashMap<ObjectId, u64>,
     until: SystemTime,
     now: SystemTime,
 ) -> Result<HashSet<ObjectId>, DbError> {
@@ -356,6 +423,17 @@ pub(crate) async fn insert(
     let mut edges = Vec::with_capacity(count);
     let mut offsets = Vec::with_capacity(count);
     let mut complete = Vec::with_capacity(count);
+    let mut generation = Vec::with_capacity(count);
+    let commits: HashMap<ObjectId, Vec<ObjectId>> = rows
+        .iter()
+        .filter(|row| row.complete && row.object.facts.kind == Kind::Commit)
+        .map(|row| {
+            let edges = row.object.edges.iter();
+            let parents = edges.filter(|edge| edge.expect == Expect::Commit);
+            (row.object.id, parents.map(|edge| edge.id).collect())
+        })
+        .collect();
+    let numbered = generations(&commits, below);
     for row in rows {
         let object = row.object;
         let kind = object.facts.kind;
@@ -388,19 +466,27 @@ pub(crate) async fn insert(
         );
         offsets.push(i32::try_from(row.offset).map_err(|_| corrupt())?);
         complete.push(row.complete);
+        generation.push(
+            numbered
+                .get(&object.id)
+                .map(|found| i64::try_from(*found).map_err(|_| corrupt()))
+                .transpose()?,
+        );
     }
     let inserted = client
         .query(
             "INSERT INTO objects
                  (repo_id, object_id, kind, size, content_size, level, change_id, parent_count,
-                  edges, segment_id, segment_offset, complete, retained_until, created_at)
+                  edges, segment_id, segment_offset, complete, retained_until, created_at,
+                  generation)
              SELECT $1, new.object_id, new.kind, new.size, new.content_size, new.level,
                     new.change_id, new.parent_count, new.edges, $2, new.segment_offset,
-                    new.complete, $3, $4
+                    new.complete, $3, $4, new.generation
              FROM unnest($5::bytea[], $6::int2[], $7::int4[], $8::int8[], $9::int2[],
-                         $10::bytea[], $11::int4[], $12::bytea[], $13::int4[], $14::bool[])
+                         $10::bytea[], $11::int4[], $12::bytea[], $13::int4[], $14::bool[],
+                         $15::int8[])
                   AS new(object_id, kind, size, content_size, level, change_id, parent_count,
-                         edges, segment_offset, complete)
+                         edges, segment_offset, complete, generation)
              ON CONFLICT DO NOTHING
              RETURNING object_id",
             &[
@@ -418,14 +504,16 @@ pub(crate) async fn insert(
                 &edges,
                 &offsets,
                 &complete,
+                &generation,
             ],
         )
         .await?;
     inserted.iter().map(|row| object_id(row.get(0))).collect()
 }
 
-/// Sets `complete` on `ids`, each of which a walk found whole. The flag is
-/// never taken back.
+/// Sets `complete` on `ids`, each of which a walk found whole, and the
+/// generation of the commits among them. The flag is never taken back. The
+/// parents of each commit are among `ids` or complete.
 pub(crate) async fn set_complete(
     client: &impl GenericClient,
     repo: RepoId,
@@ -435,20 +523,59 @@ pub(crate) async fn set_complete(
         return Ok(());
     }
     let repo = repo.as_i64();
+    let commit = i16::from(Kind::Commit.byte());
     // Locked in id order first: an `UPDATE` alone takes no order.
-    client
-        .execute(
-            "SELECT FROM objects
+    let locked = client
+        .query(
+            "SELECT object_id, CASE WHEN kind = $3 THEN
+                        substring(edges FROM 1 FOR parent_count * 32)
+                    END
+             FROM objects
              WHERE repo_id = $1 AND object_id = ANY($2) AND NOT complete
              ORDER BY object_id FOR UPDATE",
-            &[&repo, &bytes_of(ids)],
+            &[&repo, &bytes_of(ids), &commit],
         )
         .await?;
+    let mut commits = HashMap::new();
+    for row in &locked {
+        if let Some(bytes) = row.get::<_, Option<&[u8]>>(1) {
+            commits.insert(object_id(row.get(0))?, parents(bytes)?);
+        }
+    }
+    let outside: Vec<ObjectId> = commits
+        .values()
+        .flatten()
+        .filter(|parent| !commits.contains_key(parent))
+        .copied()
+        .collect();
+    let mut below = HashMap::new();
+    if !outside.is_empty() {
+        let found = client
+            .query(
+                "SELECT object_id, generation FROM objects
+                 WHERE repo_id = $1 AND object_id = ANY($2) AND generation IS NOT NULL",
+                &[&repo, &bytes_of(&outside)],
+            )
+            .await?;
+        for row in &found {
+            if let Some(found) = generation(row, 1)? {
+                below.insert(object_id(row.get(0))?, found);
+            }
+        }
+    }
+    // One value for all the rows, by id in hex, and looked up by search: a
+    // join with the new values could compare every row with every id.
+    let numbered = generations(&commits, &below)
+        .iter()
+        .map(|(id, generation)| format!("\"{}\":{generation}", id.hex()))
+        .collect::<Vec<_>>()
+        .join(",");
     client
         .execute(
-            "UPDATE objects SET complete = true
+            "UPDATE objects SET complete = true,
+                 generation = ($3::text::jsonb ->> encode(object_id, 'hex'))::bigint
              WHERE repo_id = $1 AND object_id = ANY($2) AND NOT complete",
-            &[&repo, &bytes_of(ids)],
+            &[&repo, &bytes_of(ids), &format!("{{{numbered}}}")],
         )
         .await?;
     Ok(())

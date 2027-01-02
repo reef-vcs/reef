@@ -415,6 +415,30 @@ async fn an_acknowledgement_is_read_for_its_ids_alone() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_store_that_leaves_out_change_ids_is_too_old() {
+    ticker();
+    let [kept, dropped] = ["1".repeat(32), "2".repeat(32)];
+    // A store before revision 4 answers with what it linked: nothing, or what
+    // an earlier writer did.
+    for answered in [Vec::new(), vec![kept.clone()]] {
+        let stored = v1::StoredAttestation {
+            change_ids: answered,
+            ..acknowledged(b"sent", None)
+        };
+        let fake = Fake::start(acknowledging(vec![stored])).await;
+        let repository = crate::positions::open_with(&fake, std::sync::Arc::default()).await;
+        let error = repository
+            .put_attestations(&[NewAttestation {
+                attestation: attestation(b"sent"),
+                change_ids: vec![kept.clone(), dropped.clone()],
+            }])
+            .await
+            .expect_err("no link for one of the ids");
+        assert!(matches!(error, SyncError::StoreTooOld), "{error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_partial_upload_that_never_grows_is_given_up() {
     // A client that takes this for progress never stops: the store ends it.
     let parts = AtomicU64::new(0);
