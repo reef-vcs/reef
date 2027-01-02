@@ -194,7 +194,7 @@ impl Drop for Entry {
 //    made.
 // 3. A database read (half of them a token), for one query.
 // 4. A round's part of the decoding memory, from before its bytes are read
-//    until they are decoded: the token's share (`DECODING` less
+//    until they are decoded (5 says when longer): the token's share (`DECODING` less
 //    `NARROW_DECODING`), then the wide plans' part of it, then the replica's.
 //    A wide plan holds the wide plans' part while it waits for the replica's,
 //    where the other wide plan would wait in the same line behind it.
