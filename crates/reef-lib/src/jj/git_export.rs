@@ -351,6 +351,8 @@ pub struct Exporter<'a> {
     known: HashMap<(MapKind, ObjectId), gix::ObjectId>,
     /// What was computed and is not saved yet.
     computed: Vec<(MapKind, ObjectId, gix::ObjectId)>,
+    /// Set once a save failed, after which nothing more is saved.
+    unsaved: bool,
     /// Git repositories that may still hold an old tree this rule cannot write.
     originals: Vec<gix::Repository>,
     /// Reef trees checked against the git tree of that id ([`walk`]).
@@ -377,6 +379,7 @@ impl<'a> Exporter<'a> {
             gate: false,
             known: HashMap::new(),
             computed: Vec::new(),
+            unsaved: false,
             originals: Vec::new(),
             verified: HashSet::new(),
         })
@@ -387,7 +390,7 @@ impl<'a> Exporter<'a> {
     pub async fn id(&mut self, commit: &CommitId) -> Result<gix::ObjectId, ExportError> {
         let found = self.commit(reef_id(commit.as_bytes())?).await;
         // Also after a refusal: what was computed on the way is right.
-        self.save()?;
+        self.save();
         found
     }
 
@@ -470,7 +473,7 @@ impl<'a> Exporter<'a> {
                 found.push(CommitId::from_bytes(id.as_bytes()));
             }
         }
-        self.save()?;
+        self.save();
         Ok(found)
     }
 
@@ -507,7 +510,7 @@ impl<'a> Exporter<'a> {
             let body =
                 commit_body(self.hash, &commit, &parents, &tree).map_err(|why| refused(id, why))?;
             let git = object_id(&commit_id(self.hash, &body)?)?;
-            self.remember(MapKind::Commit, id, git)?;
+            self.remember(MapKind::Commit, id, git);
             pending.pop();
         }
         self.known(MapKind::Commit, want)
@@ -570,7 +573,7 @@ impl<'a> Exporter<'a> {
             }
             let body = tree_body(self.hash, &named)?;
             let git = object_id(&tree_body_id(self.hash, &body)?)?;
-            self.remember(MapKind::Tree, id, git)?;
+            self.remember(MapKind::Tree, id, git);
             pending.pop();
         }
         self.known(MapKind::Tree, root)
@@ -602,7 +605,7 @@ impl<'a> Exporter<'a> {
             BackendError::Other(format!("object {} cannot be hashed for git", id.hex()).into())
         })?;
         let git = object_id(&git)?;
-        self.remember(kind, id, git)?;
+        self.remember(kind, id, git);
         Ok(git)
     }
 
@@ -636,24 +639,21 @@ impl<'a> Exporter<'a> {
         })
     }
 
-    fn remember(
-        &mut self,
-        kind: MapKind,
-        id: ObjectId,
-        git: gix::ObjectId,
-    ) -> Result<(), ExportError> {
+    fn remember(&mut self, kind: MapKind, id: ObjectId, git: gix::ObjectId) {
         self.known.insert((kind, id), git);
         self.computed.push((kind, id, git));
         // The gate keeps the last ids of a walk when not all fit, so it adds them at once.
         if !self.gate && self.computed.len() >= SAVE_EVERY {
-            self.save()?;
+            self.save();
         }
-        Ok(())
     }
 
     /// Saves what was computed: to `git_exports` in one transaction, or for the gate the
     /// trees and commits to [`GateMemory`].
-    fn save(&mut self) -> Result<(), ExportError> {
+    ///
+    /// `git_exports` only saves time, so a save that fails ends nothing: this run then keeps
+    /// its ids to itself, and the next computes them again.
+    fn save(&mut self) {
         let computed = std::mem::take(&mut self.computed);
         if self.gate {
             let ids = computed
@@ -662,14 +662,16 @@ impl<'a> Exporter<'a> {
                 .map(|(_, id, git)| (id, git))
                 .collect();
             locked(&self.backend.gate().ids).add(ids);
-        } else {
+        } else if !self.unsaved {
             let rows: Vec<_> = computed
                 .into_iter()
                 .map(|(kind, id, git)| (kind, id, git.as_bytes().to_vec()))
                 .collect();
-            self.backend.cache().remember_exports(&rows)?;
+            if let Err(error) = self.backend.cache().remember_exports(&rows) {
+                tracing::warn!(error = %error, "git ids are not being saved");
+                self.unsaved = true;
+            }
         }
-        Ok(())
     }
 }
 
@@ -1055,11 +1057,48 @@ mod tests {
             .map(|n| ObjectId::of(&n.to_le_bytes()))
             .collect();
         for &id in &ids {
-            exporter
-                .remember(MapKind::File, id, gix::ObjectId::from([1; 20]))
-                .unwrap();
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
         }
         let cache = exporter.backend.cache();
         assert!(cache.exported(MapKind::File, &ids[0]).unwrap().is_some());
+    }
+
+    /// A save that fails is not tried again: each try can wait as long as the lock is held.
+    #[tokio::test]
+    async fn a_save_that_fails_is_not_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = user_settings(&Identity {
+            name: "Reef Test".into(),
+            email: "reef-test@example.com".into(),
+        })
+        .unwrap();
+        let repo = Repo::init_reef(dir.path(), &settings).await.unwrap();
+        let head = repo.readonly();
+        let mut exporter = Exporter::new(&head).unwrap();
+        let ids: Vec<ObjectId> = (0..40_000u32)
+            .map(|n| ObjectId::of(&n.to_le_bytes()))
+            .collect();
+        let index = dir.path().join(".jj/repo/store/reef/index.sqlite3");
+        let other = rusqlite::Connection::open(index).unwrap();
+        let cache = exporter.backend.cache().clone();
+        cache
+            .set_busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (first, second) = ids.split_at(20_000);
+        for &id in first {
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
+        }
+        other.execute_batch("ROLLBACK").unwrap();
+        for &id in second {
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
+        }
+        assert!(
+            cache
+                .exported(MapKind::File, &ids[39_999])
+                .unwrap()
+                .is_none()
+        );
     }
 }

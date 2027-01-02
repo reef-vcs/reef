@@ -181,7 +181,7 @@ impl Exporter<'_> {
         };
         let done = self.write_range(heads, have, &mut walk).await;
         // Also after a refusal: what was computed on the way is right.
-        self.save()?;
+        self.save();
         done?;
         Ok(walk.exported)
     }
@@ -268,7 +268,7 @@ impl Exporter<'_> {
             }
         }
         walk.put(Kind::Commit, git, body.len() as u64, &mut &*body, None)?;
-        self.remember(MapKind::Commit, id, git)?;
+        self.remember(MapKind::Commit, id, git);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
-//! Reading an export back before it is given its name: opened afresh, the pack and its index
-//! held against what was written, every object hashed, and everything every ref reaches found
-//! in the pack.
+//! Reading an export back before it is given its name: the files and the pack's index held
+//! against the bytes that were written, the repository opened afresh, every object hashed,
+//! and everything every ref reaches found in the pack.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -15,11 +15,19 @@ use crate::jj::git_export::pack::{Packed, checksum, index_bytes};
 
 pub(super) fn read_back(
     dir: &Path,
+    files: &[(&str, String)],
     pack: gix::ObjectId,
     written: &[Packed],
     roots: &[gix::ObjectId],
 ) -> Result<()> {
     let bad = |what: String| ExportDirError::ReadBack(what);
+    // The walk's roots are the ids asked for, so what the files say of them is held here.
+    for (name, contents) in files {
+        let path = dir.join(name);
+        if std::fs::read(&path).map_err(io_at(&path))? != contents.as_bytes() {
+            return Err(bad(format!("{name} is not as written")));
+        }
+    }
     let path = dir.join(format!("objects/pack/pack-{pack}.pack"));
     check_pack(&path, pack, written.len())?;
     // Every byte of the index follows from the objects written, their CRCs among them.
@@ -190,7 +198,7 @@ mod tests {
         let out = dir.path().join("out.git");
         let (pack, objects) = packed(&out);
         let roots: Vec<gix::ObjectId> = objects.iter().map(|object| object.id).collect();
-        read_back(&out, pack, &objects, &roots).unwrap();
+        read_back(&out, &[], pack, &objects, &roots).unwrap();
 
         let path = out.join(format!("objects/pack/pack-{pack}.pack"));
         let index = path.with_extension("idx");
@@ -207,7 +215,7 @@ mod tests {
             let at = at.unwrap_or(damaged.len() - 1);
             damaged[at] ^= 1;
             std::fs::write(file, damaged).unwrap();
-            let result = read_back(&out, pack, &objects, &roots);
+            let result = read_back(&out, &[], pack, &objects, &roots);
             assert!(
                 matches!(result, Err(ExportDirError::ReadBack(_))),
                 "{what}: {result:?}"
@@ -227,7 +235,7 @@ mod tests {
         std::fs::write(&path, wrong).unwrap();
         let bytes = index_bytes(gix::hash::Kind::Sha1, &objects, named).unwrap();
         std::fs::write(path.with_extension("idx"), bytes).unwrap();
-        let result = read_back(&out, named, &objects, &roots);
+        let result = read_back(&out, &[], named, &objects, &roots);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "a count summed wrong: {result:?}"
@@ -248,7 +256,7 @@ mod tests {
             index_bytes(gix::hash::Kind::Sha1, &objects, pack).unwrap(),
         )
         .unwrap();
-        let result = read_back(&out, pack, &objects, &[]);
+        let result = read_back(&out, &[], pack, &objects, &[]);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "{result:?}"
@@ -262,7 +270,7 @@ mod tests {
         let out = dir.path().join("out.git");
         let (pack, objects) = packed(&out);
         let empty = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
-        let result = read_back(&out, pack, &objects, &[empty]);
+        let result = read_back(&out, &[], pack, &objects, &[empty]);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "{result:?}"
@@ -286,10 +294,37 @@ mod tests {
         let path = out.join(format!("objects/pack/pack-{pack}.pack"));
         std::fs::rename(&temporary, &path).unwrap();
         std::fs::rename(&index, path.with_extension("idx")).unwrap();
-        let result = read_back(&out, pack, &objects, &[id]);
+        let result = read_back(&out, &[], pack, &objects, &[id]);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn a_file_that_is_not_as_written_fails_the_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.git");
+        let (pack, objects) = packed(&out);
+        let files = [
+            ("HEAD", "ref: refs/heads/main\n".to_owned()),
+            ("config", "[core]\n\tbare = true\n".to_owned()),
+            ("packed-refs", "# pack-refs with: sorted \n".to_owned()),
+        ];
+        for (name, contents) in &files {
+            std::fs::write(out.join(name), contents).unwrap();
+        }
+        read_back(&out, &files, pack, &objects, &[]).unwrap();
+        for (name, contents) in &files {
+            for changed in ["", "ref: refs/heads/other\n"] {
+                std::fs::write(out.join(name), changed).unwrap();
+                let result = read_back(&out, &files, pack, &objects, &[]);
+                assert!(
+                    matches!(&result, Err(ExportDirError::ReadBack(what)) if what.starts_with(name)),
+                    "{name} as {changed:?}: {result:?}"
+                );
+            }
+            std::fs::write(out.join(name), contents).unwrap();
+        }
     }
 }

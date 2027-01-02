@@ -8,7 +8,7 @@
 mod export_fixtures;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -19,8 +19,8 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use reef_lib::jj::Repo;
 use reef_lib::jj::git_export::{
-    DirExport, ExportDirError, ExportError, ExportRequest, NotExportable, OriginField, Why,
-    export_to_dir,
+    DirExport, ExportDirError, ExportError, ExportRequest, LeftOut, NotExportable, OriginField,
+    Why, export_to_dir,
 };
 use reef_pack::MapKind;
 
@@ -431,10 +431,10 @@ async fn a_large_file_is_written_whole() {
 
 // ---------------------------------------------------------------- the target
 
-/// An export never writes into a directory that holds anything, an earlier export's
-/// included: a host or a clone of it is brought up to date with `git push`.
+/// An export makes its target and writes into nothing that is there, an earlier export or
+/// an empty directory included: a host or a clone is brought up to date with `git push`.
 #[tokio::test]
-async fn a_target_that_holds_anything_is_left_as_it_is() {
+async fn a_target_that_exists_is_refused() {
     let migrated = migrated("sha1").await;
     let dir = migrated.dir.path();
     export(&migrated).await;
@@ -442,30 +442,42 @@ async fn a_target_that_holds_anything_is_left_as_it_is() {
     write(&full, "mine", "mine\n");
     let file = dir.join("file");
     std::fs::write(&file, "mine\n").unwrap();
+    // One only its owner may read, as somebody makes it for a private history.
     let empty = dir.join("empty");
     std::fs::create_dir(&empty).unwrap();
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
     let link = dir.join("link");
     symlink(&empty, &link).unwrap();
-    let bare = dir.join("bare.git");
-    git(dir, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    let dangling = dir.join("dangling");
+    symlink(dir.join("nowhere"), &dangling).unwrap();
 
     let before = snapshot(dir);
-    // Refused for what it is, before anything is written.
+    let there = "something is there already, and not even an empty directory is replaced";
     for (path, reason) in [
-        (migrated.out(), "it is not empty"),
-        (full, "it is not empty"),
-        (bare, "it is not empty"),
-        (file, "it is a link or a file"),
-        (link.clone(), "it is a link or a file"),
-        (dir.join("link/"), "it is a link or a file"),
-        (dir.join("link/."), "it is a link or a file"),
+        (migrated.out(), there),
+        (full, there),
+        (empty.clone(), there),
+        (file, there),
+        (link.clone(), there),
+        (dir.join("link/"), there),
+        (dir.join("link/."), there),
+        (dangling, there),
+        // With the slash, `mkdir` would make what the link names.
+        (dir.join("dangling/"), there),
         (empty.join(".."), "name the directory itself"),
     ] {
         let result = export_to(&migrated, &path, None).await;
+        let error = result.expect_err(reason);
         assert!(
-            matches!(&result, Err(ExportDirError::Occupied { why, .. }) if why == reason),
-            "{}: {result:?}",
+            matches!(&error, ExportDirError::Occupied { why, .. } if why == reason),
+            "{}: {error:?}",
             path.display()
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("name a path that is not there yet"),
+            "{error}"
         );
     }
     let changed: Vec<PathBuf> = snapshot(dir)
@@ -475,9 +487,40 @@ async fn a_target_that_holds_anything_is_left_as_it_is() {
         .filter(|path| !path.starts_with("repo"))
         .collect();
     assert_eq!(changed, Vec::<PathBuf>::new());
+    let mode = std::fs::metadata(&empty).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(unfinished(dir), Vec::<PathBuf>::new());
+}
 
-    export_to(&migrated, &empty, None).await.unwrap();
-    assert_eq!(fsck(&empty), BTreeSet::new());
+/// The remembered ids only save time, so an export that cannot write them goes on: somebody
+/// who wants to leave must not be kept by a locked index.
+#[tokio::test]
+async fn an_export_goes_on_when_its_ids_cannot_be_saved() {
+    let migrated = migrated("sha1").await;
+    let free = export(&migrated).await;
+    let index = migrated.root.join(".jj/repo/store/reef/index.sqlite3");
+    let connection = rusqlite::Connection::open(index).unwrap();
+    connection.execute_batch("DELETE FROM git_exports").unwrap();
+
+    let repo = load(&migrated.root).await;
+    let timeout = std::time::Duration::from_millis(50);
+    backend(&repo).cache().set_busy_timeout(timeout).unwrap();
+    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let originals = migrated.git();
+    let request = ExportRequest {
+        branches: &branches(&repo),
+        originals: Some(&originals),
+        min_free_bytes: 0,
+    };
+    let locked = migrated.dir.path().join("locked.git");
+    let made = export_to_dir(&repo, &locked, &request).await.unwrap();
+    assert_eq!(made.refs, free.refs);
+    assert_same(&migrated.git(), &locked);
+    connection.execute_batch("ROLLBACK").unwrap();
+    let saved: u32 = connection
+        .query_row("SELECT count(*) FROM git_exports", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(saved, 0);
 }
 
 /// A refused export leaves nothing behind, so `HEAD` is the branch of the one that is made.
@@ -600,6 +643,7 @@ async fn every_ref_the_export_lacks_is_named() {
     let migrated = migrated("sha1").await;
     let git_dir = migrated.git();
     let head = git(&git_dir, &["rev-parse", "main"]);
+    git(&git_dir, &["update-ref", "refs/heads/gone", &head]);
     git(&git_dir, &["update-ref", "refs/notes/commits", &head]);
     git(&git_dir, &["update-ref", "refs/stash", &head]);
     git(&git_dir, &["update-ref", "refs/remotes/origin/main", &head]);
@@ -621,6 +665,10 @@ async fn every_ref_the_export_lacks_is_named() {
     let main = bookmark(&repo, "main");
     let conflicted = RefTarget::from_legacy_form([nothing.clone()], [main, nothing]);
     tag(&migrated, "torn", conflicted).await;
+    // A branch made in the repository after the migration, which git never had.
+    let repo = load(&migrated.root).await;
+    let main = bookmark(&repo, "main");
+    migrated.commit(&main, "new", b"new\n", "since").await;
 
     let made = export_branches(&migrated, &migrated.out(), &["nothing"])
         .await
@@ -634,6 +682,8 @@ async fn every_ref_the_export_lacks_is_named() {
     for (name, why) in [
         ("refs/heads/main", Why::NotAsked),
         ("refs/heads/topic-0", Why::NotAsked),
+        ("refs/heads/since", Why::NotInOriginals),
+        ("refs/heads/gone", Why::NotAsked),
         ("refs/notes/commits", Why::NotBranchOrTag),
         ("refs/stash", Why::NotBranchOrTag),
         ("refs/remotes/origin/main", Why::NotBranchOrTag),
@@ -662,6 +712,21 @@ async fn every_ref_the_export_lacks_is_named() {
         ["refs/heads/nothing", "refs/tags/key", "refs/tags/snapshot"]
     );
     assert_eq!(fsck(&migrated.out()), BTreeSet::new());
+
+    // Without the originals nothing says which branches they have.
+    let repo = load(&migrated.root).await;
+    let request = ExportRequest {
+        branches: &[("nothing".to_owned(), bookmark(&repo, "nothing"))],
+        originals: None,
+        min_free_bytes: 0,
+    };
+    let bare = migrated.dir.path().join("alone.git");
+    let made = export_to_dir(&repo, &bare, &request).await.unwrap();
+    let since = LeftOut {
+        name: "refs/heads/since".to_owned(),
+        why: Why::NotAsked,
+    };
+    assert!(made.left_out.contains(&since), "{:?}", made.left_out);
 }
 
 #[tokio::test]
@@ -792,12 +857,13 @@ async fn child_export() {
     println!("FAILED {error:?}: {error}");
 }
 
-const POINTS: [&str; 6] = [
+const POINTS: [&str; 7] = [
     "Made",
     "Writing",
     "PackSynced",
     "Written",
     "ReadBack",
+    "Claimed",
     "Published",
 ];
 
@@ -821,29 +887,35 @@ async fn a_killed_run_leaves_the_target_as_it_was() {
     let dir = migrated.dir.path();
     let out = migrated.out();
     for point in POINTS {
-        // A target that is not there, and one that is an empty directory.
-        for made in [false, true] {
-            let _ = std::fs::remove_dir_all(&out);
-            if made {
-                std::fs::create_dir(&out).unwrap();
-            }
-            kill_at(&migrated.root, point);
-            assert_eq!(unfinished(dir).len(), 1, "{point}");
-            if point == "Published" {
+        kill_at(&migrated.root, point);
+        let left = unfinished(dir);
+        assert_eq!(left.len(), 1, "{point}");
+        match point {
+            "Published" => {
                 assert_same(&migrated.git(), &out);
                 assert_eq!(fsck(&out), BTreeSet::new());
-            } else if made {
-                assert_eq!(snapshot(&out), BTreeMap::new(), "{point}");
-            } else {
-                assert!(!out.exists(), "{point}");
             }
-            // The next export beside it removes what was left.
-            let next = dir.join("next.git");
-            let _ = std::fs::remove_dir_all(&next);
-            let export = export_to(&migrated, &next, None).await.unwrap();
-            assert_eq!(export.unfinished, Vec::<PathBuf>::new(), "{point}");
-            assert_eq!(unfinished(dir), Vec::<PathBuf>::new(), "{point}");
+            // Between the two steps of the last: an empty directory, which the next run
+            // to it refuses.
+            "Claimed" => {
+                assert_eq!(snapshot(&out), BTreeMap::new());
+                let again = export_to(&migrated, &out, None).await;
+                assert!(
+                    matches!(again, Err(ExportDirError::Occupied { .. })),
+                    "{again:?}"
+                );
+            }
+            _ => assert!(!out.exists(), "{point}"),
         }
+        // The next export beside it names what was left and leaves it.
+        let before = snapshot(&left[0]);
+        let next = dir.join("next.git");
+        let export = export_to(&migrated, &next, None).await.unwrap();
+        assert_eq!(export.unfinished, left, "{point}");
+        assert_eq!(snapshot(&left[0]), before, "{point}");
+        std::fs::remove_dir_all(&left[0]).unwrap();
+        std::fs::remove_dir_all(&next).unwrap();
+        let _ = std::fs::remove_dir_all(&out);
     }
 }
 
@@ -869,54 +941,33 @@ async fn a_write_that_fails_leaves_nothing_and_names_the_file() {
     }
 }
 
-/// What is not provably an ended run's is left and named.
+/// An export removes only what it made: what is named like an unfinished one may be another
+/// machine's, running, or a copy somebody keeps.
 #[tokio::test]
-async fn only_what_an_ended_run_left_is_removed() {
+async fn what_looks_like_an_unfinished_export_is_named_and_left() {
     let migrated = migrated("sha1").await;
     let dir = migrated.dir.path();
-    // A run's own, left by a kill, to copy the marker from.
+    // A run's own, left by a kill.
     kill_at(&migrated.root, "Written");
     let ended = unfinished(dir).pop().unwrap();
-    let marker = std::fs::read(ended.join("reef-export-unfinished")).unwrap();
-    let like = |name: &str| {
-        let made = dir.join(format!("reef-export-unfinished-{name}"));
-        std::fs::create_dir_all(made.join("repository")).unwrap();
-        std::fs::write(made.join("reef-export-unfinished"), &marker).unwrap();
-        made
-    };
-    let held = like("held");
-    let lock = std::fs::File::open(&held).unwrap();
-    lock.lock().unwrap();
-    let added = like("added");
-    std::fs::write(added.join("mine"), "mine\n").unwrap();
-    let unmarked = dir.join("reef-export-unfinished-unmarked");
-    write(&unmarked, "repository/mine", "mine\n");
-    let other = like("other");
-    std::fs::write(other.join("reef-export-unfinished"), "mine\n").unwrap();
-    let target = like("target");
-    let link = dir.join("reef-export-unfinished-link");
+    let mut name = ended.clone().into_os_string();
+    name.push(" copy");
+    let copy = PathBuf::from(name);
+    write(&copy, "repository/my-notes", "mine\n");
+    let note = std::fs::read(ended.join("reef-export-unfinished")).unwrap();
+    std::fs::write(copy.join("reef-export-unfinished"), note).unwrap();
     let aside = dir.join("aside");
-    std::fs::rename(&target, &aside).unwrap();
+    write(&aside, "repository/mine", "mine\n");
+    let link = dir.join("reef-export-unfinished-link");
     symlink(&aside, &link).unwrap();
 
-    let kept = snapshot(&aside);
+    let kept = [snapshot(&ended), snapshot(&copy), snapshot(&aside)];
     let export = export_to(&migrated, &migrated.out(), None).await.unwrap();
-    let mut expected = vec![added.clone(), held.clone(), link, other, unmarked.clone()];
+    let mut expected = vec![ended.clone(), copy.clone(), link.clone()];
     expected.sort();
     assert_eq!(export.unfinished, expected);
-    assert!(!ended.exists(), "what the kill left is still there");
-    assert_eq!(snapshot(&aside), kept);
-    assert_eq!(std::fs::read(added.join("mine")).unwrap(), b"mine\n");
-    assert!(added.join("repository").is_dir());
-    assert!(added.join("reef-export-unfinished").is_file());
-    assert!(unmarked.join("repository/mine").exists());
-
-    // Once nothing holds it, it is an ended run's.
-    drop(lock);
-    export_to(&migrated, &dir.join("again.git"), None)
-        .await
-        .unwrap();
-    assert!(!held.exists());
+    assert_eq!([snapshot(&ended), snapshot(&copy), snapshot(&aside)], kept);
+    assert_eq!(std::fs::read_link(&link).unwrap(), aside);
 }
 
 // ---------------------------------------------------------------- lies

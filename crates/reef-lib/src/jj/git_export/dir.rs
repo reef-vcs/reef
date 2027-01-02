@@ -1,12 +1,12 @@
 //! [`export_to_dir`]: a Reef-backend repository written out as a new bare git repository,
 //! which needs nothing of Reef to use.
 //!
-//! An export always makes a whole new repository. It is written in a directory of its own
-//! beside the target, read back there, and renamed to the target as the last step, so a
-//! target that is there is a whole one, and a run that is killed or refused leaves the target
-//! as it was. Nothing is ever added to a repository somebody may be using: whoever has an
-//! older export, or a host, to bring up to date exports to a new directory and runs
-//! `git push` from it, and git's own rules protect what others pushed there.
+//! An export always makes a whole new repository, at a target that is not there yet. It is
+//! written in a directory of its own beside the target, read back there, and renamed to the
+//! target as the last step, so a target that holds a repository holds a whole one. Nothing
+//! that another made is replaced or removed, and nothing is added to a repository somebody
+//! may be using: whoever has an older export, or a host, to bring up to date exports to a new
+//! directory and runs `git push` from it, and git's own rules protect what others pushed.
 
 mod tags;
 mod unfinished;
@@ -67,8 +67,9 @@ pub struct DirExport {
     /// Every ref of [`ExportRequest::originals`], and every tag of the repository, that the
     /// export does not have. Without the originals nothing is known of what only they hold.
     pub left_out: Vec<LeftOut>,
-    /// Directories beside the target that look like unfinished exports and were left there:
-    /// a run holds them, or nothing shows that a run made them.
+    /// What beside the target is named like an unfinished export, and was not touched. One
+    /// that was killed leaves its directory there; another export may still be writing one,
+    /// so it is to be deleted when none is.
     pub unfinished: Vec<PathBuf>,
 }
 
@@ -88,11 +89,14 @@ pub struct LeftOut {
 pub enum Why {
     /// A branch that was not asked for.
     NotAsked,
+    /// A branch of the repository that was not asked for and that the originals do not
+    /// have: no git repository holds it.
+    NotInOriginals,
     /// A tag whose commit is not in the history of any branch asked for.
     OutsideHistory,
     /// A tag of a commit that the repository has no tag for.
     NoTag,
-    /// A tag with a conflict.
+    /// A branch or tag with a conflict.
     Conflicted,
     /// A tag that names another ref.
     Symbolic,
@@ -116,11 +120,11 @@ pub enum ExportDirError {
     /// No branch was asked for, or one is at no commit.
     #[error("there is no commit to export{}", .0.as_ref().map(|name| format!(" for {name}")).unwrap_or_default())]
     NoCommit(Option<String>),
-    /// The target is there and is not an empty directory.
+    /// Something is at the target.
     #[error(
-        "{} cannot be exported to: {why}. An export makes a whole new repository: name a \
-         directory that does not exist or is empty. To bring an older export or a host up to \
-         date, `git push` to it from the new one",
+        "{} cannot be exported to: {why}. An export makes a whole new repository: name a path \
+         that is not there yet. To bring an older export or a host up to date, `git push` to \
+         it from the new one",
         dir.display()
     )]
     Occupied {
@@ -214,6 +218,7 @@ enum Point {
     PackSynced,
     Written,
     ReadBack,
+    Claimed,
     Published,
 }
 
@@ -250,7 +255,7 @@ fn write_new(path: &Path, contents: &str) -> Result<()> {
     written.map_err(io_at(path))
 }
 
-/// The directory to export to, and the one it is in.
+/// The directory to export to, which is not there, and the one it is to be in.
 fn target(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     // Without a trailing `/` or `.`, which would follow a link.
     let target: PathBuf = dir.components().collect();
@@ -267,16 +272,11 @@ fn target(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         parent.to_owned()
     };
     match std::fs::symlink_metadata(&target) {
-        Ok(found) if found.is_dir() => {
-            if std::fs::read_dir(&target)
-                .map_err(io_at(&target))?
-                .next()
-                .is_some()
-            {
-                return Err(occupied("it is not empty"));
-            }
+        Ok(_) => {
+            return Err(occupied(
+                "something is there already, and not even an empty directory is replaced",
+            ));
         }
-        Ok(_) => return Err(occupied("it is a link or a file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_at(&target)(error)),
     }
@@ -358,6 +358,18 @@ impl Plan {
             return Err(ExportDirError::NoCommit(None));
         }
         let mut left_out = Vec::new();
+        for (name, target) in repo.view().local_bookmarks() {
+            let name = format!("refs/heads/{}", name.as_str());
+            if refs.contains_key(&name) {
+                continue;
+            }
+            let why = if target.as_normal().is_some() {
+                Why::NotAsked
+            } else {
+                Why::Conflicted
+            };
+            left_out.push(LeftOut { name, why });
+        }
         let mut tags = Vec::new();
         for (name, target) in repo.view().local_tags() {
             let name = format!("refs/tags/{}", name.as_str());
@@ -408,7 +420,18 @@ impl Plan {
                 .iter()
                 .map(|left| left.name.as_str())
                 .collect();
+            // A branch not asked for that the originals lack is in no git repository.
+            let only_here: Vec<usize> = (0..self.left_out.len())
+                .filter(|&n| {
+                    let left = &self.left_out[n];
+                    left.why == Why::NotAsked
+                        && matches!(originals.try_find_reference(&left.name), Ok(None))
+                })
+                .collect();
             let found = tags::survey(originals, &exported, &settled)?;
+            for n in only_here {
+                self.left_out[n].why = Why::NotInOriginals;
+            }
             self.left_out.extend(found.left_out);
             for (name, target) in found.tags {
                 self.refs.insert(name, Source::Object(target));
@@ -461,8 +484,9 @@ fn open_originals(path: &Path, hash: gix::hash::Kind) -> Result<gix::Repository>
     Ok(repo)
 }
 
-/// Makes `dir`, which is empty, a bare repository with `HEAD` on the branch `head`.
-fn lay_out(dir: &Path, hash: gix::hash::Kind, head: &str) -> Result<()> {
+/// Makes `dir`, which is empty, a bare repository with `HEAD` on the branch `head`, and
+/// returns the files it wrote.
+fn lay_out(dir: &Path, hash: gix::hash::Kind, head: &str) -> Result<Vec<(&'static str, String)>> {
     for name in [
         "objects",
         "objects/info",
@@ -481,8 +505,14 @@ fn lay_out(dir: &Path, hash: gix::hash::Kind, head: &str) -> Result<()> {
         }
         _ => "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n",
     };
-    write_new(&dir.join("config"), config)?;
-    write_new(&dir.join("HEAD"), &format!("ref: refs/heads/{head}\n"))
+    let files = vec![
+        ("config", config.to_owned()),
+        ("HEAD", format!("ref: refs/heads/{head}\n")),
+    ];
+    for (name, contents) in &files {
+        write_new(&dir.join(name), contents)?;
+    }
+    Ok(files)
 }
 
 /// Syncs the directories of the repository at `dir`, whose files are synced already.
@@ -589,12 +619,12 @@ async fn write_objects(
 /// history to a new bare git repository at `dir`, with every git id the one [`Exporter`]
 /// gives.
 ///
-/// `dir` does not exist, or is an empty directory. It returns once the repository has been
-/// read back and is at `dir`.
+/// `dir` does not exist. It returns once the repository has been read back and is at `dir`.
 ///
 /// # Errors
 ///
-/// [`ExportDirError`]. `dir` is then as it was.
+/// [`ExportDirError`]. `dir` is then as it was. A run that is killed as its last step can
+/// leave an empty directory there.
 pub async fn export_to_dir(
     repo: &ReadonlyRepo,
     dir: &Path,
@@ -615,7 +645,7 @@ pub async fn export_to_dir(
 
     let work = Unfinished::beside(&parent).map_err(io_at(&parent))?;
     let repository = work.repository();
-    lay_out(&repository, hash, &request.branches[0].0)?;
+    let mut files = lay_out(&repository, hash, &request.branches[0].0)?;
     hit(Point::Made);
 
     let pack_directory = repository.join("objects/pack");
@@ -663,10 +693,11 @@ pub async fn export_to_dir(
         let _ = writeln!(packed_refs, "{id} {name}");
     }
     write_new(&repository.join("packed-refs"), &packed_refs)?;
+    files.push(("packed-refs", packed_refs));
     hit(Point::Written);
 
     let roots: Vec<gix::ObjectId> = written.refs.iter().map(|(_, id)| *id).collect();
-    verify::read_back(&repository, pack, &objects, &roots)?;
+    verify::read_back(&repository, &files, pack, &objects, &roots)?;
     sync_repository(&repository)?;
     hit(Point::ReadBack);
 
