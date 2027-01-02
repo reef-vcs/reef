@@ -22,6 +22,7 @@ use futures::TryStreamExt as _;
 use gix::bstr::ByteSlice as _;
 use gix::objs::Kind;
 use jj_lib::backend::CommitId;
+use jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::ResolvedRevsetExpression;
 
@@ -64,8 +65,8 @@ pub struct DirExport {
     /// from. Those that [`ExportRequest::originals`] show to have been plain are not among
     /// them, so without the originals every plain tag is.
     pub plain_tags: Vec<String>,
-    /// Every ref of [`ExportRequest::originals`], and every tag of the repository, that the
-    /// export does not have. Without the originals nothing is known of what only they hold.
+    /// Every ref of [`ExportRequest::originals`], and every branch and tag of the
+    /// repository, its remotes' among them, that the export does not have. Without the originals nothing is known of what only they hold.
     pub left_out: Vec<LeftOut>,
     /// What beside the target is named like an unfinished export, and was not touched. One
     /// that was killed leaves its directory there; another export may still be writing one,
@@ -104,7 +105,8 @@ pub enum Why {
     Unreadable,
     /// Its name is not UTF-8.
     NotUtf8,
-    /// Neither a branch nor a tag, such as notes or a stash.
+    /// Neither a branch nor a tag of the repository's own, such as a remote's branch, notes
+    /// or a stash.
     NotBranchOrTag,
     /// The refs jj keeps commits by, this many of them.
     KeptByJj(u64),
@@ -370,6 +372,7 @@ impl Plan {
             };
             left_out.push(LeftOut { name, why });
         }
+        left_out.extend(remote_refs(repo));
         let mut tags = Vec::new();
         for (name, target) in repo.view().local_tags() {
             let name = format!("refs/tags/{}", name.as_str());
@@ -420,12 +423,14 @@ impl Plan {
                 .iter()
                 .map(|left| left.name.as_str())
                 .collect();
-            // A branch not asked for that the originals lack is in no git repository.
+            // A branch not asked for that the originals lack is in no git repository, and
+            // one whose name git does not take cannot be in one.
             let only_here: Vec<usize> = (0..self.left_out.len())
                 .filter(|&n| {
                     let left = &self.left_out[n];
                     left.why == Why::NotAsked
-                        && matches!(originals.try_find_reference(&left.name), Ok(None))
+                        && (full_name("", &left.name).is_err()
+                            || matches!(originals.try_find_reference(&left.name), Ok(None)))
                 })
                 .collect();
             let found = tags::survey(originals, &exported, &settled)?;
@@ -449,6 +454,32 @@ impl Plan {
         }
         Ok(objects)
     }
+}
+
+/// The branches and tags the repository holds for its remotes, each name once, as git names
+/// a remote's. Not those of jj's own `git` remote, which are the local ones again. An export
+/// has none of them.
+fn remote_refs(repo: &ReadonlyRepo) -> Vec<LeftOut> {
+    let view = repo.view();
+    let mut found = BTreeMap::new();
+    for (symbol, reference) in view.all_remote_bookmarks().chain(view.all_remote_tags()) {
+        if symbol.remote == REMOTE_NAME_FOR_LOCAL_GIT_REPO || reference.target.is_absent() {
+            continue;
+        }
+        let name = format!(
+            "refs/remotes/{}/{}",
+            symbol.remote.as_str(),
+            symbol.name.as_str()
+        );
+        let why = found.entry(name).or_insert(Why::NotBranchOrTag);
+        if reference.target.as_normal().is_none() {
+            *why = Why::Conflicted;
+        }
+    }
+    found
+        .into_iter()
+        .map(|(name, why)| LeftOut { name, why })
+        .collect()
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> ExportDirError {

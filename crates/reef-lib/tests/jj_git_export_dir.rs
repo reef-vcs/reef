@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_store::RefTarget;
-use jj_lib::ref_name::RefName;
+use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
+use jj_lib::ref_name::{GitRefName, RefName, RemoteName, WorkspaceName};
 use reef_lib::jj::Repo;
 use reef_lib::jj::git_export::{
     DirExport, ExportDirError, ExportError, ExportRequest, LeftOut, NotExportable, OriginField,
@@ -727,6 +727,112 @@ async fn every_ref_the_export_lacks_is_named() {
         why: Why::NotAsked,
     };
     assert!(made.left_out.contains(&since), "{:?}", made.left_out);
+}
+
+/// One of each kind of ref a view can hold, and the conflicted one of each, exported with
+/// and without the originals, and the whole of what is left out.
+#[tokio::test]
+async fn each_kind_of_ref_the_repository_holds_is_named_or_exported() {
+    let migrated = migrated("sha1").await;
+    let git_dir = migrated.git();
+    // The originals know one of the remote's branches too.
+    git(
+        &git_dir,
+        &["update-ref", "refs/remotes/origin/feature", "main"],
+    );
+    let repo = load(&migrated.root).await;
+    let main = bookmark(&repo, "main");
+    let nothing = bookmark(&repo, "nothing");
+    // A commit of Reef's own, off `main`, on a branch git never had.
+    let side = migrated.commit(&main, "new", b"new\n", "side").await;
+
+    let mut repo = Repo::open(&migrated.root, &settings()).await.unwrap();
+    let mut tx = repo.readonly().start_transaction();
+    let view = tx.repo_mut();
+    let plain = RefTarget::normal(side.clone());
+    let torn = RefTarget::from_legacy_form([nothing.clone()], [main.clone(), side.clone()]);
+    // Local branches: one more with a name git does not take, and a conflicted one.
+    view.set_local_bookmark_target(RefName::new("sp ace"), plain.clone());
+    view.set_local_bookmark_target(RefName::new("torn"), torn.clone());
+    // Local tags: one off every branch asked for, and a conflicted one.
+    view.set_local_tag_target(RefName::new("outside"), plain.clone());
+    view.set_local_tag_target(RefName::new("torn-tag"), torn.clone());
+    // A remote's branches and tags, and those of jj's own `git` remote.
+    let remote = |target: &RefTarget| RemoteRef {
+        target: target.clone(),
+        state: RemoteRefState::New,
+    };
+    for name in ["origin", "git"] {
+        let from = RemoteName::new(name);
+        let at = |name: &'static str| RefName::new(name).to_remote_symbol(from);
+        view.set_remote_bookmark(at("feature"), remote(&plain));
+        view.set_remote_bookmark(at("split"), remote(&torn));
+        view.set_remote_tag(at("far"), remote(&plain));
+        view.set_remote_tag(at("far-split"), remote(&torn));
+    }
+    // What jj notes of a git repository beside it.
+    view.set_git_ref_target(GitRefName::new("refs/heads/noted"), plain.clone());
+    view.set_git_ref_target(GitRefName::new("refs/tags/noted"), torn);
+    view.set_git_head_target(WorkspaceName::DEFAULT, plain);
+    repo.set_head(tx.commit("one of each").await.unwrap());
+    drop(repo);
+
+    let own = [
+        ("refs/heads/nothing", Why::NotAsked),
+        ("refs/heads/side", Why::NotAsked),
+        ("refs/heads/sp ace", Why::NotAsked),
+        ("refs/heads/topic-0", Why::NotAsked),
+        ("refs/heads/topic-1", Why::NotAsked),
+        ("refs/heads/topic-2", Why::NotAsked),
+        ("refs/heads/topic-3", Why::NotAsked),
+        ("refs/heads/torn", Why::Conflicted),
+        ("refs/remotes/origin/far", Why::NotBranchOrTag),
+        ("refs/remotes/origin/far-split", Why::Conflicted),
+        ("refs/remotes/origin/feature", Why::NotBranchOrTag),
+        ("refs/remotes/origin/split", Why::Conflicted),
+        ("refs/tags/outside", Why::OutsideHistory),
+        ("refs/tags/torn-tag", Why::Conflicted),
+    ];
+    let listed = |made: &DirExport| {
+        made.left_out
+            .iter()
+            .map(|left| (left.name.clone(), left.why))
+            .collect::<Vec<_>>()
+    };
+    let expected = |changed: &[(&str, Why)]| {
+        let mut all: BTreeMap<String, Why> = own
+            .iter()
+            .map(|(name, why)| ((*name).to_owned(), *why))
+            .collect();
+        all.extend(changed.iter().map(|(name, why)| ((*name).to_owned(), *why)));
+        all.into_iter().collect::<Vec<_>>()
+    };
+
+    let repo = load(&migrated.root).await;
+    let request = ExportRequest {
+        branches: &[("main".to_owned(), bookmark(&repo, "main"))],
+        originals: None,
+        min_free_bytes: 0,
+    };
+    let alone = export_to_dir(&repo, &migrated.dir.path().join("alone.git"), &request)
+        .await
+        .unwrap();
+    assert_eq!(listed(&alone), expected(&[]));
+
+    let made = export_branches(&migrated, &migrated.out(), &["main"])
+        .await
+        .unwrap();
+    let kept = git(&git_dir, &["for-each-ref", "refs/jj/keep"])
+        .lines()
+        .count() as u64;
+    assert_eq!(
+        listed(&made),
+        expected(&[
+            ("refs/heads/side", Why::NotInOriginals),
+            ("refs/heads/sp ace", Why::NotInOriginals),
+            ("refs/jj/keep/*", Why::KeptByJj(kept)),
+        ])
+    );
 }
 
 #[tokio::test]
