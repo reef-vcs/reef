@@ -334,7 +334,9 @@ async fn exportable(
         }
         Err(ExportError::Backend(error)) => Err(error.into()),
         Err(ExportError::Index(error)) => Err(error.into()),
-        Err(error @ ExportError::Cache(_)) => Err(BackendError::Other(Box::new(error)).into()),
+        Err(error @ (ExportError::Cache(_) | ExportError::Write(_))) => {
+            Err(BackendError::Other(Box::new(error)).into())
+        }
     }
 }
 
@@ -371,7 +373,9 @@ fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
     );
     match why {
         NotExportable::Conflicted => "resolve them".to_owned(),
-        NotExportable::OriginDiffers { .. } | NotExportable::OtherHash { .. } => format!(
+        NotExportable::OriginDiffers { .. }
+        | NotExportable::TreeDiffers { .. }
+        | NotExportable::OtherHash { .. } => format!(
             "`reef describe {commit} -m <text>`, with a description that differs from its own, \
              writes it as a commit of Reef's"
         ),

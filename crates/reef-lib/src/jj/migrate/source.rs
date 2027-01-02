@@ -111,7 +111,7 @@ pub(super) struct Source {
 }
 
 /// An entry of a raw git tree, with its mode as the tree spells it.
-pub(super) struct RawEntry<'a> {
+pub(in crate::jj) struct RawEntry<'a> {
     pub mode: &'a [u8],
     pub name: &'a [u8],
     pub kind: EntryKind,
@@ -119,7 +119,7 @@ pub(super) struct RawEntry<'a> {
 }
 
 /// The entries of the raw git tree `data`, in the order it holds them.
-pub(super) fn parse_tree(data: &[u8], id: gix::ObjectId) -> Result<Vec<RawEntry<'_>>> {
+pub(in crate::jj) fn parse_tree(data: &[u8], id: gix::ObjectId) -> Result<Vec<RawEntry<'_>>> {
     let malformed = || MigrateError::unrepresentable(format!("tree {id}"), "it is not a git tree");
     let mut entries = Vec::new();
     let mut rest = data;
