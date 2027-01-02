@@ -33,7 +33,7 @@ use reef_objects::git::{
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, decode};
 use reef_pack::{CacheError, MapKind};
 
-pub use self::dir::{DirExport, ExportDirError, ExportRequest, export_to_dir};
+pub use self::dir::{DirExport, ExportDirError, ExportRequest, LeftOut, Why, export_to_dir};
 pub use self::walk::{Exported, GitObjectSink};
 pub use super::git_check::OriginField;
 use super::git_check::{EMPTY_STRING_PLACEHOLDER, gix_hash, origin_difference, other};
@@ -48,6 +48,10 @@ const MAX_ZONE_MINUTES: u32 = 99 * 60 + 59;
 /// How many entries each map of [`GateMemory`] holds at most. A full one starts over, so
 /// both stay under 55 MB for a repository.
 const MAX_REMEMBERED: usize = 250_000;
+
+/// How many computed ids are saved at a time: one transaction holds the index's write lock,
+/// which other processes wait for.
+const SAVE_EVERY: usize = 20_000;
 
 /// What the landing gate worked out from objects' own bytes, kept on the backend while the
 /// store is open: a restart empties it, and so does a garbage collection, which opens the
@@ -503,7 +507,7 @@ impl<'a> Exporter<'a> {
             let body =
                 commit_body(self.hash, &commit, &parents, &tree).map_err(|why| refused(id, why))?;
             let git = object_id(&commit_id(self.hash, &body)?)?;
-            self.remember(MapKind::Commit, id, git);
+            self.remember(MapKind::Commit, id, git)?;
             pending.pop();
         }
         self.known(MapKind::Commit, want)
@@ -566,7 +570,7 @@ impl<'a> Exporter<'a> {
             }
             let body = tree_body(self.hash, &named)?;
             let git = object_id(&tree_body_id(self.hash, &body)?)?;
-            self.remember(MapKind::Tree, id, git);
+            self.remember(MapKind::Tree, id, git)?;
             pending.pop();
         }
         self.known(MapKind::Tree, root)
@@ -598,7 +602,7 @@ impl<'a> Exporter<'a> {
             BackendError::Other(format!("object {} cannot be hashed for git", id.hex()).into())
         })?;
         let git = object_id(&git)?;
-        self.remember(kind, id, git);
+        self.remember(kind, id, git)?;
         Ok(git)
     }
 
@@ -632,9 +636,19 @@ impl<'a> Exporter<'a> {
         })
     }
 
-    fn remember(&mut self, kind: MapKind, id: ObjectId, git: gix::ObjectId) {
+    fn remember(
+        &mut self,
+        kind: MapKind,
+        id: ObjectId,
+        git: gix::ObjectId,
+    ) -> Result<(), ExportError> {
         self.known.insert((kind, id), git);
         self.computed.push((kind, id, git));
+        // The gate keeps the last ids of a walk when not all fit, so it adds them at once.
+        if !self.gate && self.computed.len() >= SAVE_EVERY {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Saves what was computed: to `git_exports` in one transaction, or for the gate the
@@ -1015,5 +1029,37 @@ fn entries(id: ObjectId, bytes: Option<&[u8]>) -> Result<Vec<Entry<'_>>, Backend
         Some(_) => Err(BackendError::Other(
             format!("object {} is not a tree", id.hex()).into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jj::Repo;
+    use crate::jj::settings::{Identity, user_settings};
+
+    /// A long export holds the index's write lock for a part of its ids at a time, and one
+    /// that is stopped has saved the parts before.
+    #[tokio::test]
+    async fn ids_are_saved_a_part_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = user_settings(&Identity {
+            name: "Reef Test".into(),
+            email: "reef-test@example.com".into(),
+        })
+        .unwrap();
+        let repo = Repo::init_reef(dir.path(), &settings).await.unwrap();
+        let head = repo.readonly();
+        let mut exporter = Exporter::new(&head).unwrap();
+        let ids: Vec<ObjectId> = (0..20_000u32)
+            .map(|n| ObjectId::of(&n.to_le_bytes()))
+            .collect();
+        for &id in &ids {
+            exporter
+                .remember(MapKind::File, id, gix::ObjectId::from([1; 20]))
+                .unwrap();
+        }
+        let cache = exporter.backend.cache();
+        assert!(cache.exported(MapKind::File, &ids[0]).unwrap().is_some());
     }
 }

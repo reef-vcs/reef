@@ -1,23 +1,21 @@
-//! [`export_to_dir`]: a Reef-backend repository written out as a bare git repository, which
-//! needs nothing of Reef to use.
+//! [`export_to_dir`]: a Reef-backend repository written out as a new bare git repository,
+//! which needs nothing of Reef to use.
 //!
-//! What makes a run safe to stop and to repeat is the order. The pack is written beside its
-//! final name and synced, then named, then read back; the branches and tags change last, all
-//! by one rename of `packed-refs`. `reef-export`, the marker that says this directory is an
-//! export's to write, records what those refs are and, before they change, what they are
-//! about to be, so the next run knows a ref somebody else moved from one this export did.
-//!
-//! Nothing here follows a link in the directory.
+//! An export always makes a whole new repository. It is written in a directory of its own
+//! beside the target, read back there, and renamed to the target as the last step, so a
+//! target that is there is a whole one, and a run that is killed or refused leaves the target
+//! as it was. Nothing is ever added to a repository somebody may be using: whoever has an
+//! older export, or a host, to bring up to date exports to a new directory and runs
+//! `git push` from it, and git's own rules protect what others pushed there.
 
-mod marker;
-mod refs;
 mod tags;
+mod unfinished;
 mod verify;
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use futures::TryStreamExt as _;
@@ -26,28 +24,20 @@ use gix::objs::Kind;
 use jj_lib::backend::CommitId;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::ResolvedRevsetExpression;
-use nix::libc;
 
-use self::marker::{Marker, Pending, Record};
-use self::tags::{Annotation, Other};
-use super::pack::{PackSink, Packed};
+use self::tags::Annotation;
+use self::unfinished::Unfinished;
+use super::pack::{PackSink, Packed, create_new};
 use super::{ExportError, Exported, Exporter, GitObjectSink};
 use crate::error::{Classify, ErrorKind, classify_by_source};
 use crate::jj::git_check::gix_hash;
 use crate::jj::migrate::free_bytes;
 
-/// The marker's name in the directory.
-const MARKER: &str = "reef-export";
-const LOCK: &str = "reef-export.lock";
-/// What a run writes in `objects/pack` before it is whole; git reads neither.
-const TEMPORARY_PACK: &str = "tmp_reef_pack";
-const TEMPORARY_INDEX: &str = "tmp_reef_idx";
-
 /// What to export to a directory.
 #[derive(Clone, Copy, Debug)]
 pub struct ExportRequest<'a> {
     /// The branches, each by its git name without `refs/heads/` and the commit it is at. The
-    /// first one becomes `HEAD` of a new export.
+    /// first one becomes `HEAD`.
     pub branches: &'a [(String, CommitId)],
     /// The git repository the repository was migrated from, when it is still here: where
     /// annotated tags, tags of files and trees, and old trees Reef cannot rewrite come from.
@@ -60,29 +50,63 @@ pub struct ExportRequest<'a> {
 /// What an export to a directory wrote, and what whoever asked for it has to be told.
 #[derive(Debug)]
 pub struct DirExport {
-    /// What this run wrote of the history. [`Exported::heads`] are the branches' and tags'
+    /// What was written of the history. [`Exported::heads`] are the branches' and tags'
     /// commits.
     pub history: Exported,
-    /// How many annotated tags and objects of tags of files and trees this run wrote.
+    /// How many annotated tags and objects of tags of files and trees were written.
     pub tag_objects: u64,
-    /// How many bytes this run's pack takes.
+    /// How many bytes the pack takes.
     pub pack_bytes: u64,
-    /// The branches and tags this export holds, by full name, with what each points to.
+    /// The branches and tags written, by full name, with what each points to.
     pub refs: Vec<(String, gix::ObjectId)>,
-    /// Tags written as a plain pointer to their commit that may have been annotated: the
-    /// message and signature, if there were any, are only in the git repository the
-    /// repository was migrated from. Without [`ExportRequest::originals`] that is every
-    /// plain tag, since nothing here says which were.
+    /// Tags written as a plain pointer to their commit that may have had a message and a
+    /// signature, which are then only in the git repository the repository was migrated
+    /// from. Those that [`ExportRequest::originals`] show to have been plain are not among
+    /// them, so without the originals every plain tag is.
     pub plain_tags: Vec<String>,
-    /// Tags that could not be written: a conflicted one, or one of a file or tree that
-    /// [`ExportRequest::originals`] cannot give whole. Without the originals a tag of a
-    /// file or tree is not known of at all.
-    pub missing_tags: Vec<String>,
-    /// Tags whose commit is not in the history of any branch asked for.
-    pub left_out_tags: Vec<String>,
+    /// Every ref of [`ExportRequest::originals`], and every tag of the repository, that the
+    /// export does not have. Without the originals nothing is known of what only they hold.
+    pub left_out: Vec<LeftOut>,
+    /// Directories beside the target that look like unfinished exports and were left there:
+    /// a run holds them, or nothing shows that a run made them.
+    pub unfinished: Vec<PathBuf>,
 }
 
-/// Why nothing, or not all of it, was exported to a directory. Its refs are as they were.
+/// A ref the export does not have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Its full name, with what is not UTF-8 replaced. For [`Why::KeptByJj`] a pattern, and
+    /// for a ref that cannot be read at all, what reading it said.
+    pub name: String,
+    /// Why it is not in the export.
+    pub why: Why,
+}
+
+/// Why a ref is not in an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Why {
+    /// A branch that was not asked for.
+    NotAsked,
+    /// A tag whose commit is not in the history of any branch asked for.
+    OutsideHistory,
+    /// A tag of a commit that the repository has no tag for.
+    NoTag,
+    /// A tag with a conflict.
+    Conflicted,
+    /// A tag that names another ref.
+    Symbolic,
+    /// It, or what it leads to, cannot be read whole.
+    Unreadable,
+    /// Its name is not UTF-8.
+    NotUtf8,
+    /// Neither a branch nor a tag, such as notes or a stash.
+    NotBranchOrTag,
+    /// The refs jj keeps commits by, this many of them.
+    KeptByJj(u64),
+}
+
+/// Why nothing was exported to a directory. The target is as it was.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExportDirError {
@@ -92,36 +116,25 @@ pub enum ExportDirError {
     /// No branch was asked for, or one is at no commit.
     #[error("there is no commit to export{}", .0.as_ref().map(|name| format!(" for {name}")).unwrap_or_default())]
     NoCommit(Option<String>),
-    /// The directory is neither new, empty, nor an export's.
-    #[error("{} cannot be exported to: {why}", dir.display())]
+    /// The target is there and is not an empty directory.
+    #[error(
+        "{} cannot be exported to: {why}. An export makes a whole new repository: name a \
+         directory that does not exist or is empty. To bring an older export or a host up to \
+         date, `git push` to it from the new one",
+        dir.display()
+    )]
     Occupied {
         /// The directory asked for.
         dir: PathBuf,
         /// What it has instead.
         why: String,
     },
-    /// Another export is writing to the directory.
-    #[error("another export is writing to {}: try again when it finishes", .0.display())]
-    Busy(PathBuf),
     /// git does not take the name.
     #[error("git cannot have a branch or tag named {0:?}")]
     RefName(String),
     /// git holds a ref as a file, so no ref can be a directory of another.
     #[error("git cannot have both {0} and {1}")]
     RefClash(String, String),
-    /// A branch or tag in the directory is not as the last export left it.
-    #[error(
-        "{0} was changed in the export directory by something else: nothing was changed. Move \
-         that ref away, or export to a new directory"
-    )]
-    Moved(String),
-    /// The repository's ref is not ahead of what was exported: history was rewritten, or a
-    /// tag moved.
-    #[error(
-        "{0} is no longer ahead of what was exported there: nothing was changed. Export to a \
-         new directory"
-    )]
-    NotFastForward(String),
     /// [`ExportRequest::originals`] cannot be read as the repository's git history.
     #[error("{} cannot be read as the git repository this was migrated from: {why}", path.display())]
     Originals {
@@ -129,6 +142,14 @@ pub enum ExportDirError {
         path: PathBuf,
         /// Why not.
         why: String,
+    },
+    /// The volume ran out of space, or of the quota, while a file was written.
+    #[error("no space left to write {}: make room, then export again", path.display())]
+    NoSpace {
+        /// The file.
+        path: PathBuf,
+        /// The failure.
+        source: io::Error,
     },
     /// The volume has less than the free space to keep.
     #[error("{free} bytes are free, under the {floor} to keep: make room, then export again")]
@@ -161,8 +182,8 @@ impl Classify for ExportDirError {
             Self::NoCommit(_) | Self::RefName(_) | Self::RefClash(..) | Self::Originals { .. } => {
                 ErrorKind::InvalidArgument
             }
-            Self::Occupied { .. } | Self::Moved(_) | Self::NotFastForward(_) => ErrorKind::Conflict,
-            Self::Busy(_) | Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
+            Self::Occupied { .. } => ErrorKind::Conflict,
+            Self::NoSpace { .. } | Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
             Self::ReadBack(_) => ErrorKind::Internal,
             Self::Export(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
@@ -173,22 +194,38 @@ impl Classify for ExportDirError {
 type Result<T, E = ExportDirError> = std::result::Result<T, E>;
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ExportDirError + use<'_> {
-    move |source| ExportDirError::Io {
-        path: path.to_owned(),
-        source,
+    move |source| {
+        let path = path.to_owned();
+        match source.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                ExportDirError::NoSpace { path, source }
+            }
+            _ => ExportDirError::Io { path, source },
+        }
     }
 }
 
 /// A place a test can kill an export.
 #[derive(Clone, Copy, Debug)]
 enum Point {
-    DirectoryMade,
+    Made,
     Writing,
+    Finishing,
     PackSynced,
-    PackNamed,
-    PackInstalled,
+    Written,
     ReadBack,
-    RefsWritten,
+    Published,
+}
+
+/// With the `testing` feature, the failure of a full disk at the point `REEF_EXPORT_FAIL`
+/// names.
+fn fail(point: Point) -> io::Result<()> {
+    #[cfg(feature = "testing")]
+    if std::env::var("REEF_EXPORT_FAIL").is_ok_and(|wanted| wanted == format!("{point:?}")) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    let _ = point;
+    Ok(())
 }
 
 /// With the `testing` feature, aborts the process at the point `REEF_EXPORT_ABORT` names.
@@ -200,186 +237,55 @@ fn hit(point: Point) {
     let _ = point;
 }
 
-/// The directory of an export, locked for this run.
-struct Directory {
-    path: PathBuf,
-    marker: Option<Marker>,
-    _lock: File,
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
-impl Directory {
-    /// Takes `path`, which it makes with `create_dir` or finds empty or marked by an earlier
-    /// export. It writes nothing into any other.
-    fn open(path: &Path) -> Result<Self> {
-        // Without a trailing `/` or `.`, which would follow a link.
-        let path: PathBuf = path.components().collect();
-        let occupied = |why: &str| ExportDirError::Occupied {
-            dir: path.clone(),
-            why: why.to_owned(),
-        };
-        if path.file_name().is_none() {
-            return Err(occupied("name the directory itself, not one above it"));
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(found) if found.is_dir() => {}
-            Ok(_) => return Err(occupied("it is a link or a file")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir(&path).map_err(io_at(&path))?;
-            }
-            Err(error) => return Err(io_at(&path)(error)),
-        }
-        // What a run killed before its first marker leaves.
-        let unmarked = |name: &str| name == LOCK || name == format!("{MARKER}.tmp");
-        if Marker::read(&path)?.is_none() {
-            for entry in std::fs::read_dir(&path).map_err(io_at(&path))? {
-                let name = entry.map_err(io_at(&path))?.file_name();
-                if !name.to_str().is_some_and(unmarked) {
-                    return Err(occupied("it is not empty, and no export made it"));
-                }
-            }
-        }
-        let lock_path = path.join(LOCK);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&lock_path)
-            .map_err(io_at(&lock_path))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(ExportDirError::Busy(path)),
-            Err(std::fs::TryLockError::Error(error)) => return Err(io_at(&lock_path)(error)),
-        }
-        // Read again under the lock, which another run may have held until now.
-        let marker = Marker::read(&path)?;
-        Ok(Self {
-            path,
-            marker,
-            _lock: lock,
-        })
-    }
-
-    fn occupied(&self, why: impl Into<String>) -> ExportDirError {
-        ExportDirError::Occupied {
-            dir: self.path.clone(),
-            why: why.into(),
-        }
-    }
-
-    /// Makes what is not there of a bare repository, and refuses what is there in another
-    /// form.
-    fn lay_out(&self, hash: gix::hash::Kind, head: &str) -> Result<()> {
-        for name in [
-            "objects",
-            "objects/info",
-            "objects/pack",
-            "refs",
-            "refs/heads",
-            "refs/tags",
-        ] {
-            let path = self.path.join(name);
-            match std::fs::symlink_metadata(&path) {
-                Ok(found) if found.is_dir() => {}
-                Ok(_) => return Err(self.occupied(format!("its {name} is not a directory"))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&path).map_err(io_at(&path))?;
-                }
-                Err(error) => return Err(io_at(&path)(error)),
-            }
-        }
-        let config = match hash {
-            gix::hash::Kind::Sha256 => {
-                "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n\
-                 [extensions]\n\tobjectformat = sha256\n"
-            }
-            _ => "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n",
-        };
-        for (name, contents) in [
-            ("config", config.to_owned()),
-            ("HEAD", format!("ref: refs/heads/{head}\n")),
-        ] {
-            let path = self.path.join(name);
-            match std::fs::symlink_metadata(&path) {
-                Ok(found) if found.is_file() => {}
-                Ok(_) => return Err(self.occupied(format!("its {name} is not a file"))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    write_atomically(&path, contents.as_bytes())?;
-                }
-                Err(error) => return Err(io_at(&path)(error)),
-            }
-        }
-        let borrowed = self.path.join("objects/info/alternates");
-        if std::fs::symlink_metadata(&borrowed).is_ok() {
-            return Err(self.occupied("it takes objects from another repository (alternates)"));
-        }
-        sync_directory(&self.path)
-    }
-
-    fn pack_directory(&self) -> PathBuf {
-        self.path.join("objects/pack")
-    }
-
-    /// Finishes or undoes what a run that was stopped left: when any ref shows what it was
-    /// about to write, its one rename of the refs happened, and otherwise no ref leads into
-    /// its pack, which goes.
-    fn recover(&self, marker: &mut Marker, current: &refs::Refs) -> Result<()> {
-        let pack = self.pack_directory();
-        for name in [TEMPORARY_PACK, TEMPORARY_INDEX] {
-            remove(&pack.join(name))?;
-        }
-        let Some(pending) = marker.pending.take() else {
-            return Ok(());
-        };
-        let happened = pending.refs.iter().any(|(name, new)| {
-            marker.refs.get(name).is_none_or(|old| old.git != new.git) && current.is(name, new.git)
-        });
-        if happened {
-            marker.refs.extend(pending.refs);
-        } else if let Some(checksum) = pending.pack {
-            for extension in ["idx", "pack"] {
-                remove(&pack.join(format!("pack-{checksum}.{extension}")))?;
-            }
-        }
-        marker.write(&self.path)
-    }
-}
-
-fn remove(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io_at(path)(error)),
-        _ => Ok(()),
-    }
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(io_at(path))
-}
-
-/// Replaces `path` with a file of `contents`, whole or not at all, and synced. A link at
-/// `path` is replaced, not followed.
-fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    remove(&temporary)?;
-    let written = super::pack::create_new(&temporary).and_then(|mut file| {
-        io::Write::write_all(&mut file, contents)?;
+/// Writes the new file `path` and syncs it.
+fn write_new(path: &Path, contents: &str) -> Result<()> {
+    let written = create_new(path).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
         file.sync_all()
     });
-    written.map_err(io_at(&temporary))?;
-    std::fs::rename(&temporary, path).map_err(io_at(path))?;
-    sync_directory(path.parent().unwrap_or(path))
+    written.map_err(io_at(path))
 }
 
-/// The pack being written, which keeps the disk's floor and leaves out what the directory
-/// already has.
+/// The directory to export to, and the one it is in.
+fn target(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    // Without a trailing `/` or `.`, which would follow a link.
+    let target: PathBuf = dir.components().collect();
+    let occupied = |why: &str| ExportDirError::Occupied {
+        dir: target.clone(),
+        why: why.to_owned(),
+    };
+    let (Some(parent), Some(_)) = (target.parent(), target.file_name()) else {
+        return Err(occupied("name the directory itself"));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_owned()
+    };
+    match std::fs::symlink_metadata(&target) {
+        Ok(found) if found.is_dir() => {
+            if std::fs::read_dir(&target)
+                .map_err(io_at(&target))?
+                .next()
+                .is_some()
+            {
+                return Err(occupied("it is not empty"));
+            }
+        }
+        Ok(_) => return Err(occupied("it is a link or a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_at(&target)(error)),
+    }
+    Ok((target, parent))
+}
+
+/// The pack being written, which keeps the disk's floor.
 struct Floor<'a> {
     pack: PackSink,
-    has: &'a gix::Repository,
     volume: &'a Path,
     min_free: u64,
     /// Bytes of the pack at the last look at the disk.
@@ -417,23 +323,24 @@ impl GitObjectSink for Floor<'_> {
         self.pack.put(kind, id, size, body, base)?;
         if self.objects == 1 {
             hit(Point::Writing);
+            fail(Point::Writing)?;
         }
         Ok(())
     }
 }
 
-/// A ref this run is to have, and the commit it stands for when it is one of Reef's.
-struct Planned {
-    commit: Option<CommitId>,
-    /// `None` until the commit's git id is known.
-    git: Option<gix::ObjectId>,
+/// What a ref of the export stands for.
+enum Source {
+    /// A commit of the repository.
+    Commit(CommitId),
+    /// An object only the originals have, such as a tag of a file.
+    Object(gix::ObjectId),
 }
 
 /// What `repo` has for the branches and tags of `request`.
 struct Plan {
-    refs: BTreeMap<String, Planned>,
-    missing_tags: Vec<String>,
-    left_out_tags: Vec<String>,
+    refs: BTreeMap<String, Source>,
+    left_out: Vec<LeftOut>,
 }
 
 impl Plan {
@@ -444,23 +351,22 @@ impl Plan {
             if commit == root {
                 return Err(ExportDirError::NoCommit(Some(name.clone())));
             }
-            refs.insert(
-                full_name("refs/heads/", name)?,
-                Planned {
-                    commit: Some(commit.clone()),
-                    git: None,
-                },
-            );
+            let name = full_name("refs/heads/", name)?;
+            refs.insert(name, Source::Commit(commit.clone()));
         }
         if refs.is_empty() {
             return Err(ExportDirError::NoCommit(None));
         }
-        let mut missing_tags = Vec::new();
+        let mut left_out = Vec::new();
         let mut tags = Vec::new();
         for (name, target) in repo.view().local_tags() {
+            let name = format!("refs/tags/{}", name.as_str());
             match target.as_normal() {
-                Some(commit) => tags.push((name.as_str().to_owned(), commit.clone())),
-                None => missing_tags.push(name.as_str().to_owned()),
+                Some(commit) => tags.push((name, commit.clone())),
+                None => left_out.push(LeftOut {
+                    name,
+                    why: Why::Conflicted,
+                }),
             }
         }
         let heads = request.branches.iter().map(|(_, id)| id.clone()).collect();
@@ -474,25 +380,51 @@ impl Plan {
             .try_collect()
             .await
             .map_err(backend)?;
-        let mut left_out_tags = Vec::new();
         for (name, commit) in tags {
             if commit != *root && reached.contains(&commit) {
-                refs.insert(
-                    full_name("refs/tags/", &name)?,
-                    Planned {
-                        commit: Some(commit),
-                        git: None,
-                    },
-                );
+                full_name("", &name)?;
+                refs.insert(name, Source::Commit(commit));
             } else {
-                left_out_tags.push(name);
+                left_out.push(LeftOut {
+                    name,
+                    why: Why::OutsideHistory,
+                });
             }
         }
-        Ok(Self {
-            refs,
-            missing_tags,
-            left_out_tags,
-        })
+        Ok(Self { refs, left_out })
+    }
+
+    /// Adds what the originals alone have and names what the export will not have, then
+    /// refuses names that git cannot hold together.
+    fn survey(
+        &mut self,
+        originals: Option<&gix::Repository>,
+    ) -> Result<Vec<(Kind, gix::ObjectId)>> {
+        let mut objects = Vec::new();
+        if let Some(originals) = originals {
+            let exported = self.refs.keys().map(String::as_str).collect();
+            let settled: BTreeSet<&str> = self
+                .left_out
+                .iter()
+                .map(|left| left.name.as_str())
+                .collect();
+            let found = tags::survey(originals, &exported, &settled)?;
+            self.left_out.extend(found.left_out);
+            for (name, target) in found.tags {
+                self.refs.insert(name, Source::Object(target));
+            }
+            objects = found.objects;
+        }
+        self.left_out.sort_by(|a, b| a.name.cmp(&b.name));
+        for name in self.refs.keys() {
+            let below = format!("{name}/");
+            if let Some((other, _)) = self.refs.range(below.clone()..).next()
+                && other.starts_with(&below)
+            {
+                return Err(ExportDirError::RefClash(name.clone(), other.clone()));
+            }
+        }
+        Ok(objects)
     }
 }
 
@@ -500,10 +432,11 @@ fn backend(error: impl std::error::Error + Send + Sync + 'static) -> ExportDirEr
     ExportError::Backend(crate::jj::git_check::other(error)).into()
 }
 
+/// `prefix` and `name` as one full ref name, if git takes it.
 fn full_name(prefix: &str, name: &str) -> Result<String> {
     let full = format!("{prefix}{name}");
     if gix::validate::reference::name(full.as_bytes().as_bstr()).is_err() {
-        return Err(ExportDirError::RefName(name.to_owned()));
+        return Err(ExportDirError::RefName(full));
     }
     Ok(full)
 }
@@ -528,132 +461,140 @@ fn open_originals(path: &Path, hash: gix::hash::Kind) -> Result<gix::Repository>
     Ok(repo)
 }
 
-/// A run's new pack, synced under its temporary names.
-struct NewPack {
-    /// Its checksum and objects; `None` when there was nothing to write.
-    finished: Option<(String, Vec<Packed>)>,
-    bytes: u64,
+/// Makes `dir`, which is empty, a bare repository with `HEAD` on the branch `head`.
+fn lay_out(dir: &Path, hash: gix::hash::Kind, head: &str) -> Result<()> {
+    for name in [
+        "objects",
+        "objects/info",
+        "objects/pack",
+        "refs",
+        "refs/heads",
+        "refs/tags",
+    ] {
+        let path = dir.join(name);
+        std::fs::create_dir(&path).map_err(io_at(&path))?;
+    }
+    let config = match hash {
+        gix::hash::Kind::Sha256 => {
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n\
+             [extensions]\n\tobjectformat = sha256\n"
+        }
+        _ => "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n",
+    };
+    write_new(&dir.join("config"), config)?;
+    write_new(&dir.join("HEAD"), &format!("ref: refs/heads/{head}\n"))
+}
+
+/// Syncs the directories of the repository at `dir`, whose files are synced already.
+fn sync_repository(dir: &Path) -> Result<()> {
+    for name in [
+        "objects/info",
+        "objects/pack",
+        "objects",
+        "refs/heads",
+        "refs/tags",
+        "refs",
+        "",
+    ] {
+        let path = dir.join(name);
+        sync_directory(&path).map_err(io_at(&path))?;
+    }
+    Ok(())
+}
+
+/// What was written to a repository's pack.
+struct Written {
     history: Exported,
+    refs: Vec<(String, gix::ObjectId)>,
     plain_tags: Vec<String>,
     tag_objects: u64,
 }
 
-/// Writes what the directory does not have yet to a pack under temporary names, and
-/// completes the plan's git ids. Nothing is left of a pack that fails.
-async fn write_pack(
-    exporter: &mut Exporter<'_>,
-    plan: &mut Plan,
-    have: &[CommitId],
+/// Writes the history, the tag objects and what only the originals have to `sink`, the pack
+/// at `path`. The exporter's ids go with it: the read-back takes none of them.
+async fn write_objects(
+    mut exporter: Exporter<'_>,
+    plan: &Plan,
     originals: Option<&gix::Repository>,
-    others: &tags::Others,
-    directory: &Directory,
-    request: &ExportRequest<'_>,
-) -> Result<NewPack> {
-    let destination = open_git(&directory.path)
-        .map_err(|error| directory.occupied(format!("git cannot open it: {error}")))?;
-    if let Some(originals) = originals {
-        exporter.add_originals(originals.clone());
-    }
-    // An earlier export may have put there what the originals no longer hold.
-    exporter.add_originals(destination.clone());
-
-    let pack = directory.pack_directory();
-    let temporary = pack.join(TEMPORARY_PACK);
-    let hash = gix_hash(exporter.hash);
-    let mut sink = Floor {
-        pack: PackSink::create(&temporary, hash).map_err(io_at(&temporary))?,
-        has: &destination,
-        volume: &directory.path,
-        min_free: request.min_free_bytes,
-        looked: 0,
-        objects: 0,
-        low: None,
-    };
-    let written = write_objects(exporter, plan, have, originals, others, &mut sink).await;
-    let (history, plain_tags, tag_objects) = match written {
-        Ok(written) => written,
-        Err(error) => {
-            let low = sink.low;
-            drop(sink);
-            remove(&temporary)?;
-            return Err(match low {
-                Some(free) => ExportDirError::LowDiskSpace {
-                    free,
-                    floor: request.min_free_bytes,
-                },
-                None => error,
-            });
+    others: &[(Kind, gix::ObjectId)],
+    sink: &mut Floor<'_>,
+    path: &Path,
+) -> Result<Written> {
+    let volume = sink.volume;
+    sink.check().map_err(io_at(volume))?;
+    let mut names = Vec::new();
+    let mut heads = Vec::new();
+    let mut refs = Vec::new();
+    for (name, source) in &plan.refs {
+        match source {
+            Source::Commit(commit) => {
+                names.push(name);
+                heads.push(commit.clone());
+            }
+            Source::Object(object) => refs.push((name.clone(), *object)),
         }
-    };
-    let bytes = sink.pack.written();
-    let index = pack.join(TEMPORARY_INDEX);
-    let finished = sink.pack.finish(&index).map_err(io_at(&temporary))?;
-    if finished.is_none() {
-        remove(&temporary)?;
     }
-    Ok(NewPack {
-        finished,
-        bytes,
+    let history = exporter
+        .write(&heads, &[], sink)
+        .await
+        .map_err(|error| match error {
+            ExportError::Write(source) => io_at(path)(source),
+            error => error.into(),
+        })?;
+    drop(exporter);
+
+    let history_objects = sink.pack.objects();
+    let put = |sink: &mut Floor<'_>, kind: Kind, id: gix::ObjectId, data: &[u8]| {
+        sink.put(kind, id, data.len() as u64, &mut &*data, None)
+            .map_err(io_at(path))
+    };
+    let mut plain_tags = Vec::new();
+    for (name, &commit) in names.into_iter().zip(&history.heads) {
+        let mut git = commit;
+        if let Some(tag) = name.strip_prefix("refs/tags/") {
+            match originals.map(|originals| tags::annotation(originals, name, commit)) {
+                Some(Annotation::Plain) => {}
+                Some(Annotation::Whole(objects)) => {
+                    // The innermost first, so that none names an object not yet written.
+                    for (id, data) in objects.iter().rev() {
+                        put(sink, Kind::Tag, *id, data)?;
+                    }
+                    git = objects.first().map_or(commit, |(id, _)| *id);
+                }
+                Some(Annotation::Unknown) | None => plain_tags.push(tag.to_owned()),
+            }
+        }
+        refs.push((name.clone(), git));
+    }
+    // `packed-refs` says it is sorted.
+    refs.sort();
+    if let Some(originals) = originals {
+        for (kind, id) in others {
+            let data = tags::read(originals, *id, *kind).ok_or_else(|| {
+                ExportDirError::ReadBack(format!("object {id} is gone from the originals"))
+            })?;
+            put(sink, *kind, *id, &data)?;
+        }
+    }
+    Ok(Written {
         history,
+        refs,
         plain_tags,
-        tag_objects,
+        // Those the pack did not hold already.
+        tag_objects: (sink.pack.objects() - history_objects) as u64,
     })
 }
 
-/// Gives a pack and its index the names git reads, the pack first: git looks for `.idx`
-/// files, so it sees both or neither.
-fn install(
-    directory: &Path,
-    finished: Option<(String, Vec<Packed>)>,
-) -> Result<(Option<PathBuf>, Vec<Packed>)> {
-    let Some((checksum, objects)) = finished else {
-        return Ok((None, Vec::new()));
-    };
-    let pack = directory.join(format!("pack-{checksum}.pack"));
-    std::fs::rename(directory.join(TEMPORARY_PACK), &pack).map_err(io_at(&pack))?;
-    hit(Point::PackNamed);
-    let index = directory.join(format!("pack-{checksum}.idx"));
-    std::fs::rename(directory.join(TEMPORARY_INDEX), &index).map_err(io_at(&index))?;
-    sync_directory(directory)?;
-    Ok((Some(pack), objects))
-}
-
-/// Changes the refs, all at once, and records that they are so.
-fn publish(
-    directory: &Directory,
-    marker: &mut Marker,
-    current: &refs::Refs,
-    planned: BTreeMap<String, Record>,
-) -> Result<Vec<(String, gix::ObjectId)>> {
-    let updates: BTreeMap<String, gix::ObjectId> = planned
-        .iter()
-        .map(|(name, record)| (name.clone(), record.git))
-        .collect();
-    current.write(&directory.path, &updates)?;
-    hit(Point::RefsWritten);
-
-    let now = refs::Refs::read(&directory.path)?;
-    if let Some((name, _)) = updates.iter().find(|(name, git)| !now.is(name, **git)) {
-        return Err(ExportDirError::ReadBack(format!(
-            "{name} is not as written"
-        )));
-    }
-    marker.refs.extend(planned);
-    marker.pending = None;
-    marker.write(&directory.path)?;
-    Ok(updates.into_iter().collect())
-}
-
 /// Writes the branches of `request`, the tags that point into their history and all that
-/// history to the bare git repository at `dir`, with every git id the one [`Exporter`] gives.
+/// history to a new bare git repository at `dir`, with every git id the one [`Exporter`]
+/// gives.
 ///
-/// `dir` is made, or is empty, or was made by an earlier run, which this one adds to: only
-/// what is new, and each branch only forward. It returns once what it wrote has been read
-/// back.
+/// `dir` does not exist, or is an empty directory. It returns once the repository has been
+/// read back and is at `dir`.
 ///
 /// # Errors
 ///
-/// [`ExportDirError`]. The directory's branches and tags are then as they were.
+/// [`ExportDirError`]. `dir` is then as it was.
 pub async fn export_to_dir(
     repo: &ReadonlyRepo,
     dir: &Path,
@@ -665,234 +606,143 @@ pub async fn export_to_dir(
         .originals
         .map(|path| open_originals(path, hash))
         .transpose()?;
-    let mut plan = Plan::make(repo, request).await?;
-    // Tags of files and trees are nowhere but in the originals.
-    let others = originals
-        .as_ref()
-        .map(|originals| tags::other_than_commits(originals, repo))
-        .transpose()?
-        .unwrap_or_default();
-    for Other { name, target, .. } in &others.tags {
-        plan.refs.insert(
-            name.clone(),
-            Planned {
-                commit: None,
-                git: Some(*target),
-            },
-        );
+    if let Some(originals) = &originals {
+        exporter.add_originals(originals.clone());
     }
-    plan.missing_tags.extend(others.missing.iter().cloned());
+    let (target, parent) = target(dir)?;
+    let mut plan = Plan::make(repo, request).await?;
+    let others = plan.survey(originals.as_ref())?;
 
-    let directory = Directory::open(dir)?;
-    let first_branch = &request.branches[0].0;
-    let mut marker = match &directory.marker {
-        Some(marker) if marker.hash == hash => marker.clone(),
-        Some(_) => return Err(directory.occupied("it holds an export of the other git hash")),
-        None => {
-            let marker = Marker::new(hash);
-            marker.write(&directory.path)?;
-            marker
-        }
+    let work = Unfinished::beside(&parent).map_err(io_at(&parent))?;
+    let repository = work.repository();
+    lay_out(&repository, hash, &request.branches[0].0)?;
+    hit(Point::Made);
+
+    let pack_directory = repository.join("objects/pack");
+    let temporary = pack_directory.join("tmp_pack");
+    let mut sink = Floor {
+        pack: PackSink::create(&temporary, hash).map_err(io_at(&temporary))?,
+        volume: &parent,
+        min_free: request.min_free_bytes,
+        looked: 0,
+        objects: 0,
+        low: None,
     };
-    hit(Point::DirectoryMade);
-    directory.lay_out(hash, first_branch)?;
-    let current = refs::Refs::read(&directory.path)?;
-    directory.recover(&mut marker, &current)?;
-
-    // Every refusal about the directory comes before anything is written to it.
-    let have = check_refs(repo, &marker, &current, &mut plan).await?;
-
-    let new = write_pack(
-        &mut exporter,
-        &mut plan,
-        &have,
+    let written = write_objects(
+        exporter,
+        &plan,
         originals.as_ref(),
         &others,
-        &directory,
-        request,
+        &mut sink,
+        &temporary,
     )
-    .await?;
+    .await;
+    let written = match (written, sink.low) {
+        (Ok(written), _) => written,
+        (Err(_), Some(free)) => {
+            return Err(ExportDirError::LowDiskSpace {
+                free,
+                floor: request.min_free_bytes,
+            });
+        }
+        (Err(error), None) => return Err(error),
+    };
+    let pack_bytes = sink.pack.written();
+    let index = pack_directory.join("tmp_idx");
+    fail(Point::Finishing).map_err(io_at(&temporary))?;
+    let (pack, objects): (gix::ObjectId, Vec<Packed>) =
+        sink.pack.finish(&index).map_err(io_at(&temporary))?;
+    for (from, extension) in [(&temporary, "pack"), (&index, "idx")] {
+        let named = pack_directory.join(format!("pack-{pack}.{extension}"));
+        std::fs::rename(from, &named).map_err(io_at(&named))?;
+    }
     hit(Point::PackSynced);
 
-    let planned: BTreeMap<String, Record> = plan
-        .refs
-        .into_iter()
-        .filter_map(|(name, planned)| {
-            let record = Record {
-                git: planned.git?,
-                commit: planned.commit,
-            };
-            Some((name, record))
-        })
-        .collect();
-    // A pack with the name it would get is there already, and in use.
-    let pack = directory.pack_directory();
-    let new_pack = new.finished.as_ref().and_then(|(checksum, _)| {
-        let named = pack.join(format!("pack-{checksum}.idx"));
-        (!named.exists()).then(|| checksum.clone())
-    });
-    marker.pending = Some(Pending {
-        pack: new_pack,
-        refs: planned.clone(),
-    });
-    marker.write(&directory.path)?;
-    let (installed, packed) = install(&pack, new.finished)?;
-    hit(Point::PackInstalled);
+    let mut packed_refs = "# pack-refs with: sorted \n".to_owned();
+    for (name, id) in &written.refs {
+        let _ = writeln!(packed_refs, "{id} {name}");
+    }
+    write_new(&repository.join("packed-refs"), &packed_refs)?;
+    hit(Point::Written);
 
-    let pack_bytes = installed.as_ref().map_or(0, |_| new.bytes);
-    let mut roots: Vec<gix::ObjectId> = current.values().collect();
-    roots.extend(planned.values().map(|record| record.git));
-    verify::read_back(&directory.path, installed.as_deref(), &packed, &roots)?;
+    let roots: Vec<gix::ObjectId> = written.refs.iter().map(|(_, id)| *id).collect();
+    verify::read_back(&repository, pack, &objects, &roots)?;
+    sync_repository(&repository)?;
     hit(Point::ReadBack);
-    let refs = publish(&directory, &mut marker, &current, planned)?;
+
+    let unfinished = work.publish(&target, &parent).map_err(|error| {
+        if unfinished::is_occupied(&error) {
+            ExportDirError::Occupied {
+                dir: target.clone(),
+                why: "something was put there while this export ran".to_owned(),
+            }
+        } else {
+            io_at(&target)(error)
+        }
+    })?;
 
     Ok(DirExport {
-        history: new.history,
-        tag_objects: new.tag_objects,
+        history: written.history,
+        tag_objects: written.tag_objects,
         pack_bytes,
-        refs,
-        plain_tags: new.plain_tags,
-        missing_tags: plan.missing_tags,
-        left_out_tags: plan.left_out_tags,
+        refs: written.refs,
+        plain_tags: written.plain_tags,
+        left_out: plan.left_out,
+        unfinished,
     })
 }
 
-/// Refuses what would lose what is in the directory: a ref that is not as the last export
-/// left it, and one the repository has not moved forward. Returns the commits whose history
-/// the directory holds, and settles the tags that are there already.
-async fn check_refs(
-    repo: &ReadonlyRepo,
-    marker: &Marker,
-    current: &refs::Refs,
-    plan: &mut Plan,
-) -> Result<Vec<CommitId>> {
-    let mut names: Vec<&str> = current.names().collect();
-    names.extend(plan.refs.keys().map(String::as_str));
-    names.sort_unstable();
-    names.dedup();
-    for name in &names {
-        let below = format!("{name}/");
-        let from = names.partition_point(|other| **other < *below);
-        if let Some(other) = names.get(from).filter(|other| other.starts_with(&below)) {
-            return Err(ExportDirError::RefClash(
-                (*name).to_owned(),
-                (*other).to_owned(),
-            ));
-        }
-    }
-    let index = repo.index();
-    for (name, planned) in &mut plan.refs {
-        let Some(record) = marker.refs.get(name) else {
-            if current.holds(name) {
-                return Err(ExportDirError::Moved(name.clone()));
-            }
-            continue;
-        };
-        if !current.is(name, record.git) {
-            return Err(ExportDirError::Moved(name.clone()));
-        }
-        let forward = match (&record.commit, &planned.commit) {
-            (Some(old), Some(new)) if old == new => true,
-            (Some(old), Some(new)) if name.starts_with("refs/heads/") => {
-                index.has_id(old).await.map_err(ExportError::Index)?
-                    && index
-                        .is_ancestor(old, new)
-                        .await
-                        .map_err(ExportError::Index)?
-            }
-            (None, None) => planned.git == Some(record.git),
-            _ => false,
-        };
-        if !forward {
-            return Err(ExportDirError::NotFastForward(name.clone()));
-        }
-        // A tag stays the object it was written as, whatever is at hand now.
-        if name.starts_with("refs/tags/") {
-            planned.git = Some(record.git);
-        }
-    }
-    let mut have = Vec::new();
-    for (name, record) in &marker.refs {
-        // A ref somebody moved may no longer keep its objects from git's collection.
-        if let Some(commit) = &record.commit
-            && current.is(name, record.git)
-            && index.has_id(commit).await.map_err(ExportError::Index)?
-        {
-            have.push(commit.clone());
-        }
-    }
-    Ok(have)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Writes the history and the tag objects to `sink`, and completes the plan's git ids.
-/// Returns what it wrote of the history, the tags written plain that may not have been, and
-/// how many tag objects and what they name it wrote.
-async fn write_objects(
-    exporter: &mut Exporter<'_>,
-    plan: &mut Plan,
-    have: &[CommitId],
-    originals: Option<&gix::Repository>,
-    others: &tags::Others,
-    sink: &mut Floor<'_>,
-) -> Result<(Exported, Vec<String>, u64)> {
-    let volume = sink.volume;
-    sink.check().map_err(io_at(volume))?;
-    let heads: Vec<CommitId> = plan
-        .refs
-        .values()
-        .filter_map(|planned| planned.commit.clone())
+    fn floor(dir: &Path) -> Floor<'_> {
+        let mut floor = Floor {
+            pack: PackSink::create(&dir.join("pack"), gix::hash::Kind::Sha1).unwrap(),
+            volume: dir,
+            min_free: 0,
+            looked: 0,
+            objects: 0,
+            low: None,
+        };
+        floor.check().unwrap();
+        // The disk is under the floor from here on.
+        floor.min_free = u64::MAX;
+        floor
+    }
+
+    fn put(floor: &mut Floor<'_>, content: &[u8]) -> io::Result<()> {
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Blob, content).unwrap();
+        floor.put(Kind::Blob, id, content.len() as u64, &mut &*content, None)
+    }
+
+    /// The disk is looked at while a run writes, not only before it.
+    #[test]
+    fn a_disk_that_fills_during_a_run_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut by_count = floor(dir.path());
+        for n in 1..1000u32 {
+            put(&mut by_count, &n.to_le_bytes()).unwrap();
+        }
+        let stopped = put(&mut by_count, b"the thousandth").unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::StorageFull);
+        assert!(by_count.low.is_some());
+
+        std::fs::remove_file(dir.path().join("pack")).unwrap();
+        let mut by_size = floor(dir.path());
+        // Bytes that do not compress, so that the pack grows past the step.
+        let mut state = 1u64;
+        let large: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .take((64 << 20) / 8 + 1)
+        .flatten()
         .collect();
-    let history = exporter.write(&heads, have, sink).await?;
-
-    let mut plain_tags = Vec::new();
-    let mut tag_objects = 0;
-    let mut put = |sink: &mut Floor<'_>, kind: Kind, id: gix::ObjectId, data: &[u8]| {
-        if sink.has.has_object(id) {
-            return Ok(());
-        }
-        tag_objects += 1;
-        sink.put(kind, id, data.len() as u64, &mut &*data, None)
-            .map_err(io_at(sink.volume))
-    };
-    // The heads are the planned commits, in the plan's order.
-    let planned = plan
-        .refs
-        .iter_mut()
-        .filter(|(_, planned)| planned.commit.is_some());
-    for ((name, planned), &commit) in planned.zip(&history.heads) {
-        let Some(tag) = name.strip_prefix("refs/tags/") else {
-            planned.git = Some(commit);
-            continue;
-        };
-        let annotation = originals.map(|originals| tags::annotation(originals, name, commit));
-        if planned.git.is_none() {
-            planned.git = Some(match &annotation {
-                Some(Annotation::Whole(objects)) => {
-                    // The innermost first, so that none names an object not yet written.
-                    for (id, data) in objects.iter().rev() {
-                        put(sink, Kind::Tag, *id, data)?;
-                    }
-                    objects.first().map_or(commit, |(id, _)| *id)
-                }
-                _ => commit,
-            });
-        }
-        let may_have_been_annotated = !matches!(annotation, Some(Annotation::None));
-        if planned.git == Some(commit) && may_have_been_annotated {
-            plain_tags.push(tag.to_owned());
-        }
+        put(&mut by_size, &large).unwrap();
+        let stopped = put(&mut by_size, b"after it").unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::StorageFull);
     }
-    if let Some(originals) = originals {
-        for Other { objects, .. } in &others.tags {
-            for (kind, id) in objects {
-                if !sink.has.has_object(*id) {
-                    let data = tags::read(originals, *id, *kind).ok_or_else(|| {
-                        ExportDirError::ReadBack(format!("object {id} is gone from the originals"))
-                    })?;
-                    put(sink, *kind, *id, &data)?;
-                }
-            }
-        }
-    }
-    Ok((history, plain_tags, tag_objects))
 }

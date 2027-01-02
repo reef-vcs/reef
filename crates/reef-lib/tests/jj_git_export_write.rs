@@ -151,6 +151,9 @@ async fn what_have_reaches_is_left_out() {
         needed.difference(&written)
     );
     assert!(written.is_subset(&all));
+    // A file that no commit of the range changes is where `have` leads already.
+    let unchanged = git(&migrated.git(), &["rev-parse", "main:big.bin"]);
+    assert!(all.contains(&unchanged) && !written.contains(&unchanged));
     let count = git(&migrated.git(), &["rev-list", "--count", "main", &not_old]);
     assert_eq!(exported.commits.to_string(), count);
 }
@@ -199,6 +202,27 @@ async fn an_old_tree_is_taken_from_a_repository_that_has_it() {
             (exported.commits, exported.trees, exported.blobs),
             (1, 2, 1)
         );
+    }
+}
+
+/// A parent's submodule names an id and holds no object, so what a commit has under that id
+/// is its own to send.
+#[tokio::test]
+async fn what_a_parent_names_as_a_submodule_is_sent() {
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        history(&source, format);
+        let [blob, inner] = behind_submodules(&source);
+        let migrated = migrate_git(dir).await;
+        let repo = load(&migrated.root).await;
+        let main = bookmark(&repo, "main");
+        let mut sink = Loose::new(&migrated.out(), format);
+        write_to(&repo, &[main], &[], None, &mut sink)
+            .await
+            .unwrap();
+        assert!(sink.set().contains(&blob), "{format}: the file");
+        assert!(sink.set().contains(&inner), "{format}: the directory");
     }
 }
 

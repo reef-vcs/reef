@@ -11,6 +11,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use gix::objs::Kind;
+use gix::odb::pack::data::entry::Header;
 use gix::zlib::{Compression, stream::deflate};
 
 use super::GitObjectSink;
@@ -19,8 +20,8 @@ use super::GitObjectSink;
 /// streamed whole.
 const MAX_DELTA_OBJECT: u64 = 16 << 20;
 
-/// How many bytes of last versions are kept to write deltas against. The oldest go first,
-/// and what comes after them is written whole.
+/// How many bytes of contents of last versions are kept to write deltas against. The oldest
+/// go first, and what comes after them is written whole.
 const MAX_BASE_BYTES: usize = 128 << 20;
 
 /// git's own default: each level costs a reader one more object.
@@ -28,8 +29,6 @@ const MAX_CHAIN: u8 = 50;
 
 /// The block the delta encoder matches by.
 const BLOCK: usize = 16;
-
-const OFS_DELTA: u8 = 6;
 
 /// One object written.
 pub(super) struct Packed {
@@ -42,7 +41,6 @@ pub(super) struct Packed {
 
 struct Base {
     stamp: u64,
-    kind: Kind,
     content: Vec<u8>,
     offset: u64,
     depth: u8,
@@ -145,48 +143,33 @@ impl PackSink {
     }
 
     /// Completes the pack, writes its index to the new file `index`, and syncs both. Returns
-    /// the pack's checksum, which names it, and the objects in it; `None` for a pack of no
-    /// objects, which no reader needs.
-    pub(super) fn finish(mut self, index: &Path) -> io::Result<Option<(String, Vec<Packed>)>> {
-        if self.entries.is_empty() {
-            return Ok(None);
-        }
+    /// the pack's checksum, which names it, and the objects in it, in id order.
+    pub(super) fn finish(mut self, index: &Path) -> io::Result<(gix::ObjectId, Vec<Packed>)> {
         let count = u32::try_from(self.entries.len())
             .map_err(|_| io::Error::other("a pack holds at most 4,294,967,295 objects"))?;
         let mut file = self.out.file.into_inner()?;
         file.seek(SeekFrom::Start(8))?;
         file.write_all(&count.to_be_bytes())?;
         file.seek(SeekFrom::Start(0))?;
-        let mut hasher = gix::hash::hasher(self.hash);
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-        let checksum = hasher.try_finalize().map_err(io::Error::other)?;
+        let checksum = checksum(&mut file, u64::MAX, self.hash)?;
         file.write_all(checksum.as_bytes())?;
         file.sync_all()?;
 
         self.entries.sort_by_key(|entry| entry.id);
-        write_index(index, self.hash, &self.entries, checksum)?;
-        Ok(Some((checksum.to_string(), self.entries)))
+        let mut file = create_new(index)?;
+        file.write_all(&index_bytes(self.hash, &self.entries, checksum)?)?;
+        file.sync_all()?;
+        Ok((checksum, self.entries))
     }
 
-    /// The header of an entry of type `kind` whose data is `size` bytes.
-    fn header(&mut self, kind: u8, mut size: u64) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(10);
-        let mut byte = (kind << 4) | low(size & 0x0f);
-        size >>= 4;
-        while size != 0 {
-            bytes.push(byte | 0x80);
-            byte = low(size & 0x7f);
-            size >>= 7;
-        }
-        bytes.push(byte);
-        self.out.write_all(&bytes)
+    /// How many objects the pack holds.
+    pub(super) fn objects(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Starts an entry whose data is `size` bytes.
+    fn header(&mut self, header: Header, size: u64) -> io::Result<()> {
+        header.write_to(size, &mut self.out).map(drop)
     }
 
     /// Compresses `data` into the entry under way, and returns its length.
@@ -195,32 +178,6 @@ impl PackSink {
         let read = io::copy(data, &mut compressed)?;
         compressed.flush()?;
         Ok(read)
-    }
-
-    /// How far back the entry at `offset` finds its base.
-    fn distance(&mut self, mut distance: u64) -> io::Result<()> {
-        let mut bytes = [0; 10];
-        let mut at = bytes.len() - 1;
-        bytes[at] = low(distance & 0x7f);
-        loop {
-            distance >>= 7;
-            if distance == 0 {
-                break;
-            }
-            distance -= 1;
-            at -= 1;
-            bytes[at] = 0x80 | low(distance & 0x7f);
-        }
-        self.out.write_all(&bytes[at..])
-    }
-}
-
-fn type_number(kind: Kind) -> u8 {
-    match kind {
-        Kind::Commit => 1,
-        Kind::Tree => 2,
-        Kind::Blob => 3,
-        Kind::Tag => 4,
     }
 }
 
@@ -240,42 +197,53 @@ impl GitObjectSink for PackSink {
         let offset = self.out.offset;
         self.out.crc = 0;
         let short = || io::Error::other(format!("object {id} is not {size} bytes"));
+        let whole = match kind {
+            Kind::Commit => Header::Commit,
+            Kind::Tree => Header::Tree,
+            Kind::Blob => Header::Blob,
+            Kind::Tag => Header::Tag,
+        };
         if size > MAX_DELTA_OBJECT {
-            self.header(type_number(kind), size)?;
+            self.header(whole, size)?;
             if self.compress(body)? != size {
                 return Err(short());
             }
         } else {
-            let mut content = Vec::new();
+            // Sized at once, so that what is kept takes what it counts as.
+            let mut content = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
             body.read_to_end(&mut content)?;
             if content.len() as u64 != size {
                 return Err(short());
             }
             let delta = base
                 .and_then(|base| self.bases.take(base))
-                .filter(|base| base.kind == kind && base.depth < MAX_CHAIN)
+                .filter(|base| base.depth < MAX_CHAIN)
                 .and_then(|base| {
                     let delta = delta(&base.content, &content);
                     (delta.len() < content.len() / 2).then_some((delta, base))
                 });
             let depth = if let Some((delta, base)) = delta {
-                self.header(OFS_DELTA, delta.len() as u64)?;
-                self.distance(offset - base.offset)?;
+                let back = Header::OfsDelta {
+                    base_distance: offset - base.offset,
+                };
+                self.header(back, delta.len() as u64)?;
                 self.compress(&mut &*delta)?;
                 base.depth + 1
             } else {
-                self.header(type_number(kind), size)?;
+                self.header(whole, size)?;
                 self.compress(&mut &*content)?;
                 0
             };
-            let base = Base {
-                stamp: 0,
-                kind,
-                content,
-                offset,
-                depth,
-            };
-            self.bases.insert(id, base);
+            // No later object is written against a commit or a tag.
+            if matches!(kind, Kind::Tree | Kind::Blob) {
+                let base = Base {
+                    stamp: 0,
+                    content,
+                    offset,
+                    depth,
+                };
+                self.bases.insert(id, base);
+            }
         }
         self.entries.push(Packed {
             id,
@@ -287,13 +255,31 @@ impl GitObjectSink for PackSink {
     }
 }
 
+/// git's checksum of the next `length` bytes of `file`, or of all that are left.
+pub(super) fn checksum(
+    file: &mut File,
+    length: u64,
+    hash: gix::hash::Kind,
+) -> io::Result<gix::ObjectId> {
+    let mut hasher = gix::hash::hasher(hash);
+    let mut buffer = vec![0; 1 << 16];
+    let mut left = file.take(length);
+    loop {
+        let n = left.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    hasher.try_finalize().map_err(io::Error::other)
+}
+
 /// git's version 2 index of `entries`, which are in id order.
-fn write_index(
-    path: &Path,
+pub(super) fn index_bytes(
     hash: gix::hash::Kind,
     entries: &[Packed],
     pack: gix::ObjectId,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let mut bytes = b"\xfftOc\0\0\0\x02".to_vec();
     let mut fanout = [0u32; 256];
     for entry in entries {
@@ -328,9 +314,7 @@ fn write_index(
     hasher.update(&bytes);
     let checksum = hasher.try_finalize().map_err(io::Error::other)?;
     bytes.extend_from_slice(checksum.as_bytes());
-    let mut file = create_new(path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()
+    Ok(bytes)
 }
 
 /// The lowest eight bits of `value`.
@@ -494,7 +478,7 @@ mod tests {
             last = Some(id);
         }
         let index = dir.path().join("idx.tmp");
-        let (checksum, objects) = sink.finish(&index).unwrap().unwrap();
+        let (checksum, objects) = sink.finish(&index).unwrap();
         assert_eq!(objects.len(), 5);
         let name = dir.path().join(format!("objects/pack/pack-{checksum}"));
         std::fs::rename(&temporary, name.with_extension("pack")).unwrap();
@@ -510,11 +494,35 @@ mod tests {
         }
     }
 
+    /// Gives its bytes a few at a time, as a file read from the store does.
+    struct Slowly<'a>(&'a [u8]);
+
+    impl Read for Slowly<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.len().min(buf.len()).min(1000);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    /// The bound on bases is counted in contents, so a base takes no more than its own, and
+    /// nothing is kept that no delta is ever written against.
     #[test]
-    fn a_pack_of_nothing_is_none() {
+    fn only_trees_and_files_are_kept_as_bases_and_no_larger_than_they_are() {
         let dir = tempfile::tempdir().unwrap();
-        let sink = PackSink::create(&dir.path().join("pack"), gix::hash::Kind::Sha1).unwrap();
-        assert!(sink.finish(&dir.path().join("idx")).unwrap().is_none());
+        let mut sink = PackSink::create(&dir.path().join("pack"), gix::hash::Kind::Sha1).unwrap();
+        let content = vec![3; 40_000];
+        for kind in [Kind::Blob, Kind::Tree, Kind::Commit, Kind::Tag] {
+            let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &content).unwrap();
+            let size = content.len() as u64;
+            sink.put(kind, id, size, &mut Slowly(&content), None)
+                .unwrap();
+        }
+        assert_eq!(sink.bases.by_id.len(), 2);
+        for base in sink.bases.by_id.values() {
+            assert_eq!(base.content.capacity(), content.len());
+        }
     }
 
     #[test]
@@ -527,7 +535,6 @@ mod tests {
         for id in &ids {
             let base = Base {
                 stamp: 0,
-                kind: Kind::Blob,
                 content: vec![0; size],
                 offset: 0,
                 depth: 0,
@@ -557,7 +564,8 @@ mod tests {
             })
             .collect();
         let pack = gix::ObjectId::from([9; 20]);
-        write_index(&path, gix::hash::Kind::Sha1, &entries, pack).unwrap();
+        let bytes = index_bytes(gix::hash::Kind::Sha1, &entries, pack).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         let read = gix::odb::pack::index::File::at(&path, gix::hash::Kind::Sha1).unwrap();
         for (n, offset) in (0..).zip(offsets) {
             assert_eq!(read.pack_offset_at_index(n), offset);

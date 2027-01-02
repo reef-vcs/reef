@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -18,7 +19,7 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use reef_lib::jj::Repo;
 use reef_lib::jj::git_export::{
-    DirExport, ExportDirError, ExportError, ExportRequest, NotExportable, OriginField,
+    DirExport, ExportDirError, ExportError, ExportRequest, NotExportable, OriginField, Why,
     export_to_dir,
 };
 use reef_pack::MapKind;
@@ -47,21 +48,38 @@ async fn tag(migrated: &Migrated, name: &str, target: RefTarget) {
     repo.set_head(tx.commit("a tag").await.unwrap());
 }
 
-impl Migrated {
-    /// An export of the bookmarks `names` alone.
-    async fn export_to_branches(&self, names: &[&str]) -> DirExport {
-        let repo = load(&self.root).await;
-        let branches: Vec<(String, CommitId)> = names
-            .iter()
-            .map(|name| ((*name).to_owned(), bookmark(&repo, name)))
-            .collect();
-        let request = ExportRequest {
-            branches: &branches,
-            originals: None,
-            min_free_bytes: 0,
-        };
-        export_to_dir(&repo, &self.out(), &request).await.unwrap()
-    }
+/// An export of the bookmarks `names`, with the kept repository.
+async fn export_branches(
+    migrated: &Migrated,
+    dir: &Path,
+    names: &[&str],
+) -> Result<DirExport, ExportDirError> {
+    let repo = load(&migrated.root).await;
+    let chosen: Vec<(String, CommitId)> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), bookmark(&repo, name)))
+        .collect();
+    let originals = migrated.git();
+    let request = ExportRequest {
+        branches: &chosen,
+        originals: Some(&originals),
+        min_free_bytes: 0,
+    };
+    export_to_dir(&repo, dir, &request).await
+}
+
+/// The directories of unfinished exports in `dir`.
+fn unfinished(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("reef-export-unfinished")
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 async fn export(migrated: &Migrated) -> DirExport {
@@ -198,11 +216,17 @@ async fn every_id_is_the_one_git_had() {
         assert_eq!(export.history.lfs_pointers, 1);
         assert_eq!(export.history.changed_change_ids, 0);
         assert_eq!(export.plain_tags, Vec::<String>::new());
-        assert_eq!(export.missing_tags, Vec::<String>::new());
-        assert_eq!(export.left_out_tags, Vec::<String>::new());
+        // Only what jj keeps its commits by: the history has no other ref.
+        let [kept] = export.left_out.as_slice() else {
+            panic!("{:?}", export.left_out);
+        };
+        assert!(matches!(kept.why, Why::KeptByJj(n) if n > 0), "{kept:?}");
+        assert_eq!(kept.name, "refs/jj/keep/*");
         // v1, v2 and v3 and its target, the key's tag and blob, and the snapshot's three
         // trees and blobs not in the history.
-        assert!(export.tag_objects >= 6, "{}", export.tag_objects);
+        assert_eq!(export.tag_objects, 7);
+        assert_eq!(export.unfinished, Vec::<PathBuf>::new());
+        assert_eq!(unfinished(migrated.dir.path()), Vec::<PathBuf>::new());
         let listed: BTreeMap<String, String> = export
             .refs
             .iter()
@@ -281,8 +305,7 @@ async fn old_trees_come_from_the_git_repository_that_has_them() {
         };
         assert_eq!(git_id.to_string(), brought);
         assert!(paths.contains(&"unsorted".to_owned()), "{paths:?}");
-        assert_eq!(refs(&migrated.out()), BTreeMap::new());
-        assert_eq!(packs(&migrated.out()), Vec::<PathBuf>::new());
+        assert!(!migrated.out().exists());
 
         export(&migrated).await;
         assert_same(&migrated.git(), &migrated.out());
@@ -295,26 +318,22 @@ async fn old_trees_come_from_the_git_repository_that_has_them() {
         let repo = load(&migrated.root).await;
         let main = bookmark(&repo, "main");
         migrated.commit(&main, "new", b"new\n", "main").await;
-        export(&migrated).await;
-        let tree = git(&migrated.out(), &["ls-tree", "-r", "-t", "main"]);
+        let next = migrated.dir.path().join("next.git");
+        let originals = migrated.git();
+        export_to(&migrated, &next, Some(&originals)).await.unwrap();
+        let tree = git(&next, &["ls-tree", "-r", "-t", "main"]);
         assert!(tree.contains("unsorted/a"), "{tree}");
-        let listed = git(&migrated.out(), &["cat-file", "-p", "main:unsorted"]);
+        let listed = git(&next, &["cat-file", "-p", "main:unsorted"]);
         let names: Vec<&str> = listed
             .lines()
             .filter_map(|line| line.split('\t').nth(1))
             .collect();
         assert_eq!(names, ["a", "z"]);
-        let said = fsck(&migrated.out());
+        let said = fsck(&next);
         assert!(
             !said.iter().any(|line| line.contains("missing")),
             "{said:?}"
         );
-
-        // Without the repository, the trees an earlier run wrote serve the next one.
-        let repo = load(&migrated.root).await;
-        let main = bookmark(&repo, "main");
-        migrated.commit(&main, "newer", b"newer\n", "main").await;
-        export_to(&migrated, &migrated.out(), None).await.unwrap();
     }
 }
 
@@ -410,208 +429,15 @@ async fn a_large_file_is_written_whole() {
     assert_eq!(fsck(&migrated.out()), BTreeSet::new());
 }
 
-// ---------------------------------------------------------------- again
+// ---------------------------------------------------------------- the target
 
+/// An export never writes into a directory that holds anything, an earlier export's
+/// included: a host or a clone of it is brought up to date with `git push`.
 #[tokio::test]
-async fn a_second_run_adds_what_is_new() {
-    let migrated = migrated("sha1").await;
-    let first = export(&migrated).await;
-    let again = export(&migrated).await;
-    assert_eq!(
-        again.history.commits + again.history.trees + again.history.blobs,
-        0
-    );
-    assert_eq!((again.pack_bytes, again.tag_objects), (0, 0));
-    assert_eq!(again.refs, first.refs);
-    assert_eq!(packs(&migrated.out()).len(), 1);
-
-    // A loose ref somebody's git wrote over the packed one, with the same value.
-    let loose = format!("{}\n", refs(&migrated.out())["refs/heads/main"]);
-    std::fs::write(migrated.out().join("refs/heads/main"), loose).unwrap();
-
-    let repo = load(&migrated.root).await;
-    let main = bookmark(&repo, "main");
-    let next = migrated.commit(&main, "new", b"new\n", "main").await;
-    migrated.commit(&next, "other", b"other\n", "later").await;
-    let grown = export(&migrated).await;
-    let written = &grown.history;
-    // The two commits, each its root tree and its one new file.
-    assert_eq!((written.commits, written.trees, written.blobs), (2, 2, 2));
-    assert_eq!(packs(&migrated.out()).len(), 2);
-    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
-    let mut expected = refs(&migrated.git());
-    for (name, id) in &grown.refs {
-        if name == "refs/heads/main" || name == "refs/heads/later" {
-            expected.insert(name.clone(), id.to_string());
-        }
-    }
-    assert_eq!(refs(&migrated.out()), expected);
-    assert_eq!(
-        git(&migrated.out(), &["rev-parse", "main^"]),
-        git(&migrated.git(), &["rev-parse", "refs/heads/main"])
-    );
-
-    // A tag written as a tag object stays one when the git repository is gone.
-    let v1 = refs(&migrated.out())["refs/tags/v1"].clone();
-    let without = export_to(&migrated, &migrated.out(), None).await.unwrap();
-    assert_eq!(refs(&migrated.out())["refs/tags/v1"], v1);
-    assert_eq!(without.plain_tags, ["light"]);
-}
-
-#[tokio::test]
-async fn a_ref_somebody_moved_is_refused_and_nothing_changes() {
-    let migrated = migrated("sha1").await;
-    export(&migrated).await;
-    let out = migrated.out();
-    let originals = migrated.git();
-    // Somebody moves, deletes, and makes refs there.
-    let cases: [(&[&str], &[&str], &str); 3] = [
-        (
-            &["update-ref", "refs/heads/main", "main~1"],
-            &["update-ref", "refs/heads/main", "refs/tags/made"],
-            "refs/heads/main",
-        ),
-        (
-            &["update-ref", "-d", "refs/tags/v1"],
-            &["update-ref", "refs/tags/v1", "refs/tags/made"],
-            "refs/tags/v1",
-        ),
-        (
-            &["update-ref", "refs/heads/later", "main"],
-            &["update-ref", "-d", "refs/heads/later"],
-            "refs/heads/later",
-        ),
-    ];
-    let before = refs(&out);
-    git(&out, &["update-ref", "refs/tags/made", "main"]);
-    let repo = load(&migrated.root).await;
-    let main = bookmark(&repo, "main");
-    migrated.commit(&main, "new", b"new\n", "later").await;
-    for (change, _, name) in cases {
-        let v1 = git(&out, &["rev-parse", "refs/tags/v1"]);
-        let main = git(&out, &["rev-parse", "main"]);
-        git(&out, change);
-        let there = snapshot(&out);
-        let result = export_to(&migrated, &out, Some(&originals)).await;
-        assert!(
-            matches!(&result, Err(ExportDirError::Moved(moved)) if moved == name),
-            "{name}: {result:?}"
-        );
-        let mut now = snapshot(&out);
-        now.remove(Path::new("reef-export.lock"));
-        let mut there = there;
-        there.remove(Path::new("reef-export.lock"));
-        assert_eq!(now, there, "{name}");
-        // Put back as it was.
-        if name == "refs/heads/later" {
-            git(&out, &["update-ref", "-d", name]);
-        } else {
-            let old = if name == "refs/heads/main" {
-                &main
-            } else {
-                &v1
-            };
-            git(&out, &["update-ref", name, old]);
-        }
-    }
-    let export = export(&migrated).await;
-    assert_eq!(export.history.commits, 1);
-    let mut now = refs(&out);
-    now.remove("refs/tags/made");
-    now.remove("refs/heads/later");
-    assert_eq!(now, before);
-}
-
-#[tokio::test]
-async fn a_rewritten_branch_or_a_moved_tag_is_not_forced() {
-    let migrated = migrated("sha1").await;
-    let repo = load(&migrated.root).await;
-    let main = bookmark(&repo, "main");
-    let one = migrated.commit(&main, "one", b"one\n", "work").await;
-    export(&migrated).await;
-    let before = refs(&migrated.out());
-
-    // Rewritten: another child of the same parent.
-    migrated.commit(&main, "two", b"two\n", "work").await;
-    let result = export_to(&migrated, &migrated.out(), None).await;
-    assert!(
-        matches!(&result, Err(ExportDirError::NotFastForward(name)) if name == "refs/heads/work"),
-        "{result:?}"
-    );
-    migrated.point("work", &one).await;
-
-    tag(&migrated, "v1", RefTarget::normal(one.clone())).await;
-    let result = export_to(&migrated, &migrated.out(), None).await;
-    assert!(
-        matches!(&result, Err(ExportDirError::NotFastForward(name)) if name == "refs/tags/v1"),
-        "{result:?}"
-    );
-    assert_eq!(refs(&migrated.out()), before);
-}
-
-/// What the directory held for a branch is not taken to be there once that ref is gone:
-/// git may have collected it.
-#[tokio::test]
-async fn a_branch_dropped_there_and_collected_is_written_again() {
-    let migrated = migrated("sha1").await;
-    let repo = load(&migrated.root).await;
-    let main = bookmark(&repo, "main");
-    let work = migrated.commit(&main, "work", b"work\n", "work").await;
-    migrated.export_to_branches(&["main", "work"]).await;
-    git(&migrated.out(), &["update-ref", "-d", "refs/heads/work"]);
-    git(&migrated.out(), &["gc", "-q", "--prune=now"]);
-
-    migrated.point("main", &work).await;
-    migrated.export_to_branches(&["main"]).await;
-    assert_eq!(
-        git(&migrated.out(), &["cat-file", "-p", "main:work"]),
-        "work"
-    );
-    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
-}
-
-/// The annotated tag the git repository holds is of the commit it was made on.
-#[tokio::test]
-async fn a_tag_moved_since_the_migration_is_plain_and_named() {
-    let migrated = migrated("sha1").await;
-    let repo = load(&migrated.root).await;
-    let nothing = bookmark(&repo, "nothing");
-    tag(&migrated, "v1", RefTarget::normal(nothing)).await;
-    let export = export(&migrated).await;
-    assert_eq!(export.plain_tags, ["v1"]);
-    assert_eq!(
-        refs(&migrated.out())["refs/tags/v1"],
-        git(&migrated.git(), &["rev-parse", "nothing"])
-    );
-}
-
-/// An object some ref reaches that is not there: nothing is reported as done.
-#[tokio::test]
-async fn an_export_that_does_not_read_back_changes_no_ref() {
-    let migrated = migrated("sha1").await;
-    export(&migrated).await;
-    let missing = "1234567890123456789012345678901234567890\n";
-    std::fs::write(migrated.out().join("refs/heads/broken"), missing).unwrap();
-    let repo = load(&migrated.root).await;
-    let main = bookmark(&repo, "main");
-    migrated.commit(&main, "new", b"new\n", "main").await;
-    let packed = std::fs::read(migrated.out().join("packed-refs")).unwrap();
-    let originals = migrated.git();
-    let result = export_to(&migrated, &migrated.out(), Some(&originals)).await;
-    assert!(
-        matches!(result, Err(ExportDirError::ReadBack(_))),
-        "{result:?}"
-    );
-    let now = std::fs::read(migrated.out().join("packed-refs")).unwrap();
-    assert_eq!(now, packed);
-}
-
-// ---------------------------------------------------------------- the directory
-
-#[tokio::test]
-async fn a_directory_that_is_not_an_export_s_is_left_alone() {
+async fn a_target_that_holds_anything_is_left_as_it_is() {
     let migrated = migrated("sha1").await;
     let dir = migrated.dir.path();
+    export(&migrated).await;
     let full = dir.join("full");
     write(&full, "mine", "mine\n");
     let file = dir.join("file");
@@ -620,32 +446,29 @@ async fn a_directory_that_is_not_an_export_s_is_left_alone() {
     std::fs::create_dir(&empty).unwrap();
     let link = dir.join("link");
     symlink(&empty, &link).unwrap();
-    // A repository git made, and one with a marker that is a link.
     let bare = dir.join("bare.git");
     git(dir, &["init", "-q", "--bare", bare.to_str().unwrap()]);
-    let marked = dir.join("marked");
-    std::fs::create_dir(&marked).unwrap();
-    symlink(&file, marked.join("reef-export")).unwrap();
 
     let before = snapshot(dir);
-    for path in [
-        full,
-        file,
-        link.clone(),
-        dir.join("link/"),
-        dir.join("link/."),
-        empty.join(".."),
-        bare,
-        marked,
+    // Refused for what it is, before anything is written.
+    for (path, reason) in [
+        (migrated.out(), "it is not empty"),
+        (full, "it is not empty"),
+        (bare, "it is not empty"),
+        (file, "it is a link or a file"),
+        (link.clone(), "it is a link or a file"),
+        (dir.join("link/"), "it is a link or a file"),
+        (dir.join("link/."), "it is a link or a file"),
+        (empty.join(".."), "name the directory itself"),
     ] {
         let result = export_to(&migrated, &path, None).await;
         assert!(
-            matches!(&result, Err(ExportDirError::Occupied { .. })),
+            matches!(&result, Err(ExportDirError::Occupied { why, .. }) if why == reason),
             "{}: {result:?}",
             path.display()
         );
     }
-    let changed: Vec<_> = snapshot(dir)
+    let changed: Vec<PathBuf> = snapshot(dir)
         .into_iter()
         .filter(|(path, contents)| before.get(path) != Some(contents))
         .map(|(path, _)| path)
@@ -654,59 +477,73 @@ async fn a_directory_that_is_not_an_export_s_is_left_alone() {
     assert_eq!(changed, Vec::<PathBuf>::new());
 
     export_to(&migrated, &empty, None).await.unwrap();
+    assert_eq!(fsck(&empty), BTreeSet::new());
 }
 
+/// A refused export leaves nothing behind, so `HEAD` is the branch of the one that is made.
 #[tokio::test]
-async fn a_link_planted_in_an_export_is_not_followed() {
+async fn a_refused_export_leaves_nothing() {
     let migrated = migrated("sha1").await;
-    export(&migrated).await;
-    let out = migrated.out();
-    let elsewhere = migrated.dir.path().join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    let originals = migrated.git();
-    for name in ["objects/pack", "refs/heads", "HEAD", "packed-refs"] {
-        let path = out.join(name);
-        let aside = migrated.dir.path().join("aside");
-        std::fs::rename(&path, &aside).unwrap();
-        symlink(&elsewhere, &path).unwrap();
-        let result = export_to(&migrated, &out, Some(&originals)).await;
-        assert!(
-            matches!(&result, Err(ExportDirError::Occupied { .. })),
-            "{name}: {result:?}"
-        );
-        assert_eq!(snapshot(&elsewhere), BTreeMap::new(), "{name}");
-        std::fs::remove_file(&path).unwrap();
-        std::fs::rename(&aside, &path).unwrap();
-    }
-}
+    let repo = load(&migrated.root).await;
+    let main = bookmark(&repo, "main");
+    let (tree, ..) = fields(&repo, &main);
+    let mut bad = peer(reef_id(main.as_bytes()), tree, 7, b"");
+    bad.author.name = "a\nb";
+    migrated.add(&bad, "bad").await;
 
-/// A repository that borrows objects from another does not stand by itself.
-#[tokio::test]
-async fn an_export_that_borrows_objects_is_refused() {
-    let migrated = migrated("sha1").await;
-    let originals = migrated.git();
-    export(&migrated).await;
-    let borrowed = format!("{}\n", originals.join("objects").display());
-    std::fs::write(migrated.out().join("objects/info/alternates"), borrowed).unwrap();
-    let result = export_to(&migrated, &migrated.out(), Some(&originals)).await;
-    assert!(
-        matches!(&result, Err(ExportDirError::Occupied { .. })),
-        "{result:?}"
+    let before = snapshot(migrated.dir.path());
+    let result = export_branches(&migrated, &migrated.out(), &["bad"]).await;
+    assert!(matches!(refused(result), NotExportable::Person { .. }));
+    assert!(!migrated.out().exists());
+    assert_eq!(unfinished(migrated.dir.path()), Vec::<PathBuf>::new());
+    let after = snapshot(migrated.dir.path());
+    let new: Vec<&PathBuf> = after
+        .keys()
+        .filter(|path| !before.contains_key(*path) && !path.starts_with("repo"))
+        .collect();
+    assert_eq!(new, Vec::<&PathBuf>::new());
+
+    export_branches(&migrated, &migrated.out(), &["main"])
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&migrated.out(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
     );
 }
 
-#[tokio::test]
-async fn one_export_writes_a_directory_at_a_time() {
-    let migrated = migrated("sha1").await;
-    export(&migrated).await;
-    let lock = std::fs::File::open(migrated.out().join("reef-export.lock")).unwrap();
-    lock.lock().unwrap();
-    let result = export_to(&migrated, &migrated.out(), None).await;
-    assert!(matches!(result, Err(ExportDirError::Busy(_))), "{result:?}");
+/// Several at once: one rename gives the target, and the others are refused and remove what
+/// they wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn exports_to_one_target_at_once_leave_one_whole_repository() {
+    let migrated = Arc::new(migrated("sha1").await);
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            let migrated = Arc::clone(&migrated);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let originals = migrated.git();
+                runtime.block_on(export_to(&migrated, &migrated.out(), Some(&originals)))
+            })
+        })
+        .collect();
+    let results: Vec<_> = runs.into_iter().map(|run| run.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    for result in results.iter().filter(|result| result.is_err()) {
+        assert!(
+            matches!(result, Err(ExportDirError::Occupied { .. })),
+            "{result:?}"
+        );
+    }
+    assert_same(&migrated.git(), &migrated.out());
+    assert_eq!(unfinished(migrated.dir.path()), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
-async fn a_full_disk_leaves_no_ref_and_no_pack() {
+async fn a_full_disk_leaves_nothing() {
     let migrated = migrated("sha1").await;
     let repo = load(&migrated.root).await;
     let request = ExportRequest {
@@ -725,50 +562,8 @@ async fn a_full_disk_leaves_no_ref_and_no_pack() {
         ),
         "{result:?}"
     );
-    assert_eq!(refs(&migrated.out()), BTreeMap::new());
-    let left = std::fs::read_dir(migrated.out().join("objects/pack")).unwrap();
-    assert_eq!(left.count(), 0);
-}
-
-#[tokio::test]
-async fn tags_outside_the_history_asked_for_are_named() {
-    let migrated = migrated("sha1").await;
-    let repo = load(&migrated.root).await;
-    let nothing = bookmark(&repo, "nothing");
-    let main = bookmark(&repo, "main");
-    let conflicted = RefTarget::from_legacy_form([nothing.clone()], [main, nothing.clone()]);
-    tag(&migrated, "torn", conflicted).await;
-    let repo = load(&migrated.root).await;
-    let request = ExportRequest {
-        branches: &[("nothing".to_owned(), nothing)],
-        originals: Some(&migrated.git()),
-        min_free_bytes: 0,
-    };
-    let export = export_to_dir(&repo, &migrated.out(), &request)
-        .await
-        .unwrap();
-    assert_eq!(export.left_out_tags, ["light", "v1", "v2", "v3"]);
-    assert_eq!(export.missing_tags, ["torn"]);
-    // The tags of no commit are only there, so they go.
-    let names: Vec<&str> = export.refs.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["refs/heads/nothing", "refs/tags/key", "refs/tags/snapshot"]
-    );
-    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
-}
-
-#[tokio::test]
-async fn a_tag_of_a_file_that_is_gone_is_named_as_missing() {
-    let migrated = migrated("sha1").await;
-    let key = git(&migrated.git(), &["rev-parse", "key^{}"]);
-    // The snapshot's tree holds the key too.
-    let path = format!("objects/{}/{}", &key[..2], &key[2..]);
-    std::fs::remove_file(migrated.git().join(path)).unwrap();
-    let export = export(&migrated).await;
-    assert_eq!(export.missing_tags, ["key", "snapshot"]);
-    assert!(!refs(&migrated.out()).contains_key("refs/tags/key"));
-    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
+    assert!(!migrated.out().exists());
+    assert_eq!(unfinished(migrated.dir.path()), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
@@ -794,14 +589,187 @@ async fn names_git_cannot_hold_are_refused() {
         let result = export_to_dir(&repo, &out, &request).await;
         let error = result.expect_err(expected);
         assert!(format!("{error:?}").starts_with(expected), "{error:?}");
-        assert!(!out.join("packed-refs").exists(), "{expected}");
+        assert!(!out.exists(), "{expected}");
+    }
+}
+
+// ---------------------------------------------------------------- what is left out
+
+#[tokio::test]
+async fn every_ref_the_export_lacks_is_named() {
+    let migrated = migrated("sha1").await;
+    let git_dir = migrated.git();
+    let head = git(&git_dir, &["rev-parse", "main"]);
+    git(&git_dir, &["update-ref", "refs/notes/commits", &head]);
+    git(&git_dir, &["update-ref", "refs/stash", &head]);
+    git(&git_dir, &["update-ref", "refs/remotes/origin/main", &head]);
+    // Made in the git repository after the migration.
+    git(&git_dir, &["update-ref", "refs/tags/later", &head]);
+    git(
+        &git_dir,
+        &["symbolic-ref", "refs/tags/alias", "refs/tags/snapshot"],
+    );
+    // A name that is not UTF-8, which only `packed-refs` can hold on every file system.
+    let packed = git_dir.join("packed-refs");
+    let mut text = std::fs::read(&packed)
+        .unwrap_or_else(|_| b"# pack-refs with: peeled fully-peeled \n".to_vec());
+    text.extend_from_slice(format!("{head} refs/tags/z").as_bytes());
+    text.extend_from_slice(b"\xff\n");
+    std::fs::write(&packed, text).unwrap();
+    let repo = load(&migrated.root).await;
+    let nothing = bookmark(&repo, "nothing");
+    let main = bookmark(&repo, "main");
+    let conflicted = RefTarget::from_legacy_form([nothing.clone()], [main, nothing]);
+    tag(&migrated, "torn", conflicted).await;
+
+    let made = export_branches(&migrated, &migrated.out(), &["nothing"])
+        .await
+        .unwrap();
+    let named: BTreeMap<&str, Why> = made
+        .left_out
+        .iter()
+        .map(|left| (left.name.as_str(), left.why))
+        .collect();
+    assert_eq!(named.len(), made.left_out.len(), "a ref is named twice");
+    for (name, why) in [
+        ("refs/heads/main", Why::NotAsked),
+        ("refs/heads/topic-0", Why::NotAsked),
+        ("refs/notes/commits", Why::NotBranchOrTag),
+        ("refs/stash", Why::NotBranchOrTag),
+        ("refs/remotes/origin/main", Why::NotBranchOrTag),
+        ("refs/tags/v1", Why::OutsideHistory),
+        ("refs/tags/light", Why::OutsideHistory),
+        ("refs/tags/torn", Why::Conflicted),
+        ("refs/tags/later", Why::NoTag),
+        ("refs/tags/alias", Why::Symbolic),
+        ("refs/tags/z\u{fffd}", Why::NotUtf8),
+    ] {
+        assert_eq!(named.get(name), Some(&why), "{name}");
+    }
+    // Every ref git has is in the export or on the list.
+    let listed = git(&git_dir, &["for-each-ref", "--format=%(refname)"]);
+    let have = refs(&migrated.out());
+    let silent: Vec<&str> = listed
+        .lines()
+        .filter(|name| !name.starts_with("refs/jj/keep/") && !name.contains('\u{fffd}'))
+        .filter(|name| !have.contains_key(*name) && !named.contains_key(name))
+        .collect();
+    assert_eq!(silent, Vec::<&str>::new());
+    // The tags of no commit are only there, so they go.
+    let written: Vec<&str> = made.refs.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        written,
+        ["refs/heads/nothing", "refs/tags/key", "refs/tags/snapshot"]
+    );
+    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
+}
+
+#[tokio::test]
+async fn a_tag_of_a_file_that_is_gone_is_named() {
+    let migrated = migrated("sha1").await;
+    let key = git(&migrated.git(), &["rev-parse", "key^{}"]);
+    // The snapshot's tree holds the key too.
+    let path = format!("objects/{}/{}", &key[..2], &key[2..]);
+    std::fs::remove_file(migrated.git().join(path)).unwrap();
+    let export = export(&migrated).await;
+    let unreadable: Vec<&str> = export
+        .left_out
+        .iter()
+        .filter(|left| left.why == Why::Unreadable)
+        .map(|left| left.name.as_str())
+        .collect();
+    assert_eq!(unreadable, ["refs/tags/key", "refs/tags/snapshot"]);
+    assert!(!refs(&migrated.out()).contains_key("refs/tags/key"));
+    assert_eq!(fsck(&migrated.out()), BTreeSet::new());
+}
+
+/// The kept repository proves a tag plain by holding it as a plain one, and by nothing else.
+#[tokio::test]
+async fn a_tag_nothing_proves_plain_is_named() {
+    let migrated = migrated("sha1").await;
+    let git_dir = migrated.git();
+    // The annotated tag is gone from the kept repository; another was moved since.
+    git(&git_dir, &["update-ref", "-d", "refs/tags/v1"]);
+    let repo = load(&migrated.root).await;
+    let nothing = bookmark(&repo, "nothing");
+    tag(&migrated, "v2", RefTarget::normal(nothing)).await;
+    let export = export(&migrated).await;
+    assert_eq!(export.plain_tags, ["v1", "v2"]);
+    let out = refs(&migrated.out());
+    assert_eq!(
+        out["refs/tags/v2"],
+        git(&git_dir, &["rev-parse", "nothing"])
+    );
+    assert_eq!(git(&migrated.out(), &["cat-file", "-t", "v1"]), "commit");
+}
+
+/// A tree that names one subtree many times over is walked once for it, not once a path.
+#[tokio::test]
+async fn a_tagged_tree_is_walked_once_for_each_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("repo");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "--initial-branch=main"]);
+    write(&source, "a.txt", "a\n");
+    commit_all(&source, "first");
+    let mut below = object(&source, "blob", b"only under the tag\n");
+    let mut mode = "100644";
+    // Four levels, ten names for the one thing each holds: 11,111 paths, 5 objects.
+    for _ in 0..4 {
+        let names: Vec<String> = (0..10).map(|n| format!("n{n}")).collect();
+        let entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|name| (mode, name.as_str(), below.as_str()))
+            .collect();
+        below = raw_tree(&source, &entries);
+        mode = "40000";
+    }
+    git(&source, &["update-ref", "refs/tags/wide", &below]);
+    let migrated = migrate_git(dir).await;
+    let export = export(&migrated).await;
+    assert_eq!(export.tag_objects, 5);
+    assert_same(&migrated.git(), &migrated.out());
+}
+
+/// git answers for the empty tree whether or not it holds it, and `git fsck` does not.
+#[tokio::test]
+async fn an_empty_tree_only_a_tag_reaches_is_written() {
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        let init = format!("--object-format={format}");
+        git(&source, &["init", "-q", "--initial-branch=main", &init]);
+        write(&source, "a.txt", "a\n");
+        commit_all(&source, "first");
+        let empty = raw_tree(&source, &[]);
+        let holder = raw_tree(&source, &[("40000", "nothing", &empty)]);
+        git(&source, &["update-ref", "refs/tags/holder", &holder]);
+        let migrated = migrate_git(dir).await;
+        export(&migrated).await;
+        assert_eq!(fsck(&migrated.out()), BTreeSet::new(), "{format}");
+    }
+}
+
+/// A file and a directory whose ids a parent names as submodules, which hold neither.
+#[tokio::test]
+async fn what_a_parent_names_as_a_submodule_is_written() {
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        history(&source, format);
+        behind_submodules(&source);
+        let migrated = migrate_git(dir).await;
+        export(&migrated).await;
+        assert_same(&migrated.git(), &migrated.out());
+        assert_eq!(fsck(&migrated.out()), BTreeSet::new(), "{format}");
     }
 }
 
 // ---------------------------------------------------------------- a run that is killed
 
 #[tokio::test]
-#[ignore = "the child of a_killed_run_leaves_no_ref_to_a_missing_object"]
+#[ignore = "the child of a_killed_run_leaves_the_target_as_it_was"]
 async fn child_export() {
     let Some(root) = std::env::var_os("REEF_EXPORT_ROOT") else {
         return;
@@ -815,17 +783,22 @@ async fn child_export() {
         min_free_bytes: 0,
     };
     let out = root.parent().unwrap().join("out.git");
-    export_to_dir(&repo, &out, &request).await.unwrap();
+    let result = export_to_dir(&repo, &out, &request).await;
+    if std::env::var_os("REEF_EXPORT_FAIL").is_none() {
+        result.unwrap();
+        return;
+    }
+    let error = result.expect_err("the write did not fail");
+    println!("FAILED {error:?}: {error}");
 }
 
-const POINTS: [&str; 7] = [
-    "DirectoryMade",
+const POINTS: [&str; 6] = [
+    "Made",
     "Writing",
     "PackSynced",
-    "PackNamed",
-    "PackInstalled",
+    "Written",
     "ReadBack",
-    "RefsWritten",
+    "Published",
 ];
 
 fn kill_at(root: &Path, point: &str) {
@@ -842,66 +815,108 @@ fn kill_at(root: &Path, point: &str) {
     );
 }
 
-/// No ref of `out` leads to an object that is not there.
-fn assert_whole(out: &Path, point: &str) {
-    if out.join("config").exists() {
-        let said = fsck(out);
-        let broken = said.iter().any(|line| {
-            line.contains("missing") || line.contains("broken") || line.contains("bad ")
-        });
-        assert!(!broken, "{point}: {said:?}");
-    }
-}
-
 #[tokio::test]
-async fn a_killed_run_leaves_no_ref_to_a_missing_object() {
+async fn a_killed_run_leaves_the_target_as_it_was() {
     let migrated = migrated("sha1").await;
+    let dir = migrated.dir.path();
     let out = migrated.out();
-    // The first run into a directory, and then one that adds to it.
     for point in POINTS {
-        let _ = std::fs::remove_dir_all(&out);
-        kill_at(&migrated.root, point);
-        assert_whole(&out, point);
-        let found = refs_if_any(&out);
-        assert_eq!(
-            found.is_empty(),
-            point != "RefsWritten",
-            "{point}: {found:?}"
-        );
-        export(&migrated).await;
-        assert_same(&migrated.git(), &out);
-        assert_eq!(fsck(&out), BTreeSet::new(), "{point}");
-        assert_eq!(packs(&out).len(), 1, "{point}");
-        let left = std::fs::read_dir(out.join("objects/pack")).unwrap();
-        assert_eq!(left.count(), 2, "{point}: a pack and its index");
-    }
-
-    let repo = load(&migrated.root).await;
-    let mut main = bookmark(&repo, "main");
-    let mut count = 1;
-    for point in &POINTS[1..] {
-        main = migrated
-            .commit(&main, "new", point.as_bytes(), "main")
-            .await;
-        let before = refs(&out);
-        kill_at(&migrated.root, point);
-        assert_whole(&out, point);
-        assert_eq!(refs(&out) == before, *point != "RefsWritten", "{point}");
-        export(&migrated).await;
-        count += 1;
-        assert_eq!(packs(&out).len(), count, "{point}");
-        assert_eq!(fsck(&out), BTreeSet::new(), "{point}");
-        let tip = git(&out, &["cat-file", "-p", "main:new"]);
-        assert_eq!(tip, *point);
+        // A target that is not there, and one that is an empty directory.
+        for made in [false, true] {
+            let _ = std::fs::remove_dir_all(&out);
+            if made {
+                std::fs::create_dir(&out).unwrap();
+            }
+            kill_at(&migrated.root, point);
+            assert_eq!(unfinished(dir).len(), 1, "{point}");
+            if point == "Published" {
+                assert_same(&migrated.git(), &out);
+                assert_eq!(fsck(&out), BTreeSet::new());
+            } else if made {
+                assert_eq!(snapshot(&out), BTreeMap::new(), "{point}");
+            } else {
+                assert!(!out.exists(), "{point}");
+            }
+            // The next export beside it removes what was left.
+            let next = dir.join("next.git");
+            let _ = std::fs::remove_dir_all(&next);
+            let export = export_to(&migrated, &next, None).await.unwrap();
+            assert_eq!(export.unfinished, Vec::<PathBuf>::new(), "{point}");
+            assert_eq!(unfinished(dir), Vec::<PathBuf>::new(), "{point}");
+        }
     }
 }
 
-fn refs_if_any(out: &Path) -> BTreeMap<String, String> {
-    if out.join("config").exists() {
-        refs(out)
-    } else {
-        BTreeMap::new()
+/// A write that fails, part way or as the pack is completed, is told by its file and what to
+/// do, and leaves nothing behind.
+#[tokio::test]
+async fn a_write_that_fails_leaves_nothing_and_names_the_file() {
+    let migrated = migrated("sha1").await;
+    for point in ["Writing", "Finishing"] {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_export", "--ignored", "--nocapture"])
+            .env("REEF_EXPORT_ROOT", &migrated.root)
+            .env("REEF_EXPORT_FAIL", point)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{point}: {said}");
+        assert!(said.contains("FAILED NoSpace"), "{point}: {said}");
+        assert!(said.contains("objects/pack/tmp_pack"), "{point}: {said}");
+        assert!(said.contains("make room"), "{point}: {said}");
+        assert!(!migrated.out().exists(), "{point}");
+        assert_eq!(unfinished(migrated.dir.path()), Vec::<PathBuf>::new());
     }
+}
+
+/// What is not provably an ended run's is left and named.
+#[tokio::test]
+async fn only_what_an_ended_run_left_is_removed() {
+    let migrated = migrated("sha1").await;
+    let dir = migrated.dir.path();
+    // A run's own, left by a kill, to copy the marker from.
+    kill_at(&migrated.root, "Written");
+    let ended = unfinished(dir).pop().unwrap();
+    let marker = std::fs::read(ended.join("reef-export-unfinished")).unwrap();
+    let like = |name: &str| {
+        let made = dir.join(format!("reef-export-unfinished-{name}"));
+        std::fs::create_dir_all(made.join("repository")).unwrap();
+        std::fs::write(made.join("reef-export-unfinished"), &marker).unwrap();
+        made
+    };
+    let held = like("held");
+    let lock = std::fs::File::open(&held).unwrap();
+    lock.lock().unwrap();
+    let added = like("added");
+    std::fs::write(added.join("mine"), "mine\n").unwrap();
+    let unmarked = dir.join("reef-export-unfinished-unmarked");
+    write(&unmarked, "repository/mine", "mine\n");
+    let other = like("other");
+    std::fs::write(other.join("reef-export-unfinished"), "mine\n").unwrap();
+    let target = like("target");
+    let link = dir.join("reef-export-unfinished-link");
+    let aside = dir.join("aside");
+    std::fs::rename(&target, &aside).unwrap();
+    symlink(&aside, &link).unwrap();
+
+    let kept = snapshot(&aside);
+    let export = export_to(&migrated, &migrated.out(), None).await.unwrap();
+    let mut expected = vec![added.clone(), held.clone(), link, other, unmarked.clone()];
+    expected.sort();
+    assert_eq!(export.unfinished, expected);
+    assert!(!ended.exists(), "what the kill left is still there");
+    assert_eq!(snapshot(&aside), kept);
+    assert_eq!(std::fs::read(added.join("mine")).unwrap(), b"mine\n");
+    assert!(added.join("repository").is_dir());
+    assert!(added.join("reef-export-unfinished").is_file());
+    assert!(unmarked.join("repository/mine").exists());
+
+    // Once nothing holds it, it is an ended run's.
+    drop(lock);
+    export_to(&migrated, &dir.join("again.git"), None)
+        .await
+        .unwrap();
+    assert!(!held.exists());
 }
 
 // ---------------------------------------------------------------- lies
@@ -925,7 +940,7 @@ async fn a_commit_that_lies_does_not_leave() {
             min_free_bytes: 0,
         };
         let result = export_to_dir(&repo, &out, &request).await;
-        assert_eq!(refs(&out), BTreeMap::new(), "{name}");
+        assert!(!out.exists(), "{name}");
         refused(result)
     };
 

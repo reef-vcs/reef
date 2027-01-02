@@ -136,13 +136,29 @@ impl Walk<'_> {
     }
 }
 
-/// An [`AsyncRead`] over the local store as an [`io::Read`].
-struct Blocking<R>(R);
+/// An [`AsyncRead`] over the local store as an [`io::Read`], which notes that it failed: a
+/// sink gives the failure back as its own.
+struct Blocking<R> {
+    reader: R,
+    failed: bool,
+}
 
 impl<R: AsyncRead + Unpin> io::Read for Blocking<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        pollster::block_on(self.0.read(buf))
+        let read = pollster::block_on(self.reader.read(buf));
+        self.failed |= read.is_err();
+        read
     }
+}
+
+/// A file of the store that could not be read.
+fn unread(id: ObjectId, source: io::Error) -> ExportError {
+    BackendError::ReadObject {
+        object_type: "file".to_owned(),
+        hash: id.hex(),
+        source: Box::new(source),
+    }
+    .into()
 }
 
 impl Exporter<'_> {
@@ -252,7 +268,7 @@ impl Exporter<'_> {
             }
         }
         walk.put(Kind::Commit, git, body.len() as u64, &mut &*body, None)?;
-        self.remember(MapKind::Commit, id, git);
+        self.remember(MapKind::Commit, id, git)?;
         Ok(())
     }
 
@@ -491,7 +507,14 @@ impl Exporter<'_> {
                         at.ok().map(|at| &old[at])
                     })
                     .collect();
-                if there.iter().any(|old| old.git == child.git) {
+                // A parent's submodule names the id and does not hold the object.
+                let held = |old: &&Child| !matches!(old.value, Value::Submodule);
+                if there
+                    .iter()
+                    .copied()
+                    .filter(held)
+                    .any(|old| old.git == child.git)
+                {
                     continue;
                 }
                 let path = format!("{dir}{}", child.name);
@@ -541,16 +564,27 @@ impl Exporter<'_> {
         }
         let file = FileId::from_bytes(id.as_bytes());
         let size = self.backend.file_size_for(&file).await?;
-        let mut body = Blocking(self.backend.read_file(RepoPath::root(), &file).await?);
+        let mut body = Blocking {
+            reader: self.backend.read_file(RepoPath::root(), &file).await?,
+            failed: false,
+        };
         if size < LFS_POINTER_MAX {
             let mut content = Vec::new();
-            body.read_to_end(&mut content)?;
+            body.read_to_end(&mut content)
+                .map_err(|error| unread(id, error))?;
             if content.starts_with(LFS_POINTER) {
                 walk.exported.lfs_pointers += 1;
             }
             walk.put(Kind::Blob, git, size, &mut &*content, Some(path))?;
         } else {
-            walk.put(Kind::Blob, git, size, &mut body, Some(path))?;
+            walk.put(Kind::Blob, git, size, &mut body, Some(path))
+                .map_err(|error| {
+                    if body.failed {
+                        unread(id, error)
+                    } else {
+                        error.into()
+                    }
+                })?;
         }
         Ok(())
     }

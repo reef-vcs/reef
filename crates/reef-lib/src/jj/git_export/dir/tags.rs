@@ -1,35 +1,37 @@
-//! What only the git repository a Reef repository was migrated from says of its tags: the
-//! message and signature of an annotated one, and the tags of files and trees.
+//! What only the git repository a Reef repository was migrated from says of its refs: the
+//! message and signature of an annotated tag, the tags of files and trees, and every ref the
+//! export does not have.
 
+use std::collections::{BTreeSet, HashSet};
+
+use gix::bstr::ByteSlice as _;
 use gix::objs::Kind;
-use jj_lib::repo::ReadonlyRepo;
 
-use super::{Result, backend, full_name};
+use super::{LeftOut, Result, Why, backend, full_name};
+
+/// The refs jj keeps commits by, which are named together.
+const JJ_KEEP: &str = "refs/jj/keep/";
 
 /// What the originals hold under a tag's name.
 pub(super) enum Annotation {
-    /// A plain tag, or no tag.
-    None,
+    /// A ref that names a commit: the tag was a plain one.
+    Plain,
     /// An annotated tag of the commit exported: its tag objects, outermost first.
     Whole(Vec<(gix::ObjectId, Vec<u8>)>),
-    /// An annotated tag that is not of the commit exported, or cannot be read.
-    Other,
+    /// Anything else: no ref, or an annotated tag that is not of the commit exported or
+    /// cannot be read. Nothing says the tag had no message.
+    Unknown,
 }
 
-/// A tag of a file or a tree.
-pub(super) struct Other {
-    pub name: String,
-    /// What the ref points to.
-    pub target: gix::ObjectId,
-    /// Everything `target` reaches.
-    pub objects: Vec<(Kind, gix::ObjectId)>,
-}
-
+/// The refs of the originals that the export does not have from the repository.
 #[derive(Default)]
-pub(super) struct Others {
-    pub tags: Vec<Other>,
-    /// The names of those that cannot be read whole.
-    pub missing: Vec<String>,
+pub(super) struct Survey {
+    /// The tags of files and trees, which the export takes from here: each by name, with
+    /// what its ref points to.
+    pub tags: Vec<(String, gix::ObjectId)>,
+    /// Everything those reach, each object once.
+    pub objects: Vec<(Kind, gix::ObjectId)>,
+    pub left_out: Vec<LeftOut>,
 }
 
 /// The bytes of the object `id` of type `kind`, if they hash to it.
@@ -54,69 +56,98 @@ pub(super) fn annotation(
     commit: gix::ObjectId,
 ) -> Annotation {
     let Ok(Some(reference)) = originals.try_find_reference(name) else {
-        return Annotation::None;
+        return Annotation::Unknown;
     };
     let Some(mut id) = reference.target().try_id().map(ToOwned::to_owned) else {
-        return Annotation::Other;
+        return Annotation::Unknown;
     };
-    if originals
-        .find_header(id)
-        .is_ok_and(|header| header.kind() == Kind::Commit)
-    {
-        return Annotation::None;
+    match originals.find_header(id).map(|header| header.kind()) {
+        Ok(Kind::Commit) => return Annotation::Plain,
+        Ok(Kind::Tag) => {}
+        _ => return Annotation::Unknown,
     }
     let mut objects = Vec::new();
     loop {
         let Some((data, target, kind)) = tag(originals, id) else {
-            return Annotation::Other;
+            return Annotation::Unknown;
         };
         objects.push((id, data));
         match kind {
             Kind::Tag => id = target,
             Kind::Commit if target == commit => return Annotation::Whole(objects),
-            _ => return Annotation::Other,
+            _ => return Annotation::Unknown,
         }
     }
 }
 
-/// The tags of `originals` that lead to a file or a tree, which are not in the Reef
-/// repository at all. A name `repo` has a tag of its own by is its own.
-pub(super) fn other_than_commits(
+/// Names every ref of `originals` that is not `exported` and is not `settled` already, with
+/// why, and takes the tags of files and trees, which are not in the Reef repository at all.
+pub(super) fn survey(
     originals: &gix::Repository,
-    repo: &ReadonlyRepo,
-) -> Result<Others> {
-    let own: Vec<&str> = repo
-        .view()
-        .local_tags()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let mut others = Others::default();
+    exported: &BTreeSet<&str>,
+    settled: &BTreeSet<&str>,
+) -> Result<Survey> {
+    let mut survey = Survey::default();
+    let mut taken = HashSet::new();
+    let mut kept_by_jj = 0;
     let references = originals.references().map_err(backend)?;
-    for reference in references.prefixed("refs/tags/").map_err(backend)? {
-        let Ok(reference) = reference else {
-            continue;
+    for reference in references.all().map_err(backend)? {
+        let reference = match reference {
+            Ok(reference) => reference,
+            // It names the file; there is no ref to name.
+            Err(error) => {
+                survey.left_out.push(LeftOut {
+                    name: error.to_string(),
+                    why: Why::Unreadable,
+                });
+                continue;
+            }
         };
-        let Ok(full) = std::str::from_utf8(reference.name().as_bstr()) else {
-            continue;
-        };
-        let short = full.strip_prefix("refs/tags/").unwrap_or(full);
-        let Some(target) = reference.target().try_id().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if own.contains(&short) {
+        let name = reference.name().as_bstr();
+        if name.starts_with(JJ_KEEP.as_bytes()) {
+            kept_by_jj += 1;
             continue;
         }
-        match reach(originals, target) {
-            Reached::Commit => {}
-            Reached::Objects(objects) => others.tags.push(Other {
-                name: full_name("refs/tags/", short)?,
-                target,
-                objects,
-            }),
-            Reached::Missing => others.missing.push(short.to_owned()),
+        let Ok(name) = name.to_str() else {
+            survey.left_out.push(LeftOut {
+                name: name.to_str_lossy().into_owned(),
+                why: Why::NotUtf8,
+            });
+            continue;
+        };
+        if exported.contains(name) || settled.contains(name) {
+            continue;
         }
+        let why = if name.starts_with("refs/heads/") {
+            Why::NotAsked
+        } else if !name.starts_with("refs/tags/") {
+            Why::NotBranchOrTag
+        } else if let Some(target) = reference.target().try_id().map(ToOwned::to_owned) {
+            match reach(originals, target, &taken) {
+                Reached::Commit => Why::NoTag,
+                Reached::Missing => Why::Unreadable,
+                Reached::Objects(objects) => {
+                    taken.extend(objects.iter().map(|(_, id)| *id));
+                    survey.objects.extend(objects);
+                    survey.tags.push((full_name("", name)?, target));
+                    continue;
+                }
+            }
+        } else {
+            Why::Symbolic
+        };
+        survey.left_out.push(LeftOut {
+            name: name.to_owned(),
+            why,
+        });
     }
-    Ok(others)
+    if kept_by_jj > 0 {
+        survey.left_out.push(LeftOut {
+            name: format!("{JJ_KEEP}*"),
+            why: Why::KeptByJj(kept_by_jj),
+        });
+    }
+    Ok(survey)
 }
 
 enum Reached {
@@ -125,16 +156,26 @@ enum Reached {
     Missing,
 }
 
-/// What `target` leads to, and everything under it when that is no commit.
-fn reach(originals: &gix::Repository, target: gix::ObjectId) -> Reached {
+/// What `target` leads to, and everything under it that is not in `taken` when that is no
+/// commit. A tree can name one subtree any number of times over, so each object is looked at
+/// once.
+fn reach(
+    originals: &gix::Repository,
+    target: gix::ObjectId,
+    taken: &HashSet<gix::ObjectId>,
+) -> Reached {
     let Ok(header) = originals.find_header(target) else {
         return Reached::Missing;
     };
     let mut pending = vec![(header.kind(), target)];
     let mut objects = Vec::new();
+    let mut seen = HashSet::new();
     while let Some((kind, id)) = pending.pop() {
         if kind == Kind::Commit {
             return Reached::Commit;
+        }
+        if taken.contains(&id) || !seen.insert(id) {
+            continue;
         }
         let Some(data) = read(originals, id, kind) else {
             return Reached::Missing;
@@ -161,4 +202,39 @@ fn reach(originals: &gix::Repository, target: gix::ObjectId) -> Reached {
         }
     }
     Reached::Objects(objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use gix::objs::Write as _;
+
+    use super::*;
+
+    /// Four levels of ten names for the one thing each holds: 11,111 paths and 5 objects.
+    #[test]
+    fn what_a_tag_reaches_is_walked_once_for_each_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let mut below = repo.write_buf(Kind::Blob, b"leaf").unwrap();
+        let mut mode = "100644";
+        for _ in 0..4 {
+            let mut tree = Vec::new();
+            for n in 0..10 {
+                tree.extend_from_slice(format!("{mode} n{n}\0").as_bytes());
+                tree.extend_from_slice(below.as_bytes());
+            }
+            below = repo.write_buf(Kind::Tree, &tree).unwrap();
+            mode = "40000";
+        }
+        let Reached::Objects(objects) = reach(&repo, below, &HashSet::new()) else {
+            panic!("not read");
+        };
+        assert_eq!(objects.len(), 5);
+        // A second tag of the same has nothing of its own to add.
+        let taken = objects.iter().map(|(_, id)| *id).collect();
+        let Reached::Objects(again) = reach(&repo, below, &taken) else {
+            panic!("not read");
+        };
+        assert_eq!(again, []);
+    }
 }

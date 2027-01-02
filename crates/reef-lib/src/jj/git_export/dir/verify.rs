@@ -1,5 +1,6 @@
-//! Reading an export back before it reports success: opened afresh, every object written
-//! hashed, and everything every ref reaches found.
+//! Reading an export back before it is given its name: opened afresh, the pack and its index
+//! held against what was written, every object hashed, and everything every ref reaches found
+//! in the pack.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -10,21 +11,33 @@ use gix::objs::Kind;
 use gix::zlib::{Decompress, stream::inflate};
 
 use super::{ExportDirError, Result, io_at, open_git};
-use crate::jj::git_export::pack::Packed;
+use crate::jj::git_export::pack::{Packed, checksum, index_bytes};
 
 pub(super) fn read_back(
     dir: &Path,
-    pack: Option<&Path>,
+    pack: gix::ObjectId,
     written: &[Packed],
     roots: &[gix::ObjectId],
 ) -> Result<()> {
     let bad = |what: String| ExportDirError::ReadBack(what);
+    let path = dir.join(format!("objects/pack/pack-{pack}.pack"));
+    check_pack(&path, pack, written.len())?;
+    // Every byte of the index follows from the objects written, their CRCs among them.
+    let index = path.with_extension("idx");
+    let expected = index_bytes(pack.kind(), written, pack).map_err(io_at(&index))?;
+    if std::fs::read(&index).map_err(io_at(&index))? != expected {
+        return Err(bad("the pack's index is not as written".to_owned()));
+    }
+
     let mut repo = open_git(dir).map_err(|error| bad(error.to_string()))?;
     repo.object_cache_size_if_unset(64 << 20);
-    for object in written {
+    // In the order the pack lies in, so that a chain of deltas is resolved once.
+    let mut order: Vec<&Packed> = written.iter().collect();
+    order.sort_unstable_by_key(|object| object.offset);
+    for object in order {
         let id = object.id;
-        let hashed = if let (Some((kind, size)), Some(pack)) = (object.streamed, pack) {
-            hash_streamed(pack, object.offset, kind, size, id.kind())?
+        let hashed = if let Some((kind, size)) = object.streamed {
+            hash_streamed(&path, object.offset, kind, size, id.kind())?
         } else {
             let found = repo
                 .find_object(id)
@@ -32,11 +45,34 @@ pub(super) fn read_back(
             gix::objs::compute_hash(id.kind(), found.kind, &found.data)
                 .map_err(|error| bad(format!("object {id}: {error}")))?
         };
-        if hashed != id || !repo.has_object(id) {
+        if hashed != id {
             return Err(bad(format!("object {id} does not read back as itself")));
         }
     }
-    walk(&repo, roots)
+    let packed = written.iter().map(|object| object.id).collect();
+    walk(&repo, &packed, roots)
+}
+
+/// The header's count and the checksum the file ends with, against the file and what was
+/// written: git refuses a pack where either is wrong.
+fn check_pack(path: &Path, named: gix::ObjectId, count: usize) -> Result<()> {
+    let mut file = File::open(path).map_err(io_at(path))?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header).map_err(io_at(path))?;
+    let mut expected = *b"PACK\0\0\0\x02\0\0\0\0";
+    expected[8..].copy_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());
+    let length = file.metadata().map_err(io_at(path))?.len();
+    let body = length.saturating_sub(named.as_bytes().len() as u64);
+    file.seek(SeekFrom::Start(0)).map_err(io_at(path))?;
+    let hashed = checksum(&mut file, body, named.kind()).map_err(io_at(path))?;
+    let mut trailer = Vec::new();
+    file.read_to_end(&mut trailer).map_err(io_at(path))?;
+    if header != expected || hashed != named || trailer != named.as_bytes() {
+        return Err(ExportDirError::ReadBack(
+            "the pack is not as written".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The id of the whole object at `offset` of the pack, read in pieces.
@@ -50,8 +86,7 @@ fn hash_streamed(
     let mut file = File::open(pack).map_err(io_at(pack))?;
     file.seek(SeekFrom::Start(offset)).map_err(io_at(pack))?;
     let mut reader = BufReader::new(file);
-    let mut byte = [0];
-    reader.read_exact(&mut byte).map_err(io_at(pack))?;
+    let mut byte = [0x80];
     while byte[0] & 0x80 != 0 {
         reader.read_exact(&mut byte).map_err(io_at(pack))?;
     }
@@ -73,14 +108,23 @@ fn hash_streamed(
         .map_err(|error| ExportDirError::ReadBack(error.to_string()))
 }
 
-/// Finds everything `roots` reach, and reads every commit, tree and tag of it.
-fn walk(repo: &gix::Repository, roots: &[gix::ObjectId]) -> Result<()> {
+/// Finds everything `roots` reach in `packed`, and reads every commit, tree and tag of it.
+/// The repository is asked for none it does not hold, such as the empty tree, which git
+/// answers for whether or not it is there and `git fsck` wants.
+fn walk(
+    repo: &gix::Repository,
+    packed: &HashSet<gix::ObjectId>,
+    roots: &[gix::ObjectId],
+) -> Result<()> {
     let missing = |id: gix::ObjectId| ExportDirError::ReadBack(format!("object {id} is not there"));
     let mut pending: Vec<gix::ObjectId> = roots.to_vec();
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
+        }
+        if !packed.contains(&id) {
+            return Err(missing(id));
         }
         let kind = repo.find_header(id).map_err(|_| missing(id))?.kind();
         if kind == Kind::Blob {
@@ -106,10 +150,7 @@ fn walk(repo: &gix::Repository, roots: &[gix::ObjectId]) -> Result<()> {
                     let below = entry.oid.to_owned();
                     if entry.mode.is_tree() {
                         pending.push(below);
-                    } else if !entry.mode.is_commit()
-                        && seen.insert(below)
-                        && !repo.has_object(below)
-                    {
+                    } else if !entry.mode.is_commit() && !packed.contains(&below) {
                         return Err(missing(below));
                     }
                 }
@@ -124,54 +165,128 @@ mod tests {
     use super::*;
     use crate::jj::git_export::{GitObjectSink as _, pack::PackSink};
 
-    fn id(content: &[u8]) -> gix::ObjectId {
-        gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Blob, content).unwrap()
+    /// A repository of a small blob and one streamed, with its pack's checksum and objects.
+    fn packed(out: &Path) -> (gix::ObjectId, Vec<Packed>) {
+        gix::init_bare(out).unwrap();
+        let temporary = out.join("objects/pack/tmp");
+        let mut sink = PackSink::create(&temporary, gix::hash::Kind::Sha1).unwrap();
+        for content in [b"small".to_vec(), vec![1; (16 << 20) + 1]] {
+            let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Blob, &content).unwrap();
+            let size = content.len() as u64;
+            sink.put(Kind::Blob, id, size, &mut &*content, None)
+                .unwrap();
+        }
+        let index = out.join("objects/pack/tmp.idx");
+        let (pack, objects) = sink.finish(&index).unwrap();
+        let path = out.join(format!("objects/pack/pack-{pack}.pack"));
+        std::fs::rename(&temporary, &path).unwrap();
+        std::fs::rename(&index, path.with_extension("idx")).unwrap();
+        (pack, objects)
     }
 
-    /// An object that hashes to another id than it was written as, read whole and read in
-    /// pieces.
+    #[test]
+    fn a_pack_git_refuses_fails_the_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.git");
+        let (pack, objects) = packed(&out);
+        let roots: Vec<gix::ObjectId> = objects.iter().map(|object| object.id).collect();
+        read_back(&out, pack, &objects, &roots).unwrap();
+
+        let path = out.join(format!("objects/pack/pack-{pack}.pack"));
+        let index = path.with_extension("idx");
+        // The count in the header, the pack's checksum, a byte of an object and a CRC.
+        let first_crc = 8 + 256 * 4 + 20 * objects.len();
+        for (what, file, at) in [
+            ("count", &path, Some(11)),
+            ("checksum", &path, None),
+            ("object", &path, Some(20)),
+            ("crc", &index, Some(first_crc)),
+        ] {
+            let whole = std::fs::read(file).unwrap();
+            let mut damaged = whole.clone();
+            let at = at.unwrap_or(damaged.len() - 1);
+            damaged[at] ^= 1;
+            std::fs::write(file, damaged).unwrap();
+            let result = read_back(&out, pack, &objects, &roots);
+            assert!(
+                matches!(result, Err(ExportDirError::ReadBack(_))),
+                "{what}: {result:?}"
+            );
+            std::fs::write(file, whole).unwrap();
+        }
+
+        // A writer that put a wrong count in the header and then summed it.
+        let mut wrong = std::fs::read(&path).unwrap();
+        wrong[11] ^= 1;
+        wrong.truncate(wrong.len() - 20);
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(&wrong);
+        let named = hasher.try_finalize().unwrap();
+        wrong.extend_from_slice(named.as_bytes());
+        let path = out.join(format!("objects/pack/pack-{named}.pack"));
+        std::fs::write(&path, wrong).unwrap();
+        let bytes = index_bytes(gix::hash::Kind::Sha1, &objects, named).unwrap();
+        std::fs::write(path.with_extension("idx"), bytes).unwrap();
+        let result = read_back(&out, named, &objects, &roots);
+        assert!(
+            matches!(result, Err(ExportDirError::ReadBack(_))),
+            "a count summed wrong: {result:?}"
+        );
+    }
+
+    /// The object read at a place is not the one the index says is there.
     #[test]
     fn an_object_that_is_not_what_was_written_fails_the_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.git");
-        gix::init_bare(&out).unwrap();
-        let temporary = out.join("objects/pack/tmp");
-        let mut sink = PackSink::create(&temporary, gix::hash::Kind::Sha1).unwrap();
-        let small = b"small".to_vec();
-        let large = vec![1; (16 << 20) + 1];
-        for content in [&small, &large] {
-            let size = content.len() as u64;
-            sink.put(Kind::Blob, id(content), size, &mut &**content, None)
-                .unwrap();
-        }
-        let index = out.join("objects/pack/tmp.idx");
-        let (checksum, mut objects) = sink.finish(&index).unwrap().unwrap();
-        let pack = out.join(format!("objects/pack/pack-{checksum}.pack"));
-        std::fs::rename(&temporary, &pack).unwrap();
-        std::fs::rename(&index, pack.with_extension("idx")).unwrap();
-        read_back(&out, Some(&pack), &objects, &[id(&small), id(&large)]).unwrap();
-
-        // The streamed one is read from the pack: at the other's place it is not itself.
+        let (pack, mut objects) = packed(&out);
         let at = objects.iter().position(|o| o.streamed.is_some()).unwrap();
-        let offset = objects[at].offset;
         objects[at].offset = objects[1 - at].offset;
-        let result = read_back(&out, Some(&pack), &objects, &[]);
+        let path = out.join(format!("objects/pack/pack-{pack}.pack"));
+        std::fs::write(
+            path.with_extension("idx"),
+            index_bytes(gix::hash::Kind::Sha1, &objects, pack).unwrap(),
+        )
+        .unwrap();
+        let result = read_back(&out, pack, &objects, &[]);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "{result:?}"
         );
-        objects[at].offset = offset;
+    }
 
-        // A loose file whose name is not its content's.
-        let other = id(b"other").to_string();
-        let real = id(b"real").to_string();
-        let repo = open_git(&out).unwrap();
-        gix::objs::Write::write_buf(&repo, Kind::Blob, b"other").unwrap();
-        let file = |id: &str| out.join(format!("objects/{}/{}", &id[..2], &id[2..]));
-        std::fs::create_dir_all(file(&real).parent().unwrap()).unwrap();
-        std::fs::rename(file(&other), file(&real)).unwrap();
-        objects[1 - at].id = id(b"real");
-        let result = read_back(&out, Some(&pack), &objects, &[]);
+    /// What a ref reaches and the pack lacks, the empty tree among it.
+    #[test]
+    fn an_object_a_ref_reaches_that_is_not_packed_fails_the_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.git");
+        let (pack, objects) = packed(&out);
+        let empty = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let result = read_back(&out, pack, &objects, &[empty]);
+        assert!(
+            matches!(result, Err(ExportDirError::ReadBack(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_below_a_packed_tree_that_is_not_packed_fails_the_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.git");
+        gix::init_bare(&out).unwrap();
+        let mut tree = b"100644 gone\0".to_vec();
+        tree.extend_from_slice(&[7; 20]);
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Tree, &tree).unwrap();
+        let temporary = out.join("objects/pack/tmp");
+        let mut sink = PackSink::create(&temporary, gix::hash::Kind::Sha1).unwrap();
+        sink.put(Kind::Tree, id, tree.len() as u64, &mut &*tree, None)
+            .unwrap();
+        let index = out.join("objects/pack/tmp.idx");
+        let (pack, objects) = sink.finish(&index).unwrap();
+        let path = out.join(format!("objects/pack/pack-{pack}.pack"));
+        std::fs::rename(&temporary, &path).unwrap();
+        std::fs::rename(&index, path.with_extension("idx")).unwrap();
+        let result = read_back(&out, pack, &objects, &[id]);
         assert!(
             matches!(result, Err(ExportDirError::ReadBack(_))),
             "{result:?}"

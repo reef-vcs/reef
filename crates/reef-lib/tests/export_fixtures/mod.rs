@@ -279,6 +279,28 @@ pub(crate) fn odd_trees(root: &Path) -> String {
     brought
 }
 
+/// On top of [`history`], a commit whose submodules name a file's and a directory's ids,
+/// and one that has the file and the directory there. Returns the two ids.
+pub(crate) fn behind_submodules(root: &Path) -> [String; 2] {
+    let blob = object(root, "blob", b"behind a submodule\n");
+    let inner = raw_tree(root, &[("100644", "f", &blob)]);
+    let head = git(root, &["rev-parse", "main"]);
+    let named = raw_tree(root, &[("160000", "d", &inner), ("160000", "x", &blob)]);
+    let named = object(
+        root,
+        "commit",
+        &commit_body(&named, &[&head], "", "named\n"),
+    );
+    let holding = raw_tree(root, &[("40000", "d", &inner), ("100644", "x", &blob)]);
+    let holding = object(
+        root,
+        "commit",
+        &commit_body(&holding, &[&named], "", "held\n"),
+    );
+    git(root, &["update-ref", "refs/heads/main", &holding]);
+    [blob, inner]
+}
+
 // ---------------------------------------------------------------- the Reef repository
 
 /// A git repository migrated to the Reef backend: `.git` is what the migration left.
@@ -402,14 +424,6 @@ impl Migrated {
             .set_local_bookmark_target(RefName::new(name), RefTarget::normal(commit.id().clone()));
         repo.set_head(tx.commit("a change").await.unwrap());
         commit.id().clone()
-    }
-
-    pub(crate) async fn point(&self, name: &str, to: &CommitId) {
-        let mut repo = Repo::open(&self.root, &settings()).await.unwrap();
-        let mut tx = repo.readonly().start_transaction();
-        tx.repo_mut()
-            .set_local_bookmark_target(RefName::new(name), RefTarget::normal(to.clone()));
-        repo.set_head(tx.commit("move").await.unwrap());
     }
 
     /// Stores `commit`, as a peer's comes, and puts the bookmark `name` on it.
