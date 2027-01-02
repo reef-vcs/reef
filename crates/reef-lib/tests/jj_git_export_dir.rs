@@ -735,10 +735,15 @@ async fn every_ref_the_export_lacks_is_named() {
 async fn each_kind_of_ref_the_repository_holds_is_named_or_exported() {
     let migrated = migrated("sha1").await;
     let git_dir = migrated.git();
-    // The originals know one of the remote's branches too.
+    // The originals know one of the remote's branches too, and one of its tags, under the
+    // name jj gives a remote's tag in git.
     git(
         &git_dir,
         &["update-ref", "refs/remotes/origin/feature", "main"],
+    );
+    git(
+        &git_dir,
+        &["update-ref", "refs/jj/remote-tags/origin/far", "main"],
     );
     let repo = load(&migrated.root).await;
     let main = bookmark(&repo, "main");
@@ -769,6 +774,8 @@ async fn each_kind_of_ref_the_repository_holds_is_named_or_exported() {
         view.set_remote_bookmark(at("split"), remote(&torn));
         view.set_remote_tag(at("far"), remote(&plain));
         view.set_remote_tag(at("far-split"), remote(&torn));
+        // A tag of a branch's name, and of the two only the tag is conflicted.
+        view.set_remote_tag(at("feature"), remote(&torn));
     }
     // What jj notes of a git repository beside it.
     view.set_git_ref_target(GitRefName::new("refs/heads/noted"), plain.clone());
@@ -786,8 +793,9 @@ async fn each_kind_of_ref_the_repository_holds_is_named_or_exported() {
         ("refs/heads/topic-2", Why::NotAsked),
         ("refs/heads/topic-3", Why::NotAsked),
         ("refs/heads/torn", Why::Conflicted),
-        ("refs/remotes/origin/far", Why::NotBranchOrTag),
-        ("refs/remotes/origin/far-split", Why::Conflicted),
+        ("refs/jj/remote-tags/origin/far", Why::NotBranchOrTag),
+        ("refs/jj/remote-tags/origin/far-split", Why::Conflicted),
+        ("refs/jj/remote-tags/origin/feature", Why::Conflicted),
         ("refs/remotes/origin/feature", Why::NotBranchOrTag),
         ("refs/remotes/origin/split", Why::Conflicted),
         ("refs/tags/outside", Why::OutsideHistory),

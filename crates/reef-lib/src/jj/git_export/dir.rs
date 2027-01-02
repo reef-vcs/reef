@@ -66,7 +66,10 @@ pub struct DirExport {
     /// them, so without the originals every plain tag is.
     pub plain_tags: Vec<String>,
     /// Every ref of [`ExportRequest::originals`], and every branch and tag of the
-    /// repository, its remotes' among them, that the export does not have. Without the originals nothing is known of what only they hold.
+    /// repository, its remotes' among them, that the export does not have. Without the
+    /// originals nothing is known of what only they hold. Commits that no ref names are not
+    /// listed: a detached `HEAD` of the originals, and a visible head of the repository
+    /// with no branch.
     pub left_out: Vec<LeftOut>,
     /// What beside the target is named like an unfinished export, and was not touched. One
     /// that was killed leaves its directory there; another export may still be writing one,
@@ -456,29 +459,34 @@ impl Plan {
     }
 }
 
-/// The branches and tags the repository holds for its remotes, each name once, as git names
-/// a remote's. Not those of jj's own `git` remote, which are the local ones again. An export
-/// has none of them.
+/// The branches and tags the repository holds for its remotes, each by the name git gives
+/// it. Not those of jj's own `git` remote, which are the local ones again. An export has
+/// none of them.
 fn remote_refs(repo: &ReadonlyRepo) -> Vec<LeftOut> {
     let view = repo.view();
-    let mut found = BTreeMap::new();
-    for (symbol, reference) in view.all_remote_bookmarks().chain(view.all_remote_tags()) {
-        if symbol.remote == REMOTE_NAME_FOR_LOCAL_GIT_REPO || reference.target.is_absent() {
-            continue;
-        }
-        let name = format!(
-            "refs/remotes/{}/{}",
-            symbol.remote.as_str(),
-            symbol.name.as_str()
-        );
-        let why = found.entry(name).or_insert(Why::NotBranchOrTag);
-        if reference.target.as_normal().is_none() {
-            *why = Why::Conflicted;
-        }
-    }
-    found
-        .into_iter()
-        .map(|(name, why)| LeftOut { name, why })
+    let branches = view
+        .all_remote_bookmarks()
+        .map(|found| ("refs/remotes", found));
+    let tags = view
+        .all_remote_tags()
+        .map(|found| ("refs/jj/remote-tags", found));
+    branches
+        .chain(tags)
+        .filter(|(_, (symbol, reference))| {
+            symbol.remote != REMOTE_NAME_FOR_LOCAL_GIT_REPO && reference.target.is_present()
+        })
+        .map(|(prefix, (symbol, reference))| LeftOut {
+            name: format!(
+                "{prefix}/{}/{}",
+                symbol.remote.as_str(),
+                symbol.name.as_str()
+            ),
+            why: if reference.target.as_normal().is_some() {
+                Why::NotBranchOrTag
+            } else {
+                Why::Conflicted
+            },
+        })
         .collect()
 }
 
