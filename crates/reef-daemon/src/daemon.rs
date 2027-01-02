@@ -142,6 +142,9 @@ pub struct AppState {
     /// Work to do after the server stops and before the repository threads
     /// do.
     pub hooks: ShutdownHooks,
+    /// Read-held by a fetch until the refs name what it fetched (R4.14),
+    /// which shutdown waits for.
+    pub moving: Arc<tokio::sync::RwLock<()>>,
     /// What each repository's start-time reindex of the `snapshots` index
     /// did (R1.16); absent for one whose reindex failed.
     pub reindexed: Mutex<HashMap<RepoId, ReindexReport>>,
@@ -526,6 +529,7 @@ impl Daemon {
             presence: Arc::clone(manager.presence()),
             shutdown,
             hooks: ShutdownHooks::default(),
+            moving: Arc::default(),
             reindexed: Mutex::new(HashMap::new()),
             maintenance: crate::maintenance::Lock::new(),
             quiesce: crate::maintenance::quiesce::Quiescer::default(),
@@ -817,6 +821,7 @@ async fn bring_up(state: &Arc<AppState>) -> Result<UnixListener, StartError> {
             }
         })
     });
+    wait_for_fetched_refs_at_shutdown(state);
     //    A timed GC in progress finishes its repository before the
     //    scheduler stops, so its snapshots still work. The timer starts in
     //    step 9.
@@ -835,6 +840,20 @@ async fn bring_up(state: &Arc<AppState>) -> Result<UnixListener, StartError> {
 
     start_loops(state, &gc_timer);
     Ok(listener)
+}
+
+/// A fetch that has its objects gets its refs before the repository threads
+/// stop (R4.14). Registered after the quiesce hook: refs move on a
+/// repository thread, which may be paused until then.
+fn wait_for_fetched_refs_at_shutdown(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    state.hooks.add("fetched refs", move || {
+        Box::pin(async move {
+            if let Some(state) = weak.upgrade() {
+                let _moved = state.moving.write().await;
+            }
+        })
+    });
 }
 
 /// Steps 8 and 9, after the bind: the lease expiry loop with its hooks,

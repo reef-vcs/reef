@@ -969,6 +969,10 @@ message GetWorkspaceResponse {
   string at_operation = 7;
   // The machine's disk level and figures (#272); unset at an operation.
   DiskStatus disk_status = 8;
+  // No git program was found, so the daemon fetches with Reef's own git
+  // code, and cannot publish or push landed history (R4.14). False at an
+  // operation.
+  bool own_git = 9;
 }
 
 // Ask where a repository's active workspaces are (R3.36).

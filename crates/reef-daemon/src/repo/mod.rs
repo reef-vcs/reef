@@ -103,11 +103,18 @@ impl RepoHead {
         Ok(())
     }
 
+    /// Records that the store has no room for the packs now there: the
+    /// next [`RepoHead::reload`] reopens the repository on one that has.
+    pub(crate) fn note_packs_outgrown(&mut self) {
+        self.dirty = true;
+        self.reopen = Some(Reopen::Packs);
+    }
+
     /// How many times the repository has been reopened on a new store,
-    /// after a panicked job (#63) or a GC (#289). A [`Repo`] opened from
-    /// [`RepoHead::repo`] shares its store, so one opened at an earlier
-    /// generation may hold a store a panic poisoned, or one that skips
-    /// writing an object `git gc` pruned.
+    /// after a panicked job (#63), a GC (#289) or more packs than its store
+    /// holds. A [`Repo`] opened from [`RepoHead::repo`] shares its store, so
+    /// one opened at an earlier generation may hold a store a panic poisoned,
+    /// or one that skips writing an object `git gc` pruned.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
@@ -203,6 +210,7 @@ impl RepoHead {
 enum Reopen {
     Panicked,
     Gc,
+    Packs,
 }
 
 impl Reopen {
@@ -210,6 +218,7 @@ impl Reopen {
         match self {
             Reopen::Panicked => "panicked_job",
             Reopen::Gc => "gc",
+            Reopen::Packs => "packs",
         }
     }
 }
