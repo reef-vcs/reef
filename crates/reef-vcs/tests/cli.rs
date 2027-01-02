@@ -5666,17 +5666,38 @@ async fn land_sends_one_request_id_per_invocation() {
     );
 }
 
-mod resolve {
+/// `daemon` restarted on the repository at `root` moved to the Reef backend. `reef repo
+/// migrate` is not built yet (PR 9f), so the test swaps the stores itself.
+async fn migrated(daemon: TestDaemon, root: &Path) -> TestDaemon {
     use std::sync::atomic::AtomicBool;
 
-    use reef_daemon::testing::{init_synthetic_repo, test_settings};
+    use reef_daemon::testing::test_settings;
     use reef_lib::jj::migrate::{MigrateOptions, STAGING_DIR, migrate};
+
+    let stopped = daemon.stop_keeping().await;
+    let at = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let cancel = AtomicBool::new(false);
+        let options = MigrateOptions {
+            min_free_bytes: 0,
+            cancel: &cancel,
+        };
+        pollster::block_on(migrate(&at, &test_settings(), options, &mut |_| {})).unwrap();
+        std::fs::rename(at.join(".jj/repo"), at.join(".jj/repo.git-backend")).unwrap();
+        std::fs::rename(at.join(STAGING_DIR), at.join(".jj/repo")).unwrap();
+    })
+    .await
+    .unwrap();
+    stopped.start().await
+}
+
+mod resolve {
+    use reef_daemon::testing::init_synthetic_repo;
 
     use super::*;
 
     /// R4.03 PR 9d-1: on a migrated repository a full git commit id still names its commit,
-    /// and the output says it did. A prefix of one names nothing and says why. `reef repo
-    /// migrate` is not built yet (PR 9f), so the test swaps the stores itself.
+    /// and the output says it did. A prefix of one names nothing and says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_old_id_resolves_from_git() {
         let daemon = TestDaemon::start().await;
@@ -5691,21 +5712,7 @@ mod resolve {
         assert_eq!(old.len(), 40, "{before}");
         assert_eq!(before.get("resolved_from"), None, "{before}");
 
-        let stopped = daemon.stop_keeping().await;
-        let at = root.clone();
-        tokio::task::spawn_blocking(move || {
-            let cancel = AtomicBool::new(false);
-            let options = MigrateOptions {
-                min_free_bytes: 0,
-                cancel: &cancel,
-            };
-            pollster::block_on(migrate(&at, &test_settings(), options, &mut |_| {})).unwrap();
-            std::fs::rename(at.join(".jj/repo"), at.join(".jj/repo.git-backend")).unwrap();
-            std::fs::rename(at.join(STAGING_DIR), at.join(".jj/repo")).unwrap();
-        })
-        .await
-        .unwrap();
-        let daemon = stopped.start().await;
+        let daemon = migrated(daemon, &root).await;
 
         for output in ["json", "brief"] {
             let shown = json(&run(reef_at(&daemon, &root), &["-o", output, "show", &old]).await);
@@ -5737,5 +5744,281 @@ mod resolve {
             refused.contains("hint: Give all of the old commit id"),
             "{refused}"
         );
+    }
+}
+
+/// R4.16: what a `NOT_EXPORTABLE` refusal says to type gets the change landed.
+mod not_exportable {
+    use jj_lib::backend::{CommitId, CopyId, MillisSinceEpoch, TreeValue};
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::RefName;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+    use reef_api::v1::{EditFilesRequest, FileDelete, FileEdit, edit_files_request, file_edit};
+    use reef_daemon::testing::init_synthetic_repo;
+
+    use super::*;
+
+    /// A daemon whose `[identity]` is named `name`, on a repository migrated to the Reef
+    /// backend.
+    async fn reef_repository(name: &str) -> (TestDaemon, PathBuf) {
+        reef_repository_with(name, |_| {}).await
+    }
+
+    /// [`reef_repository`], its git history given more by `before` first.
+    async fn reef_repository_with(
+        name: &str,
+        before: impl FnOnce(&Path) + Send + 'static,
+    ) -> (TestDaemon, PathBuf) {
+        let name = name.to_owned();
+        let daemon = TestDaemon::start_with(|config| {
+            config.identity.name = name;
+            config.identity.email = "me@example.com".into();
+        })
+        .await;
+        let root = daemon.tmp.path().join("migrated");
+        let at = root.clone();
+        tokio::task::spawn_blocking(move || {
+            init_synthetic_repo(&at, Preset::Small);
+            common::set_main_with_policy(&at);
+            before(&at);
+        })
+        .await
+        .unwrap();
+        json(&run(reef_at(&daemon, &root), &["repo", "register", "."]).await);
+        let daemon = migrated(daemon, &root).await;
+        (daemon, root)
+    }
+
+    /// A new change on `main`, written by `write`, and proposed. Returns its change id and
+    /// its workspace.
+    async fn proposed(
+        daemon: &TestDaemon,
+        root: &Path,
+        write: impl FnOnce(&Path),
+    ) -> (String, PathBuf) {
+        let args = ["ws", "create", "--new-on", "main"];
+        let created = json(&run(reef_at(daemon, root), &args).await);
+        let path = PathBuf::from(created["path"].as_str().unwrap());
+        write(&path);
+        json(&run(reef_at(daemon, &path), &["describe", "-m", "a change"]).await);
+        json(&run(reef_at(daemon, &path), &["propose"]).await);
+        let shown = json(&run(reef_at(daemon, &path), &["-o", "json", "show", "@"]).await);
+        let change = shown["change_id_reverse_hex"].as_str().unwrap().to_owned();
+        (change, path)
+    }
+
+    /// `reef land` of `change`, which is refused: the words of the refusal.
+    async fn refused(daemon: &TestDaemon, root: &Path, change: &str) -> String {
+        let args = ["-o", "json", "land", change, "--wait", "60s"];
+        let output = run(reef_at(daemon, root), &args).await;
+        let said = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(said.contains("NOT_EXPORTABLE"), "{said}");
+        stdout(&output)
+    }
+
+    /// Types the command the refusal `said` gives that starts with `start`, with `given`
+    /// for its placeholder, as a shell reads it.
+    async fn typed(daemon: &TestDaemon, root: &Path, said: &str, start: &str, given: &str) {
+        let said: Value = serde_json::from_str(said).unwrap();
+        let mut commands = Vec::new();
+        backticked(&said, start, &mut commands);
+        let command = commands
+            .first()
+            .unwrap_or_else(|| panic!("{start}: {said}"));
+        let line = command
+            .replace("<new-name>", given)
+            .replace("<text>", given);
+        let words = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '%s\\0' {line}")])
+            .output()
+            .unwrap();
+        let words = String::from_utf8(words.stdout).unwrap();
+        let words: Vec<&str> = words.split_terminator('\0').collect();
+        assert_eq!(words[0], "reef", "{line}");
+        let output = run(reef_at(daemon, root), &words[1..]).await;
+        assert!(output.status.success(), "{line}: {}", stderr(&output));
+    }
+
+    /// The backticked commands starting with `start` in any string of `value`.
+    fn backticked(value: &Value, start: &str, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) => found.extend(
+                text.split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|part| part.starts_with(start))
+                    .map(str::to_owned),
+            ),
+            Value::Array(values) => values.iter().for_each(|v| backticked(v, start, found)),
+            Value::Object(values) => values.values().for_each(|v| backticked(v, start, found)),
+            _ => {}
+        }
+    }
+
+    /// Proposes `change` again and lands it, as the refusal's hint says.
+    async fn lands(daemon: &TestDaemon, root: &Path, change: &str) {
+        json(&run(reef_at(daemon, root), &["propose", change]).await);
+        let args = ["-o", "json", "land", change, "--wait", "60s"];
+        let landed = json(&run(reef_at(daemon, root), &args).await);
+        assert_eq!(landed["outcome"], "landed", "{landed}");
+    }
+
+    /// A `<` in `[identity]`'s name: the refusal names `[identity]`, and correcting it, then
+    /// resetting the author, lands the change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_identity_is_named() {
+        let (daemon, root) = reef_repository("Me <me").await;
+        let write = |path: &Path| std::fs::write(path.join("new.txt"), "x\n").unwrap();
+        let (change, _) = proposed(&daemon, &root, write).await;
+        let said = refused(&daemon, &root, &change).await;
+        assert!(said.contains("the daemon's `[identity]`"), "{said}");
+
+        let mut daemon = daemon;
+        daemon.config.identity.name = "Me".into();
+        let daemon = daemon.restart().await;
+        typed(&daemon, &root, &said, "reef describe", "").await;
+        lands(&daemon, &root, &change).await;
+    }
+
+    /// A name git reads as `.git`, and a symlink it reads as `.gitmodules`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_path_is_renamed_or_removed() {
+        let (daemon, root) = reef_repository("Me").await;
+        let write = |path: &Path| {
+            std::fs::create_dir(path.join("it's here")).unwrap();
+            std::fs::write(path.join("it's here/git~1"), "x\n").unwrap();
+        };
+        let (change, _) = proposed(&daemon, &root, write).await;
+        let said = refused(&daemon, &root, &change).await;
+        typed(&daemon, &root, &said, "reef ws run", "renamed").await;
+        lands(&daemon, &root, &change).await;
+
+        let write = |path: &Path| {
+            std::fs::write(path.join("kept.txt"), "x\n").unwrap();
+            std::os::unix::fs::symlink("kept.txt", path.join(".gitmodules")).unwrap();
+        };
+        let (change, _) = proposed(&daemon, &root, write).await;
+        let said = refused(&daemon, &root, &change).await;
+        typed(&daemon, &root, &said, "reef ws run", "").await;
+        lands(&daemon, &root, &change).await;
+    }
+
+    /// A commit on `main` made with jj before the migration, under the bookmark `name`: it
+    /// adds a file `<name>.txt`, and `entry` if it names a path, as that file where it gives
+    /// no value.
+    fn from_git(
+        root: &Path,
+        name: &str,
+        entry: Option<(&str, Option<TreeValue>)>,
+        millis: i64,
+        description: &str,
+    ) {
+        let repo = common::load_repo(root);
+        let mut tx = repo.start_transaction();
+        let store = tx.repo().store().clone();
+        let main = repo.view().get_local_bookmark(RefName::new("main"));
+        let main = main.as_normal().unwrap().clone();
+        let parent = pollster::block_on(store.get_commit_async(&main)).unwrap();
+        let mut builder = MergedTreeBuilder::new(parent.tree());
+        let file = RepoPathBuf::from_internal_string(format!("{name}.txt")).unwrap();
+        let id = pollster::block_on(store.write_file(&file, &mut b"x\n".as_slice())).unwrap();
+        let plain = TreeValue::File {
+            id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        };
+        builder.set_or_remove(file, Some(plain.clone()));
+        if let Some((path, value)) = entry {
+            let path = RepoPathBuf::from_internal_string(path).unwrap();
+            builder.set_or_remove(path, Some(value.unwrap_or(plain)));
+        }
+        let tree = pollster::block_on(builder.write_tree()).unwrap();
+        let mut author = parent.author().clone();
+        author.timestamp.timestamp = MillisSinceEpoch(millis);
+        let commit = pollster::block_on(
+            tx.repo_mut()
+                .new_commit(vec![main], tree)
+                .set_author(author)
+                .set_description(description)
+                .write(),
+        )
+        .unwrap();
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new(name), RefTarget::normal(commit.id().clone()));
+        pollster::block_on(tx.commit("from git")).unwrap();
+    }
+
+    /// What git can carry here and a git host refuses: each imported commit is refused, and
+    /// lands once what its refusal says is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_imported_commit_is_written_again() {
+        let now = 1_700_000_000_000;
+        let (daemon, root) = reef_repository_with("Me", move |at| {
+            from_git(at, "old", None, -1_000, "before 1970\n");
+            let none = TreeValue::GitSubmodule(CommitId::new(vec![0; 20]));
+            from_git(
+                at,
+                "module",
+                Some(("sub", Some(none))),
+                now,
+                "a submodule\n",
+            );
+            from_git(at, "nul", None, now, "a\0b\n");
+            from_git(at, "dot", Some(("d/.GIT", None)), now, "a .git\n");
+            let some = || TreeValue::GitSubmodule(CommitId::new(vec![7; 20]));
+            from_git(
+                at,
+                "dot-module",
+                Some((".git", Some(some()))),
+                now,
+                "a .git submodule\n",
+            );
+            from_git(
+                at,
+                "short-module",
+                Some(("git~1", Some(some()))),
+                now,
+                "a git~1 one\n",
+            );
+        })
+        .await;
+        for bookmark in ["old", "nul"] {
+            json(&run(reef_at(&daemon, &root), &["propose", bookmark]).await);
+            let said = refused(&daemon, &root, bookmark).await;
+            typed(&daemon, &root, &said, "reef describe", "again").await;
+            lands(&daemon, &root, bookmark).await;
+        }
+
+        // No command removes a submodule: the refusal names the tool that does.
+        json(&run(reef_at(&daemon, &root), &["propose", "module"]).await);
+        let said = refused(&daemon, &root, "module").await;
+        assert!(said.contains("with the `edit_files` tool"), "{said}");
+        let listed = json(&run(reef_at(&daemon, &root), &["-o", "json", "repo", "list"]).await);
+        let listed = listed.get("repositories").unwrap_or(&listed);
+        let delete = FileEdit {
+            path: "sub".into(),
+            action: Some(file_edit::Action::Delete(FileDelete {})),
+            ..FileEdit::default()
+        };
+        let edit = EditFilesRequest {
+            repo: listed[0]["id"].as_str().unwrap().to_owned(),
+            target: Some(edit_files_request::Target::Revision("module".into())),
+            edits: vec![delete],
+            ..EditFilesRequest::default()
+        };
+        daemon.client.edit_files(edit).await.unwrap();
+        lands(&daemon, &root, "module").await;
+
+        // Nothing checks out a `.git`, and nothing takes a submodule named as one out: the
+        // refusal says how to drop the change.
+        for bookmark in ["dot", "dot-module", "short-module"] {
+            json(&run(reef_at(&daemon, &root), &["propose", bookmark]).await);
+            let said = refused(&daemon, &root, bookmark).await;
+            assert!(!said.contains("edit_files"), "{said}");
+            typed(&daemon, &root, &said, "reef proposal withdraw", "").await;
+            typed(&daemon, &root, &said, "reef abandon", "").await;
+        }
     }
 }

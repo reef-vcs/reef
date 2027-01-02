@@ -370,7 +370,8 @@ impl Replica {
             .write(repo, move |tx, times| {
                 let (ids, absent, below) = (ids.clone(), absent.clone(), below.clone());
                 Box::pin(async move {
-                    let known = objects::children(tx, repo, &below, times.expired()).await?;
+                    let (known, generations) =
+                        objects::children(tx, repo, &below, times.expired()).await?;
                     let decided = absent.clone();
                     let flags = blocking(move || batch_complete(&decided, &known)).await?;
                     let mut offset = 0_u32;
@@ -390,7 +391,8 @@ impl Replica {
                         .collect();
                     let inserted = match segment {
                         Some(segment) => {
-                            objects::insert(tx, repo, segment, &rows, times.until(), times.now())
+                            let (until, now) = (times.until(), times.now());
+                            objects::insert(tx, repo, segment, &rows, &generations, until, now)
                                 .await?
                         }
                         None => HashSet::new(),

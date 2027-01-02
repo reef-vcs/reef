@@ -5,18 +5,54 @@
 //! Only `git_map` pairs a git id with a Reef object. No claim in `git_claims` is followed.
 
 use gix::bstr::{BStr, ByteSlice as _};
-use jj_lib::backend::{BackendError, ChangeId, Commit, CommitId, Signature};
+use jj_lib::backend::{BackendError, ChangeId, Commit, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
-use reef_objects::ObjectId;
 use reef_objects::git::{GitHash, hex, origin_signature};
+use reef_objects::{ObjectId, Person};
 use reef_pack::{GitMap, MapKind};
 
 use super::git_tree::computed_tree_id;
-use super::reef_backend::ReefBackend;
+use super::reef_backend::{ReefBackend, person_from_jj};
 
 /// What jj writes to git for an empty name or email.
-const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
+pub(super) const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
+
+/// The part of a git commit that does not say what Reef's commit says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginField {
+    /// It does not parse.
+    Headers,
+    /// Its tree.
+    Tree,
+    /// Its parents.
+    Parents,
+    /// Its author.
+    Author,
+    /// Its committer.
+    Committer,
+    /// Its message.
+    Message,
+    /// Its signature.
+    Signature,
+    /// Its conflict: a `jj:trees` header, for a commit that is not conflicted.
+    Conflict,
+}
+
+impl std::fmt::Display for OriginField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OriginField::Headers => "headers",
+            OriginField::Tree => "tree",
+            OriginField::Parents => "parents",
+            OriginField::Author => "author",
+            OriginField::Committer => "committer",
+            OriginField::Message => "message",
+            OriginField::Signature => "signature",
+            OriginField::Conflict => "conflict",
+        })
+    }
+}
 
 /// Whether the git commit body `origin` says what `commit` says: the same author and
 /// committer, to the whole second jj reads from git; the same message; `parents` as its
@@ -45,20 +81,50 @@ pub(crate) fn commit_matches_origin(
     };
     let signed = origin_signature(kind, origin);
     let signature = commit.secure_sig.as_ref();
-    parsed.tree().as_bytes() == tree
-        && parsed.parents().eq(parents.iter().copied())
-        && parsed.author().is_ok_and(|by| matches(by, &commit.author))
-        && parsed
-            .committer()
-            .is_ok_and(|by| matches(by, &commit.committer))
-        // jj's own reading of both, lossy where git's bytes are not UTF-8.
-        && String::from_utf8_lossy(parsed.message) == commit.description
+    origin_difference(
+        &parsed,
+        &person_from_jj(&commit.author),
+        &person_from_jj(&commit.committer),
+        &commit.description,
+        parents,
+        tree,
+    )
+    .is_none()
         && commit.change_id == *change_id
         && signature.map(|own| (own.sig.as_slice(), own.data.as_slice()))
-            == signed.as_ref().map(|(sig, data)| (sig.as_slice(), data.as_slice()))
+            == signed
+                .as_ref()
+                .map(|(sig, data)| (sig.as_slice(), data.as_slice()))
 }
 
-fn matches(git: gix::actor::SignatureRef<'_>, jj: &Signature) -> bool {
+/// The first of tree, parents, author, committer and message in which the git commit
+/// `origin` says otherwise than the fields given: the part of [`commit_matches_origin`] that
+/// the export shares with it (ADR 0131).
+pub(super) fn origin_difference(
+    origin: &gix::objs::CommitRef<'_>,
+    author: &Person<'_>,
+    committer: &Person<'_>,
+    description: &str,
+    parents: &[gix::ObjectId],
+    tree: &[u8],
+) -> Option<OriginField> {
+    if origin.tree().as_bytes() != tree {
+        Some(OriginField::Tree)
+    } else if !origin.parents().eq(parents.iter().copied()) {
+        Some(OriginField::Parents)
+    } else if !origin.author().is_ok_and(|by| matches(by, author)) {
+        Some(OriginField::Author)
+    } else if !origin.committer().is_ok_and(|by| matches(by, committer)) {
+        Some(OriginField::Committer)
+    // jj's own reading of both, lossy where git's bytes are not UTF-8.
+    } else if String::from_utf8_lossy(origin.message) != description {
+        Some(OriginField::Message)
+    } else {
+        None
+    }
+}
+
+fn matches(git: gix::actor::SignatureRef<'_>, own: &Person<'_>) -> bool {
     let text = |bytes: &BStr| {
         if bytes == EMPTY_STRING_PLACEHOLDER {
             String::new()
@@ -67,10 +133,17 @@ fn matches(git: gix::actor::SignatureRef<'_>, jj: &Signature) -> bool {
         }
     };
     let time = git.time().unwrap_or_default();
-    text(git.name) == jj.name
-        && text(git.email) == jj.email
-        && time.seconds.checked_mul(1000) == Some(jj.timestamp.timestamp.0)
-        && jj.timestamp.tz_offset == time.offset.div_euclid(60)
+    text(git.name) == own.name
+        && text(git.email) == own.email
+        && time.seconds.checked_mul(1000) == Some(own.millis)
+        && own.tz_minutes == time.offset.div_euclid(60)
+}
+
+pub(super) fn gix_hash(hash: GitHash) -> gix::hash::Kind {
+    match hash {
+        GitHash::Sha1 => gix::hash::Kind::Sha1,
+        GitHash::Sha256 => gix::hash::Kind::Sha256,
+    }
 }
 
 /// The git ids, in hex, of the Reef tree `tree` (hex): those `git_map` pairs it with. When
@@ -193,7 +266,7 @@ pub(super) fn other(error: impl std::error::Error + Send + Sync + 'static) -> Ba
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test code")]
 
-    use jj_lib::backend::{CommitId, MillisSinceEpoch, SecureSig, Timestamp, TreeId};
+    use jj_lib::backend::{CommitId, MillisSinceEpoch, SecureSig, Signature, Timestamp, TreeId};
     use jj_lib::merge::Merge;
 
     use super::*;

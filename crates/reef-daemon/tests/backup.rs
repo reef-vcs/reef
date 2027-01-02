@@ -1261,6 +1261,14 @@ async fn a_reef_backend_repository_restores() {
     let ws = create(&daemon, &repo.id, None).await;
     write(&ws, "reef.txt", "a reef-backed file\n");
     let (commit, _) = snapshot(&daemon, &repo.id, &ws).await;
+    // R4.16: the store records the repository's git hash. As a repository migrated from a
+    // SHA-256 one records it, so that a backup that made it up would not pass.
+    let git_hash = Path::new(".jj/repo/store/reef/git-hash");
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join(git_hash)).unwrap(),
+        "sha1\n"
+    );
+    std::fs::write(repo.root.join(git_hash), "sha256\n").unwrap();
     let dest = daemon.tmp.path().join("backup");
     let (_, manifest) = backup(&daemon, &dest, &repo.id).await;
     assert!(!manifest.repos[0].colocated);
@@ -1314,6 +1322,10 @@ async fn a_reef_backend_repository_restores() {
     let report = run_restore(&dest, opts).await.unwrap();
     assert_eq!(report.repos.len(), 1, "{report:?}");
 
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join(git_hash)).unwrap(),
+        "sha256\n"
+    );
     let restored = repo.root.join(".jj/repo/store/reef/index.sqlite3");
     let conn = rusqlite::Connection::open(&restored).unwrap();
     let total: i64 = conn

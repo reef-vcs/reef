@@ -31,6 +31,8 @@ use jj_lib::rewrite::{
 };
 use jj_lib::transaction::TransactionCommitError;
 
+use super::files::RESERVED;
+use super::git_export::{self, ExportError, NameFault, NotExportable, PersonFault, Who};
 use super::oplog::OpMeta;
 use super::repo::{ChangeIdHex, CommitIdHex, OperationIdHex, Repo};
 use crate::error::{Classify, ErrorKind, classify_by_source};
@@ -190,6 +192,17 @@ pub enum LandError {
     /// A tree id is not one of this repository's.
     #[error("no tree {0} in the store")]
     NoTree(String),
+    /// git cannot hold a commit that would land, so landed history could not leave for git
+    /// (R4.16, ADR 0131). Only a Reef-backend repository refuses this.
+    #[error("NOT_EXPORTABLE: commit {commit} cannot be written to git: {why}; {remedy}")]
+    NotExportable {
+        /// The commit at fault.
+        commit: CommitIdHex,
+        /// What git cannot hold.
+        why: Box<NotExportable>,
+        /// What to type so that it can.
+        remedy: String,
+    },
     /// The store failed.
     #[error("read the repository")]
     Backend(#[from] BackendError),
@@ -220,7 +233,8 @@ impl Classify for LandError {
             | LandError::Conflicted(_)
             | LandError::AlreadyOnDestination(_)
             | LandError::RebaseConflicts
-            | LandError::Empty(_) => ErrorKind::Conflict,
+            | LandError::Empty(_)
+            | LandError::NotExportable { .. } => ErrorKind::Conflict,
             LandError::Resolve(_) | LandError::PlanMismatch { .. } | LandError::NoTree(_) => {
                 ErrorKind::Internal
             }
@@ -293,6 +307,147 @@ async fn checked_commit(
         }
     }
     Ok(commit)
+}
+
+/// The landing gate's question of `landed`, which is `queued` as it would land: whether git
+/// can hold it. A refusal names `queued`, the commit the caller knows, unless an ancestor
+/// is at fault.
+async fn exportable(
+    repo: &ReadonlyRepo,
+    landed: &CommitId,
+    queued: &CommitIdHex,
+) -> Result<(), LandError> {
+    match git_export::check_landable(repo, landed).await {
+        Ok(()) => Ok(()),
+        Err(ExportError::Refused { commit, why }) => {
+            let own = from_identity(repo, &commit, &why).await?;
+            let commit = if commit.as_str() == landed.hex() {
+                queued.clone()
+            } else {
+                commit
+            };
+            Err(LandError::NotExportable {
+                remedy: remedy(&why, &commit, own),
+                commit,
+                why: Box::new(why),
+            })
+        }
+        Err(ExportError::Backend(error)) => Err(error.into()),
+        Err(ExportError::Index(error)) => Err(error.into()),
+        Err(error @ ExportError::Cache(_)) => Err(BackendError::Other(Box::new(error)).into()),
+    }
+}
+
+/// Whether the character git cannot hold is in this repository's own identity, which is the
+/// daemon's `[identity]`.
+async fn from_identity(
+    repo: &ReadonlyRepo,
+    commit: &CommitIdHex,
+    why: &NotExportable,
+) -> Result<bool, LandError> {
+    let NotExportable::Person {
+        who,
+        why: PersonFault::Character(found),
+    } = why
+    else {
+        return Ok(false);
+    };
+    let commit = repo.store().get_commit_async(&commit.to_id()).await?;
+    let person = match who {
+        Who::Author => commit.author(),
+        Who::Committer => commit.committer(),
+    };
+    let own = |said: &str, configured: &str| said == configured && said.contains(*found);
+    let settings = repo.settings();
+    Ok(own(&person.name, settings.user_name()) || own(&person.email, settings.user_email()))
+}
+
+/// What to type so that git can hold `commit`, refused for `why`. `own` says the daemon's
+/// `[identity]` is at fault.
+fn remedy(why: &NotExportable, commit: &CommitIdHex, own: bool) -> String {
+    let in_workspace = |command: &str| format!("`reef ws run --change {commit} -- {command}`");
+    let drop = format!(
+        "`reef proposal withdraw {commit}`, then `reef abandon {commit}`, drops the change"
+    );
+    match why {
+        NotExportable::Conflicted => "resolve them".to_owned(),
+        NotExportable::OriginDiffers { .. } | NotExportable::OtherHash { .. } => format!(
+            "`reef describe {commit} -m <text>`, with a description that differs from its own, \
+             writes it as a commit of Reef's"
+        ),
+        NotExportable::Person { .. } if own => format!(
+            "that is the daemon's `[identity]`: correct its name and email in the daemon's \
+             config.toml, run `reef daemon stop`, then `reef describe {commit} --reset-author`"
+        ),
+        NotExportable::Person { .. } => format!(
+            "`reef describe {commit} --reset-author` writes it again with the daemon's \
+             `[identity]`, which must be set, and the time now"
+        ),
+        NotExportable::NulInMessage => {
+            format!("`reef describe {commit} -m <text>` replaces the description")
+        }
+        // First, since for these the ways below are refused.
+        NotExportable::SubmoduleHash { path }
+        | NotExportable::Name {
+            path,
+            submodule: true,
+            ..
+        } if has_part(path, &RESERVED) => {
+            format!("nothing in Reef takes a submodule at that path out of a change; {drop}")
+        }
+        NotExportable::Name {
+            path,
+            submodule: false,
+            ..
+        } if has_part(path, &NEVER_CHECKED_OUT) => {
+            format!(
+                "no `reef` command can rename it, since no workspace checks that name out; {drop}"
+            )
+        }
+        NotExportable::SubmoduleHash { path }
+        | NotExportable::Name {
+            path,
+            submodule: true,
+            ..
+        } => format!(
+            "a workspace leaves a submodule as it is, so no `reef` command removes it: delete \
+             {path:?} from commit {commit} with the `edit_files` tool, which `reef mcp` serves \
+             and the API has as `EditFiles`, or {drop}"
+        ),
+        // A path goes into a command as it is, and this one would reach the terminal.
+        NotExportable::Name { path, .. } if path.chars().any(char::is_control) => {
+            "its path has a control character, so no command is printed for it: rename or remove \
+             it in a workspace of the change"
+                .to_owned()
+        }
+        NotExportable::Name {
+            path,
+            why: NameFault::DotGit,
+            ..
+        } => format!(
+            "rename it with {}",
+            in_workspace(&format!("mv -- {} <new-name>", quoted(path)))
+        ),
+        NotExportable::Name { path, .. } => format!(
+            "remove it with {}",
+            in_workspace(&format!("rm -r -- {}", quoted(path)))
+        ),
+        NotExportable::Git(_) => "Reef knows no way around this".to_owned(),
+    }
+}
+
+/// The names jj checks out in no workspace, in any case.
+const NEVER_CHECKED_OUT: [&str; 2] = [".git", ".jj"];
+
+/// Whether a component of `path` is one of `names`, in any case.
+fn has_part(path: &str, names: &[&str]) -> bool {
+    path.split('/')
+        .any(|part| names.iter().any(|name| part.eq_ignore_ascii_case(name)))
+}
+
+/// `path` as one word of a POSIX shell.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
 }
 
 /// The paths that differ from `from` to `to`, at most [`MAX_COMPARED_PATHS`],
@@ -571,7 +726,11 @@ pub async fn preview_above(
     }
     let commit = checked_commit(repo, target, &destination, &earlier).await?;
     drop(tx);
-    preview_onto(repo, &commit, &tip, destination).await
+    let (preview, landed) = preview_onto(repo, &commit, &tip, destination).await?;
+    if !preview.conflicted() && !preview.empty {
+        exportable(repo, &landed, &target.commit).await?;
+    }
+    Ok(preview)
 }
 
 /// What landing `commit` on `destination` would do, with none of
@@ -600,17 +759,19 @@ pub async fn preview_commit(
         });
     }
     let head = repo.store().get_commit_async(&destination.to_id()).await?;
-    preview_onto(repo, &commit, &head, destination.clone()).await
+    let (preview, _) = preview_onto(repo, &commit, &head, destination.clone()).await?;
+    Ok(preview)
 }
 
 /// What landing `commit` on `tip` would do: `tip` is the destination's head
-/// `destination`, or the last change of its stack landing before it.
+/// `destination`, or the last change of its stack landing before it. Also answers the commit
+/// it would land.
 async fn preview_onto(
     repo: &Arc<ReadonlyRepo>,
     commit: &Commit,
     tip: &Commit,
     destination: CommitIdHex,
-) -> Result<Preview, LandError> {
+) -> Result<(Preview, CommitId), LandError> {
     let mut tx = repo.start_transaction();
     let (landed, rebased) = rebased(tx.repo_mut(), commit, tip.id()).await?;
     let mut conflicts = Vec::new();
@@ -644,7 +805,7 @@ async fn preview_onto(
     } else {
         (Vec::new(), 0)
     };
-    Ok(Preview {
+    let preview = Preview {
         destination,
         rebased,
         landed_tree: landed.tree_ids().as_resolved().map(ObjectId::hex),
@@ -653,7 +814,8 @@ async fn preview_onto(
         overlap,
         overlap_total,
         empty,
-    })
+    };
+    Ok((preview, landed.id().clone()))
 }
 
 /// One change of a chain, as [`preview_chain`] found it (R3.14).
@@ -1151,6 +1313,7 @@ impl Repo {
                     actual: tree.unwrap_or_default(),
                 });
             }
+            exportable(&repo, landed.id(), &member.target.commit).await?;
             tip = landed.clone();
             pairs.push((commit, landed, rebased, summarized));
         }

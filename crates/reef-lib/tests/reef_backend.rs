@@ -19,6 +19,7 @@ use jj_lib::merge::Merge;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
 use reef_lib::jj::reef_backend::ReefBackend;
+use reef_objects::git::GitHash;
 use reef_objects::id::ObjectId;
 use reef_objects::{EntryValue, Object, decode};
 
@@ -110,7 +111,7 @@ fn content(len: usize) -> Vec<u8> {
 fn write_commit_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let reef_dir = dir.path().join("reef");
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let empty = backend.empty_tree_id().clone();
     let root_id = backend.root_commit_id().clone();
 
@@ -215,7 +216,7 @@ fn write_commit_changes_nothing() {
 fn write_tree_after_gc_reads_the_root_object() {
     let dir = tempfile::tempdir().unwrap();
     let reef_dir = dir.path().join("reef");
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let small_bytes = b"hello\n";
     let large_bytes = content(700_000);
     let small_id =
@@ -281,7 +282,7 @@ fn write_tree_after_gc_reads_the_root_object() {
 #[test]
 fn copy_records_are_exact_renames() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let root_id = backend.root_commit_id().clone();
     let keep =
         pollster::block_on(backend.write_file(RepoPath::root(), &mut &b"keep\n"[..])).unwrap();
@@ -348,7 +349,7 @@ fn copy_records_are_exact_renames() {
 #[test]
 fn reads_run_on_any_executor() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let bytes = content(1_048_576);
     let file_id =
         pollster::block_on(backend.write_file(RepoPath::root(), &mut &bytes[..])).unwrap();
@@ -442,7 +443,7 @@ fn copy_records(backend: &ReefBackend, root: &CommitId, head: &CommitId) -> Vec<
 #[test]
 fn write_tree_does_not_store_the_empty_tree() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let id = pollster::block_on(backend.write_tree(RepoPath::root(), &Tree::default())).unwrap();
     assert_eq!(&id, backend.empty_tree_id());
     let empty = ObjectId::from_bytes(id.as_bytes()).unwrap();
@@ -457,7 +458,7 @@ fn write_tree_does_not_store_the_empty_tree() {
 #[test]
 fn write_tree_refuses_invalid_entry_names() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let id = write_content(&backend, b"content\n");
     for bad in [".", "..", "a\0b"] {
         let name = RepoPathComponentBuf::new(bad).unwrap();
@@ -480,7 +481,7 @@ fn write_tree_refuses_invalid_entry_names() {
 #[test]
 fn write_commit_refuses_invalid_inputs() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let root = backend.root_commit_id().clone();
     let empty = backend.empty_tree_id().clone();
 
@@ -525,7 +526,7 @@ fn write_commit_refuses_invalid_inputs() {
 #[test]
 fn write_commit_round_trips_extreme_timestamps() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let root = backend.root_commit_id().clone();
     let empty = backend.empty_tree_id().clone();
     for (index, (author_ms, author_tz, committer_ms, committer_tz)) in
@@ -558,7 +559,7 @@ fn write_commit_round_trips_extreme_timestamps() {
 #[test]
 fn copy_records_cover_file_directory_changes_and_nested_renames() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let x = write_content(&backend, b"x\n");
     let y = write_content(&backend, b"y\n");
     let z = write_content(&backend, b"z\n");
@@ -632,7 +633,7 @@ fn copy_records_cover_file_directory_changes_and_nested_renames() {
 #[test]
 fn tree_round_trips_a_20_byte_submodule_id() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let contents = tree(vec![(
         "sub",
         TreeValue::GitSubmodule(CommitId::new(vec![0xab; 20])),
@@ -647,7 +648,7 @@ fn tree_round_trips_a_20_byte_submodule_id() {
 #[test]
 fn write_tree_refuses_an_encoding_over_16_mib() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = ReefBackend::init(dir.path(), None).unwrap();
+    let backend = ReefBackend::init(dir.path(), None, GitHash::Sha1).unwrap();
     let id = write_content(&backend, b"x\n");
     let name = RepoPathComponentBuf::new("a".repeat(reef_objects::MAX_OBJECT)).unwrap();
     let contents = Tree::from_sorted_entries(vec![(name, file(id, false))]);

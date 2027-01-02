@@ -405,3 +405,34 @@ fn a_pairing_whose_object_was_collected_still_wins() {
     cache.flush().unwrap();
     assert_eq!(map.to_reef(MapKind::File, &git_id(1)).unwrap(), Some(first));
 }
+
+/// `git_exports` (R4.16) is a cache: a row lasts as long as its object, and an index made
+/// before the table gets it when it is opened.
+#[test]
+fn gc_drops_an_export_row_with_its_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::init(dir.path()).unwrap();
+    let kept = saved(&cache, b"kept");
+    let gone = saved(&cache, b"gone");
+    cache.flush().unwrap();
+    drop(cache);
+    rusqlite::Connection::open(dir.path().join("index.sqlite3"))
+        .unwrap()
+        .execute_batch("DROP TABLE git_exports")
+        .unwrap();
+
+    let cache = ObjectCache::open(dir.path()).unwrap();
+    let rows = [
+        (MapKind::File, kept, vec![1; 20]),
+        (MapKind::File, gone, vec![2; 20]),
+    ];
+    cache.remember_exports(&rows).unwrap();
+    let again = [(MapKind::File, kept, vec![3; 32])];
+    cache.remember_exports(&again).unwrap();
+    cache.gc(&[kept], i64::MAX).unwrap();
+    assert_eq!(cache.exported(MapKind::File, &gone).unwrap(), None);
+    assert_eq!(
+        cache.exported(MapKind::File, &kept).unwrap(),
+        Some(vec![3; 32])
+    );
+}

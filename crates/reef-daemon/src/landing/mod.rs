@@ -179,6 +179,8 @@ pub enum Reason {
     /// It reverts landed work (R3.47), and no person's pinned touch is on
     /// its own commit.
     Revert,
+    /// git cannot hold the commit that would land (R4.16).
+    NotExportable,
 }
 
 impl Reason {
@@ -198,6 +200,7 @@ impl Reason {
             Reason::Alone => "alone",
             Reason::Dependency => "dependency",
             Reason::Revert => "revert",
+            Reason::NotExportable => "not_exportable",
         }
     }
 
@@ -217,6 +220,7 @@ impl Reason {
             Reason::Alone,
             Reason::Dependency,
             Reason::Revert,
+            Reason::NotExportable,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -1438,6 +1442,7 @@ fn refusal(error: LandError) -> Result<Verdict, LandingError> {
         }
         error @ LandError::DestinationMoved { .. } => block(Reason::Busy, error.to_string()),
         error @ LandError::Empty(_) => block(Reason::Empty, error.to_string()),
+        error @ LandError::NotExportable { .. } => block(Reason::NotExportable, error.to_string()),
         error => Err(LandingError::Input(ErrorChain(&error).to_string())),
     }
 }
