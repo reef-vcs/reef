@@ -13,9 +13,10 @@ use reef_pack::{CacheError, Converted, MapKind, MigrationRecord, ObjectCache};
 
 use super::plan::{Plan, git_id};
 use super::source::{Source, parse_tree};
-use super::{MigrateError, Point, Result, Step, Watch, hit};
+use super::{CommitShape, MigrateError, Point, Result, Step, Watch, hit};
 use crate::jj::git_check::commit_matches_origin;
 use crate::jj::reef_backend::{encoded_tree_len, jj_commit_to_encoding};
+use crate::jj::repo::CommitIdHex;
 
 /// One flush and one record transaction cover this many objects, or this many bytes of git
 /// objects and one object more, whichever comes first. So no more is ever held unflushed.
@@ -39,6 +40,7 @@ pub(super) type Map = HashMap<(MapKind, gix::ObjectId), Done>;
 pub(super) struct Objects {
     pub map: Map,
     pub conflicted: BTreeSet<gix::ObjectId>,
+    pub merges_and_conflicts: Vec<CommitShape>,
     pub lfs_pointers: u64,
 }
 
@@ -270,6 +272,14 @@ impl Writer<'_> {
         let conflicted = !commit.root_tree.is_resolved();
         if conflicted {
             self.objects.conflicted.insert(id);
+        }
+        let (parent_count, tree_count) = (commit.parents.len(), commit.root_tree.iter().len());
+        if parent_count > 1 || tree_count > 1 {
+            self.objects.merges_and_conflicts.push(CommitShape {
+                id: CommitIdHex::of(&CommitId::from_bytes(id.as_bytes())),
+                parents: parent_count,
+                trees: tree_count,
+            });
         }
         let parents: Vec<gix::ObjectId> = parents.into_iter().filter(|id| !id.is_null()).collect();
         let pair = !conflicted

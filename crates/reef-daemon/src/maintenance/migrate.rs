@@ -20,7 +20,10 @@ use reef_api::v1;
 use reef_lib::error::{Classify, ErrorChain, ErrorKind};
 use reef_lib::jj::UserSettings;
 use reef_lib::jj::lifecycle::LifecycleState;
-use reef_lib::jj::migrate::{self, MigrateError, MigrateOptions, Migrated, Progress, Survey};
+use reef_lib::jj::migrate::{
+    self, CommitShape, MigrateError, MigrateOptions, Migrated, Progress, Survey,
+};
+use reef_store_core::objects::over_commit_limits;
 
 use crate::backend::probe::filesystem_name;
 use crate::daemon::AppState;
@@ -32,7 +35,7 @@ use crate::model::{RepoId, RepositoryRecord, WorkspaceState};
 /// The most entries each list of [`v1::MigrationLosses`] holds.
 const LIST_CAP: usize = 100;
 
-/// The most refs a blocker's message names.
+/// The most refs a blocker's message names, and commits a warning names.
 const NAMED: usize = 5;
 
 /// Where to get `jj`, for the one step that needs it.
@@ -249,9 +252,38 @@ async fn inspect(
     report_worktree_heads(&survey, &migrated, root, report);
     // What jj has not imported, or git cannot read, was not checked.
     report.fully_checked = report.unimported_git_refs.is_empty() && survey.unreadable.is_empty();
+    report
+        .warnings
+        .extend(over_store_limits(&migrated.merges_and_conflicts));
     let left_in_git = survey.left_in_git(&migrated);
     report.losses = Some(losses(migrated, left_in_git));
     Ok(())
+}
+
+/// The warning that names the commits no store takes, if there are any.
+fn over_store_limits(commits: &[CommitShape]) -> Option<String> {
+    let over: Vec<String> = commits
+        .iter()
+        .filter_map(|commit| {
+            let over = over_commit_limits(commit.parents, commit.trees)?;
+            Some(format!(
+                "{} has {} {} (at most {})",
+                commit.id, over.count, over.what, over.most
+            ))
+        })
+        .collect();
+    let (commits, are, subject, object) = match over.len() {
+        0 => return None,
+        1 => ("commit", "is", "it", "it"),
+        _ => ("commits", "are", "they", "them"),
+    };
+    Some(format!(
+        "{} {commits} {are} too wide for a Reef store server, which is optional: {}. The \
+         migration is not stopped and nothing is wrong with the {commits}, but {subject}, and any \
+         commit built on {object}, cannot be pushed to a store server",
+        over.len(),
+        listed(&over)
+    ))
 }
 
 /// Whether `error` comes of a volume with no room, as the system or SQLite says it.
@@ -643,6 +675,35 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn many_commits_over_a_limit_are_counted_and_the_first_named() {
+        let merge = |n: usize, parents: usize| CommitShape {
+            id: format!("{n:040x}").parse().unwrap(),
+            parents,
+            trees: 1,
+        };
+        let fits = [merge(0, 2)];
+        assert_eq!(over_store_limits(&fits), None);
+
+        let one = over_store_limits(&[merge(1, 2000)]).unwrap();
+        assert!(one.starts_with("1 commit is too wide"), "{one}");
+        assert!(
+            one.contains("with the commit, but it, and any commit built on it, cannot"),
+            "{one}"
+        );
+
+        let many: Vec<_> = (1..=NAMED + 2).map(|n| merge(n, 2000)).collect();
+        let warning = over_store_limits(&many).unwrap();
+
+        assert!(warning.starts_with("7 commits are too wide"), "{warning}");
+        assert!(warning.contains("and 2 more. The migration"), "{warning}");
+        assert!(
+            warning.contains(&many[NAMED - 1].id.to_string()),
+            "{warning}"
+        );
+        assert!(!warning.contains(&many[NAMED].id.to_string()), "{warning}");
     }
 
     fn misplaced_name(dir: &Path) -> Option<String> {

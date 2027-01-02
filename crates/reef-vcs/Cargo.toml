@@ -66,6 +66,7 @@ tonic.workspace = true           # statuses for the heartbeater's fake daemon
 reef-daemon = { workspace = true, features = ["testing"] }
 reef-lib.workspace = true        # tests open jj repositories; never a normal dependency (R2.05)
 reef-testing.workspace = true
+reef-store-core.workspace = true   # tests/migrate.rs makes commits at a store's limits
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true    # tests/old_daemon.rs serves its fake 0.1 daemon on a Unix socket
