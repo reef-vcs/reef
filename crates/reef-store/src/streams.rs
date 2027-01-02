@@ -61,8 +61,8 @@ pub(crate) const WIDE_ROUND: u64 = 1 << 20;
 /// What the replica's plans may have in hand of trees and chunk lists at once,
 /// read and being decoded. A round waits for its part of it.
 const DECODING: usize = 128 << 20;
-/// What of [`DECODING`] no wide plan takes, so that the others are not kept
-/// behind the reads of one.
+/// What of [`DECODING`] neither the wide plans between them nor one token's
+/// plans take, so that the others are not kept behind their reads.
 const NARROW_DECODING: usize = 32 << 20;
 /// What a byte of a tree takes while it is read and decoded: the bytes twice,
 /// its entries twice, and the walk's place for each.
@@ -79,8 +79,18 @@ pub(crate) const WALK_WORK: u64 = 1 << 26;
 /// for each level it cannot see past, so a chain of trees about 4,000 deep is
 /// the deepest a plan follows.
 pub(crate) const ROUND_COST: u64 = 1 << 14;
+/// The most work a walk does before it gives its place back and asks again,
+/// short of one tree and its haves that take more, so that one of
+/// [`WALK_WORK`] does not keep the others out of it.
+pub(crate) const TURN: u64 = 1 << 20;
 /// Between two looks at whether a stream may go on.
 const JUDGE_EVERY: Duration = Duration::from_secs(1);
+
+/// How many plans walk their trees at once: half the host's cores, so that the
+/// other calls keep the rest.
+pub(crate) fn walk_places() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
 
 /// The bytes the streams hold, in all and by token.
 struct Budget {
@@ -136,14 +146,26 @@ impl Entry {
     /// refuses it: for good where no wait would make room. Only the stream's
     /// task counts.
     pub(crate) fn holds(&self, bytes: usize) -> Result<(), Status> {
+        let counted = self.count(bytes);
+        if counted.is_err() {
+            self.metrics.refused("fetch_memory", self.repository);
+        }
+        counted
+    }
+
+    /// [`Entry::holds`], for a count that refuses nothing when there is no
+    /// room: `false` then, and the stream is counted as holding what it was.
+    pub(crate) fn try_holds(&self, bytes: usize) -> bool {
+        self.count(bytes).is_ok()
+    }
+
+    fn count(&self, bytes: usize) -> Result<(), Status> {
         let now = STREAM_BYTES.saturating_add(bytes);
         if !self.budget.fits_alone(now) {
-            self.metrics.refused("fetch_memory", self.repository);
             return Err(beyond("fetch_memory"));
         }
         let before = self.bytes.load(Ordering::Relaxed);
         if !self.budget.change(&self.caller.token_id, before, now) {
-            self.metrics.refused("fetch_memory", self.repository);
             return Err(exhausted("fetch_memory", RETRY_AFTER_MS));
         }
         self.bytes.store(now, Ordering::Relaxed);
@@ -162,12 +184,62 @@ impl Drop for Entry {
     }
 }
 
+// What a fetch plan holds, and the order it takes it in. The rule: a stream
+// that waits for a shared place holds nothing that another token waits for,
+// beyond its token's share.
+//
+// 1. A stream's places (16 a token, 64 a repository) and the memory it is
+//    counted as holding (half of `MEMORY` a token). Neither is waited for: a
+//    stream with no room is refused.
+// 2. A wide plan's place (`WIDE_PLANS`, one a token), held until the plan is
+//    made.
+// 3. A database read (half of them a token), for one query.
+// 4. A round's part of the decoding memory, from before its bytes are read
+//    until they are decoded (5 says when longer): the token's share (`DECODING` less
+//    `NARROW_DECODING`), then the wide plans' part of it, then the replica's.
+//    A wide plan holds the wide plans' part while it waits for the replica's,
+//    where the other wide plan would wait in the same line behind it.
+// 5. A place to walk in (half of `walk_places` a token, at least one), for one
+//    turn of `TURN` work, or one tree that takes more. Its holder waits for
+//    nothing. A stream waits for one with no part of the decoding memory where
+//    what it decoded has room as its own memory. Where it has none, it keeps
+//    the part for one turn, at most its token's share of `DECODING`.
+//
+// A bucket request waits for one of the client's 64 with a part in hand, and
+// their holders wait for the bucket alone.
+
 /// What one token's streams take turns at.
 pub(crate) struct Turns {
     /// Its share of the database reads streams have under way.
     pub(crate) reads: Arc<Semaphore>,
     /// Its one place among the wide plans.
     pub(crate) wide: Arc<Semaphore>,
+    /// Its share of the places to walk in.
+    walk: Arc<Semaphore>,
+    /// Its share of the memory for trees being decoded, in KiB.
+    decoding: Arc<Semaphore>,
+}
+
+/// A stream's way to a place to walk its trees in.
+#[derive(Clone)]
+pub(crate) struct Walking {
+    own: Arc<Semaphore>,
+    all: Arc<Semaphore>,
+}
+
+impl Walking {
+    /// A place, once there is one, held until dropped. A token waits for one of
+    /// its share first, and the replica's go to those waiting in the order they
+    /// came, so that they go round between tokens.
+    pub(crate) async fn place(
+        &self,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Status> {
+        let take = async |places: &Arc<Semaphore>| {
+            let place = places.clone().acquire_owned().await;
+            place.map_err(|_| unavailable(RETRY_AFTER_MS))
+        };
+        Ok((take(&self.own).await?, take(&self.all).await?))
+    }
 }
 
 /// Why a stream ends before its last frame.
@@ -247,8 +319,15 @@ pub(crate) struct Streams {
     own_reads: usize,
     /// The turns of each token that has a stream.
     turns: Mutex<HashMap<String, Weak<Turns>>>,
-    decoding: Decoding,
+    /// The replica's memory for trees being decoded, in KiB.
+    decoding: Arc<Semaphore>,
+    /// What of it wide plans have between them.
+    wide_decoding: Arc<Semaphore>,
     wide: Arc<Semaphore>,
+    /// The places plans walk their trees in.
+    pub(crate) walks: Arc<Semaphore>,
+    /// How many of `walks` one token's plans may have.
+    own_walks: usize,
     judge: Arc<Judge>,
     metrics: StoreMetrics,
     stall: Duration,
@@ -268,56 +347,50 @@ pub(crate) struct Bounds {
     pub(crate) reads: usize,
     pub(crate) wide_wait: Duration,
     pub(crate) wide_round: u64,
+    pub(crate) walk_places: usize,
 }
 
-/// The replica's part for trees being decoded, in KiB.
+/// A stream's way to its part of the memory for trees being decoded, in KiB.
 #[derive(Clone)]
 pub(crate) struct Decoding {
-    all: Arc<Semaphore>,
-    /// What of it wide plans have between them.
+    /// Its token's share.
+    own: Arc<Semaphore>,
+    /// What of the replica's the wide plans have between them.
     wide: Arc<Semaphore>,
+    all: Arc<Semaphore>,
 }
 
 /// One read's part, given back when dropped.
 pub(crate) struct Part {
+    _own: OwnedSemaphorePermit,
     _wide: Option<OwnedSemaphorePermit>,
     _all: OwnedSemaphorePermit,
 }
 
 impl Decoding {
-    fn new() -> Self {
-        Self {
-            all: Arc::new(Semaphore::new(DECODING >> 10)),
-            wide: Arc::new(Semaphore::new((DECODING - NARROW_DECODING) >> 10)),
-        }
-    }
-
     /// A part for a read that spans `span` bytes and takes `bytes` of
-    /// encodings from it, once there is one. A read that takes more than a
-    /// plan of its width may have takes all of that: `wide` plans leave the
-    /// others [`NARROW_DECODING`].
+    /// encodings from it, once there is one. A read that takes more than one
+    /// token may have takes all of that, and leaves the others
+    /// [`NARROW_DECODING`].
     pub(crate) async fn part(&self, bytes: usize, span: usize, wide: bool) -> Result<Part, Status> {
         // What lies between the encodings is held twice while it arrives.
         let taken = bytes.saturating_mul(DECODED);
         let taken = taken.saturating_add(span.saturating_mul(2));
-        let most = if wide {
-            DECODING - NARROW_DECODING
-        } else {
-            DECODING
-        };
-        let kib = (taken.min(most) >> 10).max(1);
+        let kib = (taken.min(DECODING - NARROW_DECODING) >> 10).max(1);
         let kib = u32::try_from(kib).unwrap_or(u32::MAX);
         let take = async |places: &Arc<Semaphore>| {
             let part = places.clone().acquire_many_owned(kib).await;
             part.map_err(|_| unavailable(RETRY_AFTER_MS))
         };
-        // The wide plans' own first, so that one waiting for it holds nothing.
+        // In the order the places are listed in, above [`Turns`].
+        let own = take(&self.own).await?;
         let wide = if wide {
             Some(take(&self.wide).await?)
         } else {
             None
         };
         Ok(Part {
+            _own: own,
             _wide: wide,
             _all: take(&self.all).await?,
         })
@@ -332,6 +405,7 @@ pub(crate) struct Opened {
     pub(crate) decoding: Decoding,
     /// The places of wide plans.
     pub(crate) wide: Arc<Semaphore>,
+    pub(crate) walking: Walking,
     pub(crate) wide_wait: Duration,
     pub(crate) wide_round: u64,
     /// The most tree entries its plan may look at.
@@ -356,8 +430,11 @@ impl Streams {
             reads: Arc::new(Semaphore::new(bounds.reads.max(1))),
             own_reads: (bounds.reads / 2).max(1),
             turns: Mutex::default(),
-            decoding: Decoding::new(),
+            decoding: Arc::new(Semaphore::new(DECODING >> 10)),
+            wide_decoding: Arc::new(Semaphore::new((DECODING - NARROW_DECODING) >> 10)),
             wide: Arc::new(Semaphore::new(WIDE_PLANS)),
+            walks: Arc::new(Semaphore::new(bounds.walk_places.max(1))),
+            own_walks: (bounds.walk_places / 2).max(1),
             judge: Arc::new(judge),
             metrics,
             stall: bounds.stall,
@@ -377,6 +454,8 @@ impl Streams {
         let turns = Arc::new(Turns {
             reads: Arc::new(Semaphore::new(self.own_reads)),
             wide: Arc::new(Semaphore::new(1)),
+            walk: Arc::new(Semaphore::new(self.own_walks)),
+            decoding: Arc::new(Semaphore::new((DECODING - NARROW_DECODING) >> 10)),
         });
         all.insert(token_id.to_owned(), Arc::downgrade(&turns));
         turns
@@ -415,11 +494,21 @@ impl Streams {
         };
         entry.holds(0)?;
         let turns = self.turns_of(&entry.caller.token_id);
+        let walking = Walking {
+            own: turns.walk.clone(),
+            all: self.walks.clone(),
+        };
+        let decoding = Decoding {
+            own: turns.decoding.clone(),
+            wide: self.wide_decoding.clone(),
+            all: self.decoding.clone(),
+        };
         Ok(Opened {
+            walking,
+            decoding,
             turns,
             entry: Arc::new(entry),
             reads: self.reads.clone(),
-            decoding: self.decoding.clone(),
             wide: self.wide.clone(),
             wide_wait: self.wide_wait,
             wide_round: self.wide_round,
@@ -584,37 +673,129 @@ impl<T> Stream for Body<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use futures::FutureExt as _;
+    use prometheus_client::registry::Registry;
+    use reef_api::store::auth::{Scope, ScopeAuthorizer};
+
     use super::*;
 
-    /// A read of the widest tree takes a part; one that takes more than there
-    /// is takes all of it, and the next waits for it.
+    /// One token has half the places at most, and with one place, another
+    /// token's plan walks before the first token's next.
     #[tokio::test]
-    async fn a_read_larger_than_the_limit_takes_all_of_it_and_no_more() {
-        let decoding = Decoding::new();
+    async fn the_places_to_walk_in_go_round_between_tokens() {
+        let (one, other) = two_walkers(2);
+        let held = one.place().now_or_never().expect("the first place");
+        assert!(one.place().now_or_never().is_none(), "a token had both");
+        assert!(other.place().now_or_never().is_some());
+        drop(held);
+
+        let (one, other) = two_walkers(1);
+        let held = one.place().now_or_never().expect("the only place");
+        let mut next = std::pin::pin!(one.place());
+        let mut others = std::pin::pin!(other.place());
+        assert!((&mut next).now_or_never().is_none());
+        assert!((&mut others).now_or_never().is_none());
+        drop(held);
+        assert!((&mut next).now_or_never().is_none(), "ahead of the other");
+        assert!(others.now_or_never().is_some());
+    }
+
+    /// Whether a walk of `walking`'s token has asked for a place and not given
+    /// it back: it takes its token's share first, and goes into the replica's
+    /// line with no step between. A test on one thread runs only while the walk
+    /// waits, so one that holds the only place sees here that the walk is in
+    /// line for it.
+    pub(crate) fn asks_for_a_place(walking: &Walking) -> bool {
+        walking.own.available_permits() == 0
+    }
+
+    fn two_walkers(walk_places: usize) -> (Walking, Walking) {
+        let (one, other) = two_tokens(walk_places);
+        (one.walking, other.walking)
+    }
+
+    /// A stream of each of two tokens, on a replica with so many places to
+    /// walk in.
+    pub(crate) fn two_tokens(walk_places: usize) -> (Opened, Opened) {
+        two_tokens_with(walk_places, MEMORY)
+    }
+
+    /// [`two_tokens`], on a replica whose streams hold `memory` between them.
+    pub(crate) fn two_tokens_with(walk_places: usize, memory: usize) -> (Opened, Opened) {
+        let judge = Judge {
+            age: None,
+            authorizer: Arc::new(ScopeAuthorizer),
+            ended: CancellationToken::new(),
+        };
+        let bounds = Bounds {
+            memory,
+            stall: STALL,
+            grace: GRACE,
+            walk_work: WALK_WORK,
+            reads: 1,
+            wide_wait: WIDE_WAIT,
+            wide_round: WIDE_ROUND,
+            walk_places,
+        };
+        let metrics = StoreMetrics::register(&mut Registry::default());
+        let streams = Streams::new(judge, metrics, bounds);
+        let open = |token: &str| {
+            let caller = Caller {
+                token_id: token.to_owned(),
+                identity_id: None,
+                scope: Scope::Read,
+            };
+            let opened = streams.open(caller, RepoId(1), "FetchObjects", None);
+            opened.expect("a stream")
+        };
+        (open("one"), open("other"))
+    }
+
+    /// A read of the widest tree takes a part; one that takes more than a
+    /// token may have takes all of that, and the token's next waits for it.
+    #[tokio::test]
+    async fn a_read_larger_than_a_token_s_share_takes_all_of_it_and_no_more() {
+        let decoding = two_tokens(1).0.decoding;
         let free = |decoding: &Decoding| decoding.all.available_permits();
         let part = decoding.part(1 << 20, 2 << 20, false).await.unwrap();
         assert_eq!(free(&decoding), (DECODING >> 10) - (8 << 10) - (4 << 10));
         drop(part);
         let all = decoding.part(64 << 20, 64 << 20, false).await.unwrap();
-        assert_eq!(free(&decoding), 0);
+        assert_eq!(free(&decoding), NARROW_DECODING >> 10);
         let next = timeout(Duration::from_millis(100), decoding.part(1, 1, false)).await;
-        assert!(next.is_err(), "a part beside all of it");
+        assert!(next.is_err(), "a part beside all of its share");
         drop(all);
         let _small = decoding.part(0, 0, false).await.unwrap();
         assert_eq!(free(&decoding), (DECODING >> 10) - 1);
+    }
+
+    /// However many parts one token's streams ask for, another's takes one at
+    /// once.
+    #[tokio::test]
+    async fn one_token_s_parts_leave_another_room() {
+        let (one, other) = two_tokens(1);
+        let mut held = Vec::new();
+        // Each takes 10 MiB.
+        while let Some(part) = one.decoding.part(1 << 20, 1 << 20, false).now_or_never() {
+            held.push(part.unwrap());
+        }
+        assert_eq!(held.len(), 9, "96 MiB of 128");
+        let theirs = other.decoding.part(1 << 20, 1 << 20, false).now_or_never();
+        assert!(theirs.is_some_and(|part| part.is_ok()), "it waits");
     }
 
     /// However much wide plans read, a part is left that the others take at
     /// once.
     #[tokio::test]
     async fn wide_plans_leave_the_others_a_part() {
-        let decoding = Decoding::new();
+        let (one, other) = two_tokens(1);
+        let (decoding, theirs) = (one.decoding, other.decoding);
         let wide = decoding.part(64 << 20, 64 << 20, true).await.unwrap();
         assert_eq!(decoding.all.available_permits(), NARROW_DECODING >> 10);
-        let second = timeout(Duration::from_millis(100), decoding.part(1, 1, true)).await;
+        let second = timeout(Duration::from_millis(100), theirs.part(1, 1, true)).await;
         assert!(second.is_err(), "a second wide part beside all they have");
-        let narrow = timeout(Duration::from_millis(100), decoding.part(1 << 20, 0, false)).await;
+        let narrow = timeout(Duration::from_millis(100), theirs.part(1 << 20, 0, false)).await;
         assert!(narrow.is_ok_and(|part| part.is_ok()), "a narrow part waits");
         drop(wide);
     }
