@@ -1911,6 +1911,28 @@ mod tests {
         assert_eq!(plan, [root, with_y, y, both, x].map(Emit::Object));
     }
 
+    /// Below the root, the haves' trees are used in the order of the haves
+    /// they are from.
+    #[test]
+    fn below_the_root_the_haves_keep_their_order() {
+        let mut store = Store::new();
+        let [a, b] = [b"a", b"b"].map(|content| keep(&mut store, &Object::Blob(content)));
+        // Long names, so that the directories are larger than the roots.
+        let [long_a, long_b] = ["a", "b"].map(|first| first.repeat(200));
+        let both = tree_of(&mut store, &[(&long_a, a_file(a)), (&long_b, a_file(b))]);
+        let with_a = tree_of(&mut store, &[(&long_a, a_file(a))]);
+        let with_b = tree_of(&mut store, &[(&long_b, a_file(b))]);
+        let [root, of_a, of_b] =
+            [both, with_a, with_b].map(|dir| tree_of(&mut store, &[("d", EntryValue::Tree(dir))]));
+        // Room for the two roots, or for one directory, and not for two.
+        let one = u64::from(tree_bytes(&store, &with_a));
+        assert!(2 * u64::from(tree_bytes(&store, &of_a)) <= one);
+        for (haves, sent) in [([of_a, of_b], b), ([of_b, of_a], a)] {
+            let (plan, _) = plan_beside(&store, &[root], &haves, one, true);
+            assert_eq!(plan, [root, both, sent].map(Emit::Object));
+        }
+    }
+
     /// At the real bound, three haves' trees of 12 MiB beside one tree: the
     /// third is not read.
     #[test]

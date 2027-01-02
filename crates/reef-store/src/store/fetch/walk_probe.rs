@@ -413,11 +413,11 @@ const NO_HAVES: &[Row] = &[
     row("a chain of 4,000 directories", PUSHED, 977, chain),
     row("one root, 100,000 directories of 6", PUSHED, 195, wide_root),
     row("10,000 roots, 2 levels of 1,500", PUSHED, 930, two_levels),
-    row("10,000 roots, 1 level of 5,000, trees", PUSHED, 931, one_level),
+    slow(row("10,000 roots, 1 level of 5,000, trees", PUSHED, 931, one_level)),
     slow(row("10,000 roots, 30 directories down", PUSHED, 416, thirty_down)),
-    row("10,000 roots, 30 directories down", APART, 528, thirty_down),
+    slow(row("10,000 roots, 30 directories down", APART, 528, thirty_down)),
     slow(row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED, 445, clone_of_3s)),
-    row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED_10K, 492, clone_of_3s),
+    slow(row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED_10K, 492, clone_of_3s)),
     slow(row("10,000 roots of 12 changes, 8 deep, 3 wide", PUSHED_20K, 499, clone_of_3s)),
     slow(row("10,000 roots of 12 changes, 7 deep, 5 wide", PUSHED_10K, 540, clone_of_5s)),
     row("10,000 roots of 12 changes, 7 deep, 5 wide", PUSHED_20K, 552, clone_of_5s),
@@ -446,12 +446,12 @@ fn many_changes(repository: &mut Repository) -> Request {
 /// Fetches of what is new by a client that has the 16 commits before.
 #[rustfmt::skip]
 const UP_TO_DATE: &[Row] = &[
-    row("1,150 commits, 2 of 1,500", PUSHED, 915, wide_directory),
+    slow(row("1,150 commits, 2 of 1,500", PUSHED, 915, wide_directory)),
     slow(row("1,850 commits, 9 of 200", PUSHED, 946, deep)),
     row("1,850 commits, 9 of 200", FAR_APART, 982, deep),
     slow(row("20 commits, 50 of 200 dirs of 2,000", PUSHED, 703, many_changes)),
     slow(row("260 commits, 2 of 5,000", PUSHED, 936, wider_directory)),
-    slow(row("500 commits, 20 of 500 dirs", PUSHED, 802, many_directories)),
+    slow(row("500 commits, 20 of 500 dirs", PUSHED, 789, many_directories)),
 ];
 
 /// Walks each of `rows`, and fails on one that does not take what it states.

@@ -269,6 +269,9 @@ opt-level = 2
 # unoptimized, about 10 s optimized), so the generator and its RNG are optimized even in dev.
 [profile.dev.package.reef-testing]
 opt-level = 3
+# The tree walker, which the store's tests of the walk limit drive through millions of entries.
+[profile.dev.package.reef-store-core]
+opt-level = 3
 [profile.dev.package.rand_chacha]
 opt-level = 3
 [profile.dev.package.ppv-lite86]
