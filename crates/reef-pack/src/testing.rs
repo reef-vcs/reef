@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::cache::ObjectCache;
+use crate::cache::{CacheError, ObjectCache};
 
 /// A place in a write, recovery or GC step where a test can abort or pause the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -317,5 +317,13 @@ pub(crate) fn hit(point: HookPoint) {
     }
     if let Some(handler) = handler {
         handler(point);
+    }
+}
+
+impl ObjectCache {
+    /// How long a write waits for another connection's lock on the index, which a test that
+    /// holds one keeps short.
+    pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<(), CacheError> {
+        Ok(self.index.conn().busy_timeout(timeout)?)
     }
 }

@@ -94,6 +94,8 @@ pub struct Timings {
     pub stream_memory: usize,
     /// The most tree entries one fetch's walk looks at.
     pub stream_walk_work: u64,
+    /// How many fetch plans walk their trees at once.
+    pub stream_walk_places: usize,
     /// How long a wide fetch plan waits for its place.
     pub stream_wide_wait: Duration,
     /// What one round of a plan reads before the plan counts as wide.
@@ -118,6 +120,7 @@ impl Default for Timings {
             stream_grace: streams::GRACE,
             stream_memory: streams::MEMORY,
             stream_walk_work: streams::WALK_WORK,
+            stream_walk_places: streams::walk_places(),
             stream_wide_wait: streams::WIDE_WAIT,
             stream_wide_round: streams::WIDE_ROUND,
         }
@@ -274,13 +277,17 @@ impl Server {
                 stall: timings.stream_stall,
                 grace: timings.stream_grace,
                 walk_work: timings.stream_walk_work,
+                walk_places: timings.stream_walk_places,
                 wide_wait: timings.stream_wide_wait,
                 wide_round: timings.stream_wide_round,
                 reads: config.database.max_connections / 2,
             },
         );
+        let streams = Arc::new(streams);
+        #[cfg(feature = "testing")]
+        let walks = streams.walks.clone();
         let served_by = Served {
-            streams: Arc::new(streams),
+            streams,
             store: store.clone(),
             writes: Slots::new(timings.writes_per_repository),
             metrics: metrics.clone(),
@@ -321,6 +328,8 @@ impl Server {
             served,
             task: task.abort_handle(),
             limits: config.shutdown,
+            #[cfg(feature = "testing")]
+            walks,
         })
     }
 }
@@ -490,6 +499,9 @@ pub struct ServerHandle {
     served: CancellationToken,
     task: AbortHandle,
     limits: ShutdownConfig,
+    /// The places fetch plans walk their trees in, for a test to take.
+    #[cfg(feature = "testing")]
+    pub(crate) walks: Arc<Semaphore>,
 }
 
 impl ServerHandle {

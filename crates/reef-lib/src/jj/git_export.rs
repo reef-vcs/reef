@@ -11,6 +11,10 @@
 //! while the store is open. A restart empties it, and so does a garbage collection, which
 //! opens the store again.
 
+mod dir;
+mod pack;
+mod walk;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -29,6 +33,8 @@ use reef_objects::git::{
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, decode};
 use reef_pack::{CacheError, MapKind};
 
+pub use self::dir::{DirExport, ExportDirError, ExportRequest, LeftOut, Why, export_to_dir};
+pub use self::walk::{Exported, GitObjectSink};
 pub use super::git_check::OriginField;
 use super::git_check::{EMPTY_STRING_PLACEHOLDER, gix_hash, origin_difference, other};
 use super::git_tree::{file_id_of, symlink_id_of};
@@ -42,6 +48,10 @@ const MAX_ZONE_MINUTES: u32 = 99 * 60 + 59;
 /// How many entries each map of [`GateMemory`] holds at most. A full one starts over, so
 /// both stay under 55 MB for a repository.
 const MAX_REMEMBERED: usize = 250_000;
+
+/// How many computed ids are saved at a time: one transaction holds the index's write lock,
+/// which other processes wait for.
+const SAVE_EVERY: usize = 20_000;
 
 /// What the landing gate worked out from objects' own bytes, kept on the backend while the
 /// store is open: a restart empties it, and so does a garbage collection, which opens the
@@ -209,6 +219,20 @@ pub enum NotExportable {
         /// The path, from the root of the tree that was asked about.
         path: String,
     },
+    /// The commit's origin names a tree that git would not give its files, and no git
+    /// repository at hand holds that tree as the commit's files say.
+    #[error(
+        "it says it is git commit {git_id}, whose tree its files do not give at {paths:?}: git \
+         stored a tree there in an order or with a mode Reef cannot write, which only the git \
+         repository this was migrated from still holds, or the commit is not what it says"
+    )]
+    TreeDiffers {
+        /// The git commit it says it is.
+        git_id: gix::ObjectId,
+        /// The directory that differs, `.` for the root. Where it cannot be told which,
+        /// the directories the commit changes, of which one does.
+        paths: Vec<String>,
+    },
     /// git's encoding or hash failed.
     #[error("git cannot encode it: {0}")]
     Git(#[from] TreeError),
@@ -246,6 +270,9 @@ pub enum ExportError {
     /// jj's index failed.
     #[error("read the index")]
     Index(#[from] IndexError),
+    /// What was written to did not take an object.
+    #[error("write a git object")]
+    Write(#[from] std::io::Error),
 }
 
 /// A hash collision, or an id of no git hash's length.
@@ -324,6 +351,12 @@ pub struct Exporter<'a> {
     known: HashMap<(MapKind, ObjectId), gix::ObjectId>,
     /// What was computed and is not saved yet.
     computed: Vec<(MapKind, ObjectId, gix::ObjectId)>,
+    /// Set once a save failed, after which nothing more is saved.
+    unsaved: bool,
+    /// Git repositories that may still hold an old tree this rule cannot write.
+    originals: Vec<gix::Repository>,
+    /// Reef trees checked against the git tree of that id ([`walk`]).
+    verified: HashSet<(ObjectId, gix::ObjectId)>,
 }
 
 impl fmt::Debug for Exporter<'_> {
@@ -346,6 +379,9 @@ impl<'a> Exporter<'a> {
             gate: false,
             known: HashMap::new(),
             computed: Vec::new(),
+            unsaved: false,
+            originals: Vec::new(),
+            verified: HashSet::new(),
         })
     }
 
@@ -354,7 +390,7 @@ impl<'a> Exporter<'a> {
     pub async fn id(&mut self, commit: &CommitId) -> Result<gix::ObjectId, ExportError> {
         let found = self.commit(reef_id(commit.as_bytes())?).await;
         // Also after a refusal: what was computed on the way is right.
-        self.save()?;
+        self.save();
         found
     }
 
@@ -437,7 +473,7 @@ impl<'a> Exporter<'a> {
                 found.push(CommitId::from_bytes(id.as_bytes()));
             }
         }
-        self.save()?;
+        self.save();
         Ok(found)
     }
 
@@ -606,11 +642,18 @@ impl<'a> Exporter<'a> {
     fn remember(&mut self, kind: MapKind, id: ObjectId, git: gix::ObjectId) {
         self.known.insert((kind, id), git);
         self.computed.push((kind, id, git));
+        // The gate keeps the last ids of a walk when not all fit, so it adds them at once.
+        if !self.gate && self.computed.len() >= SAVE_EVERY {
+            self.save();
+        }
     }
 
     /// Saves what was computed: to `git_exports` in one transaction, or for the gate the
     /// trees and commits to [`GateMemory`].
-    fn save(&mut self) -> Result<(), ExportError> {
+    ///
+    /// `git_exports` only saves time, so a save that fails ends nothing: this run then keeps
+    /// its ids to itself, and the next computes them again.
+    fn save(&mut self) {
         let computed = std::mem::take(&mut self.computed);
         if self.gate {
             let ids = computed
@@ -619,14 +662,16 @@ impl<'a> Exporter<'a> {
                 .map(|(_, id, git)| (id, git))
                 .collect();
             locked(&self.backend.gate().ids).add(ids);
-        } else {
+        } else if !self.unsaved {
             let rows: Vec<_> = computed
                 .into_iter()
                 .map(|(kind, id, git)| (kind, id, git.as_bytes().to_vec()))
                 .collect();
-            self.backend.cache().remember_exports(&rows)?;
+            if let Err(error) = self.backend.cache().remember_exports(&rows) {
+                tracing::warn!(error = %error, "git ids are not being saved");
+                self.unsaved = true;
+            }
         }
-        Ok(())
     }
 }
 
@@ -986,5 +1031,74 @@ fn entries(id: ObjectId, bytes: Option<&[u8]>) -> Result<Vec<Entry<'_>>, Backend
         Some(_) => Err(BackendError::Other(
             format!("object {} is not a tree", id.hex()).into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jj::Repo;
+    use crate::jj::settings::{Identity, user_settings};
+
+    /// A long export holds the index's write lock for a part of its ids at a time, and one
+    /// that is stopped has saved the parts before.
+    #[tokio::test]
+    async fn ids_are_saved_a_part_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = user_settings(&Identity {
+            name: "Reef Test".into(),
+            email: "reef-test@example.com".into(),
+        })
+        .unwrap();
+        let repo = Repo::init_reef(dir.path(), &settings).await.unwrap();
+        let head = repo.readonly();
+        let mut exporter = Exporter::new(&head).unwrap();
+        let ids: Vec<ObjectId> = (0..20_000u32)
+            .map(|n| ObjectId::of(&n.to_le_bytes()))
+            .collect();
+        for &id in &ids {
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
+        }
+        let cache = exporter.backend.cache();
+        assert!(cache.exported(MapKind::File, &ids[0]).unwrap().is_some());
+    }
+
+    /// A save that fails is not tried again: each try can wait as long as the lock is held.
+    #[tokio::test]
+    async fn a_save_that_fails_is_not_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = user_settings(&Identity {
+            name: "Reef Test".into(),
+            email: "reef-test@example.com".into(),
+        })
+        .unwrap();
+        let repo = Repo::init_reef(dir.path(), &settings).await.unwrap();
+        let head = repo.readonly();
+        let mut exporter = Exporter::new(&head).unwrap();
+        let ids: Vec<ObjectId> = (0..40_000u32)
+            .map(|n| ObjectId::of(&n.to_le_bytes()))
+            .collect();
+        let index = dir.path().join(".jj/repo/store/reef/index.sqlite3");
+        let other = rusqlite::Connection::open(index).unwrap();
+        let cache = exporter.backend.cache().clone();
+        cache
+            .set_busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (first, second) = ids.split_at(20_000);
+        for &id in first {
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
+        }
+        other.execute_batch("ROLLBACK").unwrap();
+        for &id in second {
+            exporter.remember(MapKind::File, id, gix::ObjectId::from([1; 20]));
+        }
+        assert!(
+            cache
+                .exported(MapKind::File, &ids[39_999])
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -65,6 +65,7 @@ libc.workspace = true            # fcntl(F_GETPATH): a reported path's spelling 
 
 [dev-dependencies]
 reef-lib = { path = ".", features = ["testing"] }  # this crate's tests kill a migration
+reef-pack = { workspace = true, features = ["testing"] }  # a short busy timeout for a held lock
 reef-testing.workspace = true
 rusqlite.workspace = true         # the dropped `file_sizes` row test in tests/reef_backend.rs
 tokio.workspace = true
