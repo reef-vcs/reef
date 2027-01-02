@@ -1563,7 +1563,6 @@ mod tests {
         assert!(work <= most + WIDE as u64 + 1, "{work}: past {most}");
     }
 
-    /// A file nobody stored is asked for once, however many names it has.
     /// Between two turns a walk takes no more entries than a turn, or one tree
     /// and its haves where those take more.
     #[test]
@@ -1599,6 +1598,7 @@ mod tests {
         }
     }
 
+    /// A file nobody stored is asked for once, however many names it has.
     #[test]
     fn an_absent_file_named_many_times_is_asked_for_once() {
         let mut store = Store::new();

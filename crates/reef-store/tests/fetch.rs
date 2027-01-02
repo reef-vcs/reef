@@ -1733,6 +1733,44 @@ async fn a_fetch_is_not_refused_for_what_its_walk_drops() {
     assert!(metrics.contains(none), "{metrics}");
 }
 
+/// A plan with no room for what its walk reads looks ahead in the turn it
+/// walked in, which drops the haves' trees before the count: one new commit
+/// beside 16 in a directory of 30,000 files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_with_no_room_is_counted_once_its_haves_are_dropped() {
+    let Some(services) = TestServices::from_env() else {
+        return;
+    };
+    // 20 MiB for a stream beside what every one is counted as: the walk holds
+    // 23 MiB before it looks ahead, and 1.4 MiB after.
+    let timings = Timings {
+        stream_memory: 48 << 20,
+        ..Timings::default()
+    };
+    let served = Served::timed(&services, timings).await;
+    let base = blob(b"base");
+    let changed: Vec<Encoded> = (0..17).map(|commit: u8| blob(&[commit])).collect();
+    served.at.put(&[&base]).await;
+    put_many(&served.at, &changed).await;
+    // Each commit changes one file more.
+    let names: Vec<String> = (0..30_000).map(|at| format!("f{at:06}")).collect();
+    let mut entries: Vec<(&str, EntryValue<'_>)> = names
+        .iter()
+        .map(|name| (name.as_str(), file(&base)))
+        .collect();
+    let mut roots = Vec::new();
+    for (commit, own) in changed.iter().enumerate() {
+        entries[commit].1 = file(own);
+        let root = tree(&entries);
+        served.at.put_large(&root).await;
+        roots.push(root.0);
+    }
+    let newest_first: Vec<ObjectId> = roots[..16].iter().rev().copied().collect();
+    let request = objects_request(&served.at.repo, &roots[16..], FILES, &[], &newest_first);
+    let frames = served.at.objects(request).await.unwrap();
+    assert_eq!(of_objects(&frames).objects.len(), 2);
+}
+
 /// A repository of its own with one tree of over 1 MiB, which makes the plan
 /// of a fetch of it wide.
 async fn wide_tree(served: &Served, name: &str) -> (At, ObjectId) {

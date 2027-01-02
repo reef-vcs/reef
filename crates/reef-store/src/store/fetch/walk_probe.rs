@@ -412,7 +412,7 @@ fn clone_of_5s(repository: &mut Repository) -> Request {
 const NO_HAVES: &[Row] = &[
     row("a chain of 4,000 directories", PUSHED, 977, chain),
     row("one root, 100,000 directories of 6", PUSHED, 195, wide_root),
-    row("10,000 roots, 2 levels of 1,500", PUSHED, 930, two_levels),
+    slow(row("10,000 roots, 2 levels of 1,500", PUSHED, 930, two_levels)),
     slow(row("10,000 roots, 1 level of 5,000, trees", PUSHED, 931, one_level)),
     slow(row("10,000 roots, 30 directories down", PUSHED, 416, thirty_down)),
     slow(row("10,000 roots, 30 directories down", APART, 528, thirty_down)),

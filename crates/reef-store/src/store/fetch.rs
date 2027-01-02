@@ -133,7 +133,7 @@ struct RoundRead {
 /// at a time, or one tree where that takes more, each in a place of its own, so
 /// that those waiting for one go in between. Looking ahead takes as long as
 /// walking, so it is done in a place too, and in one of its own after much
-/// walking.
+/// walking, unless the stream still holds its part.
 ///
 /// Decoding needs no place. What the round decoded is counted as the stream's
 /// memory, and the part it was read into is given back, so that a stream that
@@ -165,6 +165,7 @@ async fn walk_on(
     loop {
         // Held until the turn ends, whatever becomes of its stream.
         let place = walking.place().await?;
+        let with_part = held.is_some();
         let wanted;
         (walker, plan, wanted) = off_thread(entry, move || {
             let _place = place;
@@ -177,7 +178,10 @@ async fn walk_on(
                 }
             }
             let spent = walker.work() - from;
-            let again = walker.work() <= most && (walker.stopped() || spent > TURN / 16);
+            // With a part in hand it looks ahead now, which drops what was
+            // walked before the count.
+            let long = spent > TURN / 16 && !with_part;
+            let again = walker.work() <= most && (walker.stopped() || long);
             let wanted = (!again).then(|| walker.wants());
             (walker, plan, wanted)
         })
