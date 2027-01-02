@@ -763,6 +763,9 @@ async fn a_cancelled_export_leaves_nothing_and_blocks_no_work() {
         "repo",
         "export",
         "second.git",
+        // One that is not refused is held too: this ends it.
+        "--timeout",
+        "2m",
         "--repo",
         root.to_str().unwrap(),
     ];
