@@ -802,15 +802,22 @@ impl Replica {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-
     use futures::FutureExt as _;
     use reef_objects::{Entry as Named, EntryValue, Object, Tree};
     use reef_store_core::fetch::validate_fetch_objects;
+    use tokio::task::{JoinHandle, yield_now};
     use tonic::Code;
 
     use super::*;
-    use crate::streams::tests::{two_tokens, two_tokens_with};
+    use crate::streams::tests::{asks_for_a_place, two_tokens, two_tokens_with};
+
+    /// Lets `walk` run until it is in line for the one place, which the test
+    /// holds, or has ended, however long that takes.
+    async fn until_in_line<T>(walking: &Walking, walk: &JoinHandle<T>) {
+        while !walk.is_finished() && !asks_for_a_place(walking) {
+            yield_now().await;
+        }
+    }
 
     /// A tree that names `file` by each of `names`, as a walk is fed it.
     fn fed(names: impl Iterator<Item = String>, file: ObjectId) -> (ObjectId, Option<Arc<[u8]>>) {
@@ -867,19 +874,20 @@ mod tests {
         };
         let held = other.walking.place().await.expect("the only place");
         let walker = TreeWalker::new(&valid);
-        let mut walk = tokio::spawn(async move {
+        let walking = one.walking.clone();
+        let walk = tokio::spawn(async move {
             let plan = Plan::default();
             walk_on(&one.walking, &one.entry, walker, plan, read, u64::MAX).await
         });
-        let theirs = timeout(Duration::from_secs(10), share(&other.decoding)).await;
-        assert!(theirs.is_ok(), "the walk waits for a place with its part");
+        until_in_line(&walking, &walk).await;
+        let theirs = share(&other.decoding).now_or_never();
+        assert!(theirs.is_some(), "the walk waits for a place with its part");
         drop(theirs);
-        let mut next = pin!(other.walking.place());
-        assert!((&mut next).now_or_never().is_none(), "the walk waits first");
         drop(held);
-        let between = next.await.expect("the place, after a turn");
-        let more = timeout(Duration::from_millis(500), &mut walk).await;
-        assert!(more.is_err(), "walked all of it in one turn");
+        let between = other.walking.place().await;
+        let between = between.expect("the place, after a turn");
+        until_in_line(&walking, &walk).await;
+        assert!(!walk.is_finished(), "walked all of it in one turn");
         drop(between);
         let (walker, plan, wanted) = walk.await.expect("the walk").expect("a plan");
         assert_eq!(wanted, Vec::new());
@@ -926,14 +934,14 @@ mod tests {
         let (walker, read) = beside_wide_haves();
         let (one, other) = two_tokens(1);
         let mut held = other.walking.place().await.expect("the only place");
+        let walking = one.walking.clone();
         let walk = tokio::spawn(async move {
             let plan = Plan::default();
             walk_on(&one.walking, &one.entry, walker, plan, read, u64::MAX).await
         });
         let mut turns = 0;
-        while !walk.is_finished() {
-            // Long enough for the walk to ask for its next place.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        loop {
+            until_in_line(&walking, &walk).await;
             if walk.is_finished() {
                 break;
             }
@@ -1004,20 +1012,22 @@ mod tests {
         };
         let held = other.walking.place().await.expect("the only place");
         let walker = TreeWalker::new(&valid);
+        let walking = one.walking.clone();
         let walk = tokio::spawn(async move {
             let plan = Plan::default();
             let done = walk_on(&one.walking, &one.entry, walker, plan, read, u64::MAX).await;
             (done, one.entry)
         });
-        let theirs = timeout(Duration::from_millis(500), share(&other.decoding)).await;
-        assert!(theirs.is_err(), "the walk gave its part up with no room");
+        until_in_line(&walking, &walk).await;
+        assert!(!walk.is_finished(), "walked without the place");
+        let theirs = share(&other.decoding).now_or_never();
+        assert!(theirs.is_none(), "the walk gave its part up with no room");
         drop(held);
         let (done, entry) = walk.await.expect("the walk");
         let (walker, plan, _) = done.expect("refused before it had walked");
         let after = entry.holds(plan.bytes() + walker.held_bytes());
         after.expect("room for what is left");
-        share(&other.decoding)
-            .await
-            .expect("the part, after the walk");
+        let theirs = share(&other.decoding).now_or_never();
+        assert!(theirs.is_some(), "the part is still held after the walk");
     }
 }

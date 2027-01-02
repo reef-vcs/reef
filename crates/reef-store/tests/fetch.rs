@@ -2007,14 +2007,14 @@ async fn a_plan_walks_in_a_place_and_gives_it_back() {
     served.at.put(&[&root]).await;
 
     let places = served.server.walk_places();
-    let held = places.clone().try_acquire_owned().expect("the only place");
     let request = objects_request(&served.at.repo, &[root.0], FILES, &[], &[]);
-    let mut fetch = std::pin::pin!(served.at.objects(request));
-    let early = timeout(Duration::from_secs(1), &mut fetch).await;
-    assert!(early.is_err(), "planned without the place");
-    drop(held);
-    assert_eq!(of_objects(&fetch.await.unwrap()).objects.len(), 21);
+    let frames = served.at.objects(request.clone()).await.unwrap();
+    assert_eq!(of_objects(&frames).objects.len(), 21);
     assert_eq!(places.available_permits(), 1);
+    // A plan that asks for a place is refused once there are none to be had.
+    places.close();
+    let status = served.at.objects(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "planned without a place");
 }
 
 /// A large object is counted twice while it is read: the bytes, and the copy

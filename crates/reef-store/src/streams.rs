@@ -701,6 +701,15 @@ pub(crate) mod tests {
         assert!(others.now_or_never().is_some());
     }
 
+    /// Whether a walk of `walking`'s token has asked for a place and not given
+    /// it back: it takes its token's share first, and goes into the replica's
+    /// line with no step between. A test on one thread runs only while the walk
+    /// waits, so one that holds the only place sees here that the walk is in
+    /// line for it.
+    pub(crate) fn asks_for_a_place(walking: &Walking) -> bool {
+        walking.own.available_permits() == 0
+    }
+
     fn two_walkers(walk_places: usize) -> (Walking, Walking) {
         let (one, other) = two_tokens(walk_places);
         (one.walking, other.walking)
