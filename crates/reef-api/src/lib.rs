@@ -67,7 +67,7 @@ pub mod store {
 /// The revision of `reef.api.v1` this build serves. It increases by one with
 /// every change to the schema, or to what a call answers beside it (response
 /// metadata); v1 only grows (ADR 0029). `GetDaemonStatus` reports it.
-pub const API_REVISION: u32 = 87;
+pub const API_REVISION: u32 = 88;
 
 /// blake3 of the v1 descriptors without comments, one per revision, oldest
 /// first: entry `n - 1` is revision `n`'s. A schema change appends one entry
@@ -339,6 +339,9 @@ pub const API_DIGESTS: &[&str] = &[
     "63390344b50a1a9d4bd5871b34b586d1378e079f64aacd4897233b88da198f70",
     // #812: `RegisterRepositoryRequest.take_in_git`.
     "c502fc510b9288ba68cb6c129cd37c848493596030286a168a618b3a2688a421",
+    // R4.14: `GetWorkspaceResponse.own_git` and
+    // `ListRepositoriesResponse.own_git`.
+    "03c75f173c55f16fe5525e4ee52f18a2443f4a442f12b398ffcd881b83c15c31",
 ];
 
 /// blake3 of the v1 descriptors without comments, as of [`API_REVISION`]:
@@ -1429,6 +1432,16 @@ pub mod error {
     /// cannot write its report, so git was not started (R4.14). Metadata:
     /// `program`.
     pub const GIT_GUARD_UNAVAILABLE: &str = "GIT_GUARD_UNAVAILABLE";
+    /// No git program was found, and a git setting or environment variable
+    /// that applies is one Reef's own git code cannot honour, so nothing was
+    /// fetched (R4.14). Metadata: `setting`, its name without its value.
+    pub const GIT_SETTING_UNSUPPORTED: &str = "GIT_SETTING_UNSUPPORTED";
+    /// No git program was found, and only one can do this (R4.14). Metadata:
+    /// `needs`: `shallow`, `partial`, `local_remote` or `protocol`.
+    pub const GIT_REQUIRED: &str = "GIT_REQUIRED";
+    /// An SSH remote, and no `ssh` program to reach it with (R4.14).
+    /// Metadata: `ssh`, the program looked for.
+    pub const SSH_NOT_FOUND: &str = "SSH_NOT_FOUND";
     /// `PushLanded` on a destination whose policy has no `[landing] push`
     /// (R3.17). Metadata: `destination`.
     pub const DESTINATION_NOT_PUSHED: &str = "DESTINATION_NOT_PUSHED";

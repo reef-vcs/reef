@@ -111,44 +111,44 @@ pub struct Verified {
     /// A commit's change id.
     pub change_id: Option<[u8; 16]>,
     /// A limit of the store that it is over, well formed as it is.
-    over: Option<Over>,
+    over: Option<OverLimit>,
 }
 
 /// What a commit names too many of for a store to take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Over {
-    limit: &'static str,
-    what: &'static str,
-    count: usize,
-    most: usize,
+pub struct OverLimit {
+    /// The limit's name, as a refusal's `limit` metadata has it.
+    pub limit: &'static str,
+    /// What the commit names too many of: `parents` or `trees`.
+    pub what: &'static str,
+    /// How many it names.
+    pub count: usize,
+    /// The most a store takes.
+    pub most: usize,
 }
 
-fn over_a_limit(object: &Object<'_>) -> Option<Over> {
-    let Object::Commit(commit) = object else {
-        return None;
-    };
+/// The limit of a store that a commit of `parents` parents and `trees` tree
+/// terms is over, if it is over one. A term counts each time it appears.
+pub fn over_commit_limits(parents: usize, trees: usize) -> Option<OverLimit> {
     [
-        (
-            "commit_parents",
-            "parents",
-            commit.parents.len(),
-            MAX_COMMIT_PARENTS,
-        ),
-        (
-            "commit_trees",
-            "trees",
-            commit.trees.len(),
-            MAX_COMMIT_TREES,
-        ),
+        ("commit_parents", "parents", parents, MAX_COMMIT_PARENTS),
+        ("commit_trees", "trees", trees, MAX_COMMIT_TREES),
     ]
     .into_iter()
     .find(|(_, _, count, most)| count > most)
-    .map(|(limit, what, count, most)| Over {
+    .map(|(limit, what, count, most)| OverLimit {
         limit,
         what,
         count,
         most,
     })
+}
+
+fn over_a_limit(object: &Object<'_>) -> Option<OverLimit> {
+    let Object::Commit(commit) = object else {
+        return None;
+    };
+    over_commit_limits(commit.parents.len(), commit.trees.len())
 }
 
 impl Verified {
@@ -158,7 +158,7 @@ impl Verified {
         let Some(over) = self.over else {
             return Ok(self);
         };
-        let Over {
+        let OverLimit {
             limit,
             what,
             count,

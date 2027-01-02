@@ -133,6 +133,7 @@ impl RepositoryService for RepositoriesService {
         Ok(Response::new(ListRepositoriesResponse {
             repositories,
             next_page_token,
+            own_git: crate::git::Guards::uses_own_git(&self.state.config),
         }))
     }
 

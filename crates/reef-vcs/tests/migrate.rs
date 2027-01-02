@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
 use nix::unistd::{Pid, mkfifo};
+use reef_store_core::limits::{MAX_COMMIT_PARENTS, MAX_COMMIT_TREES};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -1241,6 +1243,122 @@ fn a_long_list_is_cut_and_says_so() {
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("  and 30 more\n"), "{text}");
     assert!(text.contains("fully checked: yes"), "{text}");
+}
+
+/// Writes a commit of `tree` with `parents`, and `headers` after the
+/// committer, as plumbing can.
+fn raw_commit(
+    env: &Env,
+    root: &Path,
+    tree: &str,
+    parents: &[&str],
+    headers: &str,
+    message: &str,
+) -> String {
+    let mut commit = format!("tree {tree}\n");
+    for parent in parents {
+        writeln!(commit, "parent {parent}").unwrap();
+    }
+    let who = "Reef Test <reef-test@example.com> 1 +0000";
+    write!(
+        commit,
+        "author {who}\ncommitter {who}\n{headers}\n{message}\n"
+    )
+    .unwrap();
+    let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    git_fed(env, root, &args, &commit)
+}
+
+/// `git` with `input` on its standard input.
+fn git_fed(env: &Env, root: &Path, args: &[&str], input: &str) -> String {
+    let mut command = env.prepare(Command::new("git"));
+    let mut child = command
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+// A store takes no commit over its limits on parents and tree terms: the
+// check names those by their git ids, and stays ready.
+#[test]
+fn commits_over_a_stores_limits_are_named_by_their_git_ids() {
+    let env = Env::start();
+    let root = env.repository("repo", 1);
+    let path = root.to_str().unwrap();
+    let text = || {
+        let output = env.reef(&["-o", "text", "repo", "migrate", "--check", path]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(env.check(&root)["warnings"], serde_json::json!([]));
+    assert!(!text().contains("warning:"));
+
+    // A line of one more commit than a merge may have parents.
+    let mut stream = String::new();
+    for n in 0..=MAX_COMMIT_PARENTS {
+        write!(
+            stream,
+            "commit refs/heads/line\ncommitter Reef Test <reef-test@example.com> {n} +0000\n\
+             data <<END\nline {n}\nEND\n\n"
+        )
+        .unwrap();
+    }
+    git_fed(&env, &root, &["fast-import", "--quiet"], &stream);
+    let line = env.git(&root, &["rev-list", "line"]);
+    let line: Vec<&str> = line.lines().collect();
+    let tree = env.git(&root, &["rev-parse", "main^{tree}"]);
+    // A conflicted commit as jj writes it to git. The terms repeat one tree,
+    // and a store counts each.
+    let terms = |count: usize| format!("jj:trees{}\n", format!(" {tree}").repeat(count));
+    let commits = [
+        ("full", &line[..MAX_COMMIT_PARENTS], String::new()),
+        ("merge", &line[..], String::new()),
+        ("conflict", &line[..1], terms(MAX_COMMIT_TREES)),
+        ("wider", &line[..1], terms(MAX_COMMIT_TREES + 2)),
+    ]
+    .map(|(branch, parents, headers)| {
+        let commit = raw_commit(&env, &root, &tree, parents, &headers, branch);
+        env.git(&root, &["branch", branch, &commit]);
+        commit
+    });
+    let [full, merge, conflict, wider] = commits;
+    env.register(&root);
+
+    let report = env.check(&root);
+
+    assert_ready(&report);
+    assert_eq!(report["fully_checked"], true, "{report}");
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{report}");
+    let warning = warnings[0].as_str().unwrap();
+    for named in [
+        format!(
+            "{merge} has {} parents (at most {MAX_COMMIT_PARENTS})",
+            MAX_COMMIT_PARENTS + 1
+        ),
+        format!(
+            "{wider} has {} trees (at most {MAX_COMMIT_TREES})",
+            MAX_COMMIT_TREES + 2
+        ),
+    ] {
+        assert!(warning.contains(&named), "{warning}");
+    }
+    assert!(
+        !warning.contains(&full) && !warning.contains(&conflict),
+        "{warning}"
+    );
+    let text = text();
+    assert!(text.contains(&format!("warning: {warning}\n")), "{text}");
+    assert!(text.contains("ready:         yes\n"), "{text}");
 }
 
 // Through a pipe, progress is a line now and then, and a deadline says it cancelled.
