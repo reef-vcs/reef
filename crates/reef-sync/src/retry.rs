@@ -12,7 +12,7 @@ const FIRST_DELAY: Duration = Duration::from_millis(100);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// How long to keep trying with no progress. A store whose writer is being
 /// taken over answers again after about 90 s.
-const BUDGET: Duration = Duration::from_secs(120);
+pub(crate) const BUDGET: Duration = Duration::from_secs(120);
 
 /// Whether `status` was made here from a failed connection rather than
 /// answered by the store: only such a status has an error as its source.
@@ -76,30 +76,37 @@ fn retry_after(status: &Status) -> Duration {
 pub(crate) struct Backoff {
     delay: Duration,
     progressed_at: Instant,
+    budget: Duration,
 }
 
 impl Backoff {
     pub(crate) fn new() -> Backoff {
+        Backoff::within(BUDGET)
+    }
+
+    /// As [`Backoff::new`], keeping on for `budget` with no progress.
+    pub(crate) fn within(budget: Duration) -> Backoff {
         Backoff {
             delay: FIRST_DELAY,
             progressed_at: Instant::now(),
+            budget,
         }
     }
 
     /// The call got further: start the budget and the delays again.
     pub(crate) fn progressed(&mut self) {
-        *self = Backoff::new();
+        *self = Backoff::within(self.budget);
     }
 
     /// Whether the budget is spent.
     pub(crate) fn spent(&self) -> bool {
-        self.progressed_at.elapsed() >= BUDGET
+        self.progressed_at.elapsed() >= self.budget
     }
 
     /// Waits before the next attempt after `status`; `false`, without
     /// waiting, once the budget is spent.
     pub(crate) async fn wait(&mut self, status: Option<&Status>) -> bool {
-        let left = BUDGET.saturating_sub(self.progressed_at.elapsed());
+        let left = self.budget.saturating_sub(self.progressed_at.elapsed());
         if left.is_zero() {
             return false;
         }

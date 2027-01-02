@@ -19,14 +19,14 @@ use tonic::{Request, Response, Status};
 use crate::details::Sanitized;
 use crate::error::{BoxError, Scrub, SyncError};
 use crate::position::{Position, PositionBook};
-use crate::retry::{Backoff, CertificateRefused, retryable};
+use crate::retry::{BUDGET, Backoff, CertificateRefused, retryable};
 
 mod attestations;
 mod log;
 mod objects;
 mod refs;
 
-pub use attestations::{AttestationQuery, NewAttestation, StoredAttestation};
+pub use attestations::{AttestationBatches, AttestationQuery, NewAttestation, StoredAttestation};
 pub use log::{Frame, Subscription};
 pub use objects::{Confirmation, ObjectHold, ObjectState};
 pub use refs::{RefList, RefUpdate, StoreRef, Updated};
@@ -120,6 +120,8 @@ struct Connection {
     channel: Sanitized,
     bearer: MetadataValue<Ascii>,
     token: Token,
+    /// How long a call is retried with no progress.
+    retry_budget: Duration,
 }
 
 impl Connection {
@@ -148,6 +150,10 @@ impl Connection {
                 "the store did not answer in time",
             )),
         }
+    }
+
+    fn backoff(&self) -> Backoff {
+        Backoff::within(self.retry_budget)
     }
 
     /// A request sent until it succeeds, is refused, or `backoff` is spent.
@@ -185,7 +191,7 @@ impl Connection {
         Fut: Future<Output = Result<Response<Res>, Status>>,
     {
         let ((), answer) = self
-            .retried(&mut Backoff::new(), message, send, || Ok(()))
+            .retried(&mut self.backoff(), message, send, || Ok(()))
             .await?;
         Ok(answer)
     }
@@ -298,12 +304,31 @@ impl Store {
             channel: Sanitized(channel),
             bearer,
             token,
+            retry_budget: BUDGET,
         };
         let info = store_info(&connection).await?;
         Ok(Store {
             connection: Arc::new(connection),
             info: Arc::new(info),
         })
+    }
+
+    /// The same connection, whose single-request calls, and the description of a repository,
+    /// are given up after `budget` with no progress instead of 120 seconds. A caller with a
+    /// time limit of its own sets this below it, and hears the store's answer rather than
+    /// running out of time while the call is retried.
+    #[must_use]
+    pub fn with_retry_budget(self, budget: Duration) -> Store {
+        let connection = Connection {
+            channel: self.connection.channel.clone(),
+            bearer: self.connection.bearer.clone(),
+            token: self.connection.token.clone(),
+            retry_budget: budget,
+        };
+        Store {
+            connection: Arc::new(connection),
+            info: self.info,
+        }
     }
 
     /// What the store said of itself when the connection was made.
@@ -482,7 +507,7 @@ impl Repository {
 
     /// The repository as the store has it now.
     pub async fn info(&self) -> Result<RepositoryInfo, SyncError> {
-        self.info_within(&mut Backoff::new()).await
+        self.info_within(&mut self.connection().backoff()).await
     }
 
     async fn info_within(&self, backoff: &mut Backoff) -> Result<RepositoryInfo, SyncError> {

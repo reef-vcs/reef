@@ -83,7 +83,7 @@ fn revocation(row: &RevocationRow) -> Revocation {
 
 /// `row` as an authority a certificate can be checked against: an ed25519
 /// key whose id is the row's id.
-fn authority_of(row: &AuthorityRow) -> Option<Authority> {
+pub(crate) fn authority_of(row: &AuthorityRow) -> Option<Authority> {
     if row.algorithm != "ed25519" {
         return None;
     }

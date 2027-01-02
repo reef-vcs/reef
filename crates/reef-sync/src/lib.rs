@@ -25,11 +25,12 @@ mod push;
 mod retry;
 
 pub use client::{
-    AttestationQuery, Confirmation, Credential, Frame, Limits, NewAttestation, ObjectHold,
-    ObjectState, RefList, RefUpdate, Repository, RepositoryInfo, Store, StoreInfo, StoreRef,
-    StoreRemote, StoredAttestation, Subscription, Updated,
+    AttestationBatches, AttestationQuery, Confirmation, Credential, Frame, Limits, NewAttestation,
+    ObjectHold, ObjectState, RefList, RefUpdate, Repository, RepositoryInfo, Store, StoreInfo,
+    StoreRef, StoreRemote, StoredAttestation, Subscription, Updated,
 };
 pub use error::{BoxError, Refusal, SyncError};
 pub use position::{MemoryPositions, Position, PositionBook};
 pub use push::{Push, PushError, PushHost, PushId, Pushed};
+pub use reef_store_core::limits::{MAX_CHANGE_IDS, MAX_WITNESSES};
 pub use reef_store_core::names::RefKey;
