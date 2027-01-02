@@ -97,11 +97,9 @@ enum RepoCommand {
     /// Write a Reef-backend repository out as a new bare git repository,
     /// which needs nothing of Reef to use.
     ///
-    /// The default bookmark, every landing destination, every bookmark whose
-    /// commit is on a git remote and each `--bookmark` go out, with the tags
-    /// in their history. Every other branch is listed as left out, so no
-    /// draft leaves unasked. A git-backed repository is ordinary git
-    /// already: this says how to push it.
+    /// The default bookmark, landing destinations, bookmarks on a git remote
+    /// and each `--bookmark` go out, with their tags. Other branches are
+    /// listed as left out. For a git-backed repository it says how to push.
     #[command(
         after_help = "An export is always a new directory. To bring an older copy up to date, \
                       export to another and `git push` from it. docs/leaving.md says what comes \

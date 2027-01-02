@@ -383,6 +383,22 @@ pub fn progress_event(progress: ExportProgress) -> v1::ExportRepositoryResponse 
 mod tests {
     use super::*;
 
+    /// The error names the object, and says where else it may be had.
+    #[test]
+    fn a_missing_object_says_what_to_do() {
+        let hash = "07".repeat(32);
+        let missing = BackendError::ObjectNotFound {
+            object_type: "file".to_owned(),
+            hash: hash.clone(),
+            source: None,
+        };
+        let error = ExportRepositoryError::Export(ExportDirError::Export(missing.into()));
+        let said = reef_lib::error::ErrorChain(&error).to_string();
+        assert!(said.contains(&hash), "{said}");
+        let hint = crate::error::advice_of(&error).unwrap().hint;
+        assert!(hint.contains("reef restore"), "{hint}");
+    }
+
     /// No message holds more than a client takes, and no entry is lost or said twice.
     #[test]
     fn long_lists_are_cut_into_messages() {

@@ -13,7 +13,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use jj_lib::backend::{CopyId, FileId, MillisSinceEpoch, TreeValue};
+use jj_lib::backend::{CopyId, MillisSinceEpoch, TreeValue};
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
@@ -161,7 +161,9 @@ async fn git_repository(daemon: &TestDaemon, extra: impl FnOnce(&Path)) -> PathB
 }
 
 /// `daemon` restarted on the repository at `root` moved to the Reef backend. No command
-/// migrates one yet, so the test swaps the stores itself.
+/// migrates one yet, so the test swaps the stores itself, and registers the repository
+/// again: its record otherwise still says it is colocated with git, and a command then
+/// imports git refs into a store that has none.
 async fn migrated(daemon: TestDaemon, root: &Path) -> TestDaemon {
     let stopped = daemon.stop_keeping().await;
     let at = root.to_owned();
@@ -177,7 +179,11 @@ async fn migrated(daemon: TestDaemon, root: &Path) -> TestDaemon {
     })
     .await
     .unwrap();
-    stopped.start().await
+    let daemon = stopped.start().await;
+    let path = root.to_str().unwrap();
+    json(&daemon, root, &["repo", "forget", path]).await;
+    json(&daemon, root, &["repo", "register", path]).await;
+    daemon
 }
 
 async fn daemon() -> TestDaemon {
@@ -557,9 +563,10 @@ async fn a_branch_added_by_hand_is_asked_what_a_landing_asks() {
         &["repo", "export", "plain.git", "--repo", repo],
     )
     .await;
+    // Neither leaves unasked. Git never had them.
     assert_eq!(
         why(&export, "refs/heads/dot"),
-        Some("not_asked"),
+        Some("not_in_originals"),
         "{export}"
     );
 
@@ -641,69 +648,6 @@ fn on_remote(root: &Path, name: &str) {
     tx.repo_mut()
         .set_remote_bookmark(symbol, RemoteRef { target, state });
     pollster::block_on(tx.commit("pushed")).unwrap();
-}
-
-/// An object the repository does not hold is an error that names it, and no repository is
-/// left with a hole.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_missing_object_is_named() {
-    let daemon = daemon().await;
-    let root = git_repository(&daemon, |_| {}).await;
-    let daemon = migrated(daemon, &root).await;
-    let stopped = daemon.stop_keeping().await;
-    let at = root.clone();
-    let gone = "07".repeat(32);
-    let named = gone.clone();
-    tokio::task::spawn_blocking(move || {
-        let repo = load_reef(&at);
-        let mut tx = repo.start_transaction();
-        let store = tx.repo().store().clone();
-        let main = repo.view().get_local_bookmark(RefName::new("main"));
-        let main = main.as_normal().unwrap().clone();
-        let parent = pollster::block_on(store.get_commit_async(&main)).unwrap();
-        let mut builder = MergedTreeBuilder::new(parent.tree());
-        let id = FileId::try_from_hex(&named).unwrap();
-        builder.set_or_remove(
-            RepoPathBuf::from_internal_string("lost.txt").unwrap(),
-            Some(TreeValue::File {
-                id,
-                executable: false,
-                copy_id: CopyId::placeholder(),
-            }),
-        );
-        let tree = pollster::block_on(builder.write_tree()).unwrap();
-        let commit =
-            pollster::block_on(tx.repo_mut().new_commit(vec![main], tree).write()).unwrap();
-        tx.repo_mut().set_local_bookmark_target(
-            RefName::new("hole"),
-            RefTarget::normal(commit.id().clone()),
-        );
-        pollster::block_on(tx.commit("a hole")).unwrap();
-    })
-    .await
-    .unwrap();
-    let daemon = stopped.start().await;
-    let dir = root.parent().unwrap();
-    let args = [
-        "repo",
-        "export",
-        "out.git",
-        "--bookmark",
-        "hole",
-        "--repo",
-        root.to_str().unwrap(),
-    ];
-    let error = refused(&daemon, dir, &args).await;
-    assert!(
-        error["message"].as_str().unwrap().contains(&gone),
-        "{error}"
-    );
-    assert!(
-        error["hint"].as_str().unwrap().contains("reef restore"),
-        "{error}"
-    );
-    assert!(!dir.join("out.git").exists());
-    daemon.stop().await;
 }
 
 /// A git-backed repository is not exported: it is told how to push, and warned off the
@@ -874,7 +818,8 @@ async fn a_daemon_stop_leaves_no_export() {
     let output = tokio::task::spawn_blocking(move || export.wait_with_output().unwrap())
         .await
         .unwrap();
-    daemon.stop().await;
+    // Kept: a dropped daemon takes its temporary directory, the target's too.
+    let _stopped = daemon.stop_keeping().await;
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(

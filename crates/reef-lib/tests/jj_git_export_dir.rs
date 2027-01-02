@@ -24,6 +24,7 @@ use reef_lib::jj::git_export::{
     DirExport, ExportDirError, ExportError, ExportRequest, LeftOut, NotExportable, OriginField,
     Why, export_to_dir,
 };
+use reef_objects::{Entry, EntryValue, Object, ObjectId, decode};
 use reef_pack::MapKind;
 
 use self::export_fixtures::*;
@@ -1182,4 +1183,50 @@ async fn a_commit_that_lies_does_not_leave() {
     migrated.add(&inject, "inject").await;
     let why = export("inject", Some(&originals)).await;
     assert!(matches!(why, NotExportable::Person { .. }), "{why:?}");
+}
+
+/// An object the repository does not hold is an error that names it, and no repository is
+/// left with a hole.
+#[tokio::test]
+async fn a_missing_object_is_named_and_nothing_is_made() {
+    let migrated = migrated("sha1").await;
+    let repo = load(&migrated.root).await;
+    let main = bookmark(&repo, "main");
+    let (tree, ..) = fields(&repo, &main);
+    let bytes = backend(&repo).cache().get(&tree).unwrap().unwrap();
+    let Ok(Object::Tree(mut tree)) = decode(&bytes) else {
+        panic!("not a tree");
+    };
+    let gone = ObjectId::from_bytes(&[7; 32]).unwrap();
+    tree.entries.push(Entry {
+        name: "zz-lost.txt",
+        value: EntryValue::File {
+            id: gone,
+            executable: false,
+            size: 2,
+        },
+        git_mode: None,
+    });
+    tree.entries.sort_by_key(|entry| entry.name);
+    let mut encoding = Vec::new();
+    Object::Tree(tree).encode(&mut encoding);
+    let tree = backend(&repo)
+        .cache()
+        .insert_local(&encoding, false)
+        .unwrap();
+    backend(&repo).cache().flush().unwrap();
+    let parent = reef_id(main.as_bytes());
+    migrated.add(&peer(parent, tree, 7, b""), "hole").await;
+
+    let error = export_branches(&migrated, &migrated.out(), &["hole"])
+        .await
+        .unwrap_err();
+    let mut said = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(next) = source {
+        said = format!("{said}: {next}");
+        source = next.source();
+    }
+    assert!(said.contains(&gone.hex()), "{said}");
+    assert!(!migrated.out().exists());
 }
