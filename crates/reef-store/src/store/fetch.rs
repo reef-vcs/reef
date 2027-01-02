@@ -130,14 +130,16 @@ struct RoundRead {
 
 /// Feeds `walker` what was read, and walks it into `plan` until it wants more,
 /// which is answered, or its work is past `most`. It walks a [`TURN`] of work
-/// at a time, each in a place of its own, so that those waiting for one go in
-/// between. Looking ahead takes as long as walking, so it is done there too.
+/// at a time, or one tree where that takes more, each in a place of its own, so
+/// that those waiting for one go in between. Looking ahead takes as long as
+/// walking, so it is done in a place too, and in one of its own after much
+/// walking.
 ///
 /// Decoding needs no place. What the round decoded is counted as the stream's
 /// memory, and the part it was read into is given back, so that a stream that
 /// waits for a place holds none. Where the count has no room, the part stays
-/// until the walk is done: the walk drops most of what it decoded, and the
-/// caller's count after it is the one that refuses.
+/// for one turn of the walk, which drops what it walked, and the count after
+/// it, or the caller's after a walk that took no more, is the one that refuses.
 async fn walk_on(
     walking: &Walking,
     entry: &Arc<Entry>,
@@ -159,28 +161,33 @@ async fn walk_on(
     })
     .await?;
     let counted = entry.try_holds(plan.bytes() + walker.held_bytes());
-    let _held = held.filter(|_| !counted);
+    let mut held = held.filter(|_| !counted);
     loop {
         // Held until the turn ends, whatever becomes of its stream.
         let place = walking.place().await?;
         let wanted;
         (walker, plan, wanted) = off_thread(entry, move || {
             let _place = place;
-            let turn = most.min(walker.work().saturating_add(TURN));
-            walker.stop_past(turn);
+            let from = walker.work();
+            walker.stop_past(most.min(from.saturating_add(TURN)));
             while let Some(emit) = walker.next() {
                 match emit {
                     Emit::Object(id) => plan.items.push(id),
                     Emit::Missing(id) => plan.missing.push(id),
                 }
             }
-            let stopped_by_the_turn = walker.work() > turn && walker.work() <= most;
-            let wanted = (!stopped_by_the_turn).then(|| walker.wants());
+            let spent = walker.work() - from;
+            let again = walker.work() <= most && (walker.stopped() || spent > TURN / 16);
+            let wanted = (!again).then(|| walker.wants());
             (walker, plan, wanted)
         })
         .await?;
         if let Some(wanted) = wanted {
             return Ok((walker, plan, wanted));
+        }
+        // The part was for one turn: what is left has to have room now.
+        if held.take().is_some() {
+            entry.holds(plan.bytes() + walker.held_bytes())?;
         }
     }
 }
@@ -796,6 +803,7 @@ mod tests {
     use futures::FutureExt as _;
     use reef_objects::{Entry as Named, EntryValue, Object, Tree};
     use reef_store_core::fetch::validate_fetch_objects;
+    use tonic::Code;
 
     use super::*;
     use crate::streams::tests::{two_tokens, two_tokens_with};
@@ -873,6 +881,93 @@ mod tests {
         assert_eq!(wanted, Vec::new());
         assert_eq!(plan.items.len(), 200);
         assert!(walker.work() > 3 * TURN, "{}", walker.work());
+    }
+
+    /// A walk of four trees beside two haves of 300,000 entries, and its one
+    /// round, read: no two of the trees fit one turn.
+    fn beside_wide_haves() -> (TreeWalker, RoundRead) {
+        let haves: Vec<_> = [b"h", b"i"]
+            .map(|file| {
+                let names = (0..300_000).map(|at| format!("{at:06}"));
+                fed(names, ObjectId::of(file))
+            })
+            .into();
+        let trees: Vec<_> = (0..4)
+            .map(|at| fed(std::iter::once(format!("t{at}")), ObjectId::of(b"t")))
+            .collect();
+        let raw =
+            |ids: &[(ObjectId, _)]| ids.iter().map(|(id, _)| id.as_bytes().to_vec()).collect();
+        let valid = validate_fetch_objects(&v1::FetchObjectsRequest {
+            repository: "0000000000000001".to_owned(),
+            ids: raw(&trees),
+            closure: v1::Closure::Trees.into(),
+            path_prefixes: Vec::new(),
+            have_ids: raw(&haves),
+            resume_token: String::new(),
+        })
+        .expect("a valid fetch");
+        let read = RoundRead {
+            fed: trees.into_iter().chain(haves).collect(),
+            leaves: Vec::new(),
+            part: None,
+        };
+        (TreeWalker::new(&valid), read)
+    }
+
+    /// Between two turns a walk takes at most a turn's entries, or one tree
+    /// and its haves, and it looks ahead after much walking in a turn of its
+    /// own: another token's plan goes in between each.
+    #[tokio::test]
+    async fn another_plan_walks_between_the_trees_that_fill_a_turn() {
+        let (walker, read) = beside_wide_haves();
+        let (one, other) = two_tokens(1);
+        let mut held = other.walking.place().await.expect("the only place");
+        let walk = tokio::spawn(async move {
+            let plan = Plan::default();
+            walk_on(&one.walking, &one.entry, walker, plan, read, u64::MAX).await
+        });
+        let mut turns = 0;
+        while !walk.is_finished() {
+            // Long enough for the walk to ask for its next place.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if walk.is_finished() {
+                break;
+            }
+            drop(held);
+            held = other
+                .walking
+                .place()
+                .await
+                .expect("the place, after a turn");
+            turns += 1;
+        }
+        let (walker, plan, _) = walk.await.expect("the walk").expect("a plan");
+        assert_eq!(plan.items.len(), 4);
+        assert!(
+            walker.work() / 4 <= TURN,
+            "{}: one tree a turn",
+            walker.work()
+        );
+        assert_eq!(turns, 5, "one a tree, and one to look ahead after the last");
+    }
+
+    /// A walk with no room for what it decoded has its part for one turn: what
+    /// is left then has to fit.
+    #[tokio::test]
+    async fn a_walk_with_no_room_has_its_part_for_one_turn() {
+        let (walker, mut read) = beside_wide_haves();
+        // Half a MiB for a stream beside what every one is counted as.
+        let (one, other) = two_tokens_with(1, 9 << 20);
+        let share = async |decoding: &Decoding| decoding.part(64 << 20, 64 << 20, false).await;
+        read.part = Some(share(&one.decoding).await.expect("a part"));
+        let plan = Plan::default();
+        let done = walk_on(&one.walking, &one.entry, walker, plan, read, u64::MAX).await;
+        let Err(status) = done else {
+            panic!("walked on with no room");
+        };
+        assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+        let free = timeout(Duration::from_secs(1), share(&other.decoding)).await;
+        assert!(free.is_ok(), "the part is still held");
     }
 
     /// Where what a round decoded has no room as its stream's memory, nothing

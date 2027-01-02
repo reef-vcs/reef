@@ -552,6 +552,10 @@ pub struct TreeWalker {
     work: u64,
     /// Once `work` is past this, [`TreeWalker::next`] gives nothing more.
     stop_past: u64,
+    /// `work` when `stop_past` was set, and whether `next` has since held a
+    /// tree back that would have taken it past.
+    turn_from: u64,
+    held_back: bool,
 }
 
 impl TreeWalker {
@@ -587,6 +591,8 @@ impl TreeWalker {
             have_bytes: 0,
             work: 0,
             stop_past: u64::MAX,
+            turn_from: 0,
+            held_back: false,
             prefixes,
         };
         for id in request.ids.iter().rev() {
@@ -762,23 +768,26 @@ impl TreeWalker {
             match (&visit.task, self.loaded.get(&visit.id)) {
                 (Task::Tree(at), Some(Loaded::Tree(tree))) => {
                     let haves = at.haves.as_deref();
-                    // A tree too wide to go into waits until the walk is there.
-                    if tree.entries.len() >= AHEAD.saturating_sub(looked) && !wanted.is_empty() {
+                    let theirs: Vec<&Entries> = self
+                        .used(haves.unwrap_or_default())
+                        .iter()
+                        .filter_map(|have| match self.loaded.get(have) {
+                            Some(Loaded::Tree(entries)) => Some(entries),
+                            _ => None,
+                        })
+                        .collect();
+                    let read = theirs.iter().map(|tree| tree.entries.len()).sum::<usize>();
+                    // A tree too wide to go into, or beside more than the round
+                    // has left to read, waits until the walk is there. The
+                    // first's haves are read whatever they take.
+                    let room = tree.entries.len() < AHEAD.saturating_sub(looked)
+                        && (beside == 0 || beside + read <= AHEAD_BESIDE);
+                    if !room && !wanted.is_empty() {
                         break;
                     }
-                    if tree.entries.len() < AHEAD.saturating_sub(looked)
-                        && entered.insert(Self::walk_of(visit.id, at.within, haves))
-                    {
+                    if room && entered.insert(Self::walk_of(visit.id, at.within, haves)) {
                         looked += tree.entries.len();
-                        let theirs: Vec<&Entries> = self
-                            .used(haves.unwrap_or_default())
-                            .iter()
-                            .filter_map(|have| match self.loaded.get(have) {
-                                Some(Loaded::Tree(entries)) => Some(entries),
-                                _ => None,
-                            })
-                            .collect();
-                        beside += theirs.iter().map(|tree| tree.entries.len()).sum::<usize>();
+                        beside += read;
                         let files = self.closure == v1::Closure::Files;
                         let push = |visit| below.push(visit);
                         self.prefixes.below(tree, at.within, &theirs, files, push);
@@ -873,10 +882,30 @@ impl TreeWalker {
         self.work
     }
 
-    /// Has [`TreeWalker::next`] give nothing more once [`TreeWalker::work`] is
-    /// past `work`: one call of it can go through every tree the walk holds.
+    /// Starts a turn, which [`TreeWalker::next`] ends before
+    /// [`TreeWalker::work`] passes `work`: one call of it can go through every
+    /// tree the walk holds. A tree and its haves are never split, so the turn's
+    /// first is walked whatever it takes; a later one that would pass `work` is
+    /// left for the next turn.
     pub fn stop_past(&mut self, work: u64) {
         self.stop_past = work;
+        self.turn_from = self.work;
+        self.held_back = false;
+    }
+
+    /// Whether the turn has ended [`TreeWalker::next`], which then has more to
+    /// give.
+    pub fn stopped(&self) -> bool {
+        self.held_back || self.work > self.stop_past
+    }
+
+    /// Whether the turn has walked a tree and has no room for `visit` too.
+    fn is_full_for(&self, visit: &Visit) -> bool {
+        let entries = self.needs(visit).map(|id| match self.loaded.get(&id) {
+            Some(Loaded::Tree(tree)) => tree.entries.len() as u64,
+            _ => 0,
+        });
+        self.work > self.turn_from && self.work.saturating_add(entries.sum()) > self.stop_past
     }
 
     fn keep(&mut self, id: ObjectId, loaded: Loaded) {
@@ -987,7 +1016,7 @@ impl TreeWalker {
     }
 
     /// The next emit, or `None` when blocked on [`TreeWalker::wants`], done,
-    /// or past [`TreeWalker::stop_past`].
+    /// or [`TreeWalker::stopped`].
     #[allow(
         clippy::should_implement_trait,
         reason = "the sketch's sans-IO state-machine name; it is not an Iterator"
@@ -1004,6 +1033,10 @@ impl TreeWalker {
                 continue;
             }
             if self.needs(visit).any(|id| !self.loaded.contains_key(&id)) {
+                return None;
+            }
+            if self.is_full_for(visit) {
+                self.held_back = true;
                 return None;
             }
             let visit = self.pop()?;
@@ -1500,7 +1533,8 @@ mod tests {
         let before = walker.work();
         assert_eq!(walker.wants(), vec![first]);
         let looked = walker.work() - before;
-        let a_round = ((MAX_HAVE_IDS * AHEAD + WIDE) as u64) / LOOKS_BESIDE + 100;
+        // Ten of the have's 100,000 entries fit a round's, and not an eleventh.
+        let a_round = ((MAX_HAVE_IDS * AHEAD) as u64) / LOOKS_BESIDE + 100;
         assert!(
             looked >= (WIDE as u64) / LOOKS_BESIDE,
             "{looked}: the have is work"
@@ -1508,7 +1542,9 @@ mod tests {
         assert!(looked <= a_round, "{looked} in one round");
     }
 
-    /// One call of `next` can go through every tree it holds.
+    /// One call of `next` can go through every tree it holds. It ends before
+    /// the one that would pass, and the next turn takes that one whatever it
+    /// costs, which is how a walk comes to pass its limit.
     #[test]
     fn next_stops_once_the_work_is_past_what_it_may_be() {
         const WIDE: usize = 10_000;
@@ -1519,12 +1555,50 @@ mod tests {
         let most = walker.work() + 3 * WIDE as u64;
         walker.stop_past(most);
         while walker.next().is_some() {}
+        assert!(walker.stopped() && walker.work() <= most);
+        walker.stop_past(most);
+        while walker.next().is_some() {}
         let work = walker.work();
         assert!(work > most, "{work}: stopped short of {most}");
         assert!(work <= most + WIDE as u64 + 1, "{work}: past {most}");
     }
 
     /// A file nobody stored is asked for once, however many names it has.
+    /// Between two turns a walk takes no more entries than a turn, or one tree
+    /// and its haves where those take more.
+    #[test]
+    fn a_turn_takes_no_second_tree_that_would_pass_it() {
+        const WIDE: usize = 10_000;
+        // Each tree has one entry, and the have beside it `WIDE`.
+        let step = WIDE as u64 + 1;
+        let mut store = Store::new();
+        let (trees, have) = trees_beside_a_wide_have(&mut store, 20, WIDE);
+        let fed = [&[have][..], &trees].concat();
+        for (turn, a_turn) in [(step * 5 / 2, 2), (step * 3, 3), (step / 2, 1)] {
+            let mut walker = walker_with(&store, &trees, have, &fed);
+            let mut turns = Vec::new();
+            loop {
+                let from = walker.work();
+                walker.stop_past(from + turn);
+                let mut taken = 0;
+                while let Some(emit) = walker.next() {
+                    taken += u64::from(matches!(emit, Emit::Object(_)));
+                }
+                turns.push((walker.work() - from, taken));
+                if !walker.stopped() {
+                    break;
+                }
+            }
+            for &(entries, taken) in &turns {
+                assert!(entries <= turn || taken == 1, "{turns:?} of {turn}");
+                assert!(taken <= a_turn, "{turns:?}");
+            }
+            let all: u64 = turns.iter().map(|&(_, taken)| taken).sum();
+            assert_eq!(all, 20, "{turns:?}");
+            assert_eq!(turns[0].1, a_turn, "{turns:?}");
+        }
+    }
+
     #[test]
     fn an_absent_file_named_many_times_is_asked_for_once() {
         let mut store = Store::new();

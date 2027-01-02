@@ -80,7 +80,8 @@ pub(crate) const WALK_WORK: u64 = 1 << 26;
 /// the deepest a plan follows.
 pub(crate) const ROUND_COST: u64 = 1 << 14;
 /// The most work a walk does before it gives its place back and asks again,
-/// so that one of [`WALK_WORK`] does not keep the others out of it.
+/// short of one tree and its haves that take more, so that one of
+/// [`WALK_WORK`] does not keep the others out of it.
 pub(crate) const TURN: u64 = 1 << 20;
 /// Between two looks at whether a stream may go on.
 const JUDGE_EVERY: Duration = Duration::from_secs(1);
@@ -199,11 +200,10 @@ impl Drop for Entry {
 //    A wide plan holds the wide plans' part while it waits for the replica's,
 //    where the other wide plan would wait in the same line behind it.
 // 5. A place to walk in (half of `walk_places` a token, at least one), for one
-//    turn of `TURN` work. Its holder waits for nothing. A stream waits for one
-//    with no part of the decoding memory where what it decoded has room as its
-//    own memory. Where it has none, the part stays until the walk is done,
-//    which drops most of it: one token holds at most its share of `DECODING`
-//    so.
+//    turn of `TURN` work, or one tree that takes more. Its holder waits for
+//    nothing. A stream waits for one with no part of the decoding memory where
+//    what it decoded has room as its own memory. Where it has none, it keeps
+//    the part for one turn, at most its token's share of `DECODING`.
 //
 // A bucket request waits for one of the client's 64 with a part in hand, and
 // their holders wait for the bucket alone.
