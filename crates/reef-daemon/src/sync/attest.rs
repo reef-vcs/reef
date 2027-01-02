@@ -30,7 +30,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use futures::future::LocalBoxFuture;
 use reef_api::store::v1;
 use reef_error::ErrorChain;
 use reef_evidence::session::{Actor, IssuerKind, check_certificate};
@@ -73,8 +72,10 @@ pub(super) struct Health {
     pub(super) failure: Option<String>,
     /// What a pass refused, left out or could not read with no push left waiting to hear it:
     /// the next push is told, once.
-    pub(super) untold: SentAttestations,
-    /// How many rows in a row ran out of time alone.
+    untold: SentAttestations,
+    /// The remote's row `untold` was collected for.
+    untold_for: Option<StoreRemoteRow>,
+    /// How many rows in a row ran out of time alone, in one pass.
     slow_rows: u8,
     /// The most rows the next call carries: halved when one runs out of time, doubled again
     /// when one goes.
@@ -86,6 +87,7 @@ impl Default for Health {
         Health {
             failure: None,
             untold: SentAttestations::default(),
+            untold_for: None,
             slow_rows: 0,
             rows: CALL_ROWS,
         }
@@ -229,6 +231,38 @@ struct Found {
 /// What a step does to the report of each push waiting for it.
 pub(super) type Report<'a> = dyn Fn(&dyn Fn(&mut SentAttestations)) + Sync + 'a;
 
+impl Health {
+    pub(super) fn start_pass(&mut self) {
+        self.slow_rows = 0;
+    }
+
+    /// Keeps what no push to `row`'s store waited to hear.
+    pub(super) fn keep(&mut self, row: &StoreRemoteRow, report: SentAttestations) {
+        if !self
+            .untold_for
+            .as_ref()
+            .is_some_and(|of| of.stands_for(row))
+        {
+            self.untold = SentAttestations::default();
+            self.untold_for = Some(row.clone());
+        }
+        self.untold.refused.extend(report.refused);
+        self.untold.omitted.extend(report.omitted);
+        if self.untold.problem.is_none() {
+            self.untold.problem = report.problem;
+        }
+    }
+
+    /// What was kept, once, for a push to `row`'s store; what was kept for another is dropped.
+    pub(super) fn take_untold(&mut self, row: &StoreRemoteRow) -> SentAttestations {
+        let untold = std::mem::take(&mut self.untold);
+        match self.untold_for.take() {
+            Some(of) if of.stands_for(row) => untold,
+            _ => SentAttestations::default(),
+        }
+    }
+}
+
 /// The attestations of one store remote.
 pub(super) struct Step<'a> {
     pub(super) db: &'a Arc<Db>,
@@ -325,23 +359,18 @@ impl Step<'_> {
             .ok_or(AttestError::Stopped)
     }
 
-    /// Runs `work` on the repository as loaded now, on this thread: the repository's own
-    /// thread only loads it, so that a walk of a long history holds nothing else up.
+    /// The repository as loaded now. Its own thread only loads it: what reads it runs on the
+    /// caller's, so that a walk of a long history holds nothing else up.
     ///
     /// A collection may run meanwhile. The index was read when the repository was loaded, and
     /// each commit is read from the object store, so one that has gone is an error and never a
-    /// shorter answer.
-    async fn on_repository<T>(
-        &self,
-        work: impl FnOnce(Arc<ReadonlyRepo>) -> LocalBoxFuture<'static, Result<T, IndexError>>,
-    ) -> Result<T, AttestError> {
-        let repo = self
-            .handle
+    /// shorter answer. Reads that must agree use one load.
+    async fn loaded(&self) -> Result<Arc<ReadonlyRepo>, AttestError> {
+        self.handle
             .call_async(|head| {
                 async move { head.refresh().await.map_err(AttestError::Load) }.boxed_local()
             })
-            .await??;
-        work(repo).await.map_err(AttestError::Index)
+            .await?
     }
 
     /// Saves as owed the provenance and evidence a push of `new` adds to what the remote was
@@ -349,10 +378,8 @@ impl Step<'_> {
     /// files is read: they may not be on this machine.
     pub(super) async fn owe(&self, new: ObjectId) -> Result<(), AttestError> {
         let saved = self.db.attestation_tips(self.repo, self.remote)?;
-        let tips = saved.clone();
-        let given = self
-            .on_repository(move |repo| async move { give(&repo, new, &tips).await }.boxed_local())
-            .await?;
+        let repo = self.loaded().await?;
+        let given = give(&repo, new, &saved).await.map_err(AttestError::Index)?;
         let mut evidence = BTreeSet::new();
         let mut records = BTreeSet::new();
         for commit in &given.commits {
@@ -363,8 +390,8 @@ impl Step<'_> {
             evidence.extend(about_tree);
             records.extend(record);
         }
-        let tips = given.tips.iter().map(|tip| tip.commit).collect();
-        let mut owing = self.due(evidence, &given.commits, tips).await?;
+        let tips: Vec<ObjectId> = given.tips.iter().map(|tip| tip.commit).collect();
+        let mut owing = self.due(&repo, evidence, &given.commits, &tips).await?;
         owing.extend(records.into_iter().map(record_owing));
         let update = TipsUpdate {
             from_saved: !saved.is_empty(),
@@ -403,9 +430,10 @@ impl Step<'_> {
     /// be amended before the row goes.
     async fn due(
         &self,
+        repo: &ReadonlyRepo,
         ids: BTreeSet<String>,
         added: &[GivenCommit],
-        tips: Vec<ObjectId>,
+        tips: &[ObjectId],
     ) -> Result<Vec<Owing>, AttestError> {
         let mut evidence = Vec::with_capacity(ids.len());
         for id in ids {
@@ -423,107 +451,101 @@ impl Step<'_> {
             return Ok(Vec::new());
         }
         let added: HashSet<ObjectId> = added.iter().filter_map(|commit| commit.tree).collect();
-        self.on_repository(move |repo| {
-            async move {
-                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
-                for change_id in evidence.iter().flat_map(|one| {
-                    let linked = one.links.iter().map(|link| &link.change_id);
-                    linked.chain(one.jobs.iter().map(|(_, change_id)| change_id))
-                }) {
-                    if !changes.contains_key(change_id) {
-                        let commits = commits_of_change(&repo, change_id).await?;
-                        changes.insert(change_id.clone(), commits);
-                    }
-                }
-                let named: BTreeSet<ObjectId> = evidence
-                    .iter()
-                    .flat_map(|one| {
-                        let linked = one.links.iter().map(|link| &link.commit_id);
-                        let tested = one.jobs.iter().map(|(commit_id, _)| commit_id);
-                        linked.chain(tested).filter_map(|id| object_id(id))
-                    })
-                    .chain(changes.values().flatten().copied())
-                    .collect();
-                let named: Vec<ObjectId> = named.into_iter().collect();
-                let given: HashMap<ObjectId, Option<ObjectId>> = given_of(&repo, &tips, &named)
-                    .await?
-                    .into_iter()
-                    .map(|commit| (commit.id, commit.tree))
-                    .collect();
-                let due = evidence.into_iter().filter_map(|one| {
-                    let tree = one.tree?;
-                    let has_it = |commit: &ObjectId| given.get(commit) == Some(&Some(tree));
-                    // The commit a link or a job names, or another commit of its change.
-                    let given_with_it = |commit_id: &str, change_id: &str| {
-                        object_id(commit_id).is_some_and(|id| has_it(&id))
-                            || changes[change_id].iter().any(has_it)
-                    };
-                    let links: BTreeMap<String, bool> = one
-                        .links
-                        .iter()
-                        .filter(|link| given_with_it(&link.commit_id, &link.change_id))
-                        .map(|link| (link.change_id.clone(), link.first_add))
-                        .collect();
-                    let due = added.contains(&tree)
-                        || !links.is_empty()
-                        || one
-                            .jobs
-                            .iter()
-                            .any(|(commit_id, change_id)| given_with_it(commit_id, change_id));
-                    due.then_some(Owing {
-                        kind: AttestationKind::Evidence,
-                        id: one.id,
-                        links,
-                    })
-                });
-                Ok(due.collect())
+        let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
+        for change_id in evidence.iter().flat_map(|one| {
+            let linked = one.links.iter().map(|link| &link.change_id);
+            linked.chain(one.jobs.iter().map(|(_, change_id)| change_id))
+        }) {
+            if !changes.contains_key(change_id) {
+                let commits = commits_of_change(repo, change_id)
+                    .await
+                    .map_err(AttestError::Index)?;
+                changes.insert(change_id.clone(), commits);
             }
-            .boxed_local()
-        })
-        .await
+        }
+        let named: BTreeSet<ObjectId> = evidence
+            .iter()
+            .flat_map(|one| {
+                let linked = one.links.iter().map(|link| &link.commit_id);
+                let tested = one.jobs.iter().map(|(commit_id, _)| commit_id);
+                linked.chain(tested).filter_map(|id| object_id(id))
+            })
+            .chain(changes.values().flatten().copied())
+            .collect();
+        let named: Vec<ObjectId> = named.into_iter().collect();
+        let given: HashMap<ObjectId, Option<ObjectId>> = given_of(repo, tips, &named)
+            .await
+            .map_err(AttestError::Index)?
+            .into_iter()
+            .map(|commit| (commit.id, commit.tree))
+            .collect();
+        let due = evidence.into_iter().filter_map(|one| {
+            let tree = one.tree?;
+            let has_it = |commit: &ObjectId| given.get(commit) == Some(&Some(tree));
+            // The commit a link or a job names, or another commit of its change.
+            let given_with_it = |commit_id: &str, change_id: &str| {
+                object_id(commit_id).is_some_and(|id| has_it(&id))
+                    || changes[change_id].iter().any(has_it)
+            };
+            let links: BTreeMap<String, bool> = one
+                .links
+                .iter()
+                .filter(|link| given_with_it(&link.commit_id, &link.change_id))
+                .map(|link| (link.change_id.clone(), link.first_add))
+                .collect();
+            let due = added.contains(&tree)
+                || !links.is_empty()
+                || one
+                    .jobs
+                    .iter()
+                    .any(|(commit_id, change_id)| given_with_it(commit_id, change_id));
+            due.then_some(Owing {
+                kind: AttestationKind::Evidence,
+                id: one.id,
+                links,
+            })
+        });
+        Ok(due.collect())
     }
 
     /// Those of `page` that may be due: the commit a row names was given, or for a link or a
     /// job's acceptance, another commit of its change was.
     async fn may_be_due(
-        &self,
+        repo: &ReadonlyRepo,
         mut page: Vec<NamedCommit>,
-        tips: Vec<ObjectId>,
+        tips: &[ObjectId],
     ) -> Result<Vec<NamedCommit>, AttestError> {
         if page.is_empty() {
             return Ok(page);
         }
-        self.on_repository(move |repo| {
-            async move {
-                let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
-                for row in page.iter().filter(|row| !row.change_id.is_empty()) {
-                    if !changes.contains_key(&row.change_id) {
-                        let commits = commits_of_change(&repo, &row.change_id).await?;
-                        changes.insert(row.change_id.clone(), commits);
-                    }
-                }
-                let named: BTreeSet<ObjectId> = page
-                    .iter()
-                    .filter_map(|row| object_id(&row.commit_id))
-                    .chain(changes.values().flatten().copied())
-                    .collect();
-                let named: Vec<ObjectId> = named.into_iter().collect();
-                let given: HashSet<ObjectId> = given_of(&repo, &tips, &named)
-                    .await?
-                    .into_iter()
-                    .map(|commit| commit.id)
-                    .collect();
-                page.retain(|row| {
-                    object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
-                        || changes
-                            .get(&row.change_id)
-                            .is_some_and(|commits| commits.iter().any(|c| given.contains(c)))
-                });
-                Ok(page)
+        let mut changes: HashMap<String, Vec<ObjectId>> = HashMap::new();
+        for row in page.iter().filter(|row| !row.change_id.is_empty()) {
+            if !changes.contains_key(&row.change_id) {
+                let commits = commits_of_change(repo, &row.change_id)
+                    .await
+                    .map_err(AttestError::Index)?;
+                changes.insert(row.change_id.clone(), commits);
             }
-            .boxed_local()
-        })
-        .await
+        }
+        let named: BTreeSet<ObjectId> = page
+            .iter()
+            .filter_map(|row| object_id(&row.commit_id))
+            .chain(changes.values().flatten().copied())
+            .collect();
+        let named: Vec<ObjectId> = named.into_iter().collect();
+        let given: HashSet<ObjectId> = given_of(repo, tips, &named)
+            .await
+            .map_err(AttestError::Index)?
+            .into_iter()
+            .map(|commit| commit.id)
+            .collect();
+        page.retain(|row| {
+            object_id(&row.commit_id).is_some_and(|commit| given.contains(&commit))
+                || changes
+                    .get(&row.change_id)
+                    .is_some_and(|commits| commits.iter().any(|c| given.contains(c)))
+        });
+        Ok(page)
     }
 
     /// Reads the rows written from `from` on, a page at a time, and queues those not in
@@ -567,10 +589,12 @@ impl Step<'_> {
                 page.retain(|row| !window.contains_key(&window_key(table, row)));
                 let tips = self.db.attestation_tips(self.repo, self.remote)?;
                 let tips: Vec<ObjectId> = tips.iter().map(|tip| tip.commit).collect();
-                let mut page = self.may_be_due(page, tips.clone()).await?;
+                // One load for both: a collection between two would drop what the first kept.
+                let repo = self.loaded().await?;
+                let mut page = Self::may_be_due(&repo, page, &tips).await?;
                 let ids: BTreeSet<String> = page.iter().map(|row| row.id.clone()).collect();
                 let owing = match kind {
-                    AttestationKind::Evidence => self.due(ids, &[], tips).await?,
+                    AttestationKind::Evidence => self.due(&repo, ids, &[], &tips).await?,
                     AttestationKind::Provenance => ids.into_iter().map(record_owing).collect(),
                 };
                 let due: HashSet<&str> = owing.iter().map(|one| one.id.as_str()).collect();

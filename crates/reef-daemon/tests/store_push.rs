@@ -48,7 +48,7 @@ use reef_daemon::sync::{
 use reef_error::{Classify as _, ErrorKind};
 use reef_evidence::session::{Actor, Authority, IssuerKind, certify, check_certificate};
 use reef_evidence::witness::{WitnessKind, WitnessStatement, sign_witness};
-use reef_evidence::{Claim, KeyId, Outcome, SigningKey, TreeDigest};
+use reef_evidence::{Claim, KeyId, Outcome, SigningKey, TreeDigest, sha256_hex};
 use reef_lib::jj::remote_view::Tip;
 use reef_objects::ObjectId;
 use reef_pack::ObjectCache;
@@ -3568,6 +3568,77 @@ async fn a_version_the_store_took_without_answering_counts_once_it_is_found_ther
     fixture.push(&store, "main").await.unwrap();
 
     assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_answers_lost_in_a_row_lose_nothing_of_the_first_version() {
+    let store = FakeStore::start(MemoryStore::builder()).await;
+    let fixture = Fixture::new(&store).await;
+    let first = fixture.commit("main", None, &[("a", "one")]).await;
+    let evidence = fixture.evidence_for(first, 1).await;
+    // Each time the store has the ref, and the push ends before anything is saved of it.
+    fixture.at(PushPoint::Answered, || true);
+    assert!(fixture.push(&store, "main").await.is_err());
+    let second = fixture
+        .write("main", Change::Rewrite(first), &[("a", "two")])
+        .await;
+    fixture.at(PushPoint::Answered, || true);
+    assert!(fixture.push(&store, "main").await.is_err());
+    fixture
+        .write("main", Change::Rewrite(second), &[("a", "three")])
+        .await;
+
+    fixture.push(&store, "main").await.unwrap();
+
+    assert_eq!(ids_of(&store.attestations().await), [evidence.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_always_slow_does_not_stop_the_one_behind_it_at_the_next_push() {
+    let (store, switches) = switched_store().await;
+    let fixture = Fixture::new(&store).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    let slow = fixture.add_evidence(&tree, 1, &tip.hex()).await;
+    fixture.set_call_budget(Duration::from_secs(3));
+    switches.slow_calls.store(1, Ordering::SeqCst);
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+    assert_eq!((sent.sent, sent.owed), (0, 1), "{sent:?}");
+    // One that is sent after it: rows go in the order of their ids.
+    let behind = (2..=u8::MAX)
+        .find(|&seed| sha256_hex(&signed_claim(&tree, seed).0) > slow)
+        .unwrap();
+    fixture.add_evidence(&tree, behind, &tip.hex()).await;
+    switches.slow_calls.store(1, Ordering::SeqCst);
+
+    let sent = fixture.push(&store, "main").await.unwrap().attestations;
+
+    assert_eq!((sent.sent, sent.owed), (1, 1), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_store_refused_is_not_told_to_a_push_to_another() {
+    let sigstore = fake_sigstore();
+    let (first, switches) = switched_store().await;
+    let trusting = MemoryStore::builder().sigstore_trusted_root(sigstore.trusted_root());
+    let second = FakeStore::start(trusting).await;
+    let fixture = Fixture::with_sigstore(&first, &sigstore).await;
+    let tip = fixture.commit("main", None, &[("a", "one")]).await;
+    let (_, tree) = fixture.change_and_tree(tip).await;
+    fixture.keyless_evidence(&sigstore, &tree, tip).await;
+    fixture.set_push_wait(Duration::from_secs(1));
+    switches.delay.store(3_000, Ordering::SeqCst);
+    let sent = fixture.push(&first, "main").await.unwrap().attestations;
+    assert!(sent.sending, "{sent:?}");
+    fixture.idle().await;
+    fixture.set_push_wait(LONG_WAIT);
+    fixture.replace_origin(&second);
+    // The view still names the first store's `main`, so the second gets a ref above it.
+    fixture.commit("moved", Some(tip), &[("b", "two")]).await;
+
+    let sent = fixture.push(&second, "moved").await.unwrap().attestations;
+
+    assert_eq!((sent.sent, sent.refused), (1, Vec::new()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

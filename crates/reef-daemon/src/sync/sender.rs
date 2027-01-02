@@ -23,7 +23,7 @@ use super::attest::{AttestError, Health, Report, SentAttestations, Step, within}
 use super::push::Positions;
 #[cfg(feature = "testing")]
 use super::push::{Hook, PushPoint};
-use crate::db::Db;
+use crate::db::{Db, StoreRemoteRow};
 use crate::model::RepoId;
 use crate::repo::RepoHandle;
 
@@ -39,6 +39,8 @@ pub(super) struct Context {
     pub(super) handle: RepoHandle,
     /// The root Sigstore bundles are checked against; `None` when keyless keys are off.
     pub(super) sigstore: Option<Arc<TrustedRoot>>,
+    /// The remote's row the push was made under.
+    pub(super) row: StoreRemoteRow,
     pub(super) credential: Credential,
     pub(super) shutdown: CancellationToken,
     /// How long one call to the store gets.
@@ -53,6 +55,8 @@ pub(super) struct Context {
 struct Waiter {
     /// The request it made.
     request: u64,
+    /// The remote's row its push was made under.
+    row: StoreRemoteRow,
     /// What the push hears; `None` once it has stopped waiting.
     report: Arc<Mutex<Option<SentAttestations>>>,
     done: oneshot::Sender<()>,
@@ -91,21 +95,11 @@ pub(super) struct Ticket {
     done: oneshot::Receiver<()>,
 }
 
-/// Keeps for the next push what only this one would have been told.
-fn keep_untold(health: &Mutex<Health>, report: SentAttestations) {
-    let untold = &mut lock(health).untold;
-    untold.refused.extend(report.refused);
-    untold.omitted.extend(report.omitted);
-    if untold.problem.is_none() {
-        untold.problem = report.problem;
-    }
-}
-
 impl Drop for Ticket {
     /// A push given up before it waited hears nothing: what it had been told is kept.
     fn drop(&mut self) {
         if let Some(report) = lock(&self.report).take() {
-            keep_untold(&self.sender.health, report);
+            lock(&self.sender.health).keep(&self.context.row, report);
         }
     }
 }
@@ -123,7 +117,7 @@ impl Ticket {
         };
         // From here on the sender keeps what this push would have heard.
         let mut report = lock(&self.report).take().unwrap_or_default();
-        let untold = std::mem::take(&mut lock(&self.sender.health).untold);
+        let untold = lock(&self.sender.health).take_untold(&self.context.row);
         report.refused.extend(untold.refused);
         report.omitted.extend(untold.omitted);
         if report.problem.is_none() {
@@ -176,6 +170,7 @@ impl Senders {
         state.context = Some(context.clone());
         state.waiters.push(Waiter {
             request,
+            row: context.row.clone(),
             report: Arc::clone(&report),
             done,
         });
@@ -284,17 +279,22 @@ async fn passes(sender: &Sender) -> bool {
             return false;
         }
         // What a pass does is told to every push waiting when it is done.
-        // With none left to hear it, it is kept for the next push.
+        // With none left to hear it, it is kept for the next push. A push made under another
+        // row hears nothing of this one's store.
         let report = |change: &dyn Fn(&mut SentAttestations)| {
             let mut heard = false;
             for waiter in &lock(&sender.state).waiters {
-                if let Some(report) = lock(&waiter.report).as_mut() {
+                if waiter.row.stands_for(&context.row)
+                    && let Some(report) = lock(&waiter.report).as_mut()
+                {
                     change(report);
                     heard = true;
                 }
             }
             if !heard {
-                change(&mut lock(&sender.health).untold);
+                let mut unheard = SentAttestations::default();
+                change(&mut unheard);
+                lock(&sender.health).keep(&context.row, unheard);
             }
         };
         let outcome = pass(&context, &sender.health, &report, &mut connection).await;
@@ -321,7 +321,9 @@ async fn passes(sender: &Sender) -> bool {
             .partition::<Vec<_>, _>(|waiter| ends || waiter.request <= request);
         state.waiters = waiting;
         for waiter in done {
-            if let (Some(problem), Some(report)) = (&problem, lock(&waiter.report).as_mut()) {
+            if waiter.row.stands_for(&context.row)
+                && let (Some(problem), Some(report)) = (&problem, lock(&waiter.report).as_mut())
+            {
                 report.problem.get_or_insert_with(|| problem.clone());
             }
             // The push may have stopped waiting.
@@ -344,8 +346,9 @@ async fn pass(
     let row = context
         .db
         .store_remote(context.repo, &context.remote)?
-        .filter(|row| row.stopped.is_none())
+        .filter(|row| row.stands_for(&context.row))
         .ok_or(AttestError::Stopped)?;
+    lock(health).start_pass();
     let step = Step {
         db: &context.db,
         repo: context.repo,

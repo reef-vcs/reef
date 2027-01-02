@@ -499,14 +499,12 @@ impl Job {
             cache: Arc::clone(&cache),
             since: Mutex::new(since),
         };
-        let (pushed, found) = self
-            .send(&row.store_repository_id, &cache, &host, &plan)
-            .await?;
+        let pushed = self.send(&row, &cache, &host, &plan).await?;
         self.reached(PushPoint::Answered)?;
         // Whatever fails now, the store has the push.
         // Owed before the view records the push: a push cut between them finds the same
         // commits again. Failing, it saves no tip, and a later push that reaches them does.
-        self.owe(&row, found, plan.new).await;
+        self.owe(&row, plan.new).await;
         let recorded = self
             .record(&plan)
             .await
@@ -532,6 +530,7 @@ impl Job {
             remote: remote.clone(),
             handle: self.handle.clone(),
             sigstore: self.sigstore.clone(),
+            row: row.clone(),
             credential: credential.clone(),
             shutdown: self.shutdown.clone(),
             budget: self.budget,
@@ -545,7 +544,7 @@ impl Job {
 
     /// Saves what the push owes the remote. The push has succeeded, so a failure is only
     /// reported, as is how much is owed for a shutdown to answer with.
-    async fn owe(&self, row: &StoreRemoteRow, found: Option<ObjectId>, new: ObjectId) {
+    async fn owe(&self, row: &StoreRemoteRow, new: ObjectId) {
         let (repo, remote) = (self.request.repo, &self.request.remote);
         let step = attest::Step {
             db: &self.db,
@@ -558,14 +557,7 @@ impl Job {
             sigstore: self.sigstore.clone(),
             report: &|_| {},
         };
-        // What the store was found to have first: an amend since leaves it outside `new`.
-        let owed = async {
-            if let Some(found) = found {
-                step.owe(found).await?;
-            }
-            step.owe(new).await
-        };
-        let problem = owed.await.err().map(|error| {
+        let problem = step.owe(new).await.err().map(|error| {
             tracing::warn!(
                 store_remote = %remote,
                 error = %ErrorChain(&error),
@@ -576,7 +568,9 @@ impl Job {
         let owed = self.db.count_owed_attestations(repo, remote);
         let mut report = lock(&self.progress.attestations);
         report.owed = owed.unwrap_or_default();
-        report.problem = problem;
+        if problem.is_some() {
+            report.problem = problem;
+        }
     }
 
     /// What to push, read from the repository as it is now, and the cache to read it from.
@@ -625,15 +619,15 @@ impl Job {
     /// commit sent from here.
     async fn send(
         &self,
-        store_repository_id: &str,
+        row: &StoreRemoteRow,
         cache: &ObjectCache,
         host: &Host,
         plan: &BookmarkPush,
-    ) -> Result<(Pushed, Option<ObjectId>), StorePushError> {
+    ) -> Result<Pushed, StorePushError> {
         let repo = self.request.repo;
         let remote = &self.request.remote;
         let repository = self
-            .connect(store_repository_id)
+            .connect(&row.store_repository_id)
             .await
             .map_err(|error| self.failed(cache, error.into()))?;
         let from = plan.expected;
@@ -649,8 +643,6 @@ impl Job {
             agent: self.request.agent.clone(),
         };
         let mut outcome = repository.push(cache, host, &update(plan)).await;
-        // A commit an earlier push sent, which the store shows it has.
-        let mut found = None;
         if !sent.is_empty()
             && matches!(
                 outcome,
@@ -665,16 +657,16 @@ impl Job {
                 // Saved again, as the newest: the limit must not drop what the store has.
                 self.db
                     .save_sent_commit(repo, remote, &self.key, from, at)?;
+                // The store has it, whatever becomes of the push that follows.
+                self.owe(row, at).await;
                 let (again, _) = self.plan(Some(at)).await?;
                 // The local bookmark may have moved since `plan`.
                 if again.new == plan.new {
                     outcome = repository.push(cache, host, &update(&again)).await;
-                    found = Some(at);
                 }
             }
         }
-        let pushed = outcome.map_err(|error| self.failed(cache, error))?;
-        Ok((pushed, found))
+        outcome.map_err(|error| self.failed(cache, error))
     }
 
     async fn connect(&self, store_repository_id: &str) -> Result<Repository, SyncError> {
