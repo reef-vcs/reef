@@ -676,10 +676,21 @@ impl Db {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
+        self.in_transaction_then(f, || {})
+    }
+
+    /// [`Db::in_transaction`], running `committed` after the commit and
+    /// before any other call can read what it wrote.
+    fn in_transaction_then<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
+        committed: impl FnOnce(),
+    ) -> Result<T, DbError> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
+        committed();
         Ok(value)
     }
 

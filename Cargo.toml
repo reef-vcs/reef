@@ -56,6 +56,9 @@ async-trait = "0.1"
 # Only to name gix::hash::Kind when creating repositories (`Repo::init_internal_git` and test
 # fixtures); jj-lib does not re-export gix. Must match the gix version jj-lib depends on exactly.
 gix = { version = "=0.90.0", default-features = false }
+# gitoxide's transport, for the seam its HTTP client plugs into (R4.14). The version gix, and so
+# jj-lib, resolves. git sends a remote's credentials over plain HTTP, so Reef's own fetch does too.
+gix-transport = { version = "=0.62.0", default-features = false, features = ["http-client", "http-client-insecure-credentials"] }
 # Decodes jj-lib's own protobuf messages (`tree_state`, R1.02; jj-lib does not re-export prost)
 # and the daemon API's generated code (R1.03). Same major as jj-lib's and tonic-prost's.
 prost = "0.14"

@@ -60,17 +60,20 @@ service GitService {
   // records the remote-tracking bookmarks, and tracked local ones (never
   // git's checked-out branch), in one operation of kind FETCH (#259). Runs
   // the daemon's git as PublishChange does; the repository is never held
-  // while git runs. Never served through the remote listener. Not
-  // undoable.
+  // while git runs. Where no git program is found, Reef's own git code
+  // fetches over HTTPS and SSH (R4.14). Never served through the remote
+  // listener. Not undoable.
   //
   // Errors: INVALID_ARGUMENT with reason INVALID_BRANCH or
   // INVALID_GIT_REMOTE; NOT_FOUND with reason GIT_REMOTE_NOT_FOUND
   // (metadata `remotes`); FAILED_PRECONDITION with reason NO_GIT_BACKEND,
-  // GIT_REMOTE_REQUIRED (metadata `remotes`) or GIT_TOO_OLD;
-  // PERMISSION_DENIED with reason FETCH_DISABLED, REMOTE_FETCH_DENIED or
-  // GIT_AUTH_FAILED (metadata `git_stderr`); UNAVAILABLE with reason
-  // GIT_UNREACHABLE, GIT_NOT_FOUND, GIT_FETCH_FAILED (metadata
-  // `git_stderr`), FETCH_TIMEOUT or FETCH_IN_PROGRESS.
+  // GIT_REMOTE_REQUIRED (metadata `remotes`), GIT_TOO_OLD,
+  // GIT_SETTING_UNSUPPORTED (metadata `setting`) or GIT_REQUIRED (metadata
+  // `needs`); PERMISSION_DENIED with reason FETCH_DISABLED,
+  // REMOTE_FETCH_DENIED or GIT_AUTH_FAILED (metadata `git_stderr`);
+  // UNAVAILABLE with reason GIT_UNREACHABLE, GIT_NOT_FOUND, SSH_NOT_FOUND
+  // (metadata `ssh`), GIT_FETCH_FAILED (metadata `git_stderr`),
+  // FETCH_TIMEOUT or FETCH_IN_PROGRESS.
   rpc FetchGitRemote(FetchGitRemoteRequest) returns (FetchGitRemoteResponse) {
     option (reef.api.v1.access) = ACCESS_WRITE;
   }

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension as _, Row, params};
+use rusqlite::{OptionalExtension as _, Row, Transaction, params};
 
 use super::{Db, DbError, PREFIX_LOOKUP_LIMIT, normalize_prefix, path_text, unique_match};
 use crate::model::{RepoId, RepositoryRecord};
@@ -33,9 +33,19 @@ impl Db {
     /// Registers a repository. [`DbError::AlreadyExists`] if its root or id
     /// is already registered.
     pub fn insert_repository(&self, r: &RepositoryRecord) -> Result<(), DbError> {
+        self.insert_repository_then(r, || {})
+    }
+
+    /// [`Db::insert_repository`], running `committed` before any other call
+    /// can read the row. `committed` must not call a `Db` method.
+    pub(crate) fn insert_repository_then(
+        &self,
+        r: &RepositoryRecord,
+        committed: impl FnOnce(),
+    ) -> Result<(), DbError> {
         let root = path_text(&r.root)?;
         let jj_repo_path = path_text(&r.jj_repo_path)?;
-        self.in_transaction(|tx| {
+        let insert = |tx: &Transaction<'_>| {
             let taken = |sql: &str, value: &str| {
                 tx.query_row(sql, [value], |_| Ok(()))
                     .optional()
@@ -67,7 +77,8 @@ impl Db {
                 ],
             )?;
             Ok(())
-        })
+        };
+        self.in_transaction_then(insert, committed)
     }
 
     /// Records the repository's tracked file count (R1.14).

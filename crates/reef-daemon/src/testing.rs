@@ -99,6 +99,48 @@ pub(crate) fn before_copy(path: &Path) {
     }
 }
 
+/// Where [`hold_registrations`] holds a registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterHold {
+    /// Before it takes its turn.
+    Arriving,
+    /// Between opening the repository and writing its row (#812).
+    BeforeRow,
+}
+
+/// What [`hold_registrations`] holds, by [`RegisterHold`].
+static REGISTER_HOLDS: [tokio::sync::RwLock<()>; 2] = [
+    tokio::sync::RwLock::const_new(()),
+    tokio::sync::RwLock::const_new(()),
+];
+
+/// Told each time a registration reaches a [`RegisterHold`].
+static REGISTER_REACHED: [tokio::sync::Semaphore; 2] = [
+    tokio::sync::Semaphore::const_new(0),
+    tokio::sync::Semaphore::const_new(0),
+];
+
+/// Holds every registration at `at` while the guard lives. Nextest runs each
+/// test in its own process.
+pub async fn hold_registrations(at: RegisterHold) -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    REGISTER_HOLDS[at as usize].write().await
+}
+
+/// Waits until `count` more registrations have reached `at`.
+pub async fn registrations_reached(at: RegisterHold, count: u32) {
+    REGISTER_REACHED[at as usize]
+        .acquire_many(count)
+        .await
+        .expect("the semaphore is never closed")
+        .forget();
+}
+
+/// Called by a registration, on its blocking thread, at `at`.
+pub(crate) fn registration_at(at: RegisterHold) {
+    REGISTER_REACHED[at as usize].add_permits(1);
+    let _held = REGISTER_HOLDS[at as usize].blocking_read();
+}
+
 /// Where [`hold_creates`] holds a create.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateHold {

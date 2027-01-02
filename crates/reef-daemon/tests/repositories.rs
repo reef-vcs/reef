@@ -13,6 +13,7 @@ mod common;
 
 use common::{GIT_ONLY, TestBackend, TestDaemon, init_synthetic_repo_on};
 use reef_api::v1::IfNotJj;
+use reef_daemon::testing::{RegisterHold, hold_registrations, registrations_reached};
 use reef_testing::synth::Preset;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -97,4 +98,36 @@ async fn backend_is_read_from_the_repository() {
         let found = listed.iter().find(|repo| repo.id == *id).unwrap();
         assert_eq!(found.backend, backend);
     }
+}
+
+// A registration's repository is open before anyone can find it, so a forget
+// at the same moment leaves no thread behind (#812).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_during_a_registration_finds_nothing() {
+    let daemon = TestDaemon::start().await;
+    let root = daemon.tmp.path().join("repo");
+    let at = root.clone();
+    tokio::task::spawn_blocking(move || init_synthetic_repo_on(&at, Preset::Small, GIT_ONLY))
+        .await
+        .unwrap();
+
+    let hold = hold_registrations(RegisterHold::BeforeRow).await;
+    let (client, at) = (daemon.client.clone(), root.clone());
+    let registration =
+        tokio::spawn(async move { client.register_repository(&at, IfNotJj::Fail).await });
+    registrations_reached(RegisterHold::BeforeRow, 1).await;
+    let forgotten = daemon
+        .client
+        .forget_repository(root.to_str().unwrap())
+        .await;
+    drop(hold);
+    let registered = registration.await.unwrap().unwrap().repository.unwrap();
+
+    let error = forgotten.expect_err("there is nothing to forget yet");
+    assert!(
+        error.to_string().contains("repository containing"),
+        "{error}"
+    );
+    let listed = daemon.client.list_repositories().await.unwrap();
+    assert_eq!(listed, [registered]);
 }

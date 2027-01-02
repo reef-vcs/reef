@@ -52,6 +52,15 @@ pub enum Mode {
     HangRead,
     /// An update is answered with progress that never ends.
     EndlessUpdate,
+    /// A fetch is answered with an error that repeats the request's head.
+    Echo,
+    /// A read's ref advertisement never ends.
+    EndlessRead,
+    /// A fetch is answered with progress that never ends, and no pack.
+    EndlessSaying,
+    /// A fetch is answered with the pack of [`SmartHttp::send_pack`], and the
+    /// answer never ends.
+    StallAfterPack,
     /// Everything is dropped.
     Down,
     /// This many reads are dropped, then everything is served.
@@ -70,6 +79,12 @@ struct State {
     updates: u32,
     /// Connections stay open for further requests, as real servers' do.
     keep_alive: bool,
+    /// Sent for a fetch in place of the repository's pack.
+    pack: Option<Vec<u8>>,
+    /// Every request's head, once [`SmartHttp::record`] asked for them.
+    seen: Option<String>,
+    /// See [`SmartHttp::moved`].
+    moved: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -115,6 +130,27 @@ impl SmartHttp {
         self.state.lock().unwrap().keep_alive = true;
     }
 
+    /// Answers every fetch with `pack`, whatever was wanted.
+    pub fn send_pack(&self, pack: Vec<u8>) {
+        self.state.lock().unwrap().pack = Some(pack);
+    }
+
+    /// Answers a request whose path starts with `from` with a redirect to
+    /// the same path under `to`.
+    pub fn moved(&self, from: &str, to: &str) {
+        self.state.lock().unwrap().moved = Some((from.to_owned(), to.to_owned()));
+    }
+
+    /// Keeps each request's head from now on.
+    pub fn record(&self) {
+        self.state.lock().unwrap().seen = Some(String::new());
+    }
+
+    /// The heads kept.
+    pub fn seen(&self) -> String {
+        self.state.lock().unwrap().seen.clone().unwrap_or_default()
+    }
+
     pub fn serve_reads_from(&self, stale: Option<PathBuf>) {
         self.state.lock().unwrap().stale = stale;
     }
@@ -154,14 +190,24 @@ impl SmartHttp {
     }
 
     /// Answers one request; whether the connection takes another.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each way a server misbehaves"
+    )]
     fn answer(&self, stream: &TcpStream, request: &Request) -> bool {
         let advertise_read = request.query == "service=git-upload-pack";
         let update = request.method == "POST"
             && request.path.ends_with("/git-receive-pack")
             // git probes with a flush before a large push.
             && request.body.len() > 4;
-        let (mode, stale, keep_alive) = {
+        let fetching = request.method == "POST"
+            && request.path.ends_with("/git-upload-pack")
+            && request.body.windows(13).any(|w| w == b"command=fetch");
+        let (mode, stale, keep_alive, pack, moved) = {
             let mut state = self.state.lock().unwrap();
+            if let Some(seen) = &mut state.seen {
+                seen.push_str(&request.head);
+            }
             state.reads += u32::from(advertise_read);
             state.updates += u32::from(update);
             let mode = state.mode.clone();
@@ -173,7 +219,9 @@ impl SmartHttp {
                     several => Mode::DropReads(several - 1),
                 };
             }
-            (mode, state.stale.clone(), state.keep_alive)
+            let pack = state.pack.clone();
+            let moved = state.moved.clone();
+            (mode, state.stale.clone(), state.keep_alive, pack, moved)
         };
         let mut out = stream.try_clone().unwrap();
         // Ends the connection, though the reader still holds it.
@@ -181,6 +229,16 @@ impl SmartHttp {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             false
         };
+        if let Some((from, to)) = moved
+            && let Some(rest) = request.path.strip_prefix(&from)
+        {
+            let query = &request.query;
+            let _ = write!(
+                out,
+                "HTTP/1.1 301 Moved\r\nLocation: {to}{rest}?{query}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return close(stream);
+        }
         match &mode {
             Mode::Down => return close(stream),
             Mode::DropReads(left) if advertise_read && *left > 0 => return close(stream),
@@ -195,6 +253,26 @@ impl SmartHttp {
             Mode::CutBeforeUpdate if update => return close(stream),
             Mode::EndlessUpdate if update => {
                 endless(out);
+                return close(stream);
+            }
+            Mode::Echo if fetching => {
+                echo(out, request);
+                return close(stream);
+            }
+            Mode::EndlessRead if advertise_read => {
+                endless_advertisement(out);
+                return close(stream);
+            }
+            Mode::EndlessSaying if fetching => {
+                endless_saying(out, request);
+                return close(stream);
+            }
+            Mode::StallAfterPack if fetching => {
+                let mut answer = before_the_pack(request);
+                answer.extend(sideband(pack.as_deref().unwrap_or_default()));
+                if out.write_all(&answer).is_ok() {
+                    hang(out);
+                }
                 return close(stream);
             }
             Mode::CutThenApply if update => {
@@ -225,6 +303,10 @@ impl SmartHttp {
                 return close(stream);
             }
             _ => {}
+        }
+        if let Some(pack) = pack.filter(|_| fetching) {
+            answer_with_pack(out, request, &pack);
+            return close(stream);
         }
         let reading = advertise_read || request.path.ends_with("/git-upload-pack");
         let root = stale
@@ -310,7 +392,77 @@ fn endless(mut stream: TcpStream) {
     while stream.write_all(&packet).is_ok() {}
 }
 
+/// A pkt-line of `data`.
+fn packet(data: &[u8]) -> Vec<u8> {
+    let mut packet = format!("{:04x}", data.len() + 4).into_bytes();
+    packet.extend_from_slice(data);
+    packet
+}
+
+/// The start of a protocol 2 answer to `request`'s fetch, up to its pack.
+fn before_the_pack(request: &Request) -> Vec<u8> {
+    let body = String::from_utf8_lossy(&request.body);
+    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nConnection: close\r\n\r\n".to_vec();
+    // A client that has not said `done` is told to take the pack now.
+    if !body.contains("0009done\n") {
+        let have = body
+            .split("have ")
+            .nth(1)
+            .map(|rest| rest.chars().take(40).collect::<String>());
+        answer.extend(packet(b"acknowledgments\n"));
+        if let Some(have) = have {
+            answer.extend(packet(format!("ACK {have}\n").as_bytes()));
+        }
+        answer.extend(packet(b"ready\n"));
+        answer.extend_from_slice(b"0001");
+    }
+    answer.extend(packet(b"packfile\n"));
+    answer
+}
+
+/// `pack` on the sideband's first channel.
+fn sideband(pack: &[u8]) -> Vec<u8> {
+    pack.chunks(8000)
+        .flat_map(|chunk| packet(&[&[1], chunk].concat()))
+        .collect()
+}
+
+fn answer_with_pack(mut stream: TcpStream, request: &Request, pack: &[u8]) {
+    let mut answer = before_the_pack(request);
+    answer.extend(sideband(pack));
+    answer.extend_from_slice(b"0000");
+    let _ = stream.write_all(&answer);
+}
+
+fn echo(mut stream: TcpStream, request: &Request) {
+    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nConnection: close\r\n\r\n".to_vec();
+    let said = request.head.replace(['\r', '\n'], " ");
+    answer.extend(packet(format!("ERR you sent {said}\n").as_bytes()));
+    let _ = stream.write_all(&answer);
+}
+
+fn endless_saying(mut stream: TcpStream, request: &Request) {
+    let _ = stream.write_all(&before_the_pack(request));
+    let mut said = vec![2];
+    said.extend_from_slice(&[b'x'; 8000]);
+    said.push(b'\n');
+    let said = packet(&said);
+    while stream.write_all(&said).is_ok() {}
+}
+
+/// Capabilities without end.
+fn endless_advertisement(mut stream: TcpStream) {
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nConnection: close\r\n\r\n000eversion 2\n",
+    );
+    let line = packet(format!("x={}\n", "y".repeat(8000)).as_bytes());
+    let lines = line.repeat(64);
+    while stream.write_all(&lines).is_ok() {}
+}
+
 struct Request {
+    /// The request line and headers, as sent.
+    head: String,
     method: String,
     path: String,
     query: String,
@@ -330,6 +482,7 @@ impl Request {
         let target = words.next()?.to_owned();
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let mut request = Request {
+            head: line.clone(),
             method,
             path: path.to_owned(),
             query: query.to_owned(),
@@ -343,6 +496,7 @@ impl Request {
         loop {
             let mut header = String::new();
             reader.read_line(&mut header).ok()?;
+            request.head.push_str(&header);
             let Some((name, value)) = header.trim_end().split_once(':') else {
                 break;
             };

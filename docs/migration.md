@@ -44,6 +44,10 @@ The converter stops at its first refusal, so there may be more behind it.
 
 The commits whose old ids will not resolve are the ones Reef cannot rebuild exactly as git has them. An export of history that includes them to a new git host, which Reef cannot do yet, would refuse them.
 
+### Commits too wide for a Reef store server
+
+A [Reef store server](store-protocol.md), which is optional, takes a commit of at most 1,024 parents and 2,047 trees (a conflicted commit has one tree for each side and base). Git allows more, and so does Reef's format. The check names such commits in `warnings`, by their git ids: the first five and how many more. It stops no migration, and the repository works without a store, but neither these commits nor any commit built on them can be pushed to one.
+
 ## Disk and time
 
 The check needs room for the converted copy while it runs. It does not convert with less free space than the smaller of two estimates, warns below the larger, and stops at Reef's disk floor ([disk.md](disk.md)). It takes about as long as a migration would: minutes on a large repository, and longer with a long operation log. Progress goes to stderr.
@@ -51,7 +55,7 @@ The check needs room for the converted copy while it runs. It does not convert w
 ## While it runs
 
 - Only one check of a repository runs at a time, and no GC or backup runs beside it.
-- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. On a registered repository, so do `reef repo register` and `reef init` when git's `HEAD` moved: they say so and exit 6.
-- On a registered repository, `reef repo register` and `reef init` take the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, they say so and exit 6. A first registration does not fail for it.
+- `jj` commands in your own workspaces of the repository wait, since the check holds their working-copy locks. On a registered repository, so does `reef repo register` when git's `HEAD` moved: it says so and exits 6.
+- On a registered repository, `reef repo register` takes the lock `jj` takes while it syncs with git. While a `jj` command holds it for more than two seconds, it says so and exits 6. A first registration does not fail for it.
 - Interrupting the command stops the check, which removes its staging directory. If the daemon is killed, the directory stays until the next check removes it.
 - Unplugging the repository's disk fails the check. It can still end the daemon: git's pack files are read through memory maps, by the check and by the daemon's other work on the repository, and reading a map of a file that is gone is fatal. The next command starts the daemon again, and the next check removes what was left.
