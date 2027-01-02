@@ -204,6 +204,10 @@ const NOT_RUN: &[(&[&str], &str)] = &[
         "needs a paired phone's pending passkey request; tests/devices.rs resolves one on the socket",
     ),
     (
+        &["repo", "export"],
+        "needs a repository on the Reef backend; tests/export.rs checks every output it prints",
+    ),
+    (
         &["daemon", "run"],
         "replaces the process that hosts the test daemon",
     ),

@@ -46,7 +46,7 @@ Phase 3 is complete and released as 0.5.0 (2026-12-23); main is 0.5.1 at `8d199b
 | R4.13 | not yet briefed (Hosted web UI) | M | R4.09, R3.33, R3.40 | none listed |
 | R4.14 | not yet briefed (Harden git fetch and push, and work without a git program) | L | R3.17 | R4.16 |
 | R4.15 | not yet briefed (Deterministic change IDs on import) | S | R1.25 | none listed |
-| R4.16 | not yet briefed (Clean export of landed history; built so far: one git id for each commit, [ADR 0131](../../adr/0131-one-git-id-for-each-commit.md), and the library that writes a repository out as a bare git one, [ADR 0132](../../adr/0132-export-to-a-bare-git-repository.md); no command yet) | L | R4.14, R3.16 | none listed |
+| R4.16 | not yet briefed (Clean export of landed history; built so far: one git id for each commit, [ADR 0131](../../adr/0131-one-git-id-for-each-commit.md), and `reef repo export`, which writes a repository out as a bare git one, [ADR 0132](../../adr/0132-export-to-a-bare-git-repository.md) and [docs/leaving.md](../../leaving.md); publishing and the landing push of a Reef repository are not built) | L | R4.14, R3.16 | none listed |
 | R4.17 | not yet briefed (Signing and release engineering) | M | R1.28, R2.05, R3.39 | R6.01 |
 | R4.18 | [R4.18-store-backup-and-restore.md](R4.18-store-backup-and-restore.md) (five pull requests) | M | R4.02 | none listed |
 | R4.19 | not yet briefed (Store load test) | M | R4.11, R2.22 | none listed |
@@ -112,7 +112,7 @@ Requirements the foundation's reviews set for rows not yet briefed, which each b
 
 - **R4.04 and R4.08: a mark is not permission to remove.** `on_store` says the store held the object and its closure when it was marked. A store that un-anchors (R4.08) can collect it later, and a forced push or a rewrite leaves the old commit's marks set. So nothing is removed on a mark alone: R4.04 removes only what `ConfirmObjects` answers `ANCHORED` ([its brief](R4.04-lazy-fetch-cache.md)).
 - **R4.07: a divergent change cannot be pushed** (ADR 0127 decision 9). R4.03's push moves a change ref to any commit of the change, so both sides of a divergent change can be pushed one after the other without `force`; R4.07, the first caller, refuses a divergent change before it pushes.
-- **R4.16: publishing work that has not landed asks the gate's question** ([ADR 0131](../../adr/0131-one-git-id-for-each-commit.md)). A commit with a git origin exports without the checks on names and submodules. That is right for history that came from git, and wrong for a peer's forged commit, which no host has. The first pull request that publishes work that has not landed runs `check_brought` for each such commit, whatever its origin says. R4.16 PR 1 sends nothing, so it has no such check.
+- **R4.16: publishing work that has not landed asks the gate's question** ([ADR 0131](../../adr/0131-one-git-id-for-each-commit.md)). A commit with a git origin exports without the checks on names and submodules. That is right for history that came from git, and wrong for a peer's forged commit, which no host has. The first pull request that publishes work that has not landed runs `check_brought` for each such commit, whatever its origin says. R4.16 PR 1 sends nothing, so it has no such check. `reef repo export` does so for every commit that has neither landed nor reached a git remote (PR 3b); publishing and the landing push still owe it.
 
 ## Amended records
 

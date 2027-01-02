@@ -96,16 +96,17 @@ use reef_api::v1::{
 use reef_api::v1::{
     BackupRequest, BackupResponse, BuildStoreRequest, BuildStoreResponse, CollectGarbageRequest,
     CollectGarbageResponse, CreateWebSessionRequest, CreateWebSessionResponse,
-    CreateWorkspaceRequest, CreateWorkspaceResponse, ForgetRepositoryRequest,
-    ForgetRepositoryResponse, GetDaemonStatusRequest, GetDaemonStatusResponse,
-    GetRepositoryRequest, GetRepositoryResponse, GetWorkspaceMapRequest, GetWorkspaceMapResponse,
-    GetWorkspaceRequest, GetWorkspaceResponse, IfNotJj, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListStoresRequest, ListStoresResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, MigrateAction, MigrateRepositoryRequest, MigrateRepositoryResponse,
-    MoveWorkspaceRequest, MoveWorkspaceResponse, QuiesceRequest, QuiesceResponse,
-    RegisterRepositoryRequest, RegisterRepositoryResponse, ReleaseWorkspaceRequest,
-    ReleaseWorkspaceResponse, RenewLeaseRequest, RenewLeaseResponse, Repository, ResumeRequest,
-    ResumeResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, StoreInfo, Workspace,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, ExportRepositoryRequest,
+    ExportRepositoryResponse, ForgetRepositoryRequest, ForgetRepositoryResponse,
+    GetDaemonStatusRequest, GetDaemonStatusResponse, GetRepositoryRequest, GetRepositoryResponse,
+    GetWorkspaceMapRequest, GetWorkspaceMapResponse, GetWorkspaceRequest, GetWorkspaceResponse,
+    IfNotJj, ListRepositoriesRequest, ListRepositoriesResponse, ListStoresRequest,
+    ListStoresResponse, ListWorkspacesRequest, ListWorkspacesResponse, MigrateAction,
+    MigrateRepositoryRequest, MigrateRepositoryResponse, MoveWorkspaceRequest,
+    MoveWorkspaceResponse, QuiesceRequest, QuiesceResponse, RegisterRepositoryRequest,
+    RegisterRepositoryResponse, ReleaseWorkspaceRequest, ReleaseWorkspaceResponse,
+    RenewLeaseRequest, RenewLeaseResponse, Repository, ResumeRequest, ResumeResponse,
+    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, StoreInfo, Workspace,
 };
 use reef_api::v1::{
     ClearPresenceRequest, ReportPresenceRequest, ReportPresenceResponse, SubscribePresenceRequest,
@@ -1302,6 +1303,20 @@ impl Client {
         self.call(
             "MigrateRepository",
             self.maintenance().migrate_repository(request),
+        )
+        .await
+    }
+
+    /// `MaintenanceService.ExportRepository` (R4.16): progress, then the
+    /// lists, then the export, as they come. The caller sets its own
+    /// deadline, and dropping the stream cancels the export.
+    pub async fn export_repository(
+        &self,
+        request: ExportRepositoryRequest,
+    ) -> Result<tonic::Streaming<ExportRepositoryResponse>, ClientError> {
+        self.call(
+            "ExportRepository",
+            self.maintenance().export_repository(request),
         )
         .await
     }

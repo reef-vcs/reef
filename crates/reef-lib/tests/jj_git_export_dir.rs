@@ -12,11 +12,13 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::ref_name::{GitRefName, RefName, RemoteName, WorkspaceName};
+use jj_lib::repo::ReadonlyRepo;
 use reef_lib::jj::Repo;
 use reef_lib::jj::git_export::{
     DirExport, ExportDirError, ExportError, ExportRequest, LeftOut, NotExportable, OriginField,
@@ -25,6 +27,14 @@ use reef_lib::jj::git_export::{
 use reef_pack::MapKind;
 
 use self::export_fixtures::*;
+
+/// Set by no one.
+static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Every bookmark's commit: the history of a repository in which nothing waits to land.
+fn heads(repo: &ReadonlyRepo) -> Vec<CommitId> {
+    branches(repo).into_iter().map(|(_, id)| id).collect()
+}
 
 async fn export_to(
     migrated: &Migrated,
@@ -36,8 +46,10 @@ async fn export_to(
         branches: &branches(&repo),
         originals,
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
-    export_to_dir(&repo, dir, &request).await
+    export_to_dir(&repo, dir, &request, &mut |_| {}).await
 }
 
 async fn tag(migrated: &Migrated, name: &str, target: RefTarget) {
@@ -64,8 +76,10 @@ async fn export_branches(
         branches: &chosen,
         originals: Some(&originals),
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
-    export_to_dir(&repo, dir, &request).await
+    export_to_dir(&repo, dir, &request, &mut |_| {}).await
 }
 
 /// The directories of unfinished exports in `dir`.
@@ -511,9 +525,13 @@ async fn an_export_goes_on_when_its_ids_cannot_be_saved() {
         branches: &branches(&repo),
         originals: Some(&originals),
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
     let locked = migrated.dir.path().join("locked.git");
-    let made = export_to_dir(&repo, &locked, &request).await.unwrap();
+    let made = export_to_dir(&repo, &locked, &request, &mut |_| {})
+        .await
+        .unwrap();
     assert_eq!(made.refs, free.refs);
     assert_same(&migrated.git(), &locked);
     connection.execute_batch("ROLLBACK").unwrap();
@@ -593,8 +611,10 @@ async fn a_full_disk_leaves_nothing() {
         branches: &branches(&repo),
         originals: None,
         min_free_bytes: u64::MAX,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
-    let result = export_to_dir(&repo, &migrated.out(), &request).await;
+    let result = export_to_dir(&repo, &migrated.out(), &request, &mut |_| {}).await;
     assert!(
         matches!(
             result,
@@ -627,9 +647,11 @@ async fn names_git_cannot_hold_are_refused() {
             branches: &named,
             originals: None,
             min_free_bytes: 0,
+            history: &heads(&repo),
+            cancel: &NOT_CANCELLED,
         };
         let out = migrated.dir.path().join(expected);
-        let result = export_to_dir(&repo, &out, &request).await;
+        let result = export_to_dir(&repo, &out, &request, &mut |_| {}).await;
         let error = result.expect_err(expected);
         assert!(format!("{error:?}").starts_with(expected), "{error:?}");
         assert!(!out.exists(), "{expected}");
@@ -719,9 +741,13 @@ async fn every_ref_the_export_lacks_is_named() {
         branches: &[("nothing".to_owned(), bookmark(&repo, "nothing"))],
         originals: None,
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
     let bare = migrated.dir.path().join("alone.git");
-    let made = export_to_dir(&repo, &bare, &request).await.unwrap();
+    let made = export_to_dir(&repo, &bare, &request, &mut |_| {})
+        .await
+        .unwrap();
     let since = LeftOut {
         name: "refs/heads/since".to_owned(),
         why: Why::NotAsked,
@@ -821,10 +847,17 @@ async fn each_kind_of_ref_the_repository_holds_is_named_or_exported() {
         branches: &[("main".to_owned(), bookmark(&repo, "main"))],
         originals: None,
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
-    let alone = export_to_dir(&repo, &migrated.dir.path().join("alone.git"), &request)
-        .await
-        .unwrap();
+    let alone = export_to_dir(
+        &repo,
+        &migrated.dir.path().join("alone.git"),
+        &request,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
     assert_eq!(listed(&alone), expected(&[]));
 
     let made = export_branches(&migrated, &migrated.out(), &["main"])
@@ -960,9 +993,11 @@ async fn child_export() {
         branches: &branches(&repo),
         originals: Some(&originals),
         min_free_bytes: 0,
+        history: &heads(&repo),
+        cancel: &NOT_CANCELLED,
     };
     let out = root.parent().unwrap().join("out.git");
-    let result = export_to_dir(&repo, &out, &request).await;
+    let result = export_to_dir(&repo, &out, &request, &mut |_| {}).await;
     if std::env::var_os("REEF_EXPORT_FAIL").is_none() {
         result.unwrap();
         return;
@@ -1103,8 +1138,10 @@ async fn a_commit_that_lies_does_not_leave() {
             branches: &[(name.to_owned(), bookmark(&repo, name))],
             originals: with,
             min_free_bytes: 0,
+            history: &heads(&repo),
+            cancel: &NOT_CANCELLED,
         };
-        let result = export_to_dir(&repo, &out, &request).await;
+        let result = export_to_dir(&repo, &out, &request, &mut |_| {}).await;
         assert!(!out.exists(), "{name}");
         refused(result)
     };

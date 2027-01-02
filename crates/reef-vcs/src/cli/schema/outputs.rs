@@ -14,8 +14,8 @@ use reef_client::json::{
     Described, Diff, Evidence, EvidenceAdded, EvidenceKey, Fetched, FileEntry, FileRead, GcReport,
     History, Inspected, LogEntry, MigrationCheck, Moved, Operation, Presence, PresenceEvent,
     Published, Rebased, Registration, Released, RemoteListener, RemoteToken, RepoStatus,
-    Repository, Restored, Reverted, Snapshotted, Status, Store, SymbolOccurrence, SymbolStatus,
-    SymbolUpload, Undone, WebSession, Workspace,
+    Repository, RepositoryExport, Restored, Reverted, Snapshotted, Status, Store, SymbolOccurrence,
+    SymbolStatus, SymbolUpload, Undone, WebSession, Workspace,
 };
 use reef_client::json::{Authority, AuthorityRotated, Identity, SessionKey, SessionKeyIssued};
 use reef_client::json::{Job, JobSubmitted, ProvenanceDeclared, ProvenanceRecord};
@@ -771,6 +771,12 @@ pub(crate) const OUTPUTS: &[OutputRow] = &[
             "experimental until R4.16; progress goes to stderr; exits 0 whether or not the repository is ready, and `ready` says which",
         ),
         ..row(&["repo", "migrate"], object::<MigrationCheck>)
+    },
+    OutputRow {
+        note: Some(
+            "progress goes to stderr; a git-backed repository is refused with how to push it",
+        ),
+        ..row(&["repo", "export"], object::<RepositoryExport>)
     },
     OutputRow {
         note: Some(

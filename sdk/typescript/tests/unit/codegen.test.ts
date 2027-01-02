@@ -70,6 +70,7 @@ describe("codegen", () => {
     ).toEqual([
       "Backup",
       "BuildStore",
+      "ExportRepository",
       "MigrateRepository",
       "ReadArtifact",
       "ReadChangeDescription",

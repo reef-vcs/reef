@@ -2066,6 +2066,118 @@ impl From<&v1::BuildResult> for BuiltStore {
     }
 }
 
+/// What `MaintenanceService.ExportRepository` made (`reef repo export`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RepositoryExport {
+    /// The repository.
+    pub repo_id: String,
+    /// The bare git repository made.
+    pub dir: String,
+    /// The git repository annotated tags and old trees were taken from; `null` when there
+    /// was none.
+    pub from_git: Option<String>,
+    /// Commits written.
+    pub commits: u64,
+    /// Trees written.
+    pub trees: u64,
+    /// Files and symlink targets written.
+    pub blobs: u64,
+    /// Annotated tags and the objects of tags of files and trees.
+    pub tag_objects: u64,
+    /// The size of the pack.
+    pub pack_bytes: u64,
+    /// Files that are Git LFS pointers. The files they stand for are not in the export.
+    pub lfs_pointers: u64,
+    /// Commits whose change id in git is not the one Reef shows.
+    pub changed_change_ids: u64,
+    /// The branches and tags written.
+    pub refs: Vec<ExportedRef>,
+    /// Tags written as a plain pointer to their commit that may have had a message and a
+    /// signature, which the machine that migrated the repository still has.
+    pub plain_tags: Vec<String>,
+    /// Branches, tags and other refs the export does not have.
+    pub left_out: Vec<ExportLeftOut>,
+    /// Paths beside `dir` named like an unfinished export, which were not touched: one that
+    /// was killed leaves its directory there, and another export may still be writing one.
+    pub unfinished: Vec<String>,
+    /// The command that pushes every branch and tag of the export, with `<url>` for where
+    /// to.
+    pub push: String,
+}
+
+/// A branch or tag of an export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ExportedRef {
+    /// Its full name.
+    pub name: String,
+    /// The git id it points to.
+    pub id: String,
+}
+
+/// A ref an export does not have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ExportLeftOut {
+    /// Its full name; a pattern when `reason` is `kept_by_jj`.
+    pub name: String,
+    /// `not_asked`, `not_in_originals`, `outside_history`, `no_tag`, `conflicted`,
+    /// `symbolic`, `unreadable`, `not_utf8`, `not_branch_or_tag` or `kept_by_jj`.
+    pub reason: String,
+    /// How many refs the pattern stands for; `null` for a single ref.
+    pub count: Option<u64>,
+}
+
+impl RepositoryExport {
+    /// The export of `summary` with the lists of `listings`, whose messages are the parts of
+    /// one whole.
+    pub fn of(summary: v1::RepositoryExport, listings: Vec<v1::ExportListing>) -> Self {
+        let push = format!(
+            "git -C {} push <url> 'refs/heads/*' 'refs/tags/*'",
+            crate::build::shell_quote(&summary.dir)
+        );
+        let mut export = Self {
+            repo_id: summary.repo_id,
+            dir: summary.dir,
+            from_git: (!summary.from_git.is_empty()).then_some(summary.from_git),
+            commits: summary.commits,
+            trees: summary.trees,
+            blobs: summary.blobs,
+            tag_objects: summary.tag_objects,
+            pack_bytes: summary.pack_bytes,
+            lfs_pointers: summary.lfs_pointers,
+            changed_change_ids: summary.changed_change_ids,
+            refs: Vec::new(),
+            plain_tags: Vec::new(),
+            left_out: Vec::new(),
+            unfinished: Vec::new(),
+            push,
+        };
+        for listing in listings {
+            export
+                .refs
+                .extend(listing.refs.into_iter().map(|found| ExportedRef {
+                    name: found.name,
+                    id: found.id,
+                }));
+            export.plain_tags.extend(listing.plain_tags);
+            export
+                .left_out
+                .extend(listing.left_out.into_iter().map(|left| {
+                    ExportLeftOut {
+                        reason: left
+                            .reason()
+                            .as_str_name()
+                            .trim_start_matches("EXPORT_LEFT_OUT_REASON_")
+                            .to_ascii_lowercase(),
+                        count: (left.count > 0).then_some(left.count),
+                        name: left.name,
+                    }
+                }));
+            export.unfinished.extend(listing.unfinished);
+        }
+        export
+    }
+}
+
 /// What `MaintenanceService.MigrateRepository`'s check found
 /// (`reef repo migrate --check`). Experimental until R4.16, and no command
 /// migrates a repository yet.

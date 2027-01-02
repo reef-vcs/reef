@@ -33,7 +33,10 @@ use reef_objects::git::{
 use reef_objects::{Commit, Entry, EntryValue, Object, ObjectId, Person, decode};
 use reef_pack::{CacheError, MapKind};
 
-pub use self::dir::{DirExport, ExportDirError, ExportRequest, LeftOut, Why, export_to_dir};
+pub use self::dir::{
+    DirExport, ExportDirError, ExportProgress, ExportRequest, ExportStep, LeftOut, Selection, Why,
+    export_to_dir, find_originals, git_pushes, select_branches,
+};
 pub use self::walk::{Exported, GitObjectSink};
 pub use super::git_check::OriginField;
 use super::git_check::{EMPTY_STRING_PLACEHOLDER, gix_hash, origin_difference, other};
@@ -357,6 +360,9 @@ pub struct Exporter<'a> {
     originals: Vec<gix::Repository>,
     /// Reef trees checked against the git tree of that id ([`walk`]).
     verified: HashSet<(ObjectId, gix::ObjectId)>,
+    /// Commits [`Exporter::write`] asks the landing gate's questions of, whatever their
+    /// origin says: those that have not landed.
+    unlanded: HashSet<CommitId>,
 }
 
 impl fmt::Debug for Exporter<'_> {
@@ -382,7 +388,17 @@ impl<'a> Exporter<'a> {
             unsaved: false,
             originals: Vec::new(),
             verified: HashSet::new(),
+            unlanded: HashSet::new(),
         })
+    }
+
+    /// Has [`Exporter::write`] refuse a commit of `unlanded` for what the landing gate
+    /// refuses in a commit's names, paths and fields. History that came from git otherwise
+    /// goes out as it is, and work that has not landed is no history ([ADR 0131]).
+    ///
+    /// [ADR 0131]: https://github.com/reef-vcs/reef/blob/main/docs/adr/0131-one-git-id-for-each-commit.md
+    pub(crate) fn hold_to_the_gate(&mut self, unlanded: HashSet<CommitId>) {
+        self.unlanded = unlanded;
     }
 
     /// git's id of `commit`. A parent with an origin has the id of that origin; a parent Reef

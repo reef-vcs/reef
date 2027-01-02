@@ -7,6 +7,8 @@ reef repo migrate --check            # the repository you are in
 reef repo migrate --check <REPO>     # an id, id prefix, or path
 ```
 
+A repository in Reef's format can be written out to plain git again with `reef repo export` ([leaving.md](leaving.md)).
+
 It converts the whole repository into a staging directory, `.jj/repo.migrating`, reads the result back, removes the directory, and says what it found. It changes nothing else: it moves no ref, writes no operation, and imports nothing from git. It is an administrator's call, so it does not run against a remote daemon (`--remote`).
 
 ## What it reports

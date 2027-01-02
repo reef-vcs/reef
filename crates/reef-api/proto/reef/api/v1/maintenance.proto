@@ -66,6 +66,25 @@ service MaintenanceService {
   rpc MigrateRepository(MigrateRepositoryRequest) returns (stream MigrateRepositoryResponse) {
     option (reef.api.v1.access) = ACCESS_ADMIN;
   }
+
+  // Writes a Reef-backend repository out as a new bare git repository, which
+  // needs nothing of Reef to use (R4.16, ADR 0132, docs/leaving.md). ADMIN,
+  // on the local socket only: it writes to a path the caller chooses.
+  //
+  // The default bookmark (`trunk()`), every landing destination, every
+  // bookmark whose commit is on a git remote and each of `bookmarks` go
+  // out, with the tags that point into their history. Nothing else does.
+  // `dir` must not exist. Cancelling the call, or the daemon stopping,
+  // ends the run and leaves `dir` absent.
+  //
+  // The messages are progress, then the lists of what was written and left
+  // out, in as many `listing` messages as they take, then one `export`.
+  //
+  // Fails with UNSUPPORTED for a git-backed repository, which is ordinary
+  // git already; `hint` says how to push it.
+  rpc ExportRepository(ExportRepositoryRequest) returns (stream ExportRepositoryResponse) {
+    option (reef.api.v1.access) = ACCESS_ADMIN;
+  }
 }
 
 // What to do with a repository's format.
@@ -365,4 +384,140 @@ message ResumeRequest {
 message ResumeResponse {
   // How long the quiesce lasted.
   uint64 paused_ms = 1;
+}
+
+// What to export, and where to.
+message ExportRepositoryRequest {
+  // Repository id, id prefix, or a path inside its root.
+  string repo = 1;
+  // Where to make the bare repository: an absolute path with nothing there,
+  // in a directory that is there.
+  string dir = 2;
+  // Bookmarks to export beside the ones an export takes by itself.
+  repeated string bookmarks = 3;
+  // The git repository the repository was migrated from, an absolute path:
+  // where annotated tags and tags of files and trees come from. Empty: the
+  // one this machine's migration left, if there is one.
+  string from_git = 4;
+}
+
+// One message of an export's stream.
+message ExportRepositoryResponse {
+  // What the message carries.
+  oneof event {
+    // How far the export has got.
+    ExportProgress progress = 1;
+    // A part of its lists, after it is done.
+    ExportListing listing = 2;
+    // What it made: the last message.
+    RepositoryExport export = 3;
+  }
+}
+
+// What an export is doing.
+enum ExportStep {
+  // No step.
+  EXPORT_STEP_UNSPECIFIED = 0;
+  // Writing objects.
+  EXPORT_STEP_WRITING = 1;
+  // Reading back what was written.
+  EXPORT_STEP_READING_BACK = 2;
+}
+
+// How far an export has got.
+message ExportProgress {
+  // What it is doing.
+  ExportStep step = 1;
+  // Objects done.
+  uint64 done = 2;
+  // Objects in all; 0 while it is not known.
+  uint64 total = 3;
+}
+
+// A part of the lists of an export. Each entry is in one message; the
+// entries of the messages together are the whole.
+message ExportListing {
+  // The branches and tags written.
+  repeated ExportedRef refs = 1;
+  // Tags written as a plain pointer to their commit that may have had a
+  // message and a signature, which the machine that migrated the
+  // repository still has.
+  repeated string plain_tags = 2;
+  // Branches, tags and other refs the export does not have.
+  repeated ExportLeftOut left_out = 3;
+  // Paths beside `dir` named like an unfinished export, which were not
+  // touched: one that was killed leaves its directory there, and another
+  // export may still be writing one.
+  repeated string unfinished = 4;
+}
+
+// A branch or tag of the export.
+message ExportedRef {
+  // Its full name, such as `refs/heads/main`.
+  string name = 1;
+  // The git id it points to.
+  string id = 2;
+}
+
+// A ref the export does not have.
+message ExportLeftOut {
+  // Its full name; a pattern for EXPORT_LEFT_OUT_REASON_KEPT_BY_JJ.
+  string name = 1;
+  // Why it is not in the export.
+  ExportLeftOutReason reason = 2;
+  // How many refs the pattern stands for; 0 for a single ref.
+  uint64 count = 3;
+}
+
+// Why a ref is not in an export.
+enum ExportLeftOutReason {
+  // No reason given.
+  EXPORT_LEFT_OUT_REASON_UNSPECIFIED = 0;
+  // A branch an export does not take by itself, and that was not named.
+  EXPORT_LEFT_OUT_REASON_NOT_ASKED = 1;
+  // Such a branch that no git repository at hand has.
+  EXPORT_LEFT_OUT_REASON_NOT_IN_ORIGINALS = 2;
+  // A tag whose commit is not in the history of any exported branch.
+  EXPORT_LEFT_OUT_REASON_OUTSIDE_HISTORY = 3;
+  // A tag of a commit that the repository has no tag for.
+  EXPORT_LEFT_OUT_REASON_NO_TAG = 4;
+  // A branch or tag with a conflict.
+  EXPORT_LEFT_OUT_REASON_CONFLICTED = 5;
+  // A tag that names another ref.
+  EXPORT_LEFT_OUT_REASON_SYMBOLIC = 6;
+  // It, or what it leads to, cannot be read whole.
+  EXPORT_LEFT_OUT_REASON_UNREADABLE = 7;
+  // Its name is not UTF-8.
+  EXPORT_LEFT_OUT_REASON_NOT_UTF8 = 8;
+  // Neither a branch nor a tag of the repository's own, such as a remote's
+  // branch, notes or a stash.
+  EXPORT_LEFT_OUT_REASON_NOT_BRANCH_OR_TAG = 9;
+  // The refs jj keeps commits by, drafts' among them.
+  EXPORT_LEFT_OUT_REASON_KEPT_BY_JJ = 10;
+}
+
+// What an export made.
+message RepositoryExport {
+  // The repository.
+  string repo_id = 1;
+  // The bare git repository.
+  string dir = 2;
+  // The git repository annotated tags and old trees were taken from; empty
+  // when there was none.
+  string from_git = 3;
+  // Commits written.
+  uint64 commits = 4;
+  // Trees written.
+  uint64 trees = 5;
+  // Files and symlink targets written.
+  uint64 blobs = 6;
+  // Annotated tags and the objects of tags of files and trees.
+  uint64 tag_objects = 7;
+  // The size of the pack.
+  uint64 pack_bytes = 8;
+  // Files that are Git LFS pointers. The files they stand for are not in
+  // the export.
+  uint64 lfs_pointers = 9;
+  // Commits whose change id in git is not the one Reef shows.
+  uint64 changed_change_ids = 10;
 }

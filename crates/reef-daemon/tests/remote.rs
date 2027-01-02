@@ -615,6 +615,30 @@ async fn scopes_cover_every_method() {
     }
 }
 
+/// R4.16: an export writes to a path its caller chooses, so no TCP caller reaches it,
+/// whatever its token. `scopes_cover_every_method` follows the schema's level; this holds
+/// the level.
+#[tokio::test(flavor = "multi_thread")]
+async fn export_is_not_served_remotely() {
+    let (daemon, addr, _) = daemon_with(|_| {}).await;
+    for (name, scope) in [
+        ("reader", RemoteScope::Read),
+        ("writer", RemoteScope::Write),
+    ] {
+        let token = token(&daemon, name, scope).await;
+        let path = "/reef.api.v1.MaintenanceService/ExportRepository";
+        let headers = call_raw(addr, path, &token).await;
+        assert_eq!(
+            reason_in(&headers),
+            reef_api::error::REMOTE_ACCESS_DENIED,
+            "{headers:?}"
+        );
+        let status = tonic::Status::from_header_map(&headers).unwrap();
+        let detail = reef_api::error::detail(&status).unwrap();
+        assert_eq!(detail.metadata["access"], "admin", "{detail:?}");
+    }
+}
+
 // R2.08 7, continued: a v1 method this daemon does not know is
 // `UNKNOWN_METHOD`, as on the socket, so a newer client names the version
 // mismatch; without a token it is still a token refusal.

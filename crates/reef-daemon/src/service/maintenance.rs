@@ -1,5 +1,5 @@
 //! `reef.api.v1.MaintenanceService`: garbage collection (R1.17), backup and
-//! quiesce (R1.18).
+//! quiesce (R1.18), the migration check (R4.03) and the export to git (R4.16).
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,13 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::Stream;
+use reef_api::v1::export_repository_response::Event as ExportEvent;
 use reef_api::v1::maintenance_service_server::MaintenanceService;
 use reef_api::v1::migrate_repository_response::Event as MigrateEvent;
 use reef_api::v1::{
     self, BackupRequest, BackupResponse, BackupStep, CollectGarbageRequest, CollectGarbageResponse,
-    MigrateRepositoryRequest, MigrateRepositoryResponse, QuiesceRequest, QuiesceResponse,
-    ResumeRequest, ResumeResponse,
+    ExportRepositoryRequest, ExportRepositoryResponse, MigrateRepositoryRequest,
+    MigrateRepositoryResponse, QuiesceRequest, QuiesceResponse, ResumeRequest, ResumeResponse,
 };
+use reef_lib::jj::BackendKind;
+use reef_lib::jj::git_export::ExportDirError;
 use reef_lib::jj::migrate::{MigrateError, Progress, Step};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -25,13 +28,14 @@ use super::convert::{request_duration, timestamp};
 use crate::daemon::AppState;
 use crate::error::{check_only, status};
 use crate::maintenance::gc::{self, GcReport};
-use crate::maintenance::{Task, backup, migrate, quiesce};
+use crate::maintenance::{Task, backup, export, migrate, quiesce};
 use crate::model::RepoId;
 
 /// Progress messages buffered for a slow client; more are dropped.
 const PROGRESS_BUFFER: usize = 64;
 
 type BackupStream = Pin<Box<dyn Stream<Item = Result<BackupResponse, Status>> + Send>>;
+type ExportStream = Pin<Box<dyn Stream<Item = Result<ExportRepositoryResponse, Status>> + Send>>;
 type MigrateStream = Pin<Box<dyn Stream<Item = Result<MigrateRepositoryResponse, Status>> + Send>>;
 
 /// Serves `MaintenanceService`.
@@ -112,6 +116,95 @@ fn progress_event(progress: Progress) -> MigrateRepositoryResponse {
 impl MaintenanceService for MaintenanceHandler {
     type BackupStream = BackupStream;
     type MigrateRepositoryStream = MigrateStream;
+    type ExportRepositoryStream = ExportStream;
+
+    #[tracing::instrument(skip_all, fields(repo = %request.get_ref().repo))]
+    async fn export_repository(
+        &self,
+        request: Request<ExportRepositoryRequest>,
+    ) -> Result<Response<Self::ExportRepositoryStream>, Status> {
+        let request = request.into_inner();
+        let state = Arc::clone(&self.state);
+        let repo = state.manager.resolve_repo(&request.repo).map_err(status)?;
+        let handle = state.manager.handle(repo.id).map_err(status)?;
+        if handle.backend_kind() == BackendKind::Git {
+            return Err(status(export::already_git(&state, &repo, &handle).await));
+        }
+        let input = export::ExportInput::new(repo, request).map_err(status)?;
+        let maintenance = state
+            .maintenance
+            .try_acquire(Task::Export)
+            .map_err(status)?;
+        let (events, stream) = mpsc::channel(PROGRESS_BUFFER);
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Its own task: the run ends, and removes what it made, whether or
+        // not anyone waits for it.
+        crate::old_ids::spawn(
+            async move {
+                let _maintenance = maintenance;
+                let progress = {
+                    let events = events.clone();
+                    // A client with no room misses a step; the result is
+                    // sent with `send`, waiting for room.
+                    move |progress| {
+                        let _ = events.try_send(Ok(export::progress_event(progress)));
+                        #[cfg(feature = "testing")]
+                        crate::testing::export_step(progress);
+                    }
+                };
+                let run = export::run(&state, &handle, input, Arc::clone(&cancel), progress);
+                tokio::pin!(run);
+                let finished = tokio::select! {
+                    finished = &mut run => finished,
+                    // The client went away, or the daemon is stopping: the
+                    // export stops at its next object and removes its
+                    // directory.
+                    () = async {
+                        tokio::select! {
+                            () = events.closed() => {}
+                            () = state.shutdown.cancelled() => {}
+                        }
+                    } => {
+                        tracing::info!("cancelling the export");
+                        cancel.store(true, Ordering::Relaxed);
+                        #[cfg(feature = "testing")]
+                        crate::testing::export_cancelling();
+                        run.await
+                    }
+                };
+                match finished {
+                    Ok((summary, listings)) => {
+                        let messages = listings
+                            .into_iter()
+                            .map(ExportEvent::Listing)
+                            .chain([ExportEvent::Export(summary)]);
+                        for event in messages {
+                            let message = ExportRepositoryResponse { event: Some(event) };
+                            if events.send(Ok(message)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        // Nobody cancelled what a shutdown stopped, and it
+                        // may be run again.
+                        let stopped = matches!(
+                            error,
+                            export::ExportRepositoryError::Export(ExportDirError::Cancelled)
+                        ) && state.shutdown.is_cancelled();
+                        let error = if stopped {
+                            export::ExportRepositoryError::Stopping
+                        } else {
+                            error
+                        };
+                        let _ = events.send(Err(status(error))).await;
+                    }
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
+        Ok(Response::new(Box::pin(ReceiverStream::new(stream))))
+    }
 
     #[tracing::instrument(skip_all, fields(repo = %request.get_ref().repo))]
     async fn migrate_repository(

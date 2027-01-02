@@ -8,6 +8,7 @@
 //! may be using: whoever has an older export, or a host, to bring up to date exports to a new
 //! directory and runs `git push` from it, and git's own rules protect what others pushed.
 
+mod select;
 mod tags;
 mod unfinished;
 mod verify;
@@ -17,6 +18,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::TryStreamExt as _;
 use gix::bstr::ByteSlice as _;
@@ -26,6 +28,7 @@ use jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::revset::ResolvedRevsetExpression;
 
+pub use self::select::{Selection, find_originals, git_pushes, select_branches};
 use self::tags::Annotation;
 use self::unfinished::Unfinished;
 use super::pack::{PackSink, Packed, create_new};
@@ -46,6 +49,33 @@ pub struct ExportRequest<'a> {
     /// The free space to leave on the volume, as a migration does. A run that finds less
     /// stops.
     pub min_free_bytes: u64,
+    /// The commits that are history already, such as those on the default branch or a git
+    /// remote ([`select_branches`]). What the branches reach beyond them has not landed, so
+    /// it is held to what the landing gate asks, whatever its origin says.
+    pub history: &'a [CommitId],
+    /// Set to stop the run. It then fails as [`ExportDirError::Cancelled`] and `dir` is
+    /// not made.
+    pub cancel: &'a AtomicBool,
+}
+
+/// What an export is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportStep {
+    /// Writing objects. How many there will be is not known.
+    Writing,
+    /// Reading back what was written.
+    ReadingBack,
+}
+
+/// How far an export has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportProgress {
+    /// The step.
+    pub step: ExportStep,
+    /// How many objects it has done.
+    pub done: u64,
+    /// How many there are, or 0 when that is not known.
+    pub total: u64,
 }
 
 /// What an export to a directory wrote, and what whoever asked for it has to be told.
@@ -122,6 +152,15 @@ pub enum ExportDirError {
     /// A git-backed repository, which is ordinary git already.
     #[error("this repository keeps its history in git already: push it with git")]
     NotReef,
+    /// The run was told to stop.
+    #[error("the export was cancelled")]
+    Cancelled,
+    /// A branch named by hand is not there.
+    #[error("there is no bookmark {0}")]
+    NoBookmark(String),
+    /// A branch named by hand has a conflict, so it is at no one commit.
+    #[error("the bookmark {0} is conflicted: point it at one commit first")]
+    ConflictedBookmark(String),
     /// No branch was asked for, or one is at no commit.
     #[error("there is no commit to export{}", .0.as_ref().map(|name| format!(" for {name}")).unwrap_or_default())]
     NoCommit(Option<String>),
@@ -188,11 +227,14 @@ impl Classify for ExportDirError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::NotReef => ErrorKind::Unsupported,
+            Self::NoBookmark(_) => ErrorKind::NotFound,
             Self::NoCommit(_) | Self::RefName(_) | Self::RefClash(..) | Self::Originals { .. } => {
                 ErrorKind::InvalidArgument
             }
-            Self::Occupied { .. } => ErrorKind::Conflict,
-            Self::NoSpace { .. } | Self::LowDiskSpace { .. } => ErrorKind::Unavailable,
+            Self::Occupied { .. } | Self::ConflictedBookmark(_) => ErrorKind::Conflict,
+            Self::Cancelled | Self::NoSpace { .. } | Self::LowDiskSpace { .. } => {
+                ErrorKind::Unavailable
+            }
             Self::ReadBack(_) => ErrorKind::Internal,
             Self::Export(error) => error.kind(),
             Self::Io { source, .. } => classify_by_source(source),
@@ -297,6 +339,8 @@ struct Floor<'a> {
     looked: u64,
     objects: u64,
     low: Option<u64>,
+    cancel: &'a AtomicBool,
+    progress: &'a mut dyn FnMut(ExportProgress),
 }
 
 impl Floor<'_> {
@@ -326,6 +370,17 @@ impl GitObjectSink for Floor<'_> {
             self.check()?;
         }
         self.pack.put(kind, id, size, body, base)?;
+        // The first, so that a run says at once that it writes.
+        if self.objects == 1 || self.objects.is_multiple_of(1000) {
+            (self.progress)(ExportProgress {
+                step: ExportStep::Writing,
+                done: self.objects,
+                total: 0,
+            });
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("the export was cancelled"));
+        }
         if self.objects == 1 {
             hit(Point::Writing);
             fail(Point::Writing)?;
@@ -457,6 +512,51 @@ impl Plan {
         }
         Ok(objects)
     }
+}
+
+/// Finishes the pack `sink` wrote at `temporary`, with its index, and gives both the names
+/// git reads.
+fn name_pack(
+    sink: PackSink,
+    directory: &Path,
+    temporary: &Path,
+) -> Result<(gix::ObjectId, Vec<Packed>)> {
+    let index = directory.join("tmp_idx");
+    fail(Point::Finishing).map_err(io_at(temporary))?;
+    let (pack, objects) = sink.finish(&index).map_err(io_at(temporary))?;
+    for (from, extension) in [(temporary, "pack"), (&index, "idx")] {
+        let named = directory.join(format!("pack-{pack}.{extension}"));
+        std::fs::rename(from, &named).map_err(io_at(&named))?;
+    }
+    hit(Point::PackSynced);
+    Ok((pack, objects))
+}
+
+/// Why the repository written could not be given its name.
+fn not_published(target: &Path, error: io::Error) -> ExportDirError {
+    if unfinished::is_occupied(&error) {
+        return ExportDirError::Occupied {
+            dir: target.to_owned(),
+            why: "something was put there while this export ran".to_owned(),
+        };
+    }
+    io_at(target)(error)
+}
+
+/// The commits the branches of `request` reach and its history does not.
+async fn not_history(
+    repo: &ReadonlyRepo,
+    request: &ExportRequest<'_>,
+) -> Result<HashSet<CommitId>> {
+    let heads = request.branches.iter().map(|(_, id)| id.clone()).collect();
+    ResolvedRevsetExpression::commits(request.history.to_vec())
+        .range(&ResolvedRevsetExpression::commits(heads))
+        .evaluate(repo)
+        .map_err(backend)?
+        .stream()
+        .try_collect()
+        .await
+        .map_err(backend)
 }
 
 /// The branches and tags the repository holds for its remotes, each by the name git gives
@@ -659,6 +759,7 @@ async fn write_objects(
 /// gives.
 ///
 /// `dir` does not exist. It returns once the repository has been read back and is at `dir`.
+/// `progress` is told how far it has got. It blocks its thread throughout.
 ///
 /// # Errors
 ///
@@ -668,7 +769,15 @@ pub async fn export_to_dir(
     repo: &ReadonlyRepo,
     dir: &Path,
     request: &ExportRequest<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<DirExport> {
+    let cancelled = || {
+        if request.cancel.load(Ordering::Relaxed) {
+            Err(ExportDirError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     let mut exporter = Exporter::new(repo).ok_or(ExportDirError::NotReef)?;
     let hash = gix_hash(exporter.hash);
     let originals = request
@@ -680,7 +789,9 @@ pub async fn export_to_dir(
     }
     let (target, parent) = target(dir)?;
     let mut plan = Plan::make(repo, request).await?;
+    exporter.hold_to_the_gate(not_history(repo, request).await?);
     let others = plan.survey(originals.as_ref())?;
+    cancelled()?;
 
     let work = Unfinished::beside(&parent).map_err(io_at(&parent))?;
     let repository = work.repository();
@@ -696,6 +807,8 @@ pub async fn export_to_dir(
         looked: 0,
         objects: 0,
         low: None,
+        cancel: request.cancel,
+        progress,
     };
     let written = write_objects(
         exporter,
@@ -714,18 +827,14 @@ pub async fn export_to_dir(
                 floor: request.min_free_bytes,
             });
         }
-        (Err(error), None) => return Err(error),
+        (Err(error), None) => {
+            cancelled()?;
+            return Err(error);
+        }
     };
+    let progress = sink.progress;
     let pack_bytes = sink.pack.written();
-    let index = pack_directory.join("tmp_idx");
-    fail(Point::Finishing).map_err(io_at(&temporary))?;
-    let (pack, objects): (gix::ObjectId, Vec<Packed>) =
-        sink.pack.finish(&index).map_err(io_at(&temporary))?;
-    for (from, extension) in [(&temporary, "pack"), (&index, "idx")] {
-        let named = pack_directory.join(format!("pack-{pack}.{extension}"));
-        std::fs::rename(from, &named).map_err(io_at(&named))?;
-    }
-    hit(Point::PackSynced);
+    let (pack, objects) = name_pack(sink.pack, &pack_directory, &temporary)?;
 
     let mut packed_refs = "# pack-refs with: sorted \n".to_owned();
     for (name, id) in &written.refs {
@@ -736,20 +845,23 @@ pub async fn export_to_dir(
     hit(Point::Written);
 
     let roots: Vec<gix::ObjectId> = written.refs.iter().map(|(_, id)| *id).collect();
-    verify::read_back(&repository, &files, pack, &objects, &roots)?;
+    verify::read_back(
+        &repository,
+        &files,
+        pack,
+        &objects,
+        &roots,
+        request.cancel,
+        progress,
+    )?;
     sync_repository(&repository)?;
     hit(Point::ReadBack);
+    // The last look: what follows is the rename to the target.
+    cancelled()?;
 
-    let unfinished = work.publish(&target, &parent).map_err(|error| {
-        if unfinished::is_occupied(&error) {
-            ExportDirError::Occupied {
-                dir: target.clone(),
-                why: "something was put there while this export ran".to_owned(),
-            }
-        } else {
-            io_at(&target)(error)
-        }
-    })?;
+    let unfinished = work
+        .publish(&target, &parent)
+        .map_err(|error| not_published(&target, error))?;
 
     Ok(DirExport {
         history: written.history,
@@ -774,6 +886,8 @@ mod tests {
             looked: 0,
             objects: 0,
             low: None,
+            cancel: Box::leak(Box::default()),
+            progress: Box::leak(Box::new(|_| {})),
         };
         floor.check().unwrap();
         // The disk is under the floor from here on.

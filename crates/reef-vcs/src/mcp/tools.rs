@@ -696,6 +696,10 @@ pub(super) const NOT_TOOLS: &[(&str, &str)] = &[
         "/reef.api.v1.MaintenanceService/MigrateRepository",
         "ADMIN; a person decides a repository's format (`reef repo migrate`)",
     ),
+    (
+        "/reef.api.v1.MaintenanceService/ExportRepository",
+        "ADMIN; writes to a path the caller chooses (`reef repo export`)",
+    ),
     ("/reef.api.v1.MaintenanceService/Quiesce", "ADMIN"),
     ("/reef.api.v1.MaintenanceService/Resume", "ADMIN"),
     (

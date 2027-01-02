@@ -17,6 +17,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::Name;
 use reef_api::v1::IfNotJj;
 use reef_lib::jj::Repo;
+use reef_lib::jj::git_export::{ExportProgress, ExportStep};
 use reef_lib::jj::settings::{Identity, user_settings_with_max_new_file_size};
 use reef_testing::synth::{self, Preset, Spec};
 use tempfile::TempDir;
@@ -257,6 +258,72 @@ pub(crate) async fn base_step(abandoned: &tokio_util::sync::CancellationToken) {
             let _held = hold.await;
         }
     }
+}
+
+/// Holds every export at its first step of a kind while a test holds
+/// [`hold_exports`].
+static EXPORT_HOLD: std::sync::RwLock<Option<ExportStep>> = std::sync::RwLock::new(None);
+static EXPORT_GATE: Mutex<()> = Mutex::new(());
+static EXPORT_REACHED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static EXPORT_CANCELLING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Lets held exports go on when dropped.
+#[must_use = "dropping the guard releases the export at once"]
+#[derive(Debug)]
+pub struct ExportHold(
+    Option<std::sync::mpsc::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+impl Drop for ExportHold {
+    fn drop(&mut self) {
+        *EXPORT_HOLD.write().expect("the hold") = None;
+        self.0.take();
+        if let Some(holder) = self.1.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
+/// Holds every export at its first step of the kind `at`, until what is returned is
+/// dropped. The export's walk is then part way, on its blocking thread.
+pub fn hold_exports(at: ExportStep) -> ExportHold {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holds) = std::sync::mpsc::channel();
+    // A thread of its own holds the gate: its guard cannot cross a test's awaits.
+    let holder = std::thread::spawn(move || {
+        let _gate = EXPORT_GATE.lock().expect("the gate");
+        held.send(()).expect("the test waits");
+        let _ = released.recv();
+    });
+    holds.recv().expect("the gate is taken");
+    *EXPORT_HOLD.write().expect("the hold") = Some(at);
+    ExportHold(Some(release), Some(holder))
+}
+
+/// Waits until an export reaches [`hold_exports`]' hold.
+pub async fn export_reached() {
+    let permit = EXPORT_REACHED.acquire().await;
+    permit.expect("the semaphore is never closed").forget();
+}
+
+/// Waits until the daemon has told a running export to stop.
+pub async fn export_cancelled() {
+    let permit = EXPORT_CANCELLING.acquire().await;
+    permit.expect("the semaphore is never closed").forget();
+}
+
+/// An export took a step, on its blocking thread.
+pub(crate) fn export_step(progress: ExportProgress) {
+    if *EXPORT_HOLD.read().expect("the hold") == Some(progress.step) {
+        EXPORT_REACHED.add_permits(1);
+        drop(EXPORT_GATE.lock().expect("the gate"));
+    }
+}
+
+/// The daemon told an export to stop.
+pub(crate) fn export_cancelling() {
+    EXPORT_CANCELLING.add_permits(1);
 }
 
 /// Holds every rewrite in its spawned task while a test holds
