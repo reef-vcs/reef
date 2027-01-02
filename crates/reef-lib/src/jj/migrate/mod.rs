@@ -137,6 +137,9 @@ pub struct Migrated {
     pub op_heads: Vec<OperationIdHex>,
     /// The commits with a conflict, which are among the unresolved.
     pub conflicted_commits: usize,
+    /// The commits converted with more than one parent or tree term, parents first: a
+    /// store limits how many of each a commit has.
+    pub merges_and_conflicts: Vec<CommitShape>,
     /// Of the commits converted, the git ids that will not resolve in the migrated
     /// repository. A commit that only a git ref names and a predecessor git no longer has
     /// were not converted, and are not listed.
@@ -158,6 +161,17 @@ pub struct Migrated {
     pub not_carried: Vec<String>,
     /// The git ids of the commits converted.
     commits: HashSet<gix::ObjectId>,
+}
+
+/// How wide a converted commit is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitShape {
+    /// Its git id.
+    pub id: CommitIdHex,
+    /// Its parents.
+    pub parents: usize,
+    /// Its tree terms: 1, or for a conflict each side and base.
+    pub trees: usize,
 }
 
 /// Why a repository was not migrated. The source is as it was in every case.
@@ -710,6 +724,7 @@ async fn run(
         commits: plan.commits.iter().map(|(id, _)| *id).collect(),
         op_heads: source.op_heads.iter().map(OperationIdHex::of).collect(),
         conflicted_commits: objects.conflicted.len(),
+        merges_and_conflicts: objects.merges_and_conflicts,
         unresolved_commits: unresolved
             .commits
             .iter()
