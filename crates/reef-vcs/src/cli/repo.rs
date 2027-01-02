@@ -94,8 +94,7 @@ enum RepoCommand {
         #[arg(default_value = ".")]
         repo: String,
     },
-    /// Write a Reef-backend repository out as a new bare git repository,
-    /// which needs nothing of Reef to use.
+    /// Write a Reef-backend repository out as a bare git repository that needs no Reef.
     ///
     /// The default bookmark, landing destinations, bookmarks on a git remote
     /// and each `--bookmark` go out, with their tags. Other branches are
